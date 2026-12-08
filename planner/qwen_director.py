@@ -3212,6 +3212,14 @@ class QwenDirector(
         "changes its physical location without an explicit transition",
         "key-object state change is not anchored",
         "object state change is not anchored",
+        # The same kind of wording gap for people: the plan lists who is present, but the EVENT sentence that shows
+        # someone arriving or leaving is missing. More characters mean more of these, and the Author writes the
+        # arrival/departure from the presence lists.
+        "mid-scene entry for",
+        "mid-scene exit for",
+        "without a character-specific arrival EVENT anchor",
+        "without a character-specific departure EVENT anchor",
+        "changes location without a route/time transition",
         "ENSEMBLE:",
     )
 
@@ -3271,7 +3279,7 @@ class QwenDirector(
         if not blueprint or not self._only_bookkeeping_left():
             return False
         remaining = [str(e) for e in self._last_story_quality_errors]
-        print(f"[QWEN] story_architecture accepted_with_warnings={len(remaining)} (move/object wording only)", flush=True)
+        print(f"[QWEN] story_architecture accepted_with_warnings={len(remaining)} (move, object or arrival/exit wording only)", flush=True)
         for item in remaining:
             print(f"[QWEN]   warning: {item[:220]}", flush=True)
         self._last_story_contract_warnings = list(getattr(self, "_last_story_contract_warnings", None) or []) + remaining
