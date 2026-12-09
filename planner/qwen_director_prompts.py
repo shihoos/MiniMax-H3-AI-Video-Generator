@@ -304,9 +304,8 @@ class QwenDirectorPromptMixin:
         """One-pass screenwriting contract: cinematic prose, flexible scene rhythm, and 1,400-word floor."""
         n = int(DIRECTOR_STORY_SCENES)
         minimum = int(STORY_MIN_WORDS)
-        # The overall drafting target is explicit and remains 1,560 words. writer_words_per_scene is
-        # a per-scene soft maximum (190), not an average and not a 12-scene aggregate quota. The
-        # 1,400-word value remains the hard acceptance floor under the bounded 3,000-token Author call.
+        # The overall drafting target remains 1,560 words. The reduced per-scene soft ceiling
+        # prevents the opening from consuming the 3,000-token completion budget before the ending.
         target = int(STORY_TARGET_WORDS)
         # One explicit allocation schedule replaces overlapping per-scene word-count prose; it sums to target.
         base_schedule = [120, 125, 125, 130, 130, 130, 130, 130, 135, 135, 135, 135]
@@ -345,20 +344,30 @@ class QwenDirectorPromptMixin:
         else:
             source_rule = "Preserve all supplied story facts and do not invent a different outcome."
 
+        if mode == AI_STORY_MODE:
+            author_cast_rule = (
+                "CAST EXECUTION: realize at least three physically present, plot-active human characters from the approved "
+                "Architect ensemble, normally 3-5; never count a remote/system voice, AI, deceased person or object. "
+                "Each must make a distinct consequential choice, not merely appear or deliver exposition."
+            )
+        else:
+            author_cast_rule = "Preserve the Architect-approved physical cast and source characters exactly."
+
         return textwrap.dedent(f"""\
             You are an acclaimed screenwriter writing a cinematic, emotionally engaging short film in third-person past tense.
             Write finished scenes, not an outline or synopsis. {source_rule}
 
             STORY LENGTH: produce exactly {n} scene blocks. Write about {target} words in total; this is a drafting
             quota, and {minimum} is only the rejection floor. Per-scene quota (sums to {target}): {scene_allocation}.
-            Every scene must contain three distinct dramatic movements, usually in 2-3 paragraphs with natural sentence
-            lengths: (1) establish the immediate objective and pressure through action; (2) dramatize resistance and a
-            discovery or complication; (3) show the decision, its cost, and the changed situation that hands off to the
-            next scene. Each movement is about 40-45 words, so a whole scene is about 130 words; longer scenes run out of
-            output budget before Scene {n:02d}. Drafts overrun in the opening scenes: hold Scenes 01-03 to their quota so Scenes 10-12 get their full share. Do not force exactly three paragraphs or three sentences per paragraph. A scene must be complete,
-            not a fragment. Aim for roughly 120-140 words per scene on average, following the allocation above; the
-            per-scene soft maximum is {scene_cap} words, reserved for scenes that need fuller action or aftermath.
-            Do not treat that maximum as a quota for every scene. The output budget is designed for the {target}-word
+            Every scene is ONE complete prose paragraph with natural sentence lengths and three compact dramatic
+            movements: (1) immediate objective and pressure through action; (2) resistance and a specific discovery/complication; (3) decision, cost and a
+            changed situation that hands off to the next scene. Do not insert blank-line paragraph breaks inside a scene.
+            Each scene must follow its printed word allocation closely. Treat {scene_cap} words as a firm drafting ceiling,
+            not a suggestion; do not exceed it. The total target is 1,560 words and the 1,400-word acceptance floor.
+            Overlong opening scenes cause the 3,000-token output to truncate before the ending: keep Scenes 01-03 at
+            their allocations and reserve the same budget for Scenes 10-12. Do not add extra scene paragraphs or repeat
+            the same obstacle, warning, timer reading, failed access attempt, or diagnostic display across scenes.
+            The output budget is designed for the {target}-word
             total, and Scene {n:02d} must reach its actual resolution. Reach the quota with
             consequential action, dialogue, evidence and aftermath, not filler, repeated description, or extra twists.
             Scenes 08-12 receive the same causal and dramatic care as scenes 01-04; do not compress the final third.
@@ -373,7 +382,11 @@ class QwenDirectorPromptMixin:
 
             DRAMATIC EXECUTION: make the protagonist's immediate objective and pressure understandable early. The opposition
             must have an intelligible goal and a credible method, not merely be evil or obstructive. Give major characters
-            different wants and tactics. For an original AI Story, the Author should realize the Architect's preferred
+            different wants and tactics. {author_cast_rule} A voice-only station AI is a non-character operational
+            presence: describe it as the station's clipped synthetic/robotic voice through speakers, intercoms or terminal
+            audio; it may change locks, access, sensor data or power, but is not in CAST, never appears in physical
+            presence lists, has no human body/emotions, and must not be written as a person. For an original AI Story,
+            the Author should realize the Architect's preferred
             3-5-person ensemble as genuinely distinct people, not collapse it into a protagonist plus interchangeable
             helpers. Preserve every approved cast identity and give each recurring character a separate objective,
             pressure, tactic, voice, relationship and decision with a visible consequence. A named character must not
@@ -556,25 +569,24 @@ class QwenDirectorPromptMixin:
               feel important. Avoid unearned simulation/dream/memory, protagonist-was-dead, secret mentor/partner,
               one-last-job, chosen-one, symbolic monster or rogue sentient AI reveals; demonstrate every mechanism
               physically and earn it through evidence.
-            - CAST DESIGN: test a 3-5-person on-screen human ensemble first as the preferred creative target, not a quota;
-              do not default to a lone protagonist or settle for one without premise-specific reason. Compare it with
-              1-2 and 6+. Aim for at least three useful people when supported. Choose fewer
-              only when isolation or an intimate relationship is essential and state why; choose more than five only when
-              each added person changes knowledge, choices, proof, risk, control or cost. Qwen makes the final plot-driven
-              decision. Never add a token role to reach a number.
-            - Each candidate needs a distinct want/goal, pressure/vulnerability, tactic or skill, contradiction or moral
-              boundary, relationship/alliance, and a consequential on-screen action/decision that changes the plot. Give
-              each a distinct voice and motivated friction; reject exposition-only, warning-repeat, key-delivery,
-              interchangeable or passive roles. Recurring core characters materially affect at least two scenes unless one decisive action has
-              an irreversible payoff. Merge people whose actions/dialogue can be exchanged without changing the story.
-            - CAST contains only named beings physically visible in present-time scenes. List each visible person in
-              on_screen_present and those still there in exit_present. Remote speakers, recordings, memories, institutions
-              and non-embodied systems are not physical cast; place remote voices/systems in OPPOSITION. An AI is an
-              embodied agent only when EVENT shows its visible body/avatar/hologram. Keep names, roles, aliases, kinds,
-              presence and fate consistent; every cast member needs a consequential on-screen action.
+            - CAST DESIGN (original AI Story): normally include at least three physically present, plot-active humans;
+              aim for a 3-5-person ensemble and add more only when each changes the plot. Do not default to a one-person story. This is a
+              creative plan requirement, not a hard-coded count validator. Fewer require a premise-specific reason that a third human is physically
+              impossible or essential isolation would be broken; an abandoned station does NOT imply an empty cast.
+              Test plausible survivors, a trapped specialist, field partner, operator, arrival or opposing person—never
+              stock templates. Each person needs a distinct want, pressure, tactic, relationship and consequential choice;
+              no interchangeable/filler roles. Remote/AI voices, dead people, recordings, institutions and devices do not
+              count as human cast. Qwen selects identities and plot roles.
+            - Each candidate has a distinct skill/voice and materially affects at least two scenes, unless one irreversible
+              action carries the role. Reject exposition-only, warning-repeat, key-delivery or passive roles. Merge people
+              whose actions can be exchanged without changing the story.
+            - CAST lists only physical beings visible in present scenes. Remote voices, recordings, memories, institutions
+              and non-embodied systems belong in OPPOSITION, not presence lists. A voice-only station AI is a non-character
+              SYSTEM/INTERFACE: give it a clipped synthetic/robotic station voice through speakers/intercom/terminal audio;
+              let it affect access, locks, sensors or power, not human emotions or a body. It must never enter CAST or
+              physical presence arrays unless a distinct visible embodiment is explicitly shown.
             - Opposition needs a coherent goal/constraint and credible leverage. People act; environmental forces create
-              physical consequences. Do not create an AI/antagonist solely to issue repeated warnings; each new obstacle changes the
-              available plan and demands a different response.
+              physical consequences. AI/system announcements must change information or consequence, not repeat generic warnings.
             - The protagonist drives events through consequential decisions, not just arrivals, accidents, warnings or
               convenient failures. Escalation may be physical, temporal, procedural, relational or moral. Their
               role-specific skill must materially change options and contribute to the solution/climax; merely opening a
@@ -624,7 +636,9 @@ class QwenDirectorPromptMixin:
             - `exit_objects` is a cumulative inventory of every portable plot-critical object, even when off-screen.
               Use the same exact object name and record owner, location and condition in every scene. Carry unchanged
               objects forward. Acquisition, transfer, loss, hiding, recovery, activation, damage, consumption or
-              destruction requires a completed physical action on that exact object in the scene EVENT. Never silently
+              destruction requires a completed physical action on that exact object in the scene EVENT. If EVENT says a
+              character finds, retrieves, grabs, collects or takes a declared key object, add it to that same scene's
+              exit_objects immediately and carry it forward from the next scene; never defer its inventory entry. Never silently
               drop, rename, duplicate or reintroduce an object. A warning, plan, inference or intention is not a completed
               state change. An object first found in Scene 05 must not appear in Scene 03 exit_objects; add it only in
               the scene whose EVENT shows the character physically finding/retrieving it. Never backdate an inventory
@@ -692,24 +706,20 @@ class QwenDirectorPromptMixin:
                 "a preselected template."
             )
             cast_design_rule = (
-                "CAST DESIGN / ENSEMBLE DECISION: do not default to a one-person story merely because the premise "
-                "introduces one protagonist or uses an isolated setting. For a 12-scene short film, actively test a "
-                "3-5 person active ensemble as the first strong design candidate, then compare it against 1, 2, 6, or "
-                "more. This 3-5 range is a design comparison, NOT a minimum, maximum, or quota: choose fewer when "
-                "isolation is the premise-specific engine, and choose more only when every added person changes the plot. "
-                "Look for premise-grounded people with independent goals: a colleague with conflicting evidence, a field "
-                "partner with a different risk threshold, an authority who controls access/resources, a witness whose "
-                "decision changes what can be proved, a rescuer/operator who changes the available plan, or an opposing "
-                "person with their own strategy. Do not use an off-screen voice or disembodied AI to substitute for a "
-                "human decision-maker when the premise supports a physically dramatized person. Choose each added person "
-                "only when they make a consequential decision that changes options, leverage, knowledge, relationships, "
-                "or cost. Give every core person a distinct want, pressure, tactic, and consequence; recurring core "
-                "characters should materially affect at least two separate scenes unless one decisive action has a major "
-                "irreversible payoff. Do not merge distinct human decision-makers into a generic institution/system "
-                "voice. An abandoned or remote setting does not mean nobody else can act: consider credible on-site "
-                "survivors, arrivals, field counterparts, operators, or opposing agents when the premise supports them. "
-                "Never add filler, token roles, or characters who exist only in memories, labels, recordings, or exposition. "
-                "Qwen makes the final plot-driven cast decision; no numeric quota is imposed."
+                "CAST DESIGN / ENSEMBLE REQUIREMENT: for an original 12-scene AI Story, design a strong human ensemble "
+                "of at least three physically present, plot-active people; aim for 3-5, and add more only when each has "
+                "independent dramatic value. Treat this as a creative design requirement, not a hard-coded cast-count "
+                "validator: Qwen chooses the actual people and may justify fewer only when the premise explicitly makes "
+                "a third human physically impossible or would destroy the premise's essential isolation. Do not infer "
+                "that an abandoned/remote station means nobody else can be there. Before settling on one protagonist, "
+                "actively test plausible on-site survivors, a trapped specialist, a field partner, a conflicting operator, "
+                "an arriving counterpart, or an opposing person with control over evidence/access/resources. These are "
+                "creative possibilities, never mandatory stock roles. Each human must have a distinct want, pressure, "
+                "tactic, relationship, and a consequential physical decision that changes evidence, options, leverage, "
+                "risk or cost; at least two meaningful scenes unless one irreversible action carries the role. Never "
+                "count an AI, station voice, recording, deceased person, institution or device as one of the humans. "
+                "Do not add interchangeable helpers or token names. A sparse premise is a challenge to dramatize a "
+                "credible ensemble, not permission to return a one-person outline."
             )
         elif mode == EXPAND_USER_STORY_MODE:
             source_rule = (
@@ -1010,9 +1020,15 @@ class QwenDirectorPromptMixin:
         text = swap(
             r"CAST FORMAT: output one CAST line first\..*?(?=Keep honorifics such as)",
             "CAST: fill the `cast` array with core people/creatures whose decisions matter and whose presence is "
-            "actually dramatized. Cast size is plot-driven with no fixed minimum, maximum, or target; actively test a "
-            "3-5 person ensemble as a design comparison for this 12-scene short, not as a quota, and justify smaller or "
-            "larger casts by the premise. Per entry give name, kind "
+            "actually dramatized. For an original AI Story, the creative plan must normally contain at least three "
+            "physically present, plot-active human people; aim for 3-5 and allow more when each adds independent value. "
+            "This is a strong planning requirement, not a hard-coded cast-count validator: Qwen chooses the identities "
+            "and may use fewer only when the premise explicitly makes a third human physically impossible or essential "
+            "isolation would be broken. Do not default to one protagonist because the premise names one person or calls "
+            "a site abandoned. Test credible on-site survivors, trapped specialists, field counterparts, operators or "
+            "opponents with independent objectives. Every person needs a distinct want, pressure, tactic, relationship "
+            "and consequential decision that changes evidence, options, leverage, risk or cost; no token roles. Remote "
+            "voices, deceased people, recordings, AI systems, institutions and devices do not count as humans. Per entry give name, kind "
             "(person, animal, or embodied agent), role, wants, pressure, voice, aliases, fate and death_scene. On-screen "
             "scenes are derived from each scene's on_screen_present list. A sentient AI/system belongs in physical cast "
             "only if it has an actual visible nonhuman body, robot, projected avatar, or holographic figure in a listed "
@@ -1394,18 +1410,31 @@ class QwenDirectorPromptMixin:
         writer_total = int(STORY_TARGET_WORDS)
         per_scene = writer_total // DIRECTOR_STORY_SCENES
         scene_cap = int(STORY_WRITER_WORDS_PER_SCENE)
+        base_schedule = [120, 125, 125, 130, 130, 130, 130, 130, 135, 135, 135, 135]
+        if DIRECTOR_STORY_SCENES == len(base_schedule):
+            raw_total = sum(base_schedule)
+            scaled = [value * writer_total / raw_total for value in base_schedule]
+            allocations = [int(value) for value in scaled]
+            remainder = writer_total - sum(allocations)
+            for index in sorted(range(len(allocations)), key=lambda i: (scaled[i] - allocations[i], -i), reverse=True)[:remainder]:
+                allocations[index] += 1
+        else:
+            allocations = [writer_total // DIRECTOR_STORY_SCENES] * DIRECTOR_STORY_SCENES
+            for index in range(writer_total - sum(allocations)):
+                allocations[index] += 1
+        allocation_text = "; ".join(f"Scene {index + 1:02d}: {words}" for index, words in enumerate(allocations))
         result += (
             f"\n\nWrite exactly {DIRECTOR_STORY_SCENES} blocks, tagged [[SCENE_01]] through "
             f"[[SCENE_{DIRECTOR_STORY_SCENES:02d}]]. Target about {writer_total} words overall "
             f"(roughly {per_scene} per scene); {STORY_MIN_WORDS} is only the rejection floor, not the target. "
             "Use three distinct dramatic movements per scene—objective/action, resistance/discovery, then decision/cost—"
-            f"usually in 2-3 paragraphs with natural sentence lengths. Aim for roughly 120-140 words per scene "
+            f"in one paragraph with natural sentence lengths. Aim for the exact scene allocation, roughly 120-140 words "
             f"on average, with a soft maximum of {scene_cap} words for an individual scene; use the extra room "
             "only when the scene needs fuller action, character interaction, or aftermath. Vary scene lengths "
             "when the action needs it. "
             "Avoid a steep decline in scene length toward the end: scenes 07-12 should stay reasonably close to the length "
             "of scenes 01-06, because the climax and resolution need real room. "
-            "Do not force equal paragraph or sentence counts. Give scenes 08-12 the same causal depth as scenes 01-04 "
+            "Do not force equal sentence counts; every scene remains one paragraph. Give scenes 08-12 the same causal depth as scenes 01-04 "
             "and finish the full action and aftermath of Scene 12 before ending. Reach the length with consequential "
             "action, evidence, character decisions, and visible outcomes—not filler, repeated description, or extra twists."
         )
@@ -1824,9 +1853,9 @@ class QwenDirectorPromptMixin:
         system_prompt = textwrap.dedent("""
     You are Qwen's character and dialogue extractor for a film-production planner. Return JSON only.
 
-    Read all supplied `story_evidence` and inspect every item in the numbered `quotes` inventory. The evidence text may be compacted for a long source, but the quote inventory retains each quote-delimited source span; use its local context for speaker attribution and speech-vs-writing decisions. Determine the actual production cast from the story evidence itself. `candidates` is the set of materially active story people and sentient agents: people who act, speak in person, oppose/help another character, touch or rescue someone, enter or leave, or otherwise take part in a present-time event; also include a named or canonical in-world agent (such as a station AI) whose live remote voice makes decisions, warnings, threats, or other causal contributions to current events, even when that source is not physically visible in that scene. A live remote voice does not by itself mean the source is physically present. Include a person first introduced in backstory if that person later physically appears and acts in present events. Do not stop after the protagonist. The JSON lists `quote_classifications` first and `candidates` second: every speaker you attribute in an in_person_spoken quote who physically takes part in the story MUST also appear in `candidates`, together with every other named person who acts. `candidates` is never empty.
+    Read all supplied `story_evidence` and inspect every item in the numbered `quotes` inventory. The evidence text may be compacted for a long source, but the quote inventory retains each quote-delimited source span; use its local context for speaker attribution and speech-vs-writing decisions. Determine the actual production cast from the story evidence itself. `candidates` is the set of materially active HUMAN/PHYSICAL characters: people who act, speak in person, oppose/help another person, touch or rescue someone, enter or leave, or otherwise take part in a present-time event. Do NOT add a voice-only AI, station computer, automated security, intercom, recording, terminal, institution or infrastructure as a character candidate, even when its messages causally affect the plot. Classify its utterances in `quote_classifications` as `remote_or_offscreen_spoken` with a grounded source label (for example, `Vault AI (station system voice)`) so dialogue remains in the audio track without a visual character/reference identity. Include a nonhuman entity in candidates only when the story explicitly depicts a distinct visible physical body that acts in the scene. Include a person first introduced in backstory if that person later physically appears and acts in present events. Do not stop after the protagonist. The JSON lists `quote_classifications` first and `candidates` second: every speaker you attribute in an in_person_spoken quote who physically takes part in the story MUST also appear in `candidates`, together with every other named person who acts. `candidates` is never empty.
 
-    Review the beginning, middle, and ending evidence for distinct people or sentient agents performing a present-time action or materially influencing it through a live channel, then merge aliases for the same identity. Do not bias toward a protagonist-only roster or stop after the first candidate. There is no cast-count quota during extraction. Do not add people merely because a planning outline suggested them. Do not include people who appear only in memories, documents, photographs, archival recordings, logs, signs, or reported history. A name printed on a drawer, label, screen, journal, or directive is not an active character. A line spoken by one character that mentions another person is still the first character's dialogue, not evidence that the mentioned person is present or speaking. Only include a human as an active present-time cast member when the story shows that person physically acting/appearing or directly speaking in a present-time scene. Do not treat places, objects, organizations, weather, labels, and generic role words as people; a station AI may be a sentient agent but must not be mislabeled as a human PERSON. When Qwen has identified a generic sentient agent such as "AI" as a character, retain it if the story gives it live causal agency; prefer a grounded host-specific canonical label such as "Station AI" when the prose itself uses a phrase like "the station's AI", and keep the original term as an alias. Do not invent a serial number or proper name that the story never uses.
+    Review the beginning, middle and ending evidence for distinct human people performing present-time actions, then merge aliases for the same identity. Do not bias toward a protagonist-only roster or stop after the first candidate. A live AI/system voice may be retained as a dialogue source label but is NOT a character candidate and must never receive a human/visual identity. Do not add people merely because a planning outline suggested them. There is no numeric quota during extraction. Do not include people who appear only in memories, documents, photographs, archival recordings, logs, signs, or reported history. A name printed on a drawer, label, screen, journal, or directive is not an active character. A line spoken by one character that mentions another person is still the first character's dialogue, not evidence that the mentioned person is present or speaking. Only include a human as an active present-time cast member when the story shows that person physically acting/appearing or directly speaking in a present-time scene. Do not treat places, objects, organizations, weather, labels, and generic role words as people; a station AI/system voice is a non-character source and must not be mislabeled as a human PERSON or receive a visual identity. When a voice-only AI/system is named in prose, classify it as a system voice rather than a character, even if it gives warnings, controls infrastructure or has causal agency. Do not assign it a reference image, on-screen scene or character identity. Use the story's grounded source label (for example, "station system voice") only for dialogue attribution; do not invent a personal name or serial number.
 
     Use grounded canonical names and aliases from the story. Never invent names, relationships, or characters. `name_surface_index` and `name_surface_evidence` are recall aids generated from source text; they can contain places, objects, sentence-initial words, or other false positives. They are NOT a cast list. The evidence entries contain short source contexts around name-like surfaces that may be absent from compacted story evidence. Use them to check the source, and include a surface only when the source supports a person physically participating in present-time events. Qwen alone decides which names are people, how aliases resolve, and who belongs in `candidates`. The `candidates` array is the final cast decision; no downstream step will add names from these indexes, a planned cast, or dialogue speakers. A dialogue speaker must also be represented in `candidates` when that person physically participates in the story.
 
@@ -1866,6 +1895,46 @@ class QwenDirectorPromptMixin:
         raw_candidates = [
             item for item in (result.get("candidates") or []) if isinstance(item, dict)
         ]
+        # Voice-only facility AIs are useful diegetic audio/interface sources, not visual
+        # characters. Filter them even if Qwen labels one SENTIENT/PERSON; the dialogue
+        # classification is processed separately below and can retain a grounded remote voice.
+        system_voice_pattern = re.compile(
+            r"\b(?:vault|station|ship|facility|security|control|terminal|shipboard)\s+"
+            r"(?:ai|system|computer|voice|intelligence|interface)\b|"
+            r"\b(?:station|vault|facility)\s+ai\b|\b(?:system voice|station computer)\b",
+            re.I,
+        )
+        embodied_system_pattern = re.compile(
+            r"\b(?:visible robot|robot body|android body|physical chassis|hologram avatar|"
+            r"projected avatar|visible physical embodiment|walks on (?:two )?legs)\b", re.I,
+        )
+        filtered_system_names = []
+        visual_candidates = []
+        for item in raw_candidates:
+            name = str(item.get("name", "") or "").strip()
+            if not name or not system_voice_pattern.search(name):
+                visual_candidates.append(item)
+                continue
+            contexts = []
+            for match in re.finditer(r"(?<!\w)" + re.escape(name) + r"(?!\w)", str(story or ""), re.I):
+                contexts.append(str(story or "")[max(0, match.start()-120):min(len(str(story or "")), match.end()+180)])
+            explicitly_embodied = bool(
+                embodied_system_pattern.search(str(item.get("description", "") or ""))
+                or any(embodied_system_pattern.search(context) for context in contexts)
+            )
+            if explicitly_embodied:
+                visual_candidates.append(item)
+            else:
+                filtered_system_names.append(name)
+        if filtered_system_names:
+            telemetry = getattr(self, "_qwen_telemetry", None)
+            if isinstance(telemetry, dict):
+                telemetry["deterministic_recoveries"] = int(telemetry.get("deterministic_recoveries", 0)) + len(filtered_system_names)
+            print(
+                "[DIRECTOR] voice-only AI/system excluded from visual cast (remote dialogue source retained if grounded): "
+                + repr(filtered_system_names), flush=True,
+            )
+        raw_candidates = visual_candidates
         accepted_candidates = [
             item for item in raw_candidates
             if item.get("is_character", False) is True
@@ -1996,7 +2065,7 @@ class QwenDirectorPromptMixin:
                 normalized_dialogue.append(entry)
 
         result = {
-            "candidates": raw_candidates,
+            "candidates": accepted_candidates,
             "spoken_dialogue": normalized_dialogue,
             "quote_classifications": [item for item in (raw_classifications or []) if isinstance(item, dict)] if isinstance(raw_classifications, list) else [],
         }
