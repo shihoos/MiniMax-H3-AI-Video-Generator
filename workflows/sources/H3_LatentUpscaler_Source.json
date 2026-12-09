@@ -1901,14 +1901,14 @@
     },
     {
       "id": 26,
-      "type": "MinimaxH3LatentUpscaler3D",
+      "type": "MinimaxH3LatentUpscalerNode2D",
       "pos": [
         1969.409199969843,
         4827.265029425342
       ],
       "size": [
-        286.836067965115,
-        202
+        320,
+        340
       ],
       "flags": {},
       "order": 31,
@@ -1938,7 +1938,7 @@
         }
       ],
       "properties": {
-        "Node name for S&R": "MinimaxH3LatentUpscaler3D",
+        "Node name for S&R": "MinimaxH3LatentUpscalerNode2D",
         "ue_properties": {
           "widget_ue_connectable": {},
           "input_ue_unconnectable": {},
@@ -1946,20 +1946,26 @@
         }
       },
       "widgets_values": [
-        "minimax_h3_latent_upscaler_3d_fp16.safetensors",
+        "minimax_h3_latent_upscaler_2d_conv_v1_fp16.safetensors",
         "megapixels",
         1,
+        1,
         32,
-        false,
+        "chunked",
+        32,
+        true,
         "cuda",
         "fp16"
       ],
       "widgets_values_named": {
-        "model_name": "minimax_h3_latent_upscaler_3d_fp16.safetensors",
+        "model_name": "minimax_h3_latent_upscaler_2d_conv_v1_fp16.safetensors",
         "mode": "megapixels",
         "mode.megapixels": 1,
+        "sharpness": 1,
         "align": 32,
-        "keep_proportion": false,
+        "temporal_chunking": "chunked",
+        "temporal_chunking.chunk_frames": 32,
+        "force_unload": true,
         "device": "cuda",
         "precision": "fp16"
       }
