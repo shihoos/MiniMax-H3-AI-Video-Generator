@@ -31,9 +31,9 @@ director:
   model_path: /kaggle/input/qwen3-14b-awq
   format: safetensors-awq
   backend: vllm
-  vllm_version: 0.33.0
+  vllm_version: 0.35.0
   # One torch for the whole project: the Director venv runs the same torch/CUDA build as ComfyUI (pytorch.* below),
-  # installed once and never replaced. The vLLM 0.33.0 wheel is a LibTorch Stable-ABI build, so it is installed with
+  # installed once and never replaced. The vLLM 0.35.0 wheel is a LibTorch Stable-ABI build (built for torch 2.14, same pattern as 0.33.0), so it is installed with
   # --no-deps on top of the project torch and its other requirements are installed with torch held by constraints.
   # Verified on Kaggle 2xT4 with torch 2.15.0+cu132: vLLM kernels, Qwen3-14B-AWQ + EAGLE-3 TP=2 at the same speed.
   vllm_torch_version: 2.15.0
@@ -57,7 +57,7 @@ director:
   eager_ram_safety_factor: 1.25
   eager_ram_warning_reserve_gib: 4.0
   allow_transformers_vllm_constraint_override: false
-  vllm_env_dir: /tmp/h3_qwen_vllm_033_torch215_tf517_tok0233
+  vllm_env_dir: /tmp/h3_qwen_vllm_035_torch215_tf525_tok0233
   context: 10240
   max_tokens: 7000
   story_max_tokens: 6500
@@ -71,7 +71,7 @@ director:
   port: 8000
   max_num_seqs: 1
   # Reuse KV blocks for repeated Director system prompts across sequential calls.
-  # vLLM 0.33.0 supports this flag; it changes prefill cost, not generated content.
+  # vLLM 0.35.0 supports this flag; it changes prefill cost, not generated content.
   enable_prefix_caching: true
   speculative_method: eagle3
   speculative_model_path: /kaggle/input/eagle-3
@@ -127,8 +127,8 @@ director:
 storyboard:
   host: 0.0.0.0
   port: 8765
-  gradio_version: 6.31.0
-  # Installed last with --no-deps because Gradio 6.31.0 still declares Pillow<13;
+  gradio_version: 6.33.0
+  # Gradio 6.33.0 declares pillow<14, so Pillow 13 is compatible; it is still installed last and smoke-tested.
   # Pillow 13.0.0 is the patched release for CVE-2026-112403.
   pillow_version: 13.0.0
 runtime:
