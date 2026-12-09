@@ -373,12 +373,32 @@ class QwenDirectorPromptMixin:
 
             DRAMATIC EXECUTION: make the protagonist's immediate objective and pressure understandable early. The opposition
             must have an intelligible goal and a credible method, not merely be evil or obstructive. Give major characters
-            different wants and tactics. Each scene must fulfill its Architect-authored PURPOSE and move the declared EVENT
+            different wants and tactics. For an original AI Story, the Author should realize the Architect's preferred
+            3-5-person ensemble as genuinely distinct people, not collapse it into a protagonist plus interchangeable
+            helpers. Preserve every approved cast identity and give each recurring character a separate objective,
+            pressure, tactic, voice, relationship and decision with a visible consequence. A named character must not
+            disappear across multiple planned scenes and then reappear without a legible departure, explanation or return.
+            Do not add people to satisfy a number, and do not turn radio/intercom voices into visible bodies. Each scene
+            must fulfill its Architect-authored PURPOSE and move the declared EVENT
             forward; do not substitute a different dramatic function. Across the film, every beat must raise the stakes,
             narrow the protagonist's viable options, or reveal information that changes what winning will cost. A scene may
             deepen a relationship or alter leverage, but a change that does none of those three things is not enough.
             Build a distinctive story engine from the premise's setting, profession, physical environment, social rules,
             or character contradiction. Make revelations explicitly refer back to the planted evidence and change its meaning.
+            SETUP / PAYOFF EXECUTION: honor every Architect SETUP_PAYOFF_MAP pair at its exact scene numbers. In the plant
+            scene, a named character must physically discover, read, inspect, measure, retrieve or test the distinctive
+            evidence/object itself; a warning, mention, inference or related topic is not the plant. In the payoff scene,
+            the same distinctive evidence must be recognizable and a named character must take a completed, consequential
+            action because of it, changing the plan, available options, risk, leverage or outcome. Do not backdate an
+            object into a scene before a character acquires it. Do not replace a decisive action with a later character
+            merely announcing that the action already happened. For a 12-scene plan, enact the selected irreversible
+            CLIMAX_CHOICE physically in Scene 10, show its direct consequence in Scene 11, and complete the lasting
+            resolution/cost in Scene 12. These are separate causal events.
+            CHARACTER CONTINUITY: preserve every approved cast member's name and role. Keep each recurring character
+            causally active; do not drop a character across multiple planned scenes and then bring them back without a
+            visible departure, an explanation of what they did off-screen, and a clear return. Do not convert remote
+            speakers into visible people. Distinguish voices through what each person wants, notices, withholds, risks,
+            and chooses—not through repeated exposition or generic personality labels.
             Build toward a climax that can only be solved by a choice or action prepared earlier. Resolve the central dramatic
             question on screen. The ending must show what happened, what changed, and the lasting cost; do not finish on a
             promise, an unexplained threat, or a sequel hook.
@@ -529,44 +549,36 @@ class QwenDirectorPromptMixin:
               not jargon or a job title. A defining environmental hazard must alter access, resources, communication,
               timing or risk when the premise makes it relevant; do not use weather as decoration. If the same plot
               would work unchanged with a generic protagonist in a generic location, redesign the story engine.
-            - Use a specific, understandable mechanism rooted in the premise. A sealed place, mystery or storm does NOT
-              by itself imply a pathogen, cure, biological experiment, weapon, conspiracy, secret project, AI villain,
-              countdown or hidden relative. A sealed vault is not evidence of a pathogen. Do not introduce a biological
-              threat or world-scale outbreak unless the source premise supplies biological evidence or the early scenes
-              establish at least two concrete, independent clues that make that mechanism necessary. Keep the stakes at
-              the scale the premise can support; do not manufacture a world-saving crisis from an isolated facility.
-              Add high-concept mechanisms only when the premise specifically supports them and the story demonstrates
-              their physical operation. Do not invent project/protocol codenames or named entities just to make the plot
-              feel important. Avoid stock reveal shortcuts such as simulation/dream/memory, protagonist-was-dead, secret
-              mentor/partner villain, one-last-job, chosen-one, symbolic monster, or rogue sentient AI unless the premise
-              seeds the mechanism early and the story earns it through observable evidence. Do not invent a deceased
-              researcher/mentor and a journal as a shortcut for exposition unless the premise establishes that person
-              or document and the story visibly earns its discovery.
-            - CAST DESIGN / ENSEMBLE DECISION: the default is an ensemble, not a lone protagonist. An abandoned or
-              remote setting does not mean nobody else can act. Unless the premise explicitly says the protagonist is
-              alone for the whole story, cast the protagonist plus 2-4 other on-screen people (a design default, not a
-              quota): a colleague with conflicting evidence, a field partner, an authority controlling
-              access, a witness, a rescuer or an opponent. Each person needs an
-              independent want, pressure and tactic and a decision that changes options or cost. The 2-4 others must be
-              living people who appear on screen in at least two scenes: a corpse, memory, recording, remote voice or
-              animal does not count toward them. No filler. A person counts as on screen only if a scene lists them in on_screen_present
-              or exit_present: list every cast member in each scene where they act. Every cast member, the protagonist too,
-              has a personal name (never 'Protagonist' or a job title). CAST contains only
-              named beings physically visible in at least one present-time scene. A remote operator, radio voice, recording,
-              institution, disembodied AI, screen or control panel is not a physical cast member. Put remote voices and
-              non-embodied systems in OPPOSITION. An AI is kind 'embodied agent' only if a scene EVENT explicitly shows
-              its visible nonhuman body, robot, avatar or hologram; a voice/interface is not an embodiment. Never turn
-              a remote voice into a human or add a remote helper merely to enlarge the cast.
-            - Every cast member needs a distinct want and pressure plus a consequential on-screen action. Include only
-              aliases actually used. Keep names, roles, kinds, scene presence and fate consistent.
-            - The opposition must have a coherent goal/constraint and a credible way to limit the protagonist. An agent
-              may take actions; an environmental or mechanical force acts through physical consequences, not intention.
-              Do not create an AI/antagonist solely to issue repeated warnings. Avoid repetitive locks, alarms, codes,
-              countdowns and obstacles; each new pressure must force a different response or change the available plan.
-            - The protagonist must make consequential decisions. Events should not be a chain of arrivals, accidents,
-              warnings or convenient failures. Escalation may be physical, temporal, procedural, relational or moral.
-              The protagonist's role-specific skill must materially change the available options in more than a cosmetic
-              way and must contribute to the prepared solution or climax; using a tool merely to open a door is not enough.
+            - Use a specific, understandable mechanism rooted in the premise. A sealed place, mystery or storm does not
+              imply a pathogen, cure, weapon, conspiracy, secret project, AI villain, countdown or hidden relative.
+              Introduce biological/world-scale danger only with source evidence or two independent early clues; keep
+              stakes at the premise's scale. Do not invent project/protocol codenames or named entities to make the plot
+              feel important. Avoid unearned simulation/dream/memory, protagonist-was-dead, secret mentor/partner,
+              one-last-job, chosen-one, symbolic monster or rogue sentient AI reveals; demonstrate every mechanism
+              physically and earn it through evidence.
+            - CAST DESIGN: test a 3-5-person on-screen human ensemble first as the preferred creative target, not a quota;
+              do not default to a lone protagonist or settle for one without premise-specific reason. Compare it with
+              1-2 and 6+. Aim for at least three useful people when supported. Choose fewer
+              only when isolation or an intimate relationship is essential and state why; choose more than five only when
+              each added person changes knowledge, choices, proof, risk, control or cost. Qwen makes the final plot-driven
+              decision. Never add a token role to reach a number.
+            - Each candidate needs a distinct want/goal, pressure/vulnerability, tactic or skill, contradiction or moral
+              boundary, relationship/alliance, and a consequential on-screen action/decision that changes the plot. Give
+              each a distinct voice and motivated friction; reject exposition-only, warning-repeat, key-delivery,
+              interchangeable or passive roles. Recurring core characters materially affect at least two scenes unless one decisive action has
+              an irreversible payoff. Merge people whose actions/dialogue can be exchanged without changing the story.
+            - CAST contains only named beings physically visible in present-time scenes. List each visible person in
+              on_screen_present and those still there in exit_present. Remote speakers, recordings, memories, institutions
+              and non-embodied systems are not physical cast; place remote voices/systems in OPPOSITION. An AI is an
+              embodied agent only when EVENT shows its visible body/avatar/hologram. Keep names, roles, aliases, kinds,
+              presence and fate consistent; every cast member needs a consequential on-screen action.
+            - Opposition needs a coherent goal/constraint and credible leverage. People act; environmental forces create
+              physical consequences. Do not create an AI/antagonist solely to issue repeated warnings; each new obstacle changes the
+              available plan and demands a different response.
+            - The protagonist drives events through consequential decisions, not just arrivals, accidents, warnings or
+              convenient failures. Escalation may be physical, temporal, procedural, relational or moral. Their
+              role-specific skill must materially change options and contribute to the solution/climax; merely opening a
+              door with a tool is not enough.
             - Keep one primary objective consistent across LOGLINE, PROTAGONIST_GOAL, the protagonist's CAST want,
               CLIMAX_CHOICE and RESOLUTION, and resolve the fate of every person or group whose safety drives the mission.
 
@@ -580,11 +592,9 @@ class QwenDirectorPromptMixin:
               repeats a warning is not escalation. Avoid repeating the same discovery, reveal, decision or obstacle with
               changed wording. The next_cause of scenes 01-{n-1} must name a concrete result from that scene; the following
               scene's EVENT must act on that exact result, not merely share its topic.
-            - Prepare the reversal and climax with observable evidence, a rule, a capability, an object or a relationship.
-              A payoff must explicitly reuse the planted detail and change the protagonist's interpretation or plan;
-              silent recurrence or a repeated warning is not a payoff. Map every major setup used by REVERSAL or
-              CLIMAX_CHOICE to its exact plant and payoff scenes. Do not map
-              a discovery to a scene where it does not occur, or a payoff to a scene that only reflects or travels.
+            - Prepare reversal/climax with observable evidence, a rule, capability, object or relationship. Map each major
+              setup to the exact plant and payoff scenes; payoff must reuse that detail and change the plan. Silent
+              recurrence, a repeated warning, topic mention or reflective/travel scene is not a plant or payoff.
             - CLIMAX_CHOICE must describe two genuinely feasible but costly alternatives, the established constraint that
               makes each costly, the deliberate choice, and its irreversible consequence. The physical mechanism must
               make sense: do not claim an action releases and destroys the same object unless the sequence explains how.
@@ -615,7 +625,10 @@ class QwenDirectorPromptMixin:
               Use the same exact object name and record owner, location and condition in every scene. Carry unchanged
               objects forward. Acquisition, transfer, loss, hiding, recovery, activation, damage, consumption or
               destruction requires a completed physical action on that exact object in the scene EVENT. Never silently
-              drop, rename, duplicate or reintroduce an object. A warning or intention is not a completed state change.
+              drop, rename, duplicate or reintroduce an object. A warning, plan, inference or intention is not a completed
+              state change. An object first found in Scene 05 must not appear in Scene 03 exit_objects; add it only in
+              the scene whose EVENT shows the character physically finding/retrieving it. Never backdate an inventory
+              item because an earlier scene mentions its category, risk, location or consequences.
             - Fate is authoritative. A death must occur visibly in its declared scene; the dead character cannot remain
               in exit_present or appear later. A survivor who causes or witnesses a death is not thereby dead. Injuries,
               damage, access restrictions, depleted resources and irreversible actions persist unless EVENT shows a
@@ -634,9 +647,13 @@ class QwenDirectorPromptMixin:
             - Do NOT emit `continuity_ledger`. The application derives that redundant 35-70-word summary after JSON decoding
               from opening, CAST, KEY_OBJECTS and the twelve authoritative scene snapshots. Do not spend output tokens on
               a duplicate ledger and do not add a schema property for it.
-            - `setup_payoff_map`: one item for each major clue/rule/object/behavior used by the reversal or climax.
-              Each item has plant_scene, plant, payoff_scene and payoff. Plant must precede payoff, and both scene
-              EVENTS must explicitly enact the corresponding detail.
+            - `setup_payoff_map`: map each major reversal/climax clue, rule, object or behavior to plant_scene, plant,
+              payoff_scene and payoff (plant before payoff). The plant EVENT must show a named character physically
+              discovering, reading, inspecting, measuring, retrieving or testing the distinctive evidence. The payoff
+              EVENT must show a named character taking a consequential action because of that exact evidence. Mention,
+              warning, shared topic words, hazard repetition or a claim that the plan worked is not enough. Keep scene
+              numbers unless an alternate EVENT proves the same evidence was physically handled there; never relocate
+              from loose word overlap.
             - `opening`: location, present (array), knows and objects.
             - `scenes`: exactly {n} objects in order. Each has purpose, on_screen_present (array), event,
               exit_location, exit_present (array), exit_knows, exit_objects and next_cause. `purpose` must state the
@@ -650,8 +667,8 @@ class QwenDirectorPromptMixin:
             1. The premise-specific skill/setting actually causes plot events and the solution.
             2. Cast contains no remote-only voice or non-visible AI; each visible cast member acts in listed scenes.
             3. next_cause is a concrete result for scenes 1-11 (only scene 12 may say 'none'); the next EVENT acts on it.
-            4. Each setup/payoff item is a physical thing a named character finds, reads or uses in that scene's EVENT,
-               using the map's own words; an abstract fact is not a plant.
+            4. Exact mapped evidence is physically handled at plant and acted on at payoff; objects enter inventory only
+               when acquired, and climax outcomes are shown as completed actions, not announcements.
             5. If exit_location differs from where the scene starts, the EVENT has a sentence "<Name> walks into <exit_location>"
                with that name. A person who enters, leaves or dies mid-scene is named doing so in the EVENT; a key object
                that changes or disappears is named with the action that changes it.
