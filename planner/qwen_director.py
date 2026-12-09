@@ -3428,32 +3428,73 @@ class QwenDirector(
         return blueprint
 
     _PATCH_SINGLE_CALL_SCENES = 5
-    _PATCH_BATCH_SCENES = 12  # all mechanical findings in ONE call
+    _PATCH_BATCH_SCENES = 5  # scene-only repairs stay inside the validated per-call batch size
 
     def _patch_batches(self, problems: list[str], data: dict) -> list[tuple[list[int], bool]]:
-        """Coalesce map and scene findings so one logical repair does not serialize redundant Qwen calls."""
+        """Queue setup/payoff pairs together, then split unrelated scene repairs into bounded calls.
+
+        A map pair is repaired with both its plant and payoff scenes in one call. Unrelated findings
+        are not appended to that pair: this keeps the exact rendered prompt and completion reserve
+        inside the model context instead of repeatedly rejecting the same oversized 10+ scene batch.
+        """
         total = int(DIRECTOR_STORY_SCENES)
         map_problems = [p for p in problems if "SETUP_PAYOFF_MAP" in str(p)]
         other_problems = [p for p in problems if "SETUP_PAYOFF_MAP" not in str(p)]
-        map_scenes: set[int] = set()
+        map_batches: list[tuple[list[int], bool]] = []
+        map_scene_union: set[int] = set()
         if map_problems:
-            named = {int(v) for p in map_problems for v in re.findall(r"\bscenes?\s+0*(\d+)", str(p), re.I)}
+            named = {
+                int(value)
+                for problem in map_problems
+                for value in re.findall(r"\bscenes?\s+0*(\d+)", str(problem), re.I)
+            }
+            pair_groups: list[set[int]] = []
             for pair in data.get("setup_payoff_map") or []:
                 try:
-                    pair_scenes = {int(pair.get("plant_scene")), int(pair.get("payoff_scene"))}
+                    pair_scenes = {
+                        int(pair.get("plant_scene")), int(pair.get("payoff_scene"))
+                    }
                 except (AttributeError, TypeError, ValueError):
                     continue
-                if not named or named & pair_scenes:
-                    map_scenes.update(n for n in pair_scenes if 1 <= n <= total)
-        scene_scenes = set(self._patch_affected_scenes(other_problems, data))
-        combined = sorted(map_scenes | scene_scenes)
-        if combined:
-            # Scene patch schema can carry all affected scenes and the corrected map together.
-            # Remaining findings are revalidated and only unresolved scenes are requeued.
-            return [(combined, bool(map_problems))]
-        if map_problems:
-            return [(sorted(map_scenes), True)]
-        return []
+                pair_scenes = {n for n in pair_scenes if 1 <= n <= total}
+                if not pair_scenes or (named and not (named & pair_scenes)):
+                    continue
+                # Merge only pairs that share a scene; separate pairs can be repaired independently.
+                overlapping = [group for group in pair_groups if group & pair_scenes]
+                if overlapping:
+                    merged = set(pair_scenes)
+                    for group in overlapping:
+                        merged.update(group)
+                        pair_groups.remove(group)
+                    pair_groups.append(merged)
+                else:
+                    pair_groups.append(set(pair_scenes))
+            limit = max(1, int(self._PATCH_BATCH_SCENES))
+            # The common case (one or two failing pairs) fits as one map batch. If many distinct
+            # pairs fail, retain pair integrity and give each pair its own bounded repair call.
+            union = set().union(*pair_groups) if pair_groups else set()
+            if union and len(union) <= limit:
+                map_batches.append((sorted(union), True))
+                map_scene_union.update(union)
+            else:
+                for group in sorted(pair_groups, key=lambda value: min(value)):
+                    if len(group) <= limit:
+                        map_batches.append((sorted(group), True))
+                    else:
+                        # Defensive fallback for an unusually connected map: smaller chunks still
+                        # receive the complete map, and any relocated scene must be map-grounded.
+                        ordered = sorted(group)
+                        map_batches.extend((ordered[i:i + limit], True) for i in range(0, len(ordered), limit))
+                    map_scene_union.update(group)
+
+        scene_scenes = set(self._patch_affected_scenes(other_problems, data)) - map_scene_union
+        limit = max(1, int(self._PATCH_BATCH_SCENES))
+        ordered_scenes = sorted(scene_scenes)
+        scene_batches = [
+            (ordered_scenes[index:index + limit], False)
+            for index in range(0, len(ordered_scenes), limit)
+        ]
+        return map_batches + scene_batches
 
     # After the single revision, these two kinds of finding are bookkeeping about HOW a plan is worded (the sentence that
     # shows a move, the sentence that shows an object changing), not story contradictions. If nothing else is left they
@@ -3524,6 +3565,7 @@ class QwenDirector(
         data = copy.deepcopy(base_data)
         current = list(problems or [])
         request_attempts = 0
+        self._last_patch_preflight_blocked = False
         touches: dict[int, int] = {}
         last_signature = None
 
@@ -3584,10 +3626,22 @@ class QwenDirector(
                     validate=False,
                 )
             except RuntimeError as unusable:
-                # A malformed/invalid/over-budget patch still consumes this bounded repair slot,
-                # but the unchanged findings remain eligible for a later retry if budget remains.
+                message = str(unusable)
+                # Exact-context preflight failures are deterministic for an unchanged prompt. Do not
+                # spend the remaining five slots retrying the same oversized request without a model call.
+                if "scene-patch prompt is" in message and "completion tokens" in message:
+                    request_attempts -= 1  # no Qwen request was sent; _architect_patch_calls is unchanged
+                    print(
+                        f"[QWEN] story_architecture patch_preflight=blocked; no model request sent; "
+                        f"not retrying identical oversized batch: {message[:220]}",
+                        flush=True,
+                    )
+                    self._last_patch_preflight_blocked = True
+                    break
+                # Malformed/model-returned patches consume one bounded repair slot; unresolved
+                # findings are revalidated and requeued only if the next batch is different.
                 print(
-                    f"[QWEN] story_architecture patch_request={request_attempts} incomplete: {str(unusable)[:200]}",
+                    f"[QWEN] story_architecture patch_request={request_attempts} incomplete: {message[:200]}",
                     flush=True,
                 )
             for number in eligible_scope:
@@ -3631,6 +3685,7 @@ class QwenDirector(
                 **dict(getattr(self, "_last_patch_result", {}) or {}),
                 "request_attempts": request_attempts,
                 "request_budget": int(self._PATCH_MAX_CALLS),
+                "preflight_blocked": bool(getattr(self, "_last_patch_preflight_blocked", False)),
                 "remaining_findings": list(getattr(self, "_last_story_quality_errors", []) or []),
                 "completed": False,
             }
@@ -4458,7 +4513,7 @@ class QwenDirector(
             f"[QWEN] story_length words={usable_words} "
             f"target_guidance={STORY_TARGET_WORDS} "
             f"average_scene_guidance={STORY_WORDS_PER_SCENE} "
-            f"scene_soft_max={STORY_WRITER_WORDS_PER_SCENE}",
+            f"scene_firm_cap={STORY_WRITER_WORDS_PER_SCENE}",
             flush=True,
         )
         # One paragraph per configured scene is enforced before quality checks. The
