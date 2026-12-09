@@ -1323,6 +1323,10 @@ class ProductionController:
             if not gpu_ids:
                 raise RuntimeError("No CUDA GPU was detected.")
 
+            # The Director's vLLM server (kept alive for reuse) holds ~82% of both GPUs; free it before rendering.
+            from planner.qwen_director_runtime import shutdown_qwen_before_render
+            shutdown_qwen_before_render()
+
             runtime_workers = H3Runtime.launch_workers(ROOT, gpu_ids)
             clients = {}
             for gpu_id, worker in runtime_workers.items():
