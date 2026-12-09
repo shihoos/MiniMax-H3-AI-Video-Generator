@@ -40,7 +40,7 @@ director:
   vllm_torch_version: 2.15.0
   vllm_cuda: cu132
   # CUDA toolkit the published vLLM wheel was built against (informational; no torch of that build is installed).
-  vllm_wheel_build_cuda: cu130
+  vllm_wheel_build_cuda: cu132
   vllm_install_mode: stable_abi_no_deps
   # Single source of truth for the Director weight loader (bootstrap, preflight, planner and validators
   # all read this key). lazy = mmap from the staged local checkpoint copy; eager copies whole shards
