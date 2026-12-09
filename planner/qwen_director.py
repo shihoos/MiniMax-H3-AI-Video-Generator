@@ -4198,26 +4198,6 @@ class QwenDirector(
         return locked_text.strip() + "\n\n" + model_text.lstrip()
 
     @staticmethod
-    def _tail_starvation(story: str) -> tuple[bool, int, list[int]]:
-        """Return (starved, tail_words, scene_counts) for a story that already passed every hard gate.
-
-        The Author model tends to front-load: scenes shrink as the story proceeds, so the climax and
-        resolution get the least room. A tail is starved when its average is under 75% of the first
-        half's average, or any of the last four scenes is under 100 words.
-        """
-        paragraphs = [part.strip() for part in re.split(r"\n\s*\n+", str(story or "")) if part.strip()]
-        total = int(DIRECTOR_STORY_SCENES)
-        if len(paragraphs) != total or total < 4:
-            return False, 0, []
-        counts = [len(re.findall(r"\b[\w'’-]+\b", part)) for part in paragraphs]
-        split = total // 2
-        head_avg = sum(counts[:split]) / split
-        tail_words = sum(counts[split:])
-        tail_avg = tail_words / (total - split)
-        starved = tail_avg < 0.75 * head_avg or min(counts[-4:]) < 100
-        return starved, tail_words, counts
-
-    @staticmethod
     def _story_continuation_plan(
         draft: str, problems: list[str], *, base_user: str, force: bool = False,
     ) -> tuple[str, str] | None:
