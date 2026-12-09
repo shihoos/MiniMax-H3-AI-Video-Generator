@@ -1111,6 +1111,64 @@ def validate_workflows() -> None:
         "Upscale workflow is missing the locked H3 2D Conv v1 upscaler.",
     )
 
+    upscale_param = [
+        node
+        for node in upscale.get("nodes", [])
+        if node.get("type") == "MMH3LatentUpscaleWithModelParams"
+    ]
+    require(
+        len(upscale_param) == 1,
+        "Upscale workflow must contain exactly one MMH3LatentUpscaleWithModelParams.",
+    )
+    param_widgets = upscale_param[0].get("widgets_values")
+    require(
+        isinstance(param_widgets, list)
+        and param_widgets
+        == [
+            "minimax_h3_latent_upscaler_2d_conv_v1_fp16.safetensors",
+            2016,
+            1152,
+            "cuda",
+            "fp16",
+            True,
+            1,
+        ],
+        "MMH3LatentUpscaleWithModelParams must have exactly the 7 widgets of the pinned "
+        "UltimateUpscale revision (2D Conv v1 fp16, 2016x1152, cuda, fp16, offload, sharpness 1).",
+    )
+    named = upscale_param[0].get("widgets_values_named") or {}
+    require(
+        not any(str(key).startswith("steppe") for key in named),
+        "Upscale param node must not carry Steppe fields.",
+    )
+
+    upscale_source = load_json(
+        SOURCE_WORKFLOWS[
+            "upscale_source"
+        ]
+    )
+    source_nodes = [
+        node
+        for node in upscale_source.get("nodes", [])
+        if str(node.get("type", "")).startswith("MinimaxH3LatentUpscaler")
+    ]
+    require(
+        len(source_nodes) == 1
+        and source_nodes[0].get("type") == "MinimaxH3LatentUpscalerNode2D",
+        "Standalone upscaler source workflow must use exactly one MinimaxH3LatentUpscalerNode2D.",
+    )
+    source_text = json.dumps(upscale_source)
+    require(
+        "minimax_h3_latent_upscaler_2d_conv_v1_fp16.safetensors" in source_text
+        and "upscaler_3d" not in source_text
+        and "LatentUpscaler3D" not in source_text,
+        "Standalone upscaler source workflow must reference the 2D Conv v1 checkpoint and no 3D upscaler.",
+    )
+    require(
+        len(source_nodes[0].get("widgets_values", [])) == 10,
+        "Standalone 2D upscaler source node must carry the 10 widgets of the 2D node schema.",
+    )
+
     print(
         "PASS workflow contracts"
     )
