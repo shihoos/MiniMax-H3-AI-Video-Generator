@@ -1662,6 +1662,7 @@ class ProductionOrchestrator:
                                     )
                     except Exception as critique_error:
                         plan["director_critique_warning"] = str(critique_error)
+                        print(f"[DIRECTOR] director_critique skipped: {str(critique_error)[:240]}", flush=True)
                 else:
                     print(
                         "[QWEN] director_critique skipped (set H3_DIRECTOR_CRITIQUE=1 to enable)",
