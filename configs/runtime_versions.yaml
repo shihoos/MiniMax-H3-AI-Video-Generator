@@ -4,8 +4,8 @@ python:
   wrapt_version: 2.4.1
 comfyui:
   repository: https://github.com/Comfy-Org/ComfyUI.git
-  expected_version: 0.43.2
-  revision: 423cbd20511becb1f16122ab518e92e58bfa03d9
+  expected_version: 0.47.5
+  revision: fb5f03bf629f7e359afcaa609d041de790beb2c1
   h3_vae_decoder_dtype_patch: true
 cuda_runtime:
   runtime_version: 13.2.86
@@ -21,8 +21,9 @@ generation:
   turbo_scheduler: simple
   ref_image_size: match
 upscale:
-  width: 1920
-  height: 1088
+  # Exactly 1.5x of the 1344x768 generation size (both multiples of 32). 2D Conv v1 model, sharpness tier 1.
+  width: 2016
+  height: 1152
 delivery:
   width: 1280
   height: 720
@@ -191,8 +192,8 @@ sage_attention:
   qk_quant_gran: per_warp
 h3_optimization:
   repository: https://github.com/Zironic/H3-Optimizations.git
-  revision: 379f9c7922b3d7831dd93ae069ba0cb82cb4cf36
-  version: 0.2.41
+  revision: c86419305a4563b54aa988722ef7c0dcb465a385
+  version: 0.4.0
   memory_optimization: true
   precision_mode: Preserve native
   qkv_streaming_mode: Auto
