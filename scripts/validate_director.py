@@ -79,6 +79,72 @@ def _planner():
     return ProductionPlanner(ROOT)
 
 
+def test_author_revision_gate_targets_genuine_story_failures_only():
+    from planner.qwen_director import QwenDirector
+
+    director = QwenDirector.__new__(QwenDirector)
+    blueprint = _story_blueprint_fixture()
+    base = _story_contract_fixture_prose().split("\n\n")
+    base[1] = (
+        "Ines finds the duplicate manifest's pressure seal with a shifted notch and inspects it, "
+        "confirming the cargo record was altered."
+    )
+    base[7] = (
+        "Ines uses that same shifted pressure seal notch to prove her correction changed the rescue route "
+        "and sends the verified ledger to the council."
+    )
+    base[9] = (
+        "Ines releases the complete ledger, exposes her own signature, and accepts responsibility rather than hiding it. "
+        "The council removes her appointment."
+    )
+    base[10] = (
+        "The harbor council suspends the clerk's access, restores the cargo vessel's route and locks the altered duplicate "
+        "in evidence custody. Ines surrenders her surveyor badge; the decision is now public."
+    )
+    base[11] = (
+        "At dawn, Ines signs the public correction and testifies to the crew, who can now follow the verified relief route. "
+        "She leaves the archive without her appointment but with the original record preserved."
+    )
+    clean_story = "\n\n".join(base)
+    _assert(not director._story_hard_quality_errors(clean_story, blueprint, ""),
+            "a grounded 12-scene story with explicit evidence, payoff and climax action must pass the hard gate")
+
+    # A two-scene gap followed by an unmotivated reappearance is a genuine continuity defect.
+    gap = base.copy()
+    gap[4] = gap[4].replace("Ines", "She")
+    gap[5] = gap[5].replace("Ines", "She")
+    errors = director._story_hard_quality_errors("\n\n".join(gap), blueprint, "")
+    _assert(any("disappears from planned scenes 05-06" in item for item in errors),
+            "a character missing for two planned scenes and then returning must trigger the one Author revision")
+
+    # Substantial cross-scene dialogue repetition is hard; small/style repetition is not.
+    repeated = base.copy()
+    repeated[3] += ' “We have only twelve hours to evacuate now.”'
+    repeated[4] += ' “We have only twelve hours to evacuate now.”'
+    errors = director._story_hard_quality_errors("\n\n".join(repeated), blueprint, "")
+    _assert(any("substantial dialogue is repeated across scenes 04 and 05" in item for item in errors),
+            "repeated substantial dialogue must trigger the one Author revision")
+
+    unshown = base.copy()
+    unshown[9] = "Ines decides to release the complete ledger and accept responsibility after considering the cost."
+    errors = director._story_hard_quality_errors("\n\n".join(unshown), blueprint, "")
+    _assert(any("Scene 10 does not show a named character carrying out" in item for item in errors),
+            "an intended but unshown decisive climax action must trigger the one Author revision")
+
+    missing_payoff = base.copy()
+    missing_payoff[7] = "The tide continues to rise, and the harbor workers repeat the danger without changing their plan."
+    errors = director._story_hard_quality_errors("\n\n".join(missing_payoff), blueprint, "")
+    _assert(any("Author payoff in scene 08 does not show a named character" in item for item in errors),
+            "a claimed or absent payoff must trigger the one Author revision")
+
+    style_only = base.copy()
+    style_only[0] += " The weight of the decision settled over the harbor."
+    style_only[1] += " The weight of the choice remained with her."
+    errors = director._story_hard_quality_errors("\n\n".join(style_only), blueprint, "")
+    _assert(not errors and any("repeated stock phrases" in item for item in director._last_story_quality_warnings),
+            "style-only phrasing warnings must remain advisory and must not spend the one Author revision")
+
+
 def test_cast_absent_from_one_scene_is_advisory_but_never_appearing_is_fatal():
     from planner.qwen_director import QwenDirector
     director = QwenDirector.__new__(QwenDirector)
@@ -1012,14 +1078,14 @@ def test_story_prompt_is_open_cast_and_fully_filled():
             rendered_architect = " ".join(q._story_blueprint_system(mode, structured=structured).lower().split())
             _assert("cast design" in rendered_architect or "smallest cast" in rendered_architect,
                     f"{mode}: structured={structured} Architect must include premise-driven cast guidance")
-            _assert("not a minimum, maximum or quota" in rendered_architect or "not a quota" in rendered_architect
+            _assert("not a numeric validation rule" in rendered_architect or "not a minimum, maximum or quota" in rendered_architect or "not a quota" in rendered_architect
                     or "no preferred cast size" in rendered_architect or "no fixed minimum, maximum, or target" in rendered_architect,
                     f"{mode}: structured={structured} Architect must remain free of hard cast-count quotas")
             _assert("remote-only" in rendered_architect or "remote-only voices" in rendered_architect,
                     f"{mode}: structured={structured} remote speakers must not be promoted into physical cast")
             if mode == AI_STORY_MODE:
-                _assert(("3-5 person" in rendered_architect or "2-4 other on-screen people" in rendered_architect)
-                        and ("do not default to a one-person story" in rendered_architect or "not a lone protagonist" in rendered_architect),
+                _assert(("3-5 person" in rendered_architect or "3-5-person" in rendered_architect or "2-4 other on-screen people" in rendered_architect)
+                        and ("do not default to a one-person story" in rendered_architect or "not a lone protagonist" in rendered_architect or "do not settle for a lone protagonist" in rendered_architect or "do not default to a lone protagonist" in rendered_architect),
                         f"{mode}: structured={structured} Architect must actively test a multi-person ensemble")
                 if structured:
                     _assert("distinct want" in rendered_architect and "consequential on-screen action" in rendered_architect,
@@ -1444,7 +1510,7 @@ def test_structured_architect_json_round_trips_through_every_contract():
     compact_lower = " ".join(compact_prompt.lower().split())
     _assert("premise indispensable" in compact_lower
             and "profession, skill" in compact_lower
-            and ("do not default to a one-person story" in compact_lower or "not a lone protagonist" in compact_lower)
+            and ("do not default to a one-person story" in compact_lower or "not a lone protagonist" in compact_lower or "do not default to a lone protagonist" in compact_lower)
             and "cumulative inventory" in compact_lower and "exit_objects" in compact_lower,
             "live structured prompt must prioritize premise-specific plot, necessary cast and cumulative objects")
     _assert("materially shape" in compact_lower and "if the same plot would work unchanged" in compact_lower,
@@ -1573,9 +1639,9 @@ def test_architect_and_author_get_only_informed_hard_gate_revisions():
             "mid-scene presence rejection must produce character-specific boundary reconciliation instructions",
         )
 
-        still_rejected, users = architect([json.dumps(broken), json.dumps(broken)])
-        _assert(isinstance(still_rejected, RuntimeError) and len(users) == 2,
-                "a second rejected plan must fail closed without a third Architect call")
+        still_rejected, users = architect([json.dumps(broken), *([json.dumps(broken)] * 6)])
+        _assert(isinstance(still_rejected, RuntimeError) and len(users) == 7,
+                "unchanged requested scenes must be requeued, but the one logical revision must stop at six patch requests")
 
         # An Author draft rejected by a content contract may receive one informed revision.
         author = QwenDirector.__new__(QwenDirector)
@@ -2532,11 +2598,11 @@ def test_story_run_diagnostics_and_rejected_draft_are_in_trace_bundle():
         director._last_story_cleanup_events = ["removed exact copied block of 5 sentences/64 words from scene 11"]
         director._qwen_telemetry = {"calls": [
             {"call_name": "ai_story_architecture_pass"},
-            {"call_name": "ai_story_architecture_pass"},
+            {"call_name": "ai_story_architecture_patch"},
             {"call_name": "ai_story_text_pass"},
             {"call_name": "character_entity_extraction"},
             {"call_name": "shot_batch:scene_001_scene_002"},
-        ]}
+        ], "architect_revision_cycles": 1, "author_revision_cycles": 0}
         author_trace = trace / "ai_story_text_pass_test.json"
         author_trace.write_text(json.dumps({"call_name": "ai_story_text_pass", "raw_content": "draft"}), encoding="utf-8")
         director._save_failed_story_draft(
@@ -2575,15 +2641,16 @@ def test_story_run_diagnostics_and_rejected_draft_are_in_trace_bundle():
         _assert(policy["architect_max_tokens"] == 5400 and policy["author_max_tokens"] == 3000
                 and policy["author_minimum_output_tokens"] == 0
                 and policy["total_story_revisions"] == 1 and policy["runtime_retry_calls"] == 0
-                and policy["repair_calls"] == 0,
+                and policy["repair_calls"] == 1 and policy["architect_patch_calls"] == 1,
                 f"diagnostics must retain the token contract and distinguish revisions from infrastructure retries: {policy!r}")
-        _assert(policy["architect_call_sequence"] == ["ai_story_architecture_pass"] * 2
+        _assert(policy["architect_call_sequence"] == ["ai_story_architecture_pass", "ai_story_architecture_patch"]
+                and policy["architect_patch_sequence"] == ["ai_story_architecture_patch"]
                 and policy["author_call_sequence"] == ["ai_story_text_pass"],
                 f"diagnostics must retain the exact story generation call sequence: {policy!r}")
         _assert("scene 22 knowledge transition needs review" in text_path.read_text(encoding="utf-8"),
                 "human-readable trace log must retain the final warning, not truncate the list")
         diagnostic_text = text_path.read_text(encoding="utf-8")
-        _assert("architect_calls=2; author_calls=1; architect_revisions=1; author_revisions=0; architect_revision_limit=1; author_revision_limit=1; architect_max_tokens=5400; author_max_tokens=3000; author_minimum_output_tokens=0; total_story_revisions=1; runtime_retry_calls=0; repair_calls=0" in diagnostic_text,
+        _assert("architect_calls=2; author_calls=1; architect_revisions=1; author_revisions=0; architect_revision_limit=1; author_revision_limit=1; architect_max_tokens=5400; author_max_tokens=3000; author_minimum_output_tokens=0; total_story_revisions=1; runtime_retry_calls=0; repair_calls=1" in diagnostic_text,
                 "diagnostic text must accurately state actual calls, revisions, limits, and token policy")
         _assert(report["rejected_draft_artifact"] == "story_author_last_failed.txt",
                 "diagnostics must point to the preserved rejected first draft")
@@ -2603,6 +2670,7 @@ def test_story_run_diagnostics_and_rejected_draft_are_in_trace_bundle():
                 and recovered["recovered_after_author_revision"] is False,
                 "final diagnostics must explicitly show the Architect recovered from its first rejected plan")
         director._qwen_telemetry["calls"].append({"call_name": "ai_story_text_pass"})
+        director._qwen_telemetry["author_revision_cycles"] = 1
         director._save_story_run_diagnostics(
             status="passed", stage="ai_story_author_validation", word_count=1624,
         )
@@ -3464,6 +3532,7 @@ def test_global_field_only_revision_does_not_require_a_scene_number():
 
 def main():
     tests = [
+        test_author_revision_gate_targets_genuine_story_failures_only,
         test_shot_schema_tracks_instance_topology,
         test_compact_shot_batch_schema_omits_derived_and_empty_fields,
         test_compact_shot_prompt_example_is_valid_json,
