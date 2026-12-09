@@ -1486,6 +1486,11 @@ class QwenDirectorRuntimeMixin:
                 speculative_config,
                 "--trust-remote-code",
                 "--disable-custom-all-reduce",
+                # vLLM 0.34+ defaults: block size 64 (set explicitly so it never changes silently) and an
+                # extensible KV cache with gpu_memory_utilization 1.0. Keep the 0.82 fraction's fixed KV sizing.
+                "--block-size",
+                "64",
+                "--no-enable-extensible-kv-cache",
             ]
             if DIRECTOR_VLLM_ENABLE_PREFIX_CACHING:
                 command.append("--enable-prefix-caching")
@@ -2067,7 +2072,7 @@ class QwenDirectorRuntimeMixin:
         timeout = float(os.getenv("H3_DIRECTOR_VLLM_REQUEST_TIMEOUT", "1800"))
         response = self._vllm_session.post(url, json=payload, timeout=timeout)
         # Deliberately do not retry a rejected completion with weakened sampling.
-        # The pinned vLLM 0.33 API supports top_k, min_p and presence_penalty;
+        # The pinned vLLM 0.35 API supports top_k, min_p and presence_penalty;
         # a compatibility retry would silently change the author's sampling
         # contract and make a supposedly single-pass story issue two requests.
         if response.status_code >= 400:
