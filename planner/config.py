@@ -150,8 +150,8 @@ DIRECTOR_STORY_PLAN_THINKING_BUDGET = int(_story_architecture["thinking_token_bu
 # story_architecture.structured_output: false to fall back to the legacy free-text blueprint.
 STORY_ARCHITECT_STRUCTURED_OUTPUT = bool(_story_architecture.get("structured_output", True))
 # At most this many revision attempts, used only after a hard-gate rejection (0 disables).
-STORY_ARCHITECT_REVISION_RETRIES = max(0, min(1, int(_story_architecture.get("revision_retries", 1))))
-STORY_AUTHOR_REVISION_RETRIES = max(0, min(1, int(_story_contract.get("author_revision_retries", 1))))
+STORY_ARCHITECT_REVISION_RETRIES = int(_story_architecture["revision_retries"])
+STORY_AUTHOR_REVISION_RETRIES = int(_story_contract["author_revision_retries"])
 STORY_PLAN_BEAT_MIN_WORDS = int(_story_architecture["beat_words_min"])
 STORY_PLAN_BEAT_MAX_WORDS = int(_story_architecture["beat_words_max"])
 DIRECTOR_STORY_WRITER_MAX_TOKENS = int(_story_writing_sampling["max_tokens"])
