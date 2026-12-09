@@ -1423,13 +1423,14 @@ class QwenDirectorPromptMixin:
             for index in range(writer_total - sum(allocations)):
                 allocations[index] += 1
         allocation_text = "; ".join(f"Scene {index + 1:02d}: {words}" for index, words in enumerate(allocations))
+        hard_cap = scene_cap + 25
         result += (
             f"\n\nWrite exactly {DIRECTOR_STORY_SCENES} blocks, tagged [[SCENE_01]] through "
             f"[[SCENE_{DIRECTOR_STORY_SCENES:02d}]]. Target about {writer_total} words overall "
             f"(roughly {per_scene} per scene); {STORY_MIN_WORDS} is only the rejection floor, not the target. "
             "Use three distinct dramatic movements per scene—objective/action, resistance/discovery, then decision/cost—"
-            f"in one paragraph with natural sentence lengths. Aim for the exact scene allocation, roughly 120-140 words "
-            f"on average, with a soft maximum of {scene_cap} words for an individual scene; use the extra room "
+            f"in one paragraph with natural sentence lengths. Per-scene word targets: {allocation_text}. Stay within about 10% of each target, "
+            f"with a soft maximum of {scene_cap} words and an absolute limit of {hard_cap} words for any scene; use the extra room "
             "only when the scene needs fuller action, character interaction, or aftermath. Vary scene lengths "
             "when the action needs it. "
             "Avoid a steep decline in scene length toward the end: scenes 07-12 should stay reasonably close to the length "
@@ -1490,7 +1491,7 @@ class QwenDirectorPromptMixin:
                     "items": {
                         "type": "object",
                         "properties": {
-                            "name": {"type": "string", "minLength": 1, "maxLength": 96},
+                            "name": {"type": "string", "maxLength": 96},
                             "entity_type": {
                                 "type": "string",
                                 "enum": ["PERSON", "CHARACTER", "SENTIENT"],
