@@ -1147,6 +1147,11 @@ def test_story_prompt_is_open_cast_and_fully_filled():
                 f"{mode}: the structured Architect must distinguish physical cast, visible agents and remote opposition")
         _assert("each of the eleven transitions" in blueprint,
                 f"{mode}: Architect must explicitly link every scene transition")
+        _assert("not as an upper limit" in blueprint and "complete continuity fields may make any scene record longer" in blueprint,
+                f"{mode}: Architect scene word range must be guidance, never an upper limit")
+        revision_prompt = q._story_blueprint_revision_system(mode).lower()
+        _assert("no upper word cap" in revision_prompt and "never cut useful action" in revision_prompt,
+                f"{mode}: revision prompt must not ask Qwen to trim a fuller scene")
 
 
 def test_story_prompt_values_and_dialogue_exchange_contract_are_consistent():
@@ -3369,6 +3374,57 @@ def test_architect_beat_length_gate_is_tolerant_but_not_empty():
         raise AssertionError("a beat too thin to hold the state fields must still fail")
 
 
+def test_architect_long_beats_are_accepted_in_both_modes():
+    from planner.qwen_director import QwenDirector
+    from planner.config import (
+        AI_STORY_MODE, EXPAND_USER_STORY_MODE, DIRECTOR_STORY_SCENES as N,
+        STORY_PLAN_BEAT_MAX_WORDS,
+    )
+    director = QwenDirector.__new__(QwenDirector)
+    director._save_story_run_diagnostics = lambda **kwargs: None
+    director._last_story_quality_errors = []
+    director._last_story_blueprint_warnings = []
+
+    extra_event = (
+        " She repeats the measurement from the opposite edge, checks that the displaced notch belongs to the metal seal "
+        "rather than a surface scratch, compares it with the approved reference dimensions, and verifies that the same "
+        "discrepancy appears on the duplicate transfer entry. She records the exact measurement and its position in the "
+        "ledger, checks the sequence against the original approval, and confirms that the discrepancy is consistent "
+        "across the available records. The additional inspection makes the evidence usable without changing the scene's "
+        "location, cast, object custody, or established outcome."
+    )
+    lines = []
+    for line in _story_blueprint_fixture(N).splitlines():
+        if line.startswith("SCENE 09:"):
+            line = re.sub(
+                r"(EVENT=.*?)(; EXIT_LOCATION=)",
+                lambda match: match.group(1) + extra_event + match.group(2),
+                line,
+                count=1,
+            )
+        lines.append(line)
+
+    blueprint = "\n".join(lines)
+    long_scene = next(line for line in lines if line.startswith("SCENE 09:"))
+    long_count = len(re.findall(r"\b[\w'’-]+\b", long_scene))
+    old_cap = max(STORY_PLAN_BEAT_MAX_WORDS + 35, 120)
+    _assert(long_count > old_cap, f"regression fixture must exceed old {old_cap}-word cap; found {long_count}")
+
+    for mode, source_names in (
+        (AI_STORY_MODE, []),
+        (EXPAND_USER_STORY_MODE, ["Ines Vale"]),
+    ):
+        normalized = director._normalize_story_blueprint(blueprint, N)
+        director._last_story_quality_errors = []
+        director._validate_story_blueprint_contract(
+            mode, normalized, "", source_character_names=source_names,
+        )
+        _assert(
+            not any("overlong" in str(item).lower() for item in director._last_story_quality_errors),
+            f"{mode} must not create a word-excess repair finding",
+        )
+
+
 def test_blueprint_size_floors_are_shared_and_tolerant():
     from planner.config import DIRECTOR_STORY_SCENES as N
     from planner.qwen_director import QwenDirector
@@ -3830,6 +3886,7 @@ def main():
         test_critic_cannot_break_cinematic_coverage,
         test_story_contract_regressions_found_by_audit,
         test_architect_beat_length_gate_is_tolerant_but_not_empty,
+        test_architect_long_beats_are_accepted_in_both_modes,
         test_blueprint_size_floors_are_shared_and_tolerant,
         test_optional_plot_fields_accept_every_way_of_saying_none,
         test_cast_entry_variants_are_repaired_not_rejected,
