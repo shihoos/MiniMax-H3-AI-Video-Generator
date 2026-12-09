@@ -1410,27 +1410,13 @@ class QwenDirectorPromptMixin:
         writer_total = int(STORY_TARGET_WORDS)
         per_scene = writer_total // DIRECTOR_STORY_SCENES
         scene_cap = int(STORY_WRITER_WORDS_PER_SCENE)
-        base_schedule = [120, 125, 125, 130, 130, 130, 130, 130, 135, 135, 135, 135]
-        if DIRECTOR_STORY_SCENES == len(base_schedule):
-            raw_total = sum(base_schedule)
-            scaled = [value * writer_total / raw_total for value in base_schedule]
-            allocations = [int(value) for value in scaled]
-            remainder = writer_total - sum(allocations)
-            for index in sorted(range(len(allocations)), key=lambda i: (scaled[i] - allocations[i], -i), reverse=True)[:remainder]:
-                allocations[index] += 1
-        else:
-            allocations = [writer_total // DIRECTOR_STORY_SCENES] * DIRECTOR_STORY_SCENES
-            for index in range(writer_total - sum(allocations)):
-                allocations[index] += 1
-        allocation_text = "; ".join(f"Scene {index + 1:02d}: {words}" for index, words in enumerate(allocations))
-        hard_cap = scene_cap + 25
         result += (
             f"\n\nWrite exactly {DIRECTOR_STORY_SCENES} blocks, tagged [[SCENE_01]] through "
             f"[[SCENE_{DIRECTOR_STORY_SCENES:02d}]]. Target about {writer_total} words overall "
             f"(roughly {per_scene} per scene); {STORY_MIN_WORDS} is only the rejection floor, not the target. "
             "Use three distinct dramatic movements per scene—objective/action, resistance/discovery, then decision/cost—"
-            f"in one paragraph with natural sentence lengths. Per-scene word targets: {allocation_text}. Stay within about 10% of each target, "
-            f"with a soft maximum of {scene_cap} words and an absolute limit of {hard_cap} words for any scene; use the extra room "
+            f"in one paragraph with natural sentence lengths. Follow the per-scene word allocation printed in the system instructions "
+            f"and treat {scene_cap} words as a firm ceiling for any single scene; use the extra room "
             "only when the scene needs fuller action, character interaction, or aftermath. Vary scene lengths "
             "when the action needs it. "
             "Avoid a steep decline in scene length toward the end: scenes 07-12 should stay reasonably close to the length "
