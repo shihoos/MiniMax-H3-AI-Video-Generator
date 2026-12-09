@@ -1059,18 +1059,28 @@
         "aux_id": "bbaudio-2025/Comfyui-MMH3-UltimateUpscale"
       },
       "widgets_values": [
-        "minimax_h3_latent_upscaler_3d_fp16.safetensors",
-        1920,
-        1088,
+        "minimax_h3_latent_upscaler_2d_conv_v1_fp16.safetensors",
+        2016,
+        1152,
         "cuda",
-        "fp16"
+        "fp16",
+        true,
+        1,
+        -1.0,
+        0,
+        22
       ],
       "widgets_values_named": {
-        "model_name": "minimax_h3_latent_upscaler_3d_fp16.safetensors",
-        "width": 1280,
-        "height": 704,
+        "model_name": "minimax_h3_latent_upscaler_2d_conv_v1_fp16.safetensors",
+        "width": 2016,
+        "height": 1152,
         "device": "cuda",
-        "precision": "fp16"
+        "precision": "fp16",
+        "offload_model": true,
+        "sharpness": 1,
+        "steppe_hff": -1.0,
+        "steppe_2x_frame_pass": 0,
+        "steppe_2x_frame_window": 22
       }
     },
     {
@@ -1145,26 +1155,44 @@
         "aux_id": "bbaudio-2025/Comfyui-MMH3-UltimateUpscale"
       },
       "widgets_values": [
+        2016,
+        1152,
+        "specific_size",
         864,
         480,
+        2,
+        2,
         128,
         128,
         32,
         32,
         256,
         "earlier",
-        "linear"
+        "linear",
+        0.0,
+        false,
+        "off",
+        32
       ],
       "widgets_values_named": {
+        "upscale_width": 2016,
+        "upscale_height": 1152,
+        "tile_size_mode": "specific_size",
         "tile_width": 864,
         "tile_height": 480,
+        "grid_rows": 2,
+        "grid_cols": 2,
         "spatial_w_overlap": 128,
         "spatial_h_overlap": 128,
         "fade_width": 32,
         "fade_height": 32,
         "min_tile_size": 256,
         "overlap_mode": "earlier",
-        "overlap_blend": "linear"
+        "overlap_blend": "linear",
+        "masked_area_noise": 0.0,
+        "brightness_match": false,
+        "dynamic_fade": "off",
+        "dynamic_fade_min": 32
       }
     },
     {
@@ -1367,7 +1395,7 @@
       ],
       "properties": {
         "cnr_id": "h3-optimizations",
-        "ver": "0.2.41",
+        "ver": "0.4.0",
         "Node name for S&R": "H3MemoryOptimization"
       },
       "widgets_values": [
