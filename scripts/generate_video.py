@@ -371,7 +371,7 @@ def main():
         "--upscale",
         action="store_true",
         help=(
-            "Enable H3 3D latent upscaling and "
+            "Enable H3 2D latent upscaling and "
             "MMH3 Ultimate Upscale before final "
             "720p delivery."
         ),
