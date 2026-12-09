@@ -339,7 +339,6 @@ def verify_h3_optimization_source() -> None:
         "providers.py": node_dir / "h3_optimizations" / "qkv" / "providers.py",
         "apply.py": node_dir / "h3_optimizations" / "apply.py",
         "bf16.py": node_dir / "h3_optimizations" / "qkv" / "bf16.py",
-        "embedding.py": node_dir / "h3_optimizations" / "memory" / "embedding.py",
     }
 
     for name, path in targets.items():
@@ -379,12 +378,8 @@ def verify_h3_optimization_source() -> None:
             + ", ".join(unresolved_found)
         )
 
-    embedding_source = targets["embedding.py"].read_text(encoding="utf-8")
-    for marker in ("UPSTREAM_FORWARD_SHA256", "H3EmbeddingMemoryPatchError", "def _validate_upstream_forward(forward):"):
-        if marker not in embedding_source:
-            fail(f"H3 embedding guarded fallback contract is missing: {marker}")
-    if "MINIMAX_H3_PROJECT_T4_MEMORY_COMPAT_V3" in embedding_source:
-        fail("Obsolete project-patched H3 embedding forward remains in the pinned plugin")
+    if (node_dir / "h3_optimizations" / "memory" / "embedding.py").exists():
+        fail("H3-Optimizations unexpectedly ships a memory/embedding.py; re-audit the lock")
     for name, required in {
         "providers.py": (
             "# MINIMAX_H3_T4_PRESERVE_BOUNDED_QKV",
@@ -438,9 +433,9 @@ def verify_comfy_runtime() -> None:
     )
     for marker in required_model:
         if marker not in model_text:
-            fail(f"ComfyUI 0.43.2 native H3 model source marker is missing: {marker}")
+            fail(f"ComfyUI 0.47.5 native H3 model source marker is missing: {marker}")
     if "v = v.clone()" in model_text:
-        fail("Obsolete H3 V clone is present in ComfyUI 0.43.2 model.py")
+        fail("Obsolete H3 V clone is present in ComfyUI 0.47.5 model.py")
     for forbidden in (
         "condition_proj(text_states.to(torch.float32))",
         "low_precision_attention=False",
@@ -481,7 +476,7 @@ def verify_comfy_runtime() -> None:
     expected_comfy_version = str(runtime.get("comfyui", {}).get("expected_version", "")).strip()
     if tag not in {expected_comfy_version, f"v{expected_comfy_version}"}:
         fail(f"ComfyUI release tag must be v{expected_comfy_version}, got {tag!r}")
-    print("[PASS] ComfyUI 0.43.2 native H3/T4 runtime patches")
+    print("[PASS] ComfyUI 0.47.5 native H3/T4 runtime patches")
 
 def verify_custom_nodes() -> None:
     require_file(CUSTOM)
