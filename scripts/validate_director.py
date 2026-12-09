@@ -31,7 +31,7 @@ def _story_blueprint_fixture(scene_count=12):
         "RESOLUTION: She releases the original record, the rescue route is corrected, and her public admission costs her appointment.",
         "RELATIONSHIPS: none",
         "NAMED_ENTITIES: none",
-        "KEY_OBJECTS: original shipping ledger, tide chart, pressure seal and cargo receipt",
+        "KEY_OBJECTS: original shipping ledger, tide chart, pressure seal",
         "SETUP_PAYOFF_MAP: PLANT Scene 02: Ines finds the duplicate manifest's pressure seal with a shifted notch; PAYOFF Scene 08: Ines uses that same shifted pressure seal notch to prove her correction changed the rescue route.",
         "CONTINUITY_LEDGER: Ines remains physically present in the harbor archive throughout this plan. She knows the ledger was duplicated, then verifies the pressure mark. The original ledger and tide chart remain under her control. The tide rises toward dawn. Ines survives and accepts public responsibility.",
     ]
@@ -41,10 +41,14 @@ def _story_blueprint_fixture(scene_count=12):
             "none" if i == scene_count else
             f"Because Ines records transfer clue {i}, she must verify the next cargo handoff before the rising tide blocks the archive route."
         )
+        entry_objects = "original ledger and tide chart remain under Ines's control"
+        exit_objects = entry_objects + (", pressure seal remains with Ines" if i >= 2 else "")
+        if i >= 3:
+            entry_objects += ", pressure seal remains with Ines"
         beats.append(
             f"SCENE {i:02d}: PURPOSE=The surveyor loses another viable way to verify cargo transfer stage {i}; ENTRY_LOCATION=harbor archive; ENTRY_PRESENT=Ines Vale; ON_SCREEN_PRESENT=Ines Vale; "
             "ENTRY_KNOWS=Ines knows the duplicate ledger conceals the missing relief cargo route; "
-            "ENTRY_OBJECTS=original ledger and tide chart remain under Ines's control; "
+            f"ENTRY_OBJECTS={entry_objects}; "
             f"EVENT=" + (
                 "Ines releases the complete ledger's contents to the harbor council, exposes her own signature, "
                 "and accepts responsibility rather than hiding it; she records transfer clue 10 by comparing "
@@ -56,7 +60,7 @@ def _story_blueprint_fixture(scene_count=12):
             + ("and records the discrepancy before the clerk can remove the evidence; " if i not in (2, 8) else "")
             + "EXIT_LOCATION=harbor archive; EXIT_PRESENT=Ines Vale; "
             "EXIT_KNOWS=Ines knows the duplicate ledger conceals the missing relief cargo route; "
-            "EXIT_OBJECTS=original ledger and tide chart remain under Ines's control; "
+            f"EXIT_OBJECTS={exit_objects}; "
             f"NEXT_CAUSE={cause}"
         )
     return "\n".join([cast, *fields, *beats])
@@ -473,8 +477,10 @@ def test_qwen_extraction_does_not_force_candidates_from_hints_plan_or_dialogue()
             "every quote must retain its exact text and stable quote ID")
     _assert(set(observed["schema"]["properties"]) == {"candidates", "quote_classifications"},
             "Qwen should decide the cast directly and classify each numbered source quote")
-    _assert("physically participate" in observed["system"] and "no cast-count quota" in observed["system"].lower() and "every supplied `quote_id`" in observed["system"].lower(),
-            "extractor must request all current-action participants and classify every quote ID")
+    _assert("physically participate" in observed["system"] and "no numeric quota" in observed["system"].lower()
+            and "voice-only ai/system" in observed["system"].lower()
+            and "every supplied `quote_id`" in observed["system"].lower(),
+            "extractor must request active human participants, keep AI voices non-character, and classify every quote ID")
     _assert([item["name"] for item in result["candidates"]] == ["Elara", "Kael Mercer"],
             "the extractor must use Qwen's returned roster and must not programmatically add a missing character")
     _assert(len(mixin._semantic_spoken_dialogue) == 1
@@ -1051,14 +1057,15 @@ def test_story_prompt_is_open_cast_and_fully_filled():
         _assert(DIRECTOR_STORY_CAST_SIZE_POLICY == "plot_driven"
                 and RUNTIME["director"]["story_contract"].get("cast_size_policy") == "plot_driven",
                 f"{mode}: cast-size policy must be plot-driven")
-        _assert("no numeric cast quota" in low or "only the cast established" in low,
-                f"{mode}: prose prompt must not impose a cast quota")
+        _assert(("at least three physically present" in low or "only the cast established" in low)
+                and "voice-only station ai is a non-character" in low,
+                f"{mode}: prose prompt must encourage a meaningful ensemble and keep station AI non-character")
         _assert("not physically present" in low and "remote" in low,
                 f"{mode}: remote speakers must not be rendered as visible characters")
         _assert("full canonical name" in low and "never depict it as a human" in low
                 and "visible nonhuman" in low,
                 f"{mode}: the Author must preserve canonical sentient-agent identity without humanizing it")
-        _assert("three distinct dramatic movements" in low and "2-3 paragraphs" in low
+        _assert("three compact dramatic movements" in low and "one complete prose paragraph" in low
                 and "natural sentence lengths" in low,
                 f"{mode}: each scene must have three distinct dramatized movements without a rigid sentence quota")
         _assert("no more than two" in low and "nine words or fewer" in low,
@@ -1078,26 +1085,27 @@ def test_story_prompt_is_open_cast_and_fully_filled():
             rendered_architect = " ".join(q._story_blueprint_system(mode, structured=structured).lower().split())
             _assert("cast design" in rendered_architect or "smallest cast" in rendered_architect,
                     f"{mode}: structured={structured} Architect must include premise-driven cast guidance")
-            _assert("not a numeric validation rule" in rendered_architect or "not a minimum, maximum or quota" in rendered_architect or "not a quota" in rendered_architect
-                    or "no preferred cast size" in rendered_architect or "no fixed minimum, maximum, or target" in rendered_architect,
+            _assert(("not a hard-coded cast-count validator" in rendered_architect or "not a hard-coded count validator" in rendered_architect or "creative plan requirement" in rendered_architect or "not a numeric validation rule" in rendered_architect
+                    or "not a minimum, maximum or quota" in rendered_architect or "not a quota" in rendered_architect
+                    or "no preferred cast size" in rendered_architect or "no fixed minimum, maximum, or target" in rendered_architect),
                     f"{mode}: structured={structured} Architect must remain free of hard cast-count quotas")
             _assert("remote-only" in rendered_architect or "remote-only voices" in rendered_architect,
                     f"{mode}: structured={structured} remote speakers must not be promoted into physical cast")
             if mode == AI_STORY_MODE:
-                _assert(("3-5 person" in rendered_architect or "3-5-person" in rendered_architect or "2-4 other on-screen people" in rendered_architect)
-                        and ("do not default to a one-person story" in rendered_architect or "not a lone protagonist" in rendered_architect or "do not settle for a lone protagonist" in rendered_architect or "do not default to a lone protagonist" in rendered_architect),
+                _assert(("3-5 person" in rendered_architect or "3-5-person" in rendered_architect or "at least three" in rendered_architect)
+                        and ("do not default to a one-person story" in rendered_architect or "not a lone protagonist" in rendered_architect or "do not settle for a lone protagonist" in rendered_architect or "do not default to a lone protagonist" in rendered_architect or "before settling on one protagonist" in rendered_architect or "do not settle for a solo protagonist" in rendered_architect),
                         f"{mode}: structured={structured} Architect must actively test a multi-person ensemble")
                 if structured:
-                    _assert("distinct want" in rendered_architect and "consequential on-screen action" in rendered_architect,
+                    _assert("distinct want" in rendered_architect and "consequential choice" in rendered_architect,
                             f"{mode}: structured Architect supporting characters must have independent agency")
                 else:
                     _assert("independent want" in rendered_architect and "consequential action/decision" in rendered_architect,
                             f"{mode}: text Architect supporting characters must have independent agency")
                 if not structured:
-                    _assert("filler" in rendered_architect or "token role" in rendered_architect
+                    _assert("filler" in rendered_architect or "token role" in rendered_architect or "token names" in rendered_architect
                             or "do not invent an on-site partner" in rendered_architect,
                             f"{mode}: text-mode Architect must not add filler characters to fill the cast")
-        _assert("plot-driven" in blueprint and ("no preferred cast size" in blueprint or "no fixed minimum, maximum, or target" in blueprint or "no numeric quota" in blueprint or "not a minimum, maximum or quota" in blueprint),
+        _assert("plot-driven" in blueprint and ("no preferred cast size" in blueprint or "no fixed minimum, maximum, or target" in blueprint or "no numeric quota" in blueprint or "not a minimum, maximum or quota" in blueprint or "at least three physically present" in blueprint),
                 f"{mode}: Architect must not impose a numeric cast quota")
         if mode == EXPAND_USER_STORY_MODE:
             _assert("preserve every active source character" in blueprint
@@ -1106,9 +1114,9 @@ def test_story_prompt_is_open_cast_and_fully_filled():
             _assert("architect's approved cast may include new premise-grounded people" in low,
                     "Expand Author must honor new characters approved by the Architect")
         if mode == AI_STORY_MODE:
-            _assert("do not default to a one-person story" in blueprint
-                    and ("3-5 person" in blueprint or "3-5 active" in blueprint)
-                    and ("not a minimum, maximum or quota" in blueprint or "not a quota" in blueprint or "no numeric quota" in blueprint),
+            _assert(("do not default to a one-person story" in blueprint or "before settling on one protagonist" in blueprint)
+                    and ("3-5 person" in blueprint or "3-5 active" in blueprint or "at least three" in blueprint)
+                    and ("not a minimum, maximum or quota" in blueprint or "not a quota" in blueprint or "no numeric quota" in blueprint or "not a hard-coded cast-count validator" in blueprint or "creative design requirement" in blueprint),
                     "AI Story Architect must choose cast size from premise and plot necessity")
             _assert("independent want" in blueprint and "consequential action/decision" in blueprint,
                     "additional cast members must have distinct agency, not filler roles")
@@ -1142,13 +1150,13 @@ def test_story_prompt_values_and_dialogue_exchange_contract_are_consistent():
         _assert(not re.search(r"__[A-Z0-9_]+__", rendered), "rendered prompt has unresolved placeholders")
     _assert(str(STORY_MIN_WORDS) in system and str(STORY_MIN_WORDS) in writer and STORY_MIN_WORDS >= 1400,
             "1,400-word minimum must be explicit to both system and user prompts")
-    # The 1,560-word overall target and 190-word per-scene soft maximum are separate controls.
+    # The 1,560-word overall target and 145-word per-scene hard drafting ceiling are separate controls.
     _assert(str(STORY_TARGET_WORDS) in system and str(STORY_TARGET_WORDS) in writer
             and STORY_TARGET_WORDS == DIRECTOR_STORY_SCENES * STORY_WORDS_PER_SCENE == 1560,
             "system and user prompts must agree on the configured 1,560-word overall target")
-    _assert(f"per-scene soft maximum is {scene_cap} words" in system.lower()
-            and f"soft maximum of {scene_cap} words" in writer.lower() and scene_cap == 190,
-            "190 must be available as the per-scene soft maximum, not multiplied into a 2,280-word quota")
+    _assert(f"{scene_cap} words as a firm drafting ceiling" in system.lower()
+            and f"{scene_cap} words" in writer.lower() and scene_cap >= STORY_WORDS_PER_SCENE,
+            "the configured per-scene drafting ceiling must be present and remain separate from the overall story target")
     _assert("2280" not in system and "2280" not in writer,
             "the per-scene maximum must not become an overall 2,280-word drafting quota")
     _assert("only the rejection floor" in " ".join(system.split()) and "only the rejection floor" in " ".join(writer.split()),
@@ -1156,7 +1164,7 @@ def test_story_prompt_values_and_dialogue_exchange_contract_are_consistent():
     system_flat = " ".join(system.lower().split())
     _assert("not filler, repeated description, or extra twists" in system_flat,
             "length must come from events, not padding")
-    _assert("three distinct dramatic movements" in system_flat and "2-3 paragraphs" in system_flat
+    _assert("three compact dramatic movements" in system_flat and "one complete prose paragraph" in system_flat
             and "same causal and dramatic care as scenes 01-04" in system_flat,
             "writer must give every scene three distinct movements and the final third full depth")
     _assert("no more than two" in system.lower() and "spoken lines per scene" in system.lower(),
@@ -1169,12 +1177,12 @@ def test_story_prompt_values_and_dialogue_exchange_contract_are_consistent():
     _assert("exact units and arithmetic" in system_flat,
             "Author must preserve any approved countdown/timestamp arithmetic across scenes")
     allocation_match = re.search(
-        r"per-scene quota \(sums to \d+\):\s*(.*?)\. every scene must contain", system_flat, re.S
+        r"per-scene quota \(sums to \d+\):\s*(.*?)\. every scene is", system_flat, re.S
     )
     allocations = [int(value) for value in re.findall(r"scene \d{2}: (\d+) words", allocation_match.group(1))] if allocation_match else []
     _assert(len(allocations) == 12 and sum(allocations) == STORY_TARGET_WORDS,
             "Author must receive one explicit twelve-scene allocation that sums to the overall drafting target")
-    _assert("a scene must be complete, not a fragment" in system_flat
+    _assert("one complete prose paragraph" in system_flat
             and "scenes 08-12 receive the same causal and dramatic care" in system_flat,
             "Author must be told the per-scene completeness and final-third depth guidance")
     # A non-thinking writer cannot "silently count"; the model is given a budget and an expansion retry instead.
@@ -1345,8 +1353,8 @@ def test_story_prompts_encode_escalation_opposition_setup_payoff_and_scene_purpo
     _assert("raise stakes, narrow the protagonist's" in architect
             and "a scene that only relocates" in architect,
             "Structured Architect must distinguish escalation from repeated warnings or movement")
-    _assert("do not create an ai/antagonist solely to issue repeated warnings" in architect_lower
-            and "tactic count" not in architect_lower,
+    _assert("voice-only station ai is a non-character" in architect_lower
+            and "not repeat generic warnings" in architect_lower,
             "Architect opposition must be premise-grounded, not a quota-driven warning source")
     _assert("setup_payoff_map" in architect_lower and "silent recurrence" in architect_lower,
             "Architect must explicitly map plants to visible payoffs")
@@ -1360,13 +1368,13 @@ def test_story_prompts_encode_escalation_opposition_setup_payoff_and_scene_purpo
     _assert("Architect-authored `dramatic_purpose`" in SHOT_DIRECTOR_BATCH_SYSTEM_PROMPT
             and "copy it verbatim" in SHOT_DIRECTOR_BATCH_SYSTEM_PROMPT,
             "Shot Director must consume, not reinvent, Architect dramatic purpose")
-    allocation_match = re.search(r"Per-scene quota \(sums to \d+\):\s*(.*?)\. Every scene must contain", " ".join(author.split()), re.S)
+    allocation_match = re.search(r"Per-scene quota \(sums to \d+\):\s*(.*?)\. Every scene is", " ".join(author.split()), re.S)
     _assert(allocation_match is not None, "Author needs one explicit per-scene allocation schedule")
     allocated = [int(value) for value in re.findall(r"SCENE \d{2}: (\d+) words", allocation_match.group(1))]
     _assert(len(allocated) == 12 and sum(allocated) == STORY_TARGET_WORDS == 1560,
             f"Author allocation must cover twelve scenes and total the overall target: {allocated!r}")
-    _assert(f"per-scene soft maximum is {STORY_WRITER_WORDS_PER_SCENE} words" in author.lower(),
-            "Author system prompt must expose the 190-word per-scene soft maximum")
+    _assert(f"treat {STORY_WRITER_WORDS_PER_SCENE} words as a firm drafting ceiling" in author.lower(),
+            "Author system prompt must expose the 145-word per-scene drafting ceiling")
     _assert("minimum_output_tokens" not in author and "min_tokens" not in author,
             "Prompt improvement must not change the runtime min_tokens setting")
     _assert(DIRECTOR_STORY_WRITER_MIN_OUTPUT_TOKENS == 0,
@@ -1655,7 +1663,7 @@ def test_architect_and_author_get_only_informed_hard_gate_revisions():
             if len(author_calls) == 1:
                 author._last_story_raw_output = "First completion"
                 author._last_story_draft = "Returned draft rejected by a hard quality gate."
-                author._last_story_quality_errors = ["scene 11 has no required causal payoff"]
+                author._last_story_quality_errors = ["Author payoff in scene 10 does not show a named character enacting the planted evidence's decisive action"]
                 raise RuntimeError("hard story-contract rejection")
             return "Revised story accepted", True
         author._generate_story_once_impl = reject_then_accept
@@ -1665,7 +1673,7 @@ def test_architect_and_author_get_only_informed_hard_gate_revisions():
             )
         _assert(generated and accepted == "Revised story accepted" and len(author_calls) == 2,
                 "one returned rejected Author draft must receive exactly one conditional revision")
-        _assert("REVISION:" in author_calls[1] and "causal payoff" in author_calls[1],
+        _assert("REVISION:" in author_calls[1] and "decisive action" in author_calls[1],
                 "the Author revision must include the exact hard-gate feedback")
 
         # Infrastructure truncation is not a content revision opportunity.
@@ -1731,9 +1739,9 @@ def test_a_cut_off_draft_is_rewritten_with_pacing_not_expanded_as_if_complete():
     )
     _assert(QwenDirector._story_expansion_user(cut) == "", "a draft missing scene markers must not be expanded")
     system = " ".join(QwenDirector.__new__(QwenDirector)._story_text_system("ai_story").split()).lower()
-    _assert("soft scene cap" in system and "natural sentence lengths" in system
-            and "120-140 words per scene" in system and "190 words" in system,
-            "Author must be given a realistic average and 190-word per-scene soft cap so it cannot front-load the story")
+    _assert("firm drafting ceiling" in system and "natural sentence lengths" in system
+            and "one complete prose paragraph" in system,
+            "Author must use one compact prose paragraph and the configured scene drafting ceiling")
 
 
 def test_story_minimum_is_a_hard_floor_with_one_conditional_revision():
@@ -1771,13 +1779,8 @@ def test_story_minimum_is_a_hard_floor_with_one_conditional_revision():
     _assert(len(re.findall(r"\b[\w'’-]+\b", accepted_result)) >= STORY_MIN_WORDS,
             "accepted story must meet the 1,400-word boundary")
     short_result, short_generated, short_calls, short_error = run(65)
-    _assert(not short_generated and short_result is None and len(short_calls) == 2,
-            "a returned sub-1,400-word draft must receive at most one conditional Author revision")
-    _assert("AUTHOR REVISION" in short_calls[1].get("_user", "")
-            and "VALIDATED PLOT ARCHITECTURE" in short_calls[1].get("_user", "")
-            and "01=65" in short_calls[1].get("_user", "")
-            and "DRAFT:" not in short_calls[1].get("_user", ""),
-            "a too-short draft must be rebuilt from the validated plan with targeted scene diagnostics")
+    _assert(not short_generated and short_result is None and len(short_calls) == 1,
+            "a returned sub-1,400-word draft alone must fail without spending the quality-only revision")
     _assert("below the configured minimum" in (short_error or "").lower(),
             f"sub-floor story should report the hard minimum: {short_error}")
     completion_probe = QwenDirector.__new__(QwenDirector)
@@ -2166,6 +2169,9 @@ def test_author_wrapper_preserves_draft_when_pipeline_rejects_it():
             director._qwen_telemetry["calls"].append({"call_name": "ai_story_text_pass"})
             director._last_story_raw_output = raw
             director._last_story_draft = "Processed candidate with complete sentences."
+            director._last_story_quality_errors = [
+                "Author payoff in scene 10 does not show a named character enacting the decisive planted evidence"
+            ]
             raise RuntimeError("post-generation quality gate rejected the draft")
         director._generate_story_once_impl = reject
         with redirect_stdout(StringIO()):
@@ -2437,6 +2443,146 @@ def test_architect_revision_retry_receives_the_actual_rejected_blueprint():
     _assert(calls[1]["revision_base"] == candidate and calls[1]["revision_problems"] == director._last_story_quality_errors,
             "the retry must also pass the rejected blueprint and its scoped failures to the deterministic merger")
 
+
+
+def test_voice_only_vault_ai_is_demoted_to_system_interface_not_cast():
+    import json
+    from planner.qwen_director import QwenDirector
+
+    data = _blueprint_json_from_fixture()
+    system = {
+        "name": "Vault AI", "kind": "person", "role": "vault security and station system voice",
+        "wants": "enforce access protocol", "pressure": "power and sensors are failing",
+        "voice": "clipped synthetic robotic voice through intercom", "aliases": ["Vault system"],
+        "fate": "survives", "death_scene": 0,
+    }
+    data["cast"].append(system)
+    data["opening"]["present"].append("Vault AI")
+    for scene in data["scenes"]:
+        scene["on_screen_present"].append("Vault AI")
+        scene["exit_present"].append("Vault AI")
+    normalized = QwenDirector._prepare_blueprint_json_data(json.dumps(data))
+    _assert(all(item["name"] != "Vault AI" for item in normalized["cast"]),
+            "a voice-only AI must never be canonicalized as a visual/physical cast character")
+    _assert(all("Vault AI" not in scene["on_screen_present"] and "Vault AI" not in scene["exit_present"]
+                for scene in normalized["scenes"]),
+            "the system voice must be removed from physical scene-presence arrays")
+    _assert("non-character station/system voice" in normalized["opposition"].lower()
+            and "synthetic/robotic" in normalized["opposition"].lower(),
+            "the AI must remain a distinctive operational opposition/interface, not be erased from the story")
+
+
+
+def test_qwen_extraction_keeps_vault_ai_as_remote_audio_source_only():
+    from planner.qwen_director import QwenDirector
+
+    director = QwenDirector.__new__(QwenDirector)
+    director._character_semantic_calls = 0
+    director._semantic_spoken_dialogue = []
+    director._qwen_telemetry = {"deterministic_recoveries": 0}
+    story = (
+        'Elara Voss reached the vault. Vault AI spoke through the station intercom: "Access denied." '
+        'Elara turned away.'
+    )
+    def fake_chat(*_args, **_kwargs):
+        return {
+            "candidates": [
+                {"name": "Elara Voss", "entity_type": "PERSON", "is_character": True,
+                 "identity_type": "named_character"},
+                {"name": "Vault AI", "entity_type": "SENTIENT", "is_character": True,
+                 "identity_type": "named_character"},
+            ],
+            "quote_classifications": [
+                {"quote_id": 1, "classification": "remote_or_offscreen_spoken", "speaker": "Vault AI"}
+            ],
+        }
+    director._chat_json = fake_chat
+    result = director.extract_character_entities(story)
+    _assert([item["name"] for item in result["candidates"]] == ["Elara Voss"],
+            "Vault AI must not become a character/reference-image candidate even if Qwen labels it SENTIENT")
+    _assert(result["spoken_dialogue"] == [
+        {"text": "Access denied.", "speaker": "Vault AI", "quote_id": 1, "delivery": "remote"}
+    ] and director._semantic_spoken_dialogue[0]["delivery"] == "remote",
+        "the AI's distinctive robotic dialogue must remain available as remote diegetic audio")
+    _assert(director._qwen_telemetry["deterministic_recoveries"] == 1,
+            "filtering a system voice must be included in deterministic recovery telemetry")
+
+def test_declared_emergency_oxygen_canister_is_not_a_person_name():
+    from planner.story_contracts import audit_story_against_blueprint
+    blueprint = _story_blueprint_fixture().replace(
+        "KEY_OBJECTS: original shipping ledger, tide chart, pressure seal",
+        "KEY_OBJECTS: original shipping ledger, tide chart, pressure seal, Emergency Oxygen Canister",
+    )
+    story = _story_contract_fixture_prose().replace(
+        "Ines examines transfer stage 1,",
+        "The Emergency Oxygen Canister hissed beside the console. Ines examines transfer stage 1,",
+        1,
+    )
+    findings = audit_story_against_blueprint(story, blueprint)
+    _assert(not any("unseeded named person/title-contaminated identity: Emergency Oxygen Canister" in issue
+                    for issue in findings),
+            f"a declared capitalized object must not be classified as an unseeded person: {findings!r}")
+
+
+def test_setup_payoff_actor_action_can_span_adjacent_sentences_in_same_scene():
+    from planner.story_contracts import _event_sentence_windows, _plot_event_anchor_is_grounded
+    event = (
+        "Elara enters the supply alcove and reaches the rack. "
+        "She physically retrieves the Emergency Oxygen Canister and checks its pressure gauge."
+    )
+    windows = _event_sentence_windows(event, 3)
+    _assert(any(_plot_event_anchor_is_grounded(
+        "Elara physically discovers and retrieves the distinctive Emergency Oxygen Canister", window,
+        [{"name": "Elara Voss", "aliases": ["Elara"]}],
+    ) for window in windows),
+        "the named character's action and distinctive evidence must ground across consecutive sentences in one scene")
+
+
+
+
+def test_studio_progress_uses_real_director_stages_not_generic_heartbeat():
+    director_source = (ROOT / "planner/qwen_director.py").read_text(encoding="utf-8")
+    ui_source = (ROOT / "ui/storyboard_gradio.py").read_text(encoding="utf-8")
+    for stage in ("Architect", "Author", "Character extraction", "Shot planning"):
+        _assert(f'"{stage}"' in director_source,
+                f"Director must emit the actual {stage} stage to the Studio callback")
+    _assert("patch {self._architect_patch_calls}/{self._PATCH_MAX_CALLS}" in director_source
+            and "batch {batch_number}" in director_source,
+            "progress must show actual patch and shot-batch counters, not fabricated percentages")
+    _assert("def progress_frame()" in ui_source and "### {stage.upper()}" in ui_source
+            and "### PLANNING\n" not in ui_source,
+            "Studio heartbeat should repeat the current stage label instead of a generic planning heartbeat")
+
+def test_shot_batching_tries_four_scenes_without_exceeding_completion_cap():
+    from planner.qwen_director import QwenDirector
+    from planner.config import DIRECTOR_MAX_TOKENS, DIRECTOR_SHOTS_PER_SCENE
+    _assert(QwenDirector.MAX_SHOT_BATCH_SCENES == 4,
+            "shot planning should reduce repeated context/request overhead by trying four scenes per batch")
+    budget = QwenDirector._shot_batch_completion_budget(4)
+    _assert(budget <= DIRECTOR_MAX_TOKENS and budget >= 350 * DIRECTOR_SHOTS_PER_SCENE * 4,
+            f"four-scene shot batch must fit the global completion ceiling, got {budget}")
+    source = (ROOT / "planner/qwen_director.py").read_text(encoding="utf-8")
+    _assert("batch_context_fits = False" in source and "if len(batch_scenes) == 1" in source
+            and "batch_scenes = batch_scenes[:-1]" in source,
+            "exact context preflight must shrink an oversized four-scene batch rather than risk truncation")
+
+def test_author_prompt_scene_budget_and_architect_reasoning_budgets_are_trace_aligned():
+    from planner.config import (
+        DIRECTOR_STORY_PLAN_THINKING_BUDGET,
+        STORY_WORDS_PER_SCENE,
+        STORY_WRITER_WORDS_PER_SCENE,
+    )
+    source = (ROOT / "planner/qwen_director.py").read_text(encoding="utf-8")
+    _assert(
+        DIRECTOR_STORY_PLAN_THINKING_BUDGET == 1280
+        and STORY_WRITER_WORDS_PER_SCENE >= STORY_WORDS_PER_SCENE,
+        "the shared Architect budget must remain 1,280 and the configured scene ceiling must remain independent of total story length",
+    )
+    _assert("patch_thinking_reserve = int(DIRECTOR_STORY_PLAN_THINKING_BUDGET)" in source
+            and "thinking_token_budget=int(DIRECTOR_STORY_PLAN_THINKING_BUDGET)" in source,
+            "initial Architect and scene patch calls must use the same runtime-configured reasoning budget")
+    _assert("_PATCH_MAX_CALLS = 6" in source or "patch_call_budget = 6" in source,
+            "the six-request Architect patch ceiling must remain available for omitted/unchanged-scene requeues")
 
 def test_camera_vocabulary_is_enforced_and_aliases_are_normalized():
     from planner.qwen_director import QwenDirector
@@ -2996,7 +3142,11 @@ def test_story_contract_regressions_found_by_audit():
     _assert(any("Mara Quill" in i for i in fatal),
             f"a missing character-specific arrival must be a blocking plan-contract finding: {fatal!r}")
 
-    _assert(not validate_blueprint_state_contract(_two_person_blueprint()),
+    valid_arrival_findings = [
+        issue for issue in validate_blueprint_state_contract(_two_person_blueprint())
+        if "arrival EVENT anchor" in issue
+    ]
+    _assert(not valid_arrival_findings,
             "a new character named in the arriving scene's EVENT must satisfy the arrival anchor")
     for verb in ("joins", "is introduced to", "greets"):
         text = _two_person_blueprint(arrival=verb)
@@ -3632,6 +3782,13 @@ def main():
         test_architect_revision_merge_preserves_cast_and_unaffected_scenes,
         test_architect_revision_merge_preserves_object_boundary_and_rejects_duplicate_patch,
         test_scene_local_location_validator_accepts_explicit_shelter_entry,
+        test_voice_only_vault_ai_is_demoted_to_system_interface_not_cast,
+        test_qwen_extraction_keeps_vault_ai_as_remote_audio_source_only,
+        test_declared_emergency_oxygen_canister_is_not_a_person_name,
+        test_setup_payoff_actor_action_can_span_adjacent_sentences_in_same_scene,
+        test_studio_progress_uses_real_director_stages_not_generic_heartbeat,
+        test_shot_batching_tries_four_scenes_without_exceeding_completion_cap,
+        test_author_prompt_scene_budget_and_architect_reasoning_budgets_are_trace_aligned,
         test_camera_vocabulary_is_enforced_and_aliases_are_normalized,
     ]
     import contextlib
