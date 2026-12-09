@@ -1488,6 +1488,7 @@ class ProductionOrchestrator:
         workflow_mode: str = WORKFLOW_AUTO,
         profile: str = "base",
         resume_session_id: str | None = None,
+        progress_callback=None,
     ) -> dict:
 
         checkpoint_store = self._checkpoint_store()
@@ -1595,6 +1596,8 @@ class ProductionOrchestrator:
         try:
 
             try:
+                if callable(progress_callback):
+                    self.director.set_progress_callback(progress_callback)
                 plan = self.director.enrich_plan(
                     mode=mode,
                     user_input=user_input,
@@ -1660,14 +1663,32 @@ class ProductionOrchestrator:
                     except Exception as critique_error:
                         plan["director_critique_warning"] = str(critique_error)
                 else:
-                    # Keep one final telemetry block even when the critic is explicitly disabled.
                     print(
                         "[QWEN] director_critique skipped (set H3_DIRECTOR_CRITIQUE=1 to enable)",
                         flush=True,
                     )
+
+                # This finalizer is independent of the optional critic. It runs after the full
+                # Director pass and captures the actual run, including every model-call trace.
+                try:
                     self.director._print_qwen_summary("FINAL")
+                    story_words = len(str(plan.get("story", "") or "").split()) if isinstance(plan, dict) else None
+                    self.director._save_story_run_diagnostics(
+                        status="passed", stage="director_run_completed", word_count=story_words,
+                    )
+                    if isinstance(plan, dict):
+                        plan["_qwen_story_metrics"] = self.director._story_run_ui_payload()
+                except Exception as telemetry_error:
+                    print(f"[QWEN] final_diagnostics_warning={telemetry_error}", flush=True)
 
             except Exception as exc:
+                try:
+                    self.director._print_qwen_summary("FINAL")
+                    self.director._save_story_run_diagnostics(
+                        status="failed", stage="director_run_failed", reason=f"{type(exc).__name__}: {exc}",
+                    )
+                except Exception:
+                    pass
 
                 try:
                     state = checkpoint_store.load(
