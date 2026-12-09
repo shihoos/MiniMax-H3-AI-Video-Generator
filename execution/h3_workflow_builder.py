@@ -2104,13 +2104,15 @@ class H3WorkflowBuilder:
                 )
 
             if (
-                len(widgets) < 7
+                len(widgets) != 7
                 or int(widgets[6])
                 != H3_UPSCALE_SHARPNESS
             ):
                 raise RuntimeError(
-                    "Upscale workflow sharpness tier "
-                    "must be 1."
+                    "Upscale param node must have exactly 7 widgets "
+                    "(model, width, height, device, precision, "
+                    "offload_model, sharpness=1); the pinned "
+                    "UltimateUpscale revision has no Steppe fields."
                 )
 
     # ============================================================
