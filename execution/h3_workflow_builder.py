@@ -18,7 +18,8 @@ from planner.config import (
     H3_TEXT_ENCODER,
     H3_TURBO_LORA,
     H3_VIDEO_VAE,
-    H3_LATENT_UPSCALER_3D,
+    H3_LATENT_UPSCALER_2D,
+    H3_UPSCALE_SHARPNESS,
     H3_WIDTH,
     TURBO_STEPS,
     UPSCALE_HEIGHT,
@@ -541,7 +542,7 @@ class H3WorkflowBuilder:
                 "Production H3 requires attention_memory_mode='Lower VRAM (slower)'; "
                 f"got {attention_memory_mode!r}."
             )
-        version = str(cfg.get("version", "0.2.41") or "0.2.41")
+        version = str(cfg.get("version", "0.4.0") or "0.4.0")
 
         node["properties"] = dict(node.get("properties") or {})
         node["properties"]["cnr_id"] = "h3-optimizations"
@@ -2095,11 +2096,21 @@ class H3WorkflowBuilder:
             if (
                 not widgets
                 or widgets[0]
-                != H3_LATENT_UPSCALER_3D
+                != H3_LATENT_UPSCALER_2D
             ):
                 raise RuntimeError(
                     "Upscale workflow is not using "
-                    "the locked H3 3D upscaler."
+                    "the locked H3 2D Conv v1 upscaler."
+                )
+
+            if (
+                len(widgets) < 7
+                or int(widgets[6])
+                != H3_UPSCALE_SHARPNESS
+            ):
+                raise RuntimeError(
+                    "Upscale workflow sharpness tier "
+                    "must be 1."
                 )
 
     # ============================================================
