@@ -341,6 +341,17 @@ def test_compact_shot_prompt_example_is_valid_json():
             "compact example must show the parent-level dialogue assignment object")
 
 
+def test_author_prompt_pair_is_consistent_about_scene_allocation():
+    from planner.qwen_director import QwenDirector
+    from planner.config import AI_STORY_MODE
+    director = QwenDirector.__new__(QwenDirector)
+    system = director._story_text_system(AI_STORY_MODE)
+    user = director._story_text_user(AI_STORY_MODE, "premise", story_blueprint=_story_blueprint_fixture())
+    _assert("SCENE 12:" in system and "firm drafting ceiling" in system, "system prompt must carry the full allocation and firm ceiling")
+    _assert("soft maximum" not in user.lower(), "user prompt must not call the per-scene ceiling soft")
+    _assert("system instructions" in user, "user prompt must defer to the system allocation instead of restating it")
+
+
 def test_character_schema_does_not_silently_cap_qwen_cast_at_32():
     from planner.qwen_director import QwenDirector
     schema = QwenDirector._character_extraction_json_schema()
@@ -3686,6 +3697,7 @@ def main():
         test_shot_schema_tracks_instance_topology,
         test_compact_shot_batch_schema_omits_derived_and_empty_fields,
         test_compact_shot_prompt_example_is_valid_json,
+        test_author_prompt_pair_is_consistent_about_scene_allocation,
         test_character_schema_does_not_silently_cap_qwen_cast_at_32,
         test_character_semantic_schema_includes_spoken_dialogue,
         test_qwen_can_choose_any_cast_size,
