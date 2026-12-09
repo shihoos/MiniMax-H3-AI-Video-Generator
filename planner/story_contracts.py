@@ -153,7 +153,7 @@ def _event_explicitly_assigns_death(event: str, item: dict[str, Any]) -> bool:
     return False
 
 # Printed in the diagnostic artifacts so the code version that ran is unambiguous.
-CONTRACTS_REVISION = "2026-11-21.6.3"
+CONTRACTS_REVISION = "2026-12-09.7.0"
 
 # Hard findings cover structural facts and continuity contradictions: missing/invalid structure,
 # impossible cast state, ungrounded setup/payoff evidence, physical location jumps, and declared key-object
@@ -188,6 +188,7 @@ HARD_FINDING_MARKERS = (
     "entry object inventory introduces",
     "drops terminal object identity",
     "key object is missing from scene inventory",
+    "acquires key object",
     "survivor fate is unresolved",
     "CAST fate says",
     "death of ",
@@ -827,6 +828,15 @@ _OBJECT_CUSTODY_RE = re.compile(
     r"disarm\w*|detonat\w*|slip\w*|stash\w*|conceal\w*|trad(?:e|es|ed|ing)|swallow\w*|"
     r"explod\w*|explo(?:sion|sions)|implod\w*|collaps\w*|burn\w*|melt\w*|overload\w*|incinerat\w*|vaporiz\w*|flood\w*|submerg\w*)\b", re.I,
 )
+_OBJECT_ACQUISITION_RE = re.compile(
+    r"\b(?:find\w*|discover\w*|retriev\w*|recover\w*|grab\w*|snatch\w*|grasp\w*|"
+    r"collect\w*|gather\w*|pick\w*\s+up|take\w*|obtain\w*|acqui\w*|seize\w*|"
+    r"pull\w*\s+(?:out|free)|reach\w*\s+for)\b", re.I,
+)
+_OBJECT_DISPOSITION_RE = re.compile(
+    r"\b(?:destroy\w*|smash\w*|shatter\w*|incinerat\w*|vaporis\w*|burn\w*|"
+    r"discard\w*|abandon\w*|hand\w*\s+over|give\w*\s+away|drop\w*\s+into)\b", re.I,
+)
 
 
 _CLIMAX_GENERIC_TOKENS = {
@@ -892,20 +902,30 @@ def _event_sentences(event: object) -> list[str]:
     return re.split(r"(?<=[.!?])\s+", _TITLE_ABBREVIATION_RE.sub(r"\1", str(event or "")))
 
 
+def _event_sentence_windows(event: str, max_sentences: int = 3) -> list[str]:
+    """Bounded same-scene windows allow an actor, evidence and action across adjacent sentences."""
+    sentences = [part.strip() for part in _event_sentences(event) if part.strip()]
+    windows: list[str] = []
+    for width in range(1, min(max_sentences, len(sentences)) + 1):
+        for start in range(0, len(sentences) - width + 1):
+            windows.append(" ".join(sentences[start:start + width]))
+    return windows
+
+
 def _plot_event_anchor_is_grounded(
     field_value: str, event: str, cast: list[dict[str, Any]],
 ) -> bool:
-    """Require the distinctive evidence/object and its actual use, discovery or interpretation in one EVENT sentence."""
+    """Require distinctive evidence and a real action inside one EVENT, allowing adjacent sentences."""
     anchors = _distinctive_plot_tokens(field_value, cast)
     if not anchors:
         return False
-    for sentence in _event_sentences(event):
-        sentence_anchors = _distinctive_plot_tokens(sentence, cast)
-        if anchors & sentence_anchors and (
-            OBJECT_CHANGE_RE.search(sentence)
-            or KNOWLEDGE_RE.search(sentence)
-            or _PLOT_EVIDENCE_ACTION_RE.search(sentence)
-            or _PLOT_PERCEPTION_RE.search(sentence)
+    for window in _event_sentence_windows(event, 3):
+        window_anchors = _distinctive_plot_tokens(window, cast)
+        if anchors & window_anchors and (
+            OBJECT_CHANGE_RE.search(window)
+            or KNOWLEDGE_RE.search(window)
+            or _PLOT_EVIDENCE_ACTION_RE.search(window)
+            or _PLOT_PERCEPTION_RE.search(window)
         ):
             return True
     return False
@@ -914,10 +934,10 @@ def _plot_event_anchor_is_grounded(
 def _named_actor_plot_action_is_grounded(
     field_value: str, event: str, cast: list[dict[str, Any]],
 ) -> bool:
-    """A mapped plant/payoff requires a named on-screen cast member doing the evidence action."""
-    for sentence in _event_sentences(event):
-        if _plot_event_anchor_is_grounded(field_value, sentence, cast) and any(
-            _name_is_present(sentence, member) for member in cast
+    """A mapped plant/payoff requires a named on-screen person and the evidence action in one scene."""
+    for window in _event_sentence_windows(event, 3):
+        if _plot_event_anchor_is_grounded(field_value, window, cast) and any(
+            _name_is_present(window, member) for member in cast
         ):
             return True
     return False
@@ -1331,6 +1351,38 @@ def validate_blueprint_state_contract(blueprint: str, expected_scenes: int = 12)
                     f"('{changed_item}')"
                 )
 
+    # A key prop acquired in an EVENT must enter that same scene's EXIT_OBJECTS.
+    # Comparing only ENTRY_OBJECTS to EXIT_OBJECTS misses the exact failure where both
+    # inventories omit the prop even though the event says the character found/grabbed it.
+    key_objects = fields.get("KEY_OBJECTS", "")
+    declared_key_labels = [
+        re.sub(r"\([^)]*\)", "", part).strip(" .;:")
+        for part in re.split(r",\s*", key_objects)
+        if re.sub(r"\([^)]*\)", "", part).strip(" .;:")
+    ]
+    for scene_number in range(1, expected_scenes + 1):
+        state = parse_scene_state(beats[scene_number])
+        event = state.get("EVENT", "")
+        event_windows = _event_sentence_windows(event, 3)
+        exit_items = _tracked_key_object_items(state.get("EXIT_OBJECTS", ""), key_objects)
+        for label in declared_key_labels:
+            anchors = _object_identity_tokens(label)
+            if not anchors:
+                continue
+            acquired = any(
+                bool(anchors & _stemmed_content_tokens(window))
+                and bool(_OBJECT_ACQUISITION_RE.search(window) or _OBJECT_CUSTODY_RE.search(window))
+                and not bool(_OBJECT_DISPOSITION_RE.search(window))
+                for window in event_windows
+            )
+            if not acquired:
+                continue
+            if not any(_same_inventory_object(label, item) for item in exit_items):
+                errors.append(
+                    f"scene {scene_number:02d} acquires key object '{label}' in EVENT but EXIT_OBJECTS omits it; "
+                    "add the acquired object to this scene's exit inventory and carry it forward from this scene"
+                )
+
     # KEY_OBJECTS may declare when a consequential state begins (e.g. "damaged in
     # Scene 05"). Reject an earlier scene that already depicts that same state.
     key_objects = fields.get("KEY_OBJECTS", "")
@@ -1397,6 +1449,34 @@ def validate_blueprint_state_contract(blueprint: str, expected_scenes: int = 12)
 
 def _entity_allowlist(fields: dict[str, str], source_story: str) -> str:
     return " ".join((str(source_story or ""), fields.get("NAMED_ENTITIES", ""), fields.get("RELATIONSHIPS", ""))).casefold()
+
+
+def _declared_nonperson_labels(fields: dict[str, str]) -> set[str]:
+    """Names explicitly declared as props/entities or system opposition are not human identities."""
+    labels: set[str] = set()
+    for field_name in ("KEY_OBJECTS", "NAMED_ENTITIES"):
+        raw = str(fields.get(field_name, "") or "")
+        for part in re.split(r",\s*", raw):
+            label = re.sub(r"\([^)]*\)", "", part).strip(" .;:")
+            if len(label.split()) >= 2:
+                labels.add(re.sub(r"\s+", " ", label).casefold())
+    opposition = str(fields.get("OPPOSITION", "") or "")
+    for match in re.finditer(
+        r"\b(?:[A-Z][A-Za-z0-9’'’-]*\s+){0,2}(?:AI|System|Interface|Computer|Terminal|Security\s+System)\b",
+        opposition, re.I,
+    ):
+        labels.add(re.sub(r"\s+", " ", match.group(0)).casefold())
+    return labels
+
+
+def _is_declared_nonperson(candidate: str, labels: set[str]) -> bool:
+    normalized = re.sub(r"[^a-z0-9]+", " ", str(candidate or "").casefold()).strip()
+    if not normalized:
+        return False
+    return any(
+        normalized == re.sub(r"[^a-z0-9]+", " ", label).strip()
+        for label in labels
+    )
 
 
 def _is_sentence_initial_common_word(story: str, match: re.Match, candidate: str, first: str, allowed_text: str) -> bool:
@@ -1519,6 +1599,7 @@ def audit_story_against_blueprint(
 
     allowed_names = {c["name"].casefold() for c in cast}
     allowed_names.update(a.casefold() for c in cast for a in c["aliases"])
+    declared_nonpeople = _declared_nonperson_labels(fields)
     source_names = {
         value.casefold() for value in re.findall(
             r"\b[A-Z][a-z]+(?:\s+[A-Z][a-z]+){0,2}\b",
@@ -1548,7 +1629,7 @@ def audit_story_against_blueprint(
     )
     for match in honorific.finditer(str(story or "")):
         candidate = match.group(1).strip().casefold()
-        if candidate in allowed_names or candidate in allowed_surfaces:
+        if candidate in allowed_names or candidate in allowed_surfaces or _is_declared_nonperson(candidate, declared_nonpeople):
             continue
         sentence_start = max(str(story or "").rfind(mark, 0, match.start()) for mark in ".!?\n") + 1
         sentence_end_candidates = [str(story or "").find(mark, match.end()) for mark in ".!?\n"]
@@ -1577,6 +1658,8 @@ def audit_story_against_blueprint(
             errors.append(f"possible unrostered name opening a sentence (advisory): {candidate}")
             continue
         candidate_key = candidate.casefold()
+        if _is_declared_nonperson(candidate, declared_nonpeople):
+            continue
         role_words = {
             "clerk", "guard", "officer", "captain", "driver", "pilot", "doctor", "nurse", "engineer",
             "technician", "archivist", "surveyor", "operator", "worker", "soldier", "detective", "teacher",
@@ -1607,7 +1690,8 @@ def audit_story_against_blueprint(
     )
     for match in named_intro.finditer(str(story or "")):
         candidate = match.group(1).strip()
-        if candidate.casefold() not in allowed_names and candidate.casefold() not in allowed_surfaces:
+        if (candidate.casefold() not in allowed_names and candidate.casefold() not in allowed_surfaces
+                and not _is_declared_nonperson(candidate, declared_nonpeople)):
             unknown_people.add(candidate)
     for person in sorted(unknown_people):
         errors.append(f"unseeded named person/title-contaminated identity: {person}")
