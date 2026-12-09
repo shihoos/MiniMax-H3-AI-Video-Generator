@@ -504,7 +504,9 @@ class QwenDirectorPromptMixin:
         return (
             f"You are the Story Architect revising ONE rejected {n}-scene short-film blueprint. Return the complete "
             "revised blueprint as the supplied JSON schema only: no preamble, markdown or commentary.\n"
-            f"Each scene is {beat_min}-{beat_max} words across its fields. Keys per scene: purpose, on_screen_present, event, "
+            f"Use about {beat_min}-{beat_max} words as a guide for PURPOSE + EVENT + NEXT_CAUSE, not as a limit. "
+            "There is no upper word cap for a complete scene record: continuity snapshots may be longer, "
+            "and the Architect must never cut useful action or state detail to meet a word count. Keys per scene: purpose, on_screen_present, event, "
             "exit_location, exit_present, exit_knows, exit_objects, next_cause ('none' for the last scene). Entry state is "
             "not written: each scene begins exactly where the previous one ended. Use no semicolons or pipe characters inside values.\n"
             "STATE RULES (hard validators): exit_* fields are complete snapshots after the event; carry earlier facts and "
@@ -672,7 +674,7 @@ class QwenDirectorPromptMixin:
             - `scenes`: exactly {n} objects in order. Each has purpose, on_screen_present (array), event,
               exit_location, exit_present (array), exit_knows, exit_objects and next_cause. `purpose` must state the
               specific change this scene causes in 10-14 words (anything under 7 is rejected; count them), not a generic label such as 'introduce the vault'.
-            - Keep each scene's combined field content to {beat_min}-{beat_max} words. Make EVENT concise but specific:
+            - Use {beat_min}-{beat_max} words only as a drafting guide for PURPOSE + EVENT + NEXT_CAUSE. This is not a maximum for the complete structured scene record. Keep cumulative ENTRY/EXIT knowledge, object inventories, presence and location snapshots complete; use additional words whenever the story or continuity requires them. Make EVENT concise but specific:
               protagonist action, concrete resistance/discovery, then decision/result. Keep inventories and knowledge
               snapshots compact but cumulative. Avoid narration, camera language, mood-only events and dialogue filler.
             - No semicolons or pipe characters inside string values. Do not add properties, omit scenes, or add prose.
@@ -896,7 +898,7 @@ class QwenDirectorPromptMixin:
             SETUP_PAYOFF_MAP: list every major plant used by REVERSAL or CLIMAX_CHOICE using this exact repeated syntax: PLANT Scene NN: exact observable evidence/rule/object/behavior; PAYOFF Scene NN: exact later action/reference that reinterprets or uses it | PLANT Scene NN: ...; PAYOFF Scene NN: ... . Every story needs at least one prepared climax mechanism, so this field cannot be 'none'. Plant scene numbers must precede payoff scene numbers.
             CONTINUITY_LEDGER: a compact 35-70 word summary of character locations/presence, what changes in knowledge, key-object custody/state, timeline, and any irreversible injury/fate rules. Do not invent an unplanned relative or object.
 
-            SCENE BEATS: output exactly {n} lines, SCENE 01 through SCENE {n:02d}, each containing {beat_min}-{beat_max} words.
+            SCENE BEATS: output exactly {n} lines, SCENE 01 through SCENE {n:02d}. Use {beat_min}-{beat_max} words as a guide for PURPOSE + EVENT + NEXT_CAUSE only, not as an upper limit. Complete continuity fields may make any scene record longer; never remove useful story or state detail to meet a word count.
             Every line must use these explicit state fields in this order, separated by semicolons; do not put semicolons inside values:
             PURPOSE=[what this scene specifically changes about the protagonist or situation, one concise clause];
             ENTRY_LOCATION=[one physical location]; ENTRY_PRESENT=[people physically present at scene start];
@@ -1057,7 +1059,9 @@ class QwenDirectorPromptMixin:
         text = swap(
             r"SCENE BEATS: output exactly .*?NEXT_CAUSE=\[[^\]]*\]\.",
             f"SCENE BEATS: `opening` gives the starting state of scene 1 (location, present people, what they know, objects). "
-            f"`scenes` then holds exactly {n} objects in story order, each {beat_min}-{beat_max} words across its fields. "
+            f"`scenes` then holds exactly {n} objects in story order. Use {beat_min}-{beat_max} words as a guide "
+            "for PURPOSE + EVENT + NEXT_CAUSE only, not as a limit. Complete continuity snapshots may make "
+            "a scene record longer; never cut useful action or state detail to satisfy a word count. "
             "Keys: purpose (one concrete clause of 10-14 words naming what this scene changes; anything under 7 words is rejected), on_screen_present (array of names), event (three concrete beats in order: what the character does to pursue the goal, the specific obstacle or discovery that resists, and the decision made with its cost; include explicit physical transitions), exit_location, exit_present (array of names), "
             "exit_knows, exit_objects, next_cause (the concrete result that makes the next scene necessary; 'none' for the "
             "final scene). Entry state is not written: each scene begins exactly where the previous one ended. The rules "
@@ -1343,12 +1347,13 @@ class QwenDirectorPromptMixin:
             text = re.sub(r"(?<!\w)(\*{1,2}|_{1,2})(?=\S)(.+?)(?<=\S)\1(?!\w)", r"\2", text)
             text = re.sub(r"\s+", " ", text).strip()
             words = len(re.findall(r"\b[\w'’-]+\b", text))
-            # The prompt asks for beat_words_min-beat_words_max words; the gate only rejects beats too thin to carry
-            # the ten state fields. Their content is enforced by the state contract, not by an exact word count.
+            # Beat length is guidance, not a hard upper bound. Full continuity snapshots can
+            # legitimately make a scene record longer than the drafting target. Reject only an
+            # underdeveloped beat; never spend Architect repair calls merely to trim extra words.
             beat_floor = blueprint_beat_floor(STORY_PLAN_BEAT_MIN_WORDS)
-            if words < beat_floor or words > max(int(STORY_PLAN_BEAT_MAX_WORDS * 1.5), 120):
+            if words < beat_floor:
                 raise RuntimeError(
-                    f"Story Architect scene {number:02d} beat has {words} words; expected at least {beat_floor} and no more than {max(int(STORY_PLAN_BEAT_MAX_WORDS * 1.5), 120)}."
+                    f"Story Architect scene {number:02d} beat has {words} words; expected at least {beat_floor}."
                 )
             if number == count:
                 # The last scene has no next scene: whatever the model wrote there, its cause is none.
