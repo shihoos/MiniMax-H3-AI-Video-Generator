@@ -100,9 +100,10 @@ H3_AUDIO_VAE = (
     "minimax_h3_audio_vae_fp32.safetensors"
 )
 
-H3_LATENT_UPSCALER_3D = (
-    "minimax_h3_latent_upscaler_3d_fp16.safetensors"
+H3_LATENT_UPSCALER_2D = (
+    "minimax_h3_latent_upscaler_2d_conv_v1_fp16.safetensors"
 )
+H3_UPSCALE_SHARPNESS = 1
 
 DIRECTOR_MODEL_ENV = "H3_DIRECTOR_MODEL_PATH"
 DIRECTOR_ENABLED_ENV = "H3_DIRECTOR_ENABLED"
