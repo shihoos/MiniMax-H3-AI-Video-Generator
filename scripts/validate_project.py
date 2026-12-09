@@ -208,7 +208,7 @@ LOCKED_MODELS = {
     "minimax_h3_turbo_v4_step600_ema.safetensors",
     "minimax_h3_video_vae_fp16.safetensors",
     "minimax_h3_audio_vae_fp32.safetensors",
-    "minimax_h3_latent_upscaler_3d_fp16.safetensors",
+    "minimax_h3_latent_upscaler_2d_conv_v1_fp16.safetensors",
 }
 
 
@@ -1103,12 +1103,12 @@ def validate_workflows() -> None:
 
     require(
         (
-            "minimax_h3_latent_upscaler_3d_fp16.safetensors"
+            "minimax_h3_latent_upscaler_2d_conv_v1_fp16.safetensors"
             in json.dumps(
                 upscale
             )
         ),
-        "Upscale workflow is missing the locked H3 3D upscaler.",
+        "Upscale workflow is missing the locked H3 2D Conv v1 upscaler.",
     )
 
     print(
@@ -1400,10 +1400,10 @@ def validate_config() -> None:
             UPSCALE_HEIGHT,
         )
         == (
-            1920,
-            1088,
+            2016,
+            1152,
         ),
-        "Upscale resolution must be 1920x1088.",
+        "Upscale resolution must be 2016x1152.",
     )
 
     require(
