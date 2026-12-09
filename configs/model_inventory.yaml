@@ -31,10 +31,10 @@ models:
     purpose: "MiniMax H3 audio VAE"
 
   latent_upscaler:
-    filename: "minimax_h3_latent_upscaler_3d_fp16.safetensors"
+    filename: "minimax_h3_latent_upscaler_2d_conv_v1_fp16.safetensors"
     directory: "latent_upscale_models"
     required: true
-    purpose: "MiniMax H3 3D latent upscaler"
+    purpose: "MiniMax H3 2D Conv v1 latent upscaler (FP16, sharpness tier 1)"
 
 director_model:
   path: "/kaggle/input/qwen3-14b-awq"
