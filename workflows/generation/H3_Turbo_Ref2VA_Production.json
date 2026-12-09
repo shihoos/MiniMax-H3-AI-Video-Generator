@@ -1169,7 +1169,7 @@
       ],
       "properties": {
         "cnr_id": "h3-optimizations",
-        "ver": "0.2.41",
+        "ver": "0.4.0",
         "Node name for S&R": "H3MemoryOptimization"
       },
       "widgets_values": [
