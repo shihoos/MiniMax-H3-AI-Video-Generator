@@ -10,6 +10,8 @@ from datetime import datetime, timezone
 from difflib import SequenceMatcher
 import re
 import shutil
+import time
+import uuid
 
 from planner.cinematic_compiler import CinematicCompiler
 from planner.entity_resolver import EntityResolver
@@ -26,6 +28,8 @@ from planner.story_contracts import (
     validate_blueprint_state_contract,
     _scene_local_transition_is_explained,
     _distinctive_plot_tokens,
+    _plot_event_anchor_is_grounded,
+    _scene10_enacts_climax_choice,
     word_tokens,
     _inventory_items,
     _same_inventory_object,
@@ -160,6 +164,14 @@ class QwenDirector(
         self._trace_dir = self._optional_directory_env(
             "H3_DIRECTOR_TRACE_DIR"
         )
+        self._trace_root_dir = self._trace_dir
+        self._progress_callback = None
+        self._story_run_id = ""
+        self._story_mode = ""
+        self._story_run_started_at = None
+        self._last_story_run_report: dict = {}
+        self._last_patch_result: dict = {}
+        self._architect_patch_calls = 0
         self._cache_dir = self._optional_directory_env(
             "H3_DIRECTOR_CACHE_DIR"
         )
@@ -176,7 +188,26 @@ class QwenDirector(
             "retries": 0,
             "cache_hits": 0,
             "deterministic_recoveries": 0,
+            "architect_revision_cycles": 0,
+            "author_revision_cycles": 0,
         }
+
+    def set_progress_callback(self, callback=None) -> None:
+        """Set an optional UI callback for truthful Director stage updates."""
+        self._progress_callback = callback if callable(callback) else None
+
+    def _emit_progress(self, stage: str, detail: str = "") -> None:
+        callback = getattr(self, "_progress_callback", None)
+        if not callable(callback):
+            return
+        message = str(stage or "Planning").strip()
+        if detail:
+            message += " · " + str(detail).strip()
+        try:
+            callback(message)
+        except Exception:
+            # UI telemetry must never break a production run.
+            pass
 
     def set_reference_visual_context(self, context: dict[str, dict] | None) -> None:
         self._reference_visual_context = {
@@ -242,6 +273,24 @@ class QwenDirector(
             raise ValueError(
                 f"Unsupported story mode: {mode}"
             )
+
+        self._story_mode = str(mode)
+        self._story_run_started_at = time.perf_counter()
+        source_run_id = str(checkpoint_session_id or "production").strip()
+        safe_mode = re.sub(r"[^a-z0-9_-]+", "_", str(mode).casefold()).strip("_") or "story"
+        safe_run_id = re.sub(r"[^a-zA-Z0-9_-]+", "_", source_run_id).strip("_") or "production"
+        self._story_run_id = f"{safe_run_id}_{datetime.now(timezone.utc).strftime('%Y%m%dT%H%M%S')}_{uuid.uuid4().hex[:8]}"
+        self._architect_patch_calls = 0
+        self._shot_batch_number = 0
+        self._last_patch_result = {}
+        self._last_story_run_report = {}
+        self._trace_dir = (
+            Path(self._trace_root_dir) / safe_mode / self._story_run_id
+            if self._trace_root_dir is not None else None
+        )
+        if self._trace_dir is not None:
+            self._trace_dir.mkdir(parents=True, exist_ok=True)
+        self._emit_progress("Architect" if mode in (AI_STORY_MODE, EXPAND_USER_STORY_MODE) else "Character extraction")
 
         if (resume_state or {}).get("stage") in {
             "director_complete",
@@ -330,6 +379,8 @@ class QwenDirector(
             "retries": 0,
             "cache_hits": 0,
             "deterministic_recoveries": 0,
+            "architect_revision_cycles": 0,
+            "author_revision_cycles": 0,
         }
         if resuming:
             # For AI Story / Expand, the single semantic extraction call is required before resume.
@@ -403,6 +454,8 @@ class QwenDirector(
 
             story = ""
 
+            self._emit_progress("Architect", "initial story plan")
+
             # Architect request (thinking ON): one normalized 12-scene causal plan + CAST line.
             story_blueprint = self._generate_story_blueprint(
                 mode,
@@ -422,6 +475,7 @@ class QwenDirector(
                     "Architect scene PURPOSE map is incomplete or misnumbered; refusing to let the Shot Director invent missing dramatic intent."
                 )
             # Author request (thinking OFF): one complete prose draft grounded in the plan.
+            self._emit_progress("Author", "writing the approved 12-scene story")
             story_system = self._story_text_system(mode)
             story_user = self._story_text_user(
                 mode,
@@ -483,6 +537,7 @@ class QwenDirector(
                 visual_language[key] = value
 
         print("[DIRECTOR] resolving canonical roster", flush=True)
+        self._emit_progress("Character extraction", "canonical on-screen cast and dialogue attribution")
 
         # ----------------------------------------------------
         # CANONICAL CHARACTERS / SCENES
@@ -785,6 +840,17 @@ class QwenDirector(
 
                     if not batch_scenes:
                         batch_scenes = [scene]
+
+                batch_number = int(getattr(self, "_shot_batch_number", 0) or 0) + 1
+                self._shot_batch_number = batch_number
+                batch_scene_numbers = [
+                    str(item.get("scene_id", "") or "").strip()
+                    for item in batch_scenes
+                ]
+                self._emit_progress(
+                    "Shot planning",
+                    f"batch {batch_number} · {', '.join(batch_scene_numbers)}",
+                )
 
                 generated_by_scene: dict[str, list[dict]] = {}
 
@@ -1487,40 +1553,73 @@ class QwenDirector(
         }
 
     def _story_generation_accounting(self) -> dict[str, object]:
-        """Count actual Architect/Author completion attempts from this generation session.
-
-        The general Qwen telemetry also includes character extraction and shot planning;
-        those calls must not be misreported as story-writing calls. Revisions reuse the
-        primary call_name, so their count is the number of stage calls beyond the first.
-        """
+        """Report model requests, logical revisions and patch requests as separate units."""
         telemetry = getattr(self, "_qwen_telemetry", {}) or {}
         calls = list(telemetry.get("calls", []) or []) if isinstance(telemetry, dict) else []
-        architect_names = {"ai_story_architecture_pass", "expand_story_architecture_pass"}
+        ai_architect = {"ai_story_architecture_pass", "ai_story_architecture_patch"}
+        expand_architect = {"expand_story_architecture_pass", "expand_story_architecture_patch"}
         author_names = {"ai_story_text_pass", "expand_story_text_pass"}
+        architect_names = ai_architect | expand_architect
         architect_sequence = [
-            str(item.get("call_name", "unknown"))
-            for item in calls
+            str(item.get("call_name", "unknown")) for item in calls
             if isinstance(item, dict) and str(item.get("call_name", "")) in architect_names
         ]
+        patch_sequence = [
+            str(item.get("call_name", "unknown")) for item in calls
+            if isinstance(item, dict) and str(item.get("call_name", "")).endswith("_architecture_patch")
+        ]
         author_sequence = [
-            str(item.get("call_name", "unknown"))
-            for item in calls
+            str(item.get("call_name", "unknown")) for item in calls
             if isinstance(item, dict) and str(item.get("call_name", "")) in author_names
         ]
-        architect_revisions = max(0, len(architect_sequence) - 1)
-        author_revisions = max(0, len(author_sequence) - 1)
+        architect_cycles = max(0, int(telemetry.get("architect_revision_cycles", 0) or 0))
+        author_cycles = max(0, int(telemetry.get("author_revision_cycles", 0) or 0))
         return {
             "architect_calls": len(architect_sequence),
+            "architect_revision_cycles": architect_cycles,
+            "architect_patch_calls": len(patch_sequence),
+            "repair_calls": len(patch_sequence),
             "author_calls": len(author_sequence),
-            "architect_revisions": architect_revisions,
-            "author_revisions": author_revisions,
+            "author_draft_calls": max(0, len(author_sequence) - author_cycles),
+            "author_revision_cycles": author_cycles,
+            "architect_revisions": architect_cycles,
+            "author_revisions": author_cycles,
             "architect_revision_limit": int(STORY_ARCHITECT_REVISION_RETRIES),
             "author_revision_limit": int(STORY_AUTHOR_REVISION_RETRIES),
-            "total_story_revisions": architect_revisions + author_revisions,
-            "runtime_retry_calls": max(0, int(telemetry.get("retries", 0) or 0)) if isinstance(telemetry, dict) else 0,
-            "repair_calls": 0,
+            "total_story_revisions": architect_cycles + author_cycles,
+            "infrastructure_retries": max(0, int(telemetry.get("retries", 0) or 0)),
+            "runtime_retry_calls": max(0, int(telemetry.get("retries", 0) or 0)),
+            "cache_hits": max(0, int(telemetry.get("cache_hits", 0) or 0)),
+            "deterministic_recoveries": max(0, int(telemetry.get("deterministic_recoveries", 0) or 0)),
             "architect_call_sequence": architect_sequence,
+            "architect_patch_sequence": patch_sequence,
             "author_call_sequence": author_sequence,
+        }
+
+    def _story_run_ui_payload(self) -> dict:
+        """Small JSON-safe summary for the Studio panel; full trace remains in diagnostics."""
+        report = dict(getattr(self, "_last_story_run_report", {}) or {})
+        if not report:
+            report = {
+                "run_id": str(getattr(self, "_story_run_id", "") or ""),
+                "mode": str(getattr(self, "_story_mode", "") or ""),
+                "status": "in_progress",
+                "generation_policy": self._story_generation_accounting(),
+            }
+        return {
+            "run_id": report.get("run_id", ""),
+            "mode": report.get("mode", ""),
+            "status": report.get("status", "unknown"),
+            "final_word_count": report.get("final_word_count"),
+            "scene_count": report.get("scene_count", DIRECTOR_STORY_SCENES),
+            "wall_elapsed_seconds": report.get("wall_elapsed_seconds"),
+            "qwen_usage": report.get("qwen_usage", {}),
+            "stage_timings": report.get("stage_timings", {}),
+            "generation_policy": report.get("generation_policy", {}),
+            "quality_errors": report.get("quality_errors", []),
+            "quality_warnings": report.get("quality_warnings", []),
+            "diagnostics_json": report.get("diagnostics_json"),
+            "diagnostics_text": report.get("diagnostics_text"),
         }
 
     def _save_failed_story_draft(
@@ -1587,20 +1686,44 @@ class QwenDirector(
     def _save_story_run_diagnostics(
         self, *, status: str, stage: str, reason: str = "", word_count: int | None = None,
     ) -> None:
-        """Persist complete warnings/results beside Qwen traces and in the project root."""
+        """Write a complete, per-mode/per-run report without overwriting another mode's diagnostics."""
         try:
+            telemetry = getattr(self, "_qwen_telemetry", {}) or {}
+            calls = [dict(item) for item in (telemetry.get("calls", []) or []) if isinstance(item, dict)]
             accounting = self._story_generation_accounting()
-            author_failure_path = (
-                Path(getattr(self, "project_root", None) or Path.cwd()) / "story_author_last_failed.txt"
+            mode = str(getattr(self, "_story_mode", "") or "unknown")
+            run_id = str(getattr(self, "_story_run_id", "") or "run_unknown")
+            elapsed = (
+                max(0.0, time.perf_counter() - float(self._story_run_started_at))
+                if getattr(self, "_story_run_started_at", None) is not None else 0.0
             )
+            architect_calls = [c for c in calls if str(c.get("call_name", "")).endswith(("architecture_pass", "architecture_patch"))]
+            author_calls = [c for c in calls if str(c.get("call_name", "")).endswith("story_text_pass")]
+            character_calls = [c for c in calls if "character_entity_extraction" in str(c.get("call_name", ""))]
+            shot_calls = [c for c in calls if "shot_batch" in str(c.get("call_name", ""))]
+            def seconds(items):
+                return round(sum(float(x.get("elapsed_seconds", 0.0) or 0.0) for x in items), 2)
+            stage_timings = {
+                "architect_seconds": seconds(architect_calls),
+                "author_seconds": seconds(author_calls),
+                "character_extraction_seconds": seconds(character_calls),
+                "shot_planning_seconds": seconds(shot_calls),
+            }
+            accounted_stage_time = sum(stage_timings.values())
+            stage_timings["other_orchestration_seconds"] = round(max(0.0, elapsed - accounted_stage_time), 2)
+            stage_timings["total_wall_seconds"] = round(elapsed, 2)
+            author_failure_path = Path(getattr(self, "project_root", None) or Path.cwd()) / "story_author_last_failed.txt"
             rejected_draft_exists = author_failure_path.is_file()
             report = {
-                "schema": 2,
+                "schema": 3,
                 "contracts_revision": CONTRACTS_REVISION,
+                "run_id": run_id,
+                "mode": mode,
                 "timestamp_utc": datetime.now(timezone.utc).isoformat(),
                 "status": str(status),
                 "stage": str(stage),
                 "reason": str(reason or ""),
+                "wall_elapsed_seconds": round(elapsed, 2),
                 "word_counts": dict(getattr(self, "_last_story_word_counts", {}) or {}),
                 "scene_word_counts": dict(getattr(self, "_last_story_scene_word_counts", {}) or {}),
                 "final_word_count": word_count,
@@ -1612,121 +1735,123 @@ class QwenDirector(
                     if int(value) >= 120
                 ),
                 "scene_count": DIRECTOR_STORY_SCENES,
+                "qwen_usage": {
+                    "model_requests": len(calls),
+                    "total_tokens": int(telemetry.get("prompt_tokens", 0) or 0) + int(telemetry.get("completion_tokens", 0) or 0),
+                    "prompt_tokens": int(telemetry.get("prompt_tokens", 0) or 0),
+                    "completion_tokens": int(telemetry.get("completion_tokens", 0) or 0),
+                    "infrastructure_retries": accounting["infrastructure_retries"],
+                    "cache_hits": accounting["cache_hits"],
+                    "deterministic_recoveries": accounting["deterministic_recoveries"],
+                },
+                "stage_timings": stage_timings,
                 "generation_policy": {
                     **accounting,
                     "architect_max_tokens": DIRECTOR_STORY_PLAN_MAX_TOKENS,
                     "author_max_tokens": DIRECTOR_STORY_WRITER_MAX_TOKENS,
                     "author_minimum_output_tokens": DIRECTOR_STORY_WRITER_MIN_OUTPUT_TOKENS,
-                    "story_revision_policy": "up to one conditional revision per stage after a returned artifact fails a hard gate",
-                    "runtime_retry_calls": accounting["runtime_retry_calls"],
-                    "repair_calls": accounting["repair_calls"],
+                    "story_revision_policy": "one conditional Architect revision cycle and one conditional Author revision cycle",
+                    "patch_call_budget": self._PATCH_MAX_CALLS,
+                    "patch_calls_attempted": int(getattr(self, "_architect_patch_calls", 0) or 0),
                 },
+                "patch_result": dict(getattr(self, "_last_patch_result", {}) or {}),
                 "rejected_draft_artifact": "story_author_last_failed.txt" if rejected_draft_exists else None,
-                "recovered_after_architect_revision": bool(
-                    status == "passed" and accounting["architect_revisions"] > 0
-                ),
-                "recovered_after_author_revision": bool(
-                    status == "passed" and accounting["author_revisions"] > 0 and rejected_draft_exists
-                ),
+                "recovered_after_architect_revision": bool(status == "passed" and accounting["architect_revision_cycles"] > 0),
+                "recovered_after_author_revision": bool(status == "passed" and accounting["author_revision_cycles"] > 0 and rejected_draft_exists),
                 "blueprint_warnings": list(getattr(self, "_last_story_blueprint_warnings", []) or []),
                 "prose_audit_warnings": list(getattr(self, "_last_story_contract_warnings", []) or []),
                 "quality_warnings": list(getattr(self, "_last_story_quality_warnings", []) or []),
                 "quality_errors": list(getattr(self, "_last_story_quality_errors", []) or []),
                 "cleanup_events": list(getattr(self, "_last_story_cleanup_events", []) or []),
+                "call_trace": calls,
                 "failed_draft_file": (
-                    "story_author_last_failed.txt"
-                    if status != "passed"
-                    and "author" in str(stage).casefold()
-                    and (Path(getattr(self, "project_root", None) or Path.cwd()) / "story_author_last_failed.txt").is_file()
-                    else None
+                    "story_author_last_failed.txt" if status != "passed" and "author" in str(stage).casefold() and author_failure_path.is_file() else None
                 ),
             }
-            lines = [
-                "MINIMAX H3 — STORY RUN DIAGNOSTICS",
-                f"contracts_revision: {report['contracts_revision']}",
-                f"timestamp_utc: {report['timestamp_utc']}",
-                f"status: {report['status']}",
-                f"stage: {report['stage']}",
-                f"reason: {report['reason'] or 'none'}",
-                f"word_counts: {json.dumps(report['word_counts'], ensure_ascii=False, sort_keys=True)}",
-                f"scene_word_counts: {json.dumps(report['scene_word_counts'], ensure_ascii=False, sort_keys=True)}",
-                f"final_word_count: {report['final_word_count']}",
-                f"required_minimum_words: {report['required_minimum_words']}",
-                f"required_scene_minimum_words: {report['required_scene_minimum_words']}",
-                f"scene_guidance_range_words: {report['scene_guidance_range_words']}",
-                f"scenes_at_least_120_words: {report['scenes_at_least_120_words']}/{report['scene_count']}",
-                (
-                    "generation_policy: "
-                    f"architect_calls={report['generation_policy']['architect_calls']}; "
-                    f"author_calls={report['generation_policy']['author_calls']}; "
-                    f"architect_revisions={report['generation_policy']['architect_revisions']}; "
-                    f"author_revisions={report['generation_policy']['author_revisions']}; "
-                    f"architect_revision_limit={report['generation_policy']['architect_revision_limit']}; "
-                    f"author_revision_limit={report['generation_policy']['author_revision_limit']}; "
-                    f"architect_max_tokens={report['generation_policy']['architect_max_tokens']}; "
-                    f"author_max_tokens={report['generation_policy']['author_max_tokens']}; "
-                    f"author_minimum_output_tokens={report['generation_policy']['author_minimum_output_tokens']}; "
-                    f"total_story_revisions={report['generation_policy']['total_story_revisions']}; "
-                    f"runtime_retry_calls={report['generation_policy']['runtime_retry_calls']}; "
-                    f"repair_calls={report['generation_policy']['repair_calls']}"
-                ),
-                f"recovered_after_architect_revision: {report['recovered_after_architect_revision']}",
-                f"recovered_after_author_revision: {report['recovered_after_author_revision']}",
-                f"rejected_draft_artifact: {report['rejected_draft_artifact'] or 'none'}",
-                f"architect_call_sequence: {json.dumps(report['generation_policy']['architect_call_sequence'])}",
-                f"author_call_sequence: {json.dumps(report['generation_policy']['author_call_sequence'])}",
-                "",
-            ]
-            for label, key in (
-                ("BLUEPRINT WARNINGS", "blueprint_warnings"),
-                ("PROSE AUDIT WARNINGS", "prose_audit_warnings"),
-                ("QUALITY WARNINGS", "quality_warnings"),
-                ("QUALITY ERRORS", "quality_errors"),
-                ("DETERMINISTIC CLEANUP", "cleanup_events"),
-            ):
-                lines.append(f"[{label}] {len(report[key])}")
-                lines.extend(f"- {item}" for item in report[key])
-                lines.append("")
-            text_payload = "\n".join(lines) + "\n"
             project_root = Path(getattr(self, "project_root", None) or Path.cwd())
-            destinations = [project_root / "story_run_diagnostics.json", project_root / "story_run_diagnostics.txt"]
+            mode_slug = re.sub(r"[^a-z0-9_-]+", "_", mode.casefold()).strip("_") or "story"
+            diagnostic_root = project_root / "diagnostics" / mode_slug
+            diagnostic_root.mkdir(parents=True, exist_ok=True)
+            json_path = diagnostic_root / f"{run_id}_story_run_diagnostics.json"
+            text_path = diagnostic_root / f"{run_id}_story_run_diagnostics.txt"
             trace_dir = getattr(self, "_trace_dir", None)
             if trace_dir is not None:
                 trace_dir = Path(trace_dir)
-                destinations.extend([trace_dir / "story_run_diagnostics.json", trace_dir / "story_run_diagnostics.txt"])
-            for destination in destinations:
-                destination.parent.mkdir(parents=True, exist_ok=True)
-                payload = json.dumps(report, indent=2, ensure_ascii=False) if destination.suffix == ".json" else text_payload
-                temporary = destination.with_name(destination.name + ".tmp")
+                trace_dir.mkdir(parents=True, exist_ok=True)
+                json_path = trace_dir / f"{run_id}_story_run_diagnostics.json"
+                text_path = trace_dir / f"{run_id}_story_run_diagnostics.txt"
+            report["diagnostics_json"] = str(json_path)
+            report["diagnostics_text"] = str(text_path)
+            lines = [
+                "MINIMAX H3 — STORY RUN DIAGNOSTICS",
+                f"run_id: {run_id}", f"mode: {mode}", f"status: {status}", f"stage: {stage}",
+                f"reason: {reason or 'none'}", f"elapsed: {elapsed:.2f}s",
+                f"words: {word_count if word_count is not None else 'not measured'}",
+                f"Qwen requests: {report['qwen_usage']['model_requests']}",
+                f"Tokens: {report['qwen_usage']['total_tokens']} total / {report['qwen_usage']['prompt_tokens']} prompt / {report['qwen_usage']['completion_tokens']} completion",
+                f"Architect: {accounting['architect_calls']} requests · {accounting['architect_revision_cycles']} revision cycles · {accounting['architect_patch_calls']} patch requests",
+                f"Author: {accounting['author_calls']} requests · {accounting['author_revision_cycles']} revision cycles",
+                f"Retries: {accounting['infrastructure_retries']} · Cache hits: {accounting['cache_hits']} · Deterministic recoveries: {accounting['deterministic_recoveries']}",
+                "Stage timings: " + json.dumps(stage_timings, sort_keys=True),
+                (
+                    "generation_policy: "
+                    f"architect_calls={accounting['architect_calls']}; author_calls={accounting['author_calls']}; "
+                    f"architect_revisions={accounting['architect_revision_cycles']}; author_revisions={accounting['author_revision_cycles']}; "
+                    f"architect_revision_limit={accounting['architect_revision_limit']}; author_revision_limit={accounting['author_revision_limit']}; "
+                    f"architect_max_tokens={DIRECTOR_STORY_PLAN_MAX_TOKENS}; author_max_tokens={DIRECTOR_STORY_WRITER_MAX_TOKENS}; "
+                    f"author_minimum_output_tokens={DIRECTOR_STORY_WRITER_MIN_OUTPUT_TOKENS}; "
+                    f"total_story_revisions={accounting['total_story_revisions']}; "
+                    f"runtime_retry_calls={accounting['runtime_retry_calls']}; repair_calls={accounting['repair_calls']}"
+                ),
+                "", "[BLUEPRINT WARNINGS]", *[f"- {x}" for x in report["blueprint_warnings"]],
+                "", "[PROSE AUDIT WARNINGS]", *[f"- {x}" for x in report["prose_audit_warnings"]],
+                "", "[QUALITY WARNINGS]", *[f"- {x}" for x in report["quality_warnings"]],
+                "", "[QUALITY ERRORS]", *[f"- {x}" for x in report["quality_errors"]],
+                "", "[DETERMINISTIC CLEANUP]", *[f"- {x}" for x in report["cleanup_events"]],
+            ]
+            text_payload = "\n".join(lines) + "\n"
+            for path, payload in ((json_path, json.dumps(report, indent=2, ensure_ascii=False)), (text_path, text_payload)):
+                path.parent.mkdir(parents=True, exist_ok=True)
+                temporary = path.with_name(path.name + ".tmp")
                 temporary.write_text(payload, encoding="utf-8")
-                temporary.replace(destination)
-
-            # Attach the report to the existing Author trace too. Even a trace-only ZIP
-            # that includes only the two model-call JSON files will retain all findings.
+                temporary.replace(path)
+            self._last_story_run_report = report
+            self._last_story_run_diagnostics_paths = {"json": str(json_path), "text": str(text_path)}
+            # Stable aliases are safe inside the isolated per-run trace folder and convenient
+            # for tooling that expects these conventional filenames.
             if trace_dir is not None:
-                if "author" in stage:
-                    call_name = "ai_story_text_pass" if "ai_story" in stage else "expand_story_text_pass"
-                else:
-                    call_name = "ai_story_architecture_pass" if "ai_story" in stage else "expand_story_architecture_pass"
-                traces = sorted(trace_dir.glob(call_name + "_*.json"), key=lambda item: item.stat().st_mtime, reverse=True)
+                for alias_name, source_path in (("story_run_diagnostics.json", json_path), ("story_run_diagnostics.txt", text_path)):
+                    alias_path = trace_dir / alias_name
+                    alias_tmp = alias_path.with_name(alias_path.name + ".tmp")
+                    alias_tmp.write_text(source_path.read_text(encoding="utf-8"), encoding="utf-8")
+                    alias_tmp.replace(alias_path)
+            # Attach the complete report to the newest matching story-stage trace when one exists.
+            if trace_dir is not None:
+                names = (
+                    "ai_story_text_pass", "expand_story_text_pass",
+                    "ai_story_architecture_pass", "expand_story_architecture_pass",
+                    "ai_story_architecture_patch", "expand_story_architecture_patch",
+                )
+                traces = sorted(
+                    [file for name in names for file in trace_dir.glob(name + "_*.json")],
+                    key=lambda item: item.stat().st_mtime, reverse=True,
+                )
                 if traces:
                     trace_path = traces[0]
                     try:
                         trace_payload = json.loads(trace_path.read_text(encoding="utf-8"))
                         trace_payload["post_generation_validation"] = report
                         trace_payload["post_generation_validation_text"] = text_payload
-                        if status != "passed":
-                            rejected_artifact = trace_dir / "story_author_last_failed.txt"
-                            if rejected_artifact.is_file():
-                                trace_payload["rejected_story_artifact"] = rejected_artifact.read_text(encoding="utf-8")
+                        rejected_artifact = trace_dir / "story_author_last_failed.txt"
+                        if rejected_artifact.is_file():
+                            trace_payload["rejected_story_artifact"] = rejected_artifact.read_text(encoding="utf-8")
                         temporary = trace_path.with_name(trace_path.name + ".tmp")
                         temporary.write_text(json.dumps(trace_payload, indent=2, ensure_ascii=False), encoding="utf-8")
                         temporary.replace(trace_path)
                     except Exception:
-                        # The standalone diagnostics files remain the primary report.
                         pass
         except Exception:
-            # Do not forward diagnostic warnings to notebook/telemetry stdout.
+            # Telemetry must not replace the actual generation exception.
             pass
 
     def _validate_story_output_contracts(
@@ -2418,7 +2543,7 @@ class QwenDirector(
         other_findings: list[str] = []
         for problem in cleaned:
             link = re.search(
-                r"payoff scene\s+(\d+)\s+does not explicitly refer back to the planted evidence from scene\s+(\d+)",
+                r"payoff scene\s+(\d+)\s+does not (?:explicitly refer back to the planted evidence from scene|show a named character acting on the distinctive planted evidence from scene)\s+(\d+)",
                 problem, re.I,
             )
             if link:
@@ -2729,7 +2854,7 @@ class QwenDirector(
         from planner.qwen_director_runtime import DIRECTOR_VLLM_SEED
         from planner.story_blueprint_schema import resolve_scenes
 
-        call_name = "ai_story_architecture_pass" if mode == AI_STORY_MODE else "expand_story_architecture_pass"
+        call_name = "ai_story_architecture_patch" if mode == AI_STORY_MODE else "expand_story_architecture_patch"
         total = int(DIRECTOR_STORY_SCENES)
         data = copy.deepcopy(base_data)
         scenes = resolve_scenes(data)
@@ -2772,6 +2897,18 @@ class QwenDirector(
                 if word.casefold() not in {w.casefold() for w in words} and _distinctive_plot_tokens(word, patch_cast):
                     words.append(word)
             return sorted(words, key=len, reverse=True)[:8]
+
+        def named_actor_in_sentence(sentence: str) -> bool:
+            return any(
+                re.search(r"(?<!\w)" + re.escape(str(member.get("name", "")).strip()) + r"(?!\w)", sentence, re.I)
+                for member in patch_cast if str(member.get("name", "")).strip()
+            )
+
+        def grounded_actor_action(detail: str, event: str) -> bool:
+            for sentence in re.split(r"(?<=[.!?])\s+", str(event or "")):
+                if named_actor_in_sentence(sentence) and _plot_event_anchor_is_grounded(detail, sentence, patch_cast):
+                    return True
+            return False
 
         def scene_notes(number: int, scene: dict) -> list[str]:
             notes: list[str] = []
@@ -2833,14 +2970,6 @@ class QwenDirector(
                             f"  FIX HOW: the state of '{obj}' changes between start and end. The event must name the object and "
                             "show the physical action that changes it; otherwise restore its starting state in exit_objects."
                         )
-            ens = [m for c in mentions for m in re.findall(r"ENSEMBLE: CAST character '([^']+)'", c)]
-            if ens:
-                notes.append(
-                    f"  FIX HOW: {ens[0]} must be physically on screen here: add {ens[0]} to exit_present and write the EVENT so "
-                    f"{ens[0]} does something specific that changes what the protagonist can do (a named action, not a mention). "
-                    "Where a person enters or leaves during the scene, the EVENT names that action; keep exit_present consistent "
-                    "from one of these scenes to the next. Keep every other fact of the scene."
-                )
             if any("has no NEXT_CAUSE handoff" in c for c in mentions):
                 following = ""
                 try:
@@ -2869,36 +2998,22 @@ class QwenDirector(
                     continue
                 if number == plant_scene:
                     plant_words = anchor_words(pair.get('plant'))
-                    plant_tokens = _distinctive_plot_tokens(str(pair.get('plant') or ''), patch_cast)
-                    best_scene, best_hits = 0, len(plant_tokens & _distinctive_plot_tokens(as_text(scene.get('event')), patch_cast))
-                    for other_number, other in enumerate(scenes, 1):
-                        if other_number == number or other_number >= payoff_scene:
-                            continue
-                        hits = len(plant_tokens & _distinctive_plot_tokens(as_text(other.get('event')), patch_cast))
-                        if hits >= 2 and hits > best_hits:
-                            best_scene, best_hits = other_number, hits
-                    if best_scene:
-                        notes.append(
-                            f"  MAP HINT: scene {best_scene:02d}'s event already shows this planted item. The simplest correction is "
-                            f"to set this map item's plant_scene to {best_scene} (it must stay before payoff scene {payoff_scene}) and "
-                            "leave this scene's event as it is; otherwise rewrite this scene's event so a named character finds, "
-                            "notices or uses the item."
-                        )
                     notes.append(
-                        "  PLANT REQUIREMENT: the event must show a named character finding, noticing, reading or using the planted "
-                        f"item with at least one of these exact words: {', '.join(plant_words) or 'the planted item'}. "
-                        f"Shape: \"<Name> notices/finds/reads the {' '.join(plant_words[:2]) or 'planted item'} ...\" "
-                        "(a thing that merely happens, with no character acting, does not count)."
+                        "  PLANT REQUIREMENT: preserve this mapped plant scene unless a different scene is explicitly listed "
+                        "under GROUNDED ALTERNATE CANDIDATES. Its EVENT must name the distinctive evidence/object itself "
+                        f"({', '.join(plant_words) or str(pair.get('plant') or 'the mapped evidence')}) and show a named cast member "
+                        "physically discovering, reading, inspecting, measuring, retrieving or testing it. A warning, topic "
+                        "overlap, description of consequences, or statement of the same general fact is NOT the plant. "
+                        "For example, warning about a structural limit does not show anyone reading station blueprints."
                     )
                 if number == payoff_scene:
                     notes.append(
-                        f"  PAYOFF REQUIREMENT (pays off scene {plant_scene:02d}): the EVENT itself (not exit_knows) must "
-                        "contain a sentence with an action verb (use, find, read, confirm, reveal, activate, trigger) that "
-                        f"uses at least one of these exact planted words: {', '.join(anchor_words(pair.get('plant'))) or 'the planted item'}; "
-                        "and a sentence performing the payoff with at least one of these words: "
-                        f"{', '.join(anchor_words(pair.get('payoff'))) or 'the payoff action'}. "
-                        f"Shape: \"<Name> uses/reads/confirms the {' '.join(anchor_words(pair.get('plant'))[:2]) or 'planted item'} "
-                        "to ...\" (a payoff such as 'the timer reaches zero' only counts when a named character acts on it in that sentence)."
+                        f"  PAYOFF REQUIREMENT (pays off scene {plant_scene:02d}): this EVENT must show a named cast member "
+                        "acting on the exact planted evidence/object, and the action must change an option, plan, resource, "
+                        "risk or outcome. Include the distinctive planted evidence and a completed action in the same "
+                        "action sentence; then show the resulting payoff. Repeating a warning, stating that the station is "
+                        "collapsing, or saying that the evidence matters is not a payoff. Do not move the payoff map merely "
+                        "because another scene mentions a related topic."
                     )
             return notes
 
@@ -2990,9 +3105,12 @@ class QwenDirector(
             "only through a completed action in the event that names that exact object. (4) next_cause is a concrete "
             "result that forces the next scene (only scene 12 may be 'none'); the following scene's event must act on it. (5) For a setup/payoff finding, "
             "the plant scene's event must visibly show the planted object/fact, and the payoff scene's event must repeat that "
-            "same noun and use it to change the plan. Fix a setup/payoff finding with the smallest change that is true: if the planted item is already shown in a different "
-            "scene, correct the map's plant_scene/payoff_scene to that scene; otherwise rewrite the PLANT/PAYOFF scene EVENT so it "
-            "performs the mapped action. Never satisfy it by only editing exit_knows. When a map correction is requested, return the "
+            "same distinctive evidence and a named character must take a consequential action because of it. Fix a setup/payoff finding "
+            "with the smallest change that is true. Never move a plant/payoff scene based on shared topic words, generic vocabulary, "
+            "a warning, an inference or a consequence description. Move a map location only when the exact distinctive evidence "
+            "and a named character's physical discovery/inspection/use action are already present in the alternative EVENT and "
+            "that scene is listed under GROUNDED ALTERNATE CANDIDATES; otherwise preserve the original map location and rewrite "
+            "the original plant/payoff EVENT. Never satisfy it by only editing exit_knows. When a map correction is requested, return the "
             "complete corrected non-empty `setup_payoff_map` with plain wording and no scene references such as (S03) inside the "
             "plant or payoff text; otherwise omit that key entirely.\n"
             "If no scenes are requested, return scenes as []. If no setup/payoff correction is requested, omit that key. "
@@ -3006,16 +3124,41 @@ class QwenDirector(
             def short(value: str, limit: int = 26) -> str:
                 words = str(value or "").split()
                 return " ".join(words[:limit]) + (" ..." if len(words) > limit else "")
+            candidate_lines = []
+            for pair in (data.get("setup_payoff_map") or []):
+                if not isinstance(pair, dict):
+                    continue
+                try:
+                    plant_scene = int(pair.get("plant_scene"))
+                    payoff_scene = int(pair.get("payoff_scene"))
+                except (TypeError, ValueError):
+                    continue
+                detail = str(pair.get("plant") or "")
+                for candidate_number, candidate in enumerate(scenes, 1):
+                    if candidate_number == plant_scene or not (1 <= candidate_number < payoff_scene):
+                        continue
+                    event = as_text(candidate.get("event"))
+                    # Require the exact distinctive anchor, an evidence/action verb, and a named actor
+                    # in the same EVENT sentence. Loose word overlap is deliberately insufficient.
+                    if grounded_actor_action(detail, event):
+                        candidate_lines.append(
+                            f"  S{candidate_number:02d}: exact evidence/action appears with a named actor — "
+                            f"{short(event)}"
+                        )
+            alternatives = "\n".join(dict.fromkeys(candidate_lines)) or "  none"
             others = [
-                f"  S{n:02d} (ends in {as_text(scenes[n - 1].get('exit_location'))}): {short(as_text(scenes[n - 1].get('event')))}"
+                f"  S{n:02d}: {short(as_text(scenes[n - 1].get('event')))}"
                 for n in range(1, total + 1) if n not in affected
             ]
-            if others:
-                other_scenes_text = (
-                    "OTHER SCENES (reference only, unchanged). If the planted evidence or its payoff actually happens "
-                    "in one of these, correct the map to that scene and ALSO return that scene (change only its event):\n"
-                    + "\n".join(others) + "\n\n"
-                )
+            other_scenes_text = (
+                "GROUNDED ALTERNATE CANDIDATES (deterministically checked; only these may justify relocating a plant):\n"
+                + alternatives + "\n\n"
+                + "OTHER SCENES (context only; shared topic words are not evidence and do not justify relocation):\n"
+                + "\n".join(others) + "\n"
+                + "Preserve the current plant/payoff scene numbers unless a grounded candidate above proves the exact mapped "
+                "evidence is already physically discovered/inspected/used there by a named character. If no candidate is listed, "
+                "rewrite the originally mapped scene event; do not relocate the map.\n\n"
+            )
         field_lines = [f"{key}: {as_text(data.get(key))}" for key in plot_fields]
         user_prompt = (
             "PREMISE: " + self._compact_story_context(user_input, 600) + "\n"
@@ -3076,6 +3219,11 @@ class QwenDirector(
             self._save_story_run_diagnostics(status="failed", stage="ai_story_architect_budget", reason=reason)
             raise RuntimeError(reason)
 
+        self._architect_patch_calls = int(getattr(self, "_architect_patch_calls", 0) or 0) + 1
+        self._emit_progress(
+            "Architect",
+            f"patch {self._architect_patch_calls}/{self._PATCH_MAX_CALLS} · scenes {','.join(f'{n:02d}' for n in affected) or 'map'}",
+        )
         raw = self._chat_text(
             system_prompt,
             user_prompt,
@@ -3124,9 +3272,30 @@ class QwenDirector(
         returned_fields = (patch or {}).get("plot_fields") or {}
         if set(returned_fields) != set(plot_fields):
             raise RuntimeError(f"Global field patch covered {sorted(returned_fields)}; expected {sorted(plot_fields)}.")
-        unchanged = [n for n in affected if n in patched and as_text(patched[n].get("event")).strip() == as_text(scenes[n - 1].get("event")).strip()]
+        unchanged = []
+        changed_fields_by_scene = {}
+        for n in affected:
+            if n not in patched:
+                continue
+            allowed = allowed_by_scene.get(n) or {"event"}
+            changed_fields = [
+                key for key in allowed
+                if str(patched[n].get(key, "") or "").strip() != str(scenes[n - 1].get(key, "") or "").strip()
+            ]
+            changed_fields_by_scene[str(n)] = changed_fields
+            if not changed_fields:
+                unchanged.append(n)
+        self._last_patch_result = {
+            "requested_scenes": list(affected),
+            "returned_scenes": sorted(patched),
+            "missing_scenes": missing_scenes,
+            "unchanged_scenes": unchanged,
+            "changed_fields_by_scene": changed_fields_by_scene,
+            "map_requested": bool(map_needs_patch),
+            "map_returned": bool(new_map),
+        }
         if unchanged:
-            print(f"[QWEN] story_architecture scene_patch warning=event_unchanged scenes={unchanged}", flush=True)
+            print(f"[QWEN] story_architecture scene_patch warning=unchanged_scenes scenes={unchanged}", flush=True)
         if extra_returned:
             print(f"[QWEN] story_architecture scene_patch relocated_map_scenes={extra_returned}", flush=True)
         for number in sorted(patched):
@@ -3155,6 +3324,7 @@ class QwenDirector(
             for key in ("entry_location", "entry_present", "entry_knows", "entry_objects"):
                 scene.pop(key, None)
         if not validate:
+            self._last_patch_result["applied_scenes"] = sorted(patched)
             return data
         blueprint = ""
         try:
@@ -3220,56 +3390,7 @@ class QwenDirector(
         "without a character-specific arrival EVENT anchor",
         "without a character-specific departure EVENT anchor",
         "changes location without a route/time transition",
-        "ENSEMBLE:",
     )
-
-    _ENSEMBLE_MIN_PEOPLE = 3
-
-    def _ensemble_findings(self) -> list[str]:
-        """The Architect often names colleagues in CAST but lists only the protagonist in every scene, so the render step
-        drops them and the film has one character. Name each living person who is cast but never shown, with the scenes
-        in which the repair should show them. The model decides what they do; nothing is written by the application."""
-        from planner.story_blueprint_schema import derive_on_screen_scenes, resolve_scenes
-        data = getattr(self, "_last_blueprint_data", None)
-        if not isinstance(data, dict):
-            return []
-        try:
-            scenes = resolve_scenes(data)
-        except Exception:
-            return []
-        seen = 0
-        unseen: list[tuple[str, int]] = []
-        for member in (m for m in (data.get("cast") or []) if isinstance(m, dict)):
-            if str(member.get("kind", "")).casefold() != "person":
-                continue
-            name = re.sub(r"[()]", "", str(member.get("name") or "")).strip()
-            aliases = [str(a).strip() for a in (member.get("aliases") or []) if str(a).strip()]
-            if not name:
-                continue
-            if derive_on_screen_scenes(name, aliases, scenes, set()):
-                seen += 1
-                continue
-            death = 0
-            if str(member.get("fate", "")).casefold() == "dies":
-                try:
-                    death = int(member.get("death_scene") or 0)
-                except (TypeError, ValueError):
-                    death = 0
-                if death < 4:
-                    continue          # already dead before the story reaches them: a body, not a person who can act
-            unseen.append((name, death))
-        findings: list[str] = []
-        for order, (name, death) in enumerate(unseen[: max(0, self._ENSEMBLE_MIN_PEOPLE - seen)]):
-            run = [3, 4, 5] if order == 0 else [6, 7, 8]
-            if death and death < run[-1]:
-                run = sorted({max(2, death - 2), max(2, death - 1), death})
-            where = ", ".join(f"scene {n:02d}" for n in run)
-            findings.append(
-                f"ENSEMBLE: CAST character {name!r} has no planned on-screen scenes; the film needs at least "
-                f"{self._ENSEMBLE_MIN_PEOPLE} living people on screen. Show {name} physically present and acting in {where} "
-                f"(listed in exit_present, entering with a named action in the first of them)."
-            )
-        return findings
 
     def _only_bookkeeping_left(self) -> bool:
         errors = list(getattr(self, "_last_story_quality_errors", None) or [])
@@ -3286,8 +3407,8 @@ class QwenDirector(
         self._last_story_quality_errors = []
         return True
 
-    _PATCH_MAX_TOUCHES = 2   # a scene is repaired at most twice inside the single revision
-    _PATCH_MAX_CALLS = 6     # and the whole revision never exceeds six short calls
+    _PATCH_MAX_CALLS = 6     # the single logical revision never exceeds six patch requests
+    _PATCH_MAX_TOUCHES = _PATCH_MAX_CALLS  # omitted/unchanged scenes may be requeued until that shared budget is spent
 
     def _knock_on_batches(self, current: list[str], data: dict, blocked: set[int]) -> list[tuple[list[int], bool]]:
         fresh = [n for n in self._patch_affected_scenes([p for p in current if "SETUP_PAYOFF_MAP" not in str(p)], data) if n not in blocked]
@@ -3314,85 +3435,111 @@ class QwenDirector(
         *,
         source_character_names: list[str] | None = None,
     ) -> str:
-        """The single Architect revision, done as small sequential batches.
+        """Use one logical Architect revision, with at most six patch requests.
 
-        Each batch is one short call for at most two setup/payoff pairs or three scenes, so the model can follow the
-        notes. A scene is corrected at most once. Between batches the plan is re-checked deterministically (no model
-        call): findings that an earlier batch already removed are skipped, and new knock-on findings reach later
-        scenes in the next batch. The application never writes story text; the plan is validated once at the end and
-        rejected if it still fails.
+        Every patch is followed by deterministic re-validation. Omitted or unchanged requested
+        scenes remain unresolved and are naturally requeued from the validator's current findings;
+        a response is never treated as complete merely because it contained valid JSON.
         """
         import copy
         from planner.story_blueprint_schema import render_blueprint_text
+
         total = int(DIRECTOR_STORY_SCENES)
         data = copy.deepcopy(base_data)
-        # Small repairs stay one fast call. Only a repair too large for the model to follow (past the point where
-        # earlier logs showed it skipping or misreading scenes) is split into batches.
-        if len(self._patch_affected_scenes(problems, data)) <= self._PATCH_SINGLE_CALL_SCENES:
-            return self._patch_scenes_once(
-                mode, user_input, data, problems, source_character_names=source_character_names, validate=True,
-            )
-        batches = self._patch_batches(problems, data)
-        print(f"[QWEN] story_architecture batched_repair batches={[b[0] for b in batches]}", flush=True)
-        done: set[int] = set()   # scenes already given their mechanical repair
+        current = list(problems or [])
+        request_attempts = 0
         touches: dict[int, int] = {}
+        last_signature = None
 
-        def knock_on() -> list[tuple[list[int], bool]]:
-            # Findings that only appeared because an earlier batch changed a neighbouring scene (for example an
-            # object list restored in scene 10 that scene 11 must now acknowledge). Bounded: two repairs per scene
-            # and six calls in total, so the single revision stays short.
-            if index >= self._PATCH_MAX_CALLS:
-                return []
-            once = {n for n, c in touches.items() if c >= 1}
-            twice = {n for n, c in touches.items() if c >= self._PATCH_MAX_TOUCHES}
-            hard = [f for f in current if not any(m in str(f) for m in self._POST_REVISION_ADVISORY)]
-            # Scenes not repaired yet get any finding; a scene already repaired is only re-opened for a hard finding
-            # (re-opening it for wording alone made the model undo its earlier fix).
-            scenes = [n for b, _m in self._knock_on_batches(current, data, once) for n in b]
-            scenes += [n for b, _m in self._knock_on_batches(hard, data, twice) for n in b if n not in scenes]
-            fresh = [(scenes[i:i + self._PATCH_BATCH_SCENES], False) for i in range(0, len(scenes), self._PATCH_BATCH_SCENES)]
-            for scope_, _m in fresh:
-                done.difference_update(scope_)
-            return fresh
-
-        current = list(problems)
-        queue = list(batches)
-        index = 0
-        while queue:
-            scope, is_map = queue.pop(0)
-            index += 1
-            scope_set = set(scope) - (set() if is_map else done)
+        while current and request_attempts < int(self._PATCH_MAX_CALLS):
+            batches = self._patch_batches(current, data)
+            if not batches and self._patch_affected_plot_fields(current):
+                batches = [([], False)]  # a global-field-only correction is a valid bounded patch request
+            if not batches:
+                break
+            scope, is_map = batches[0]
+            eligible_scope = [
+                number for number in sorted(set(scope))
+                if touches.get(number, 0) < int(self._PATCH_MAX_TOUCHES)
+            ]
+            if scope and not eligible_scope:
+                print(
+                    "[QWEN] story_architecture patch_queue exhausted_per_scene_touch_limit="
+                    + str(sorted(set(scope))), flush=True,
+                )
+                break
+            scope_set = set(eligible_scope)
             relevant = []
+            requested_plot_fields = set(self._patch_affected_plot_fields(current))
             for finding in current:
-                numbers = {int(v) for v in re.findall(r"\bscenes?\s+0*(\d+)", str(finding), re.I)}
-                if "SETUP_PAYOFF_MAP" in str(finding):
+                text = str(finding)
+                numbers = {int(v) for v in re.findall(r"\bscenes?\s+0*(\d+)", text, re.I)}
+                if "SETUP_PAYOFF_MAP" in text:
                     if is_map and (not numbers or numbers & scope_set):
-                        relevant.append(finding)
-                elif not is_map and (numbers & scope_set or (re.search(r"NEXT_CAUSE|anchored", str(finding), re.I) and {n + 1 for n in scope_set} & numbers)):
-                    relevant.append(finding)
+                        relevant.append(text)
+                elif not is_map and scope_set and (numbers & scope_set):
+                    relevant.append(text)
+                elif not is_map and not scope_set and requested_plot_fields:
+                    if any(re.search(rf"\b{re.escape(key.upper())}\b", text, re.I) for key in requested_plot_fields):
+                        relevant.append(text)
             if not relevant:
-                print(f"[QWEN] story_architecture batch={index} scenes={sorted(scope_set)} skipped=already_resolved", flush=True)
-                if not queue and current:
-                    queue.extend(knock_on())
+                # The first batch may have become obsolete after an earlier patch. Ask the
+                # validator for a fresh queue; if it is identical, stop rather than spin.
+                signature = (tuple(current), tuple(scope), bool(is_map))
+                if signature == last_signature:
+                    break
+                last_signature = signature
+                batches = self._patch_batches(current, data)
+                if len(batches) <= 1:
+                    break
                 continue
-            print(f"[QWEN] story_architecture batch={index} scenes={sorted(scope_set)} findings={len(relevant)}", flush=True)
+
+            request_attempts += 1
+            before_actual = int(getattr(self, "_architect_patch_calls", 0) or 0)
+            print(
+                f"[QWEN] story_architecture patch_request={request_attempts}/{self._PATCH_MAX_CALLS} "
+                f"scenes={eligible_scope} map={bool(is_map)} findings={len(relevant)}",
+                flush=True,
+            )
             try:
                 data = self._patch_scenes_once(
-                    mode, user_input, data, relevant, source_character_names=source_character_names,
-                    scope=sorted(scope_set), validate=False,
+                    mode, user_input, data, relevant,
+                    source_character_names=source_character_names,
+                    scope=eligible_scope,
+                    validate=False,
                 )
             except RuntimeError as unusable:
-                # A malformed reply for one small batch leaves those scenes as planned; the final validation decides.
-                print(f"[QWEN] story_architecture batch={index} unusable: {str(unusable)[:160]}", flush=True)
-            if not is_map:
-                done |= scope_set
-            for n in scope_set:
-                touches[n] = touches.get(n, 0) + 1
+                # A malformed/invalid/over-budget patch still consumes this bounded repair slot,
+                # but the unchanged findings remain eligible for a later retry if budget remains.
+                print(
+                    f"[QWEN] story_architecture patch_request={request_attempts} incomplete: {str(unusable)[:200]}",
+                    flush=True,
+                )
+            for number in eligible_scope:
+                touches[number] = touches.get(number, 0) + 1
             current = self._blueprint_findings(mode, user_input, data, source_character_names)
+            patch_result = dict(getattr(self, "_last_patch_result", {}) or {})
+            patch_result["request_attempt"] = request_attempts
+            patch_result["actual_model_patch_calls"] = int(getattr(self, "_architect_patch_calls", 0) or 0)
+            patch_result["remaining_findings"] = list(current)
+            patch_result["scene_touch_counts"] = {str(k): v for k, v in touches.items()}
+            self._last_patch_result = patch_result
             if not current:
+                print(
+                    f"[QWEN] story_architecture patch_repair=complete requests={request_attempts} "
+                    f"model_patch_calls={int(getattr(self, '_architect_patch_calls', 0) or 0)}",
+                    flush=True,
+                )
                 break
-            if not queue:
-                queue.extend(knock_on())
+            missing = patch_result.get("missing_scenes", []) or []
+            unchanged = patch_result.get("unchanged_scenes", []) or []
+            if missing or unchanged:
+                print(
+                    f"[QWEN] story_architecture patch_requeue missing={missing} unchanged={unchanged} "
+                    f"remaining_budget={self._PATCH_MAX_CALLS - request_attempts}",
+                    flush=True,
+                )
+
         blueprint = ""
         try:
             self._last_blueprint_data = data
@@ -3404,9 +3551,27 @@ class QwenDirector(
             if self._accept_bookkeeping_remainder(blueprint):
                 return blueprint
             if not getattr(self, "_last_story_quality_errors", None) or not blueprint:
-                self._last_story_quality_errors = [str(rejection)]
-            self._save_story_run_diagnostics(status="failed", stage="ai_story_architect_validation", reason=str(rejection))
-            raise self._BlueprintRejected(str(rejection), blueprint=blueprint) from rejection
+                self._last_story_quality_errors = list(current or [str(rejection)])
+            self._last_patch_result = {
+                **dict(getattr(self, "_last_patch_result", {}) or {}),
+                "request_attempts": request_attempts,
+                "request_budget": int(self._PATCH_MAX_CALLS),
+                "remaining_findings": list(getattr(self, "_last_story_quality_errors", []) or []),
+                "completed": False,
+            }
+            reason = (
+                f"Architect repair remained incomplete after {request_attempts}/{self._PATCH_MAX_CALLS} "
+                f"patch request attempts: {rejection}"
+            )
+            self._save_story_run_diagnostics(status="failed", stage="ai_story_architect_validation", reason=reason)
+            raise self._BlueprintRejected(reason, blueprint=blueprint) from rejection
+        self._last_patch_result = {
+            **dict(getattr(self, "_last_patch_result", {}) or {}),
+            "request_attempts": request_attempts,
+            "request_budget": int(self._PATCH_MAX_CALLS),
+            "remaining_findings": [],
+            "completed": True,
+        }
         return blueprint
 
     def _generate_story_blueprint(
@@ -3436,6 +3601,10 @@ class QwenDirector(
                 previous_context = self._story_blueprint_revision_context(rejection.blueprint, problems)
                 advisory_findings = list(getattr(self, "_last_story_blueprint_warnings", None) or [])
                 revision_base = rejection.blueprint
+                if isinstance(getattr(self, "_qwen_telemetry", None), dict):
+                    self._qwen_telemetry["architect_revision_cycles"] = int(
+                        self._qwen_telemetry.get("architect_revision_cycles", 0) or 0
+                    ) + 1
                 revision_problems = problems
                 revision_advisories = advisory_findings
                 base_data = getattr(self, "_last_blueprint_data", None)
@@ -3740,8 +3909,6 @@ class QwenDirector(
             ]
             if missing_sources:
                 errors.append("Architect dropped source character(s): " + ", ".join(missing_sources))
-        if mode == AI_STORY_MODE:
-            errors.extend(self._ensemble_findings())
         errors.extend(validate_blueprint_state_contract(blueprint, DIRECTOR_STORY_SCENES))
         errors, soft_findings = split_contract_findings(errors)
         if soft_findings:
@@ -3840,10 +4007,7 @@ class QwenDirector(
         from planner.qwen_director_runtime import StoryTruncated
 
         try:
-            result = self._generate_story_once_impl(mode, user_input, story_system, story_user, **kwargs)
-            return self._maybe_rebalance_starved_tail(
-                result, mode, user_input, story_system, story_user, **kwargs,
-            )
+            return self._generate_story_once_impl(mode, user_input, story_system, story_user, **kwargs)
         except RuntimeError as first:
             draft = str(getattr(self, "_last_story_draft", "") or "").strip()
             if (
@@ -3869,6 +4033,11 @@ class QwenDirector(
                     shutil.copyfile(first_copy, first_copy.with_name("story_author_first_failed.txt"))
             except OSError:
                 pass
+            if isinstance(getattr(self, "_qwen_telemetry", None), dict):
+                self._qwen_telemetry["author_revision_cycles"] = int(
+                    self._qwen_telemetry.get("author_revision_cycles", 0) or 0
+                ) + 1
+            self._emit_progress("Author", "conditional quality revision 1/1")
             locked_prefix = ""
             revision_user = ""
             continuation = self._story_continuation_plan(draft, problems, base_user=story_user)
@@ -4379,6 +4548,29 @@ class QwenDirector(
                         f"({similarity:.0%} similarity); each scene must dramatize its own planned event"
                     )
 
+        # Repeated substantial dialogue is a story-level defect, not a prose-style preference.
+        # Short catchphrases/motifs remain allowed; compare only spoken lines with 5+ words.
+        quote_pattern_for_repetition = re.compile(r'"([^"\n]+)"|“([^”\n]+)”')
+        quoted_lines = []
+        for scene_index, paragraph in enumerate(paragraphs, 1):
+            for match in quote_pattern_for_repetition.finditer(paragraph):
+                quote = next((group for group in match.groups() if group is not None), "")
+                tokens = re.findall(r"[a-z0-9']+", quote.casefold())
+                if len(tokens) >= 5:
+                    quoted_lines.append((scene_index, " ".join(tokens)))
+        repeated_dialogue_pairs = set()
+        for i, (left_scene, left_quote) in enumerate(quoted_lines):
+            for right_scene, right_quote in quoted_lines[i + 1:]:
+                if left_scene == right_scene:
+                    continue
+                if SequenceMatcher(None, left_quote, right_quote).ratio() >= 0.92:
+                    repeated_dialogue_pairs.add((left_scene, right_scene))
+        for left_scene, right_scene in sorted(repeated_dialogue_pairs):
+            errors.append(
+                f"substantial dialogue is repeated across scenes {left_scene:02d} and {right_scene:02d}; "
+                "each warning or instruction must advance or change rather than repeat"
+            )
+
         # Exact stock phrasing is permitted once; repeated use is a hard failure.
         stock_phrases = (
             "breath fogging", "breath visible", "fogging in the", "dust drifting", "dust drifted",
@@ -4462,29 +4654,138 @@ class QwenDirector(
             advisories = list(prose_soft) + advisories
 
         # Only embodied characters returned by the canonical parser are checked here.
-        # Environmental opposition (weather, storms, hazards, infrastructure) belongs
-        # in OPPOSITION, not in the physical CAST roster.
-        for item in parse_cast(str(story_blueprint or "")):
-            name = item["name"]
-            planned = list(item.get("scenes", []))
-            surfaces = list(self._name_surfaces(name)) + list(item.get("aliases", []))
-            surfaces += [t for t in name.split()[-1:] if len(t) >= 3]
+        # Remote speakers are excluded by parse_cast and are never required to appear on screen.
+        cast = parse_cast(str(story_blueprint or ""))
+        for item in cast:
+            name = str(item.get("name", "") or "").strip()
+            planned = sorted({int(v) for v in (item.get("scenes", []) or []) if str(v).isdigit()})
+            surfaces = list(self._name_surfaces(name)) + [
+                str(alias).strip() for alias in (item.get("aliases", []) or []) if str(alias).strip()
+            ]
+            surfaces = list(dict.fromkeys(surface for surface in surfaces if len(surface) >= 2))
+            if not planned:
+                continue
+            appearances = [
+                scene_number for scene_number in planned
+                if 1 <= scene_number <= len(paragraphs)
+                and any(
+                    re.search(r"(?<!\w)" + re.escape(surface) + r"(?!\w)", paragraphs[scene_number - 1], re.I)
+                    for surface in surfaces
+                )
+            ]
+            if not appearances:
+                # _name_surfaces includes canonical/full, title-stripped and first-name forms, plus declared aliases.
+                # If none occurs anywhere in the prose, this is a truly missing cast member, not a one-scene alias gap.
+                errors.append(
+                    f"CAST continuity: planned on-screen character {name!r} never appears in the story under any "
+                    "canonical, first-name or declared alias form"
+                )
+                continue
+            missing = [scene_number for scene_number in planned if scene_number not in appearances]
+            if not missing:
+                continue
+            # Only an unexplained multi-scene disappearance followed by reappearance is hard.
+            # Single-scene absences and alias/surface uncertainty remain advisory.
+            planned_index = {scene_number: index for index, scene_number in enumerate(planned)}
+            missing_runs = []
+            run = []
             for scene_number in planned:
-                if not 1 <= scene_number <= len(paragraphs):
-                    errors.append(f"CAST entry {name!r} contains invalid on-screen scene {scene_number}")
+                if scene_number in missing:
+                    run.append(scene_number)
+                elif run:
+                    missing_runs.append(run)
+                    run = []
+            if run:
+                missing_runs.append(run)
+            hard_gap_found = False
+            for gap in missing_runs:
+                before = [n for n in appearances if n < gap[0]]
+                after = [n for n in appearances if n > gap[-1]]
+                if len(gap) < 2 or not before or not after:
                     continue
-                paragraph = paragraphs[scene_number - 1]
-                if not any(re.search(r"(?<!\w)" + re.escape(surface) + r"(?!\w)", paragraph, re.IGNORECASE) for surface in surfaces):
-                    in_story = any(
-                        re.search(r"(?<!\w)" + re.escape(surface) + r"(?!\w)", str(story or ""), re.IGNORECASE)
-                        for surface in surfaces
+                left_scene, right_scene = max(before), min(after)
+                context = " ".join(paragraphs[left_scene - 1:right_scene])
+                named_context = any(
+                    re.search(r"(?<!\w)" + re.escape(surface) + r"(?!\w)", context, re.I)
+                    for surface in surfaces
+                )
+                departure = bool(re.search(
+                    r"\b(?:leave[sd]?|depart(?:s|ed|ure)?|withdraws?|is carried away|is taken away|stays behind|remains behind|is trapped|is separated)\b",
+                    context, re.I,
+                ))
+                return_or_explanation = bool(re.search(
+                    r"\b(?:return(?:s|ed|ing)?|come back|comes back|came back|rejoin(?:s|ed)?|finds? (?:the )?way back|reunite[sd]?)\b",
+                    context, re.I,
+                ))
+                if not (named_context and departure and return_or_explanation):
+                    errors.append(
+                        f"CAST continuity: {name!r} disappears from planned scenes "
+                        f"{gap[0]:02d}-{gap[-1]:02d} and reappears in scene {right_scene:02d} "
+                        "without a clear on-screen departure, explanation and return"
                     )
-                    if in_story:
-                        advisories.append(
-                            f"CAST character {name!r} is not named in declared on-screen scene {scene_number:02d}"
-                        )
-                    else:
-                        errors.append(f"CAST character {name!r} never appears in the story")
+                    hard_gap_found = True
+                    break
+            if not hard_gap_found:
+                advisories.extend(
+                    f"CAST character {name!r} is not named in declared on-screen scene {scene_number:02d}"
+                    for scene_number in missing
+                )
+
+        # The Author must dramatize mapped evidence/payoffs, not merely echo the blueprint's topic.
+        if story_blueprint:
+            from planner.story_contracts import _fields_and_beats
+            fields, _beats, _cast_line = _fields_and_beats(str(story_blueprint))
+            payoff_map = str(fields.get("SETUP_PAYOFF_MAP", "") or "")
+            payoff_pairs = re.findall(
+                r"PLANT\s+Scene\s+(\d{1,2})\s*:\s*(.+?)\s*;\s*"
+                r"PAYOFF\s+Scene\s+(\d{1,2})\s*:\s*(.+?)"
+                r"(?=\s*\|\s*PLANT\s+Scene\s+|$)",
+                payoff_map, flags=re.I,
+            )
+            def actor_grounded_sentence(detail: str, paragraph: str) -> bool:
+                for sentence in re.split(r"(?<=[.!?])\s+", paragraph):
+                    if _plot_event_anchor_is_grounded(detail, sentence, cast) and any(
+                        re.search(r"(?<!\w)" + re.escape(surface) + r"(?!\w)", sentence, re.I)
+                        for member in cast
+                        for surface in (self._name_surfaces(str(member.get("name", ""))) + list(member.get("aliases", []) or []))
+                        if str(surface).strip()
+                    ):
+                        return True
+                return False
+            for plant_raw, plant_detail, payoff_raw, payoff_detail in payoff_pairs:
+                plant_scene, payoff_scene = int(plant_raw), int(payoff_raw)
+                if not (1 <= plant_scene <= len(paragraphs) and 1 <= payoff_scene <= len(paragraphs)):
+                    continue
+                if not actor_grounded_sentence(plant_detail, paragraphs[plant_scene - 1]):
+                    errors.append(
+                        f"Author plant in scene {plant_scene:02d} does not show a named character physically discovering, "
+                        "reading, inspecting, retrieving or testing the distinctive evidence"
+                    )
+                payoff_paragraph = paragraphs[payoff_scene - 1]
+                if not actor_grounded_sentence(plant_detail, payoff_paragraph) or not actor_grounded_sentence(payoff_detail, payoff_paragraph):
+                    errors.append(
+                        f"Author payoff in scene {payoff_scene:02d} does not show a named character taking a consequential "
+                        f"action on the evidence planted in scene {plant_scene:02d}"
+                    )
+
+            climax_choice = str(fields.get("CLIMAX_CHOICE", "") or "")
+            if len(paragraphs) >= 10 and climax_choice:
+                climax_scene = paragraphs[9]
+                scene10_enacted_by_named_character = any(
+                    _scene10_enacts_climax_choice(climax_choice, sentence, cast)
+                    and any(
+                        re.search(r"(?<!\w)" + re.escape(surface) + r"(?!\w)", sentence, re.I)
+                        for member in cast
+                        for surface in (self._name_surfaces(str(member.get("name", ""))) + list(member.get("aliases", []) or []))
+                        if str(surface).strip()
+                    )
+                    for sentence in re.split(r"(?<=[.!?])\s+", climax_scene)
+                )
+                if not scene10_enacted_by_named_character:
+                    errors.append(
+                        "Scene 10 does not show a named character carrying out the selected decisive climax action; "
+                        "an intention or later claim that it happened is insufficient"
+                    )
         if advisories:
             self._last_story_contract_warnings = list(dict.fromkeys(advisories))
         if advisories:
@@ -4568,10 +4869,15 @@ class QwenDirector(
         if not value:
             return []
         titleless = EntityResolver.strip_honorific(value)
-        surfaces = [value, titleless]
+        surfaces = [value]
         tokens = titleless.split()
-        if tokens and len(tokens[0]) >= 3:
-            surfaces.append(tokens[0])
+        if len(tokens) >= 2:
+            surfaces.append(titleless)
+            if len(tokens[0]) >= 3:
+                surfaces.append(tokens[0])
+        elif len(tokens) == 1 and value.casefold() == titleless.casefold():
+            surfaces.append(titleless)
+        # Do not accept the bare surname of a titled/canonical full name as an alias.
         return list(dict.fromkeys(x for x in surfaces if x))
 
     def _story_cast_contract_issues(self, story: str, story_blueprint: str | None) -> list[str]:
