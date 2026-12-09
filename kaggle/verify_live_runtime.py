@@ -49,7 +49,7 @@ REQUIRED_LIVE_NODES = {
     "MiniMaxH3ReferenceToVideo",
     "MiniMaxH3TurboLoRA",
     "MiniMaxH3TurboSampler",
-    "MinimaxH3LatentUpscaler3D",
+    "MinimaxH3LatentUpscalerNode2D",
     "SamplerCustomAdvanced",
     "SaveVideo",
     "UNETLoader",
