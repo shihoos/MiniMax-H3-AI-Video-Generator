@@ -4009,8 +4009,8 @@ class QwenDirector(
                 count = len(re.findall(r"\b[\w'’-]+\b", beat))
                 if count < blueprint_beat_floor(STORY_PLAN_BEAT_MIN_WORDS):
                     errors.append(f"scene {number:02d} blueprint beat is too short ({count} words)")
-                if count > max(STORY_PLAN_BEAT_MAX_WORDS + 35, 120):
-                    errors.append(f"scene {number:02d} blueprint beat is overlong ({count} words)")
+                # No upper word-count rejection: AI Story and Expand share this validator.
+                # Fuller events and cumulative continuity snapshots are valid when story needs them.
             normalized = [re.sub(r"[^a-z0-9]+", " ", beats[i].casefold()).strip() for i in range(1, DIRECTOR_STORY_SCENES + 1)]
             for index in range(1, len(normalized)):
                 a, b = normalized[index - 1], normalized[index]
