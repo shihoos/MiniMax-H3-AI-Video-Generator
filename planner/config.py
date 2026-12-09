@@ -194,8 +194,8 @@ DIRECTOR_STORY_CAST_SIZE_POLICY = str(_story_contract.get("cast_size_policy", ""
 
 if DIRECTOR_STORY_MAX_TOKENS < 1:
     raise RuntimeError("runtime_versions.yaml director.story_max_tokens must be positive.")
-if DIRECTOR_STORY_PLAN_MAX_TOKENS < 1 or DIRECTOR_STORY_PLAN_THINKING_BUDGET < 512:
-    raise RuntimeError("runtime_versions.yaml story planning ceiling must be positive and thinking budget must be >= 512.")
+if DIRECTOR_STORY_PLAN_MAX_TOKENS < 1 or DIRECTOR_STORY_PLAN_THINKING_BUDGET < 1024:
+    raise RuntimeError("runtime_versions.yaml story planning ceiling must be positive and thinking budget must be >= 1024.")
 if DIRECTOR_STORY_PLAN_THINKING_BUDGET >= DIRECTOR_STORY_PLAN_MAX_TOKENS:
     raise RuntimeError("runtime_versions.yaml story thinking budget must be below the planning completion ceiling.")
 if not 1 <= STORY_PLAN_BEAT_MIN_WORDS <= STORY_PLAN_BEAT_MAX_WORDS <= 120:
