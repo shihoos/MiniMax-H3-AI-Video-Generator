@@ -3035,6 +3035,94 @@ def test_scene10_climax_reference_does_not_request_global_choice_rewrite():
             "the corresponding scene finding must route to Scene 10")
 
 
+
+def test_architect_patch_batches_do_not_send_all_failed_scenes_in_one_prompt():
+    from planner.qwen_director import QwenDirector
+
+    director = QwenDirector.__new__(QwenDirector)
+    data = {
+        "setup_payoff_map": [
+            {"plant_scene": 2, "payoff_scene": 3, "plant": "keycard is found", "payoff": "keycard unlocks vault"},
+            {"plant_scene": 4, "payoff_scene": 7, "plant": "oxygen reserve evidence", "payoff": "decision changes"},
+            {"plant_scene": 5, "payoff_scene": 10, "plant": "damaged support beam", "payoff": "collapse is triggered"},
+        ],
+        "scenes": [{} for _ in range(12)],
+    }
+    problems = [
+        "SETUP_PAYOFF_MAP payoff scene 07 does not show a named character acting on the distinctive planted evidence from scene 04",
+        "SETUP_PAYOFF_MAP plant in scene 05 must show a named character physically inspecting the distinctive evidence",
+        "SETUP_PAYOFF_MAP payoff in scene 10 must show a named character taking the mapped consequential action",
+        "SETUP_PAYOFF_MAP payoff scene 10 does not show a named character acting on the distinctive planted evidence from scene 05",
+        "scene 01 acquires key object 'station's emergency override panel' in EVENT but EXIT_OBJECTS omits it",
+        "scene 03 changes its physical location without an explicit transition",
+        "scene 07 CAST fate says 'Raj Patel' dies here but EXIT_PRESENT still includes them",
+        "scene 09 changes its physical location without an explicit transition",
+        "scene 11 has no NEXT_CAUSE handoff",
+        "scene 12 has no NEXT_CAUSE handoff",
+    ]
+    batches = director._patch_batches(problems, data)
+    _assert(batches[0] == ([4, 5, 7, 10], True),
+            f"both failed setup/payoff pairs should be repaired together first, got {batches!r}")
+    _assert(all(0 < len(scenes) <= 5 for scenes, _ in batches),
+            f"scene repair batches must remain at or below five scenes: {batches!r}")
+    covered = set().union(*(set(scenes) for scenes, _ in batches))
+    _assert({1, 3, 7, 9, 11, 12}.issubset(covered),
+            f"non-map scene findings must also be queued after the map pair: {batches!r}")
+
+
+def test_object_acquisition_gate_ignores_generic_station_location_and_reach_intent():
+    from planner.story_contracts import _event_acquires_key_object, _object_identity_tokens
+
+    label = "station's emergency override panel"
+    anchors = _object_identity_tokens(label)
+    _assert("station" not in anchors and {"emergency", "override", "panel"}.issubset(anchors),
+            f"object identity must ignore generic place nouns but preserve the actual panel identity: {anchors!r}")
+    _assert(not _event_acquires_key_object(
+        label,
+        "Elena navigates through the storm to reach the station's entrance, finding it partially sealed.",
+    ), "finding a station entrance must not count as acquiring its emergency override panel")
+    _assert(not _event_acquires_key_object(
+        label,
+        "Elena reaches for the station's emergency override panel but stops before touching it.",
+    ), "reaching toward a fixed panel is not a completed acquisition")
+    _assert(_event_acquires_key_object(
+        label,
+        "Elena retrieves the emergency override panel's removable control module from its bracket.",
+    ), "a completed retrieval of the distinctive object must still be detected")
+
+
+
+def test_architect_budget_preflight_failure_is_not_retried_six_times():
+    from tempfile import TemporaryDirectory
+    from planner.config import AI_STORY_MODE
+    from planner.qwen_director import QwenDirector
+
+    director = QwenDirector.__new__(QwenDirector)
+    calls = []
+    finding = "scene 03 changes its physical location without an explicit transition"
+    director._save_story_run_diagnostics = lambda **kwargs: None
+    director._patch_scenes_once = lambda *args, **kwargs: calls.append(1) or (_ for _ in ()).throw(
+        RuntimeError("ai_story_architecture_patch scene-patch prompt is 6288 exact chat-template tokens and leaves only 3824 completion tokens")
+    )
+    director._blueprint_findings = lambda *args, **kwargs: [finding]
+    director._normalize_story_blueprint = lambda *args, **kwargs: "blueprint"
+    director._validate_story_blueprint_contract = lambda *args, **kwargs: (_ for _ in ()).throw(RuntimeError(finding))
+    director._accept_bookkeeping_remainder = lambda *args, **kwargs: False
+    director._last_story_quality_errors = [finding]
+    with TemporaryDirectory() as tmp:
+        director.project_root = Path(tmp)
+        try:
+            director._patch_story_blueprint(
+                AI_STORY_MODE, "premise", _blueprint_json_from_fixture(), [finding]
+            )
+        except RuntimeError:
+            pass
+    _assert(len(calls) == 1, f"deterministic preflight failure must not be repeated; calls={len(calls)}")
+    result = director._last_patch_result
+    _assert(result.get("request_attempts") == 0 and result.get("preflight_blocked") is True,
+            f"a blocked preflight must be reported as zero model patch requests: {result!r}")
+
+
 def test_global_field_only_revision_does_not_require_a_scene_number():
     import json
     from tempfile import TemporaryDirectory
@@ -3698,6 +3786,9 @@ def main():
         test_compact_shot_batch_schema_omits_derived_and_empty_fields,
         test_compact_shot_prompt_example_is_valid_json,
         test_author_prompt_pair_is_consistent_about_scene_allocation,
+        test_architect_patch_batches_do_not_send_all_failed_scenes_in_one_prompt,
+        test_object_acquisition_gate_ignores_generic_station_location_and_reach_intent,
+        test_architect_budget_preflight_failure_is_not_retried_six_times,
         test_character_schema_does_not_silently_cap_qwen_cast_at_32,
         test_character_semantic_schema_includes_spoken_dialogue,
         test_qwen_can_choose_any_cast_size,
