@@ -585,6 +585,10 @@ def main():
             discover_gpu_ids()
         )
 
+        # Free the GPUs held by the Director's vLLM server before ComfyUI workers start.
+        from planner.qwen_director_runtime import shutdown_qwen_before_render
+        shutdown_qwen_before_render()
+
         runtime_workers = (
             H3Runtime.launch_workers(
                 ROOT,
