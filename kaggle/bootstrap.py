@@ -814,10 +814,10 @@ def install_comfyui(runtime: dict) -> None:
     repository = str(config.get("repository", "") or "").strip()
     revision = str(config.get("revision", "") or "").strip()
     expected_version = str(config.get("expected_version", "") or "").strip()
-    if expected_version != "0.43.2" or revision != "423cbd20511becb1f16122ab518e92e58bfa03d9":
+    if expected_version != "0.47.5" or revision != "fb5f03bf629f7e359afcaa609d041de790beb2c1":
         raise RuntimeError(
-            "This runtime upgrade is locked to ComfyUI 0.43.2 at "
-            "423cbd20511becb1f16122ab518e92e58bfa03d9."
+            "This runtime upgrade is locked to ComfyUI 0.47.5 at "
+            "fb5f03bf629f7e359afcaa609d041de790beb2c1."
         )
     if not repository or not revision:
         raise RuntimeError("runtime_versions.yaml comfyui.repository/revision are required.")
@@ -862,7 +862,7 @@ def install_comfyui(runtime: dict) -> None:
 
 
 def apply_embedded_h3_runtime_overlay() -> None:
-    """Apply and verify only the ComfyUI 0.43.2 H3 changes still required on T4."""
+    """Apply and verify only the ComfyUI 0.47.5 H3 changes still required on T4."""
     targets = (
         "comfy/ldm/minimax/model.py",
         "comfy/ldm/minimax/vae.py",
@@ -893,8 +893,8 @@ def apply_embedded_h3_runtime_overlay() -> None:
     }
     missing = [f"{name}: {item}" for name, markers in checks.items() for item in markers if item not in sources[name]]
     if missing:
-        raise RuntimeError("H3 v0.43.2 source verification failed:\n" + "\n".join(missing))
-    print("[H3 COMFY PATCH] v0.43.2 native forward + T4 dtype/memory/VAE overlay verified")
+        raise RuntimeError("H3 v0.47.5 source verification failed:\n" + "\n".join(missing))
+    print("[H3 COMFY PATCH] v0.47.5 native forward + T4 dtype/memory/VAE overlay verified")
 
 
 
@@ -1235,7 +1235,7 @@ def _repair_loaded_pillow(expected_version: str) -> None:
     print("[PILLOW CACHE] live Pillow module already matches disk version:", expected_version)
 
 def patch_h3_fp16_runtime(runtime: dict) -> None:
-    """Enable the native ComfyUI 0.43.2 H3 FP16 model path on T4 without stale forward rewrites."""
+    """Enable the native ComfyUI 0.47.5 H3 FP16 model path on T4 without stale forward rewrites."""
     model = COMFY / "comfy/ldm/minimax/model.py"
     supported = COMFY / "comfy/supported_models.py"
     if not model.is_file() or not supported.is_file():
@@ -1249,7 +1249,7 @@ def patch_h3_fp16_runtime(runtime: dict) -> None:
     missing = [item for item in required_native if item not in model_text]
     if missing:
         raise RuntimeError(
-            "ComfyUI H3 model.py does not match the v0.43.2 source contract; "
+            "ComfyUI H3 model.py does not match the v0.47.5 source contract; "
             "refusing to apply an old T4 forward patch: " + ", ".join(missing)
         )
     source = supported.read_text(encoding="utf-8")
@@ -1266,7 +1266,7 @@ def patch_h3_fp16_runtime(runtime: dict) -> None:
         source = source.replace(old_dtypes, expected_dtypes, 1)
     compile(source, str(supported), "exec")
     supported.write_text(source, encoding="utf-8")
-    print("[H3 COMFY PATCH] native v0.43.2 H3 forward retained; T4 FP16 dtype and memory estimate enabled")
+    print("[H3 COMFY PATCH] native v0.47.5 H3 forward retained; T4 FP16 dtype and memory estimate enabled")
 
 
 def _validate_h3_vae_decoder_source(source: str, filename: str) -> None:
@@ -1326,7 +1326,7 @@ def _validate_h3_vae_decoder_source(source: str, filename: str) -> None:
 
 
 def patch_h3_vae_decoder_dtype(runtime: dict) -> None:
-    """Protect the v0.43.2 MiniMaxH3VideoVAE decoder input dtype."""
+    """Protect the v0.47.5 MiniMaxH3VideoVAE decoder input dtype."""
     enabled = bool(runtime.get("comfyui", {}).get("h3_vae_decoder_dtype_patch", True))
     if not enabled:
         print("[H3 VAE PATCH] disabled by runtime configuration")
@@ -1351,7 +1351,7 @@ def patch_h3_vae_decoder_dtype(runtime: dict) -> None:
     matches = list(pattern.finditer(source))
     if len(matches) != 1:
         raise RuntimeError(
-            "Refusing to patch H3 VAE: expected exactly one pinned v0.43.2 "
+            "Refusing to patch H3 VAE: expected exactly one pinned v0.47.5 "
             "MiniMaxH3VideoVAE._decode_pixels(self, z) return expression."
         )
 
@@ -1372,7 +1372,7 @@ def patch_h3_vae_decoder_dtype(runtime: dict) -> None:
     compile(patched, str(target), "exec")
     _validate_h3_vae_decoder_source(patched, str(target))
     target.write_text(patched, encoding="utf-8")
-    print("[H3 VAE PATCH] v0.43.2 _decode_pixels dtype guard applied and AST-verified")
+    print("[H3 VAE PATCH] v0.47.5 _decode_pixels dtype guard applied and AST-verified")
 
 
 def _exact_requirement_pin(package_name: str) -> str:
@@ -1924,7 +1924,7 @@ def patch_h3_bounded_qkv(runtime: dict) -> None:
     node_dir = CUSTOM / "H3-Optimizations"
     providers = node_dir / "h3_optimizations" / "qkv" / "providers.py"
     apply_source = node_dir / "h3_optimizations" / "apply.py"
-    expected_revision = "379f9c7922b3d7831dd93ae069ba0cb82cb4cf36"
+    expected_revision = "c86419305a4563b54aa988722ef7c0dcb465a385"
     configured_revision = str(
         runtime.get("h3_optimization", {}).get("revision", "")
     ).strip()
@@ -2006,7 +2006,7 @@ def patch_h3_bounded_qkv(runtime: dict) -> None:
         )"""
         if provider_source.count(resolver_anchor) != 1:
             raise RuntimeError(
-                "H3-Optimizations 0.2.41 providers.py no longer matches the locked "
+                "H3-Optimizations 0.4.0 providers.py no longer matches the locked "
                 "Preserve-precision resolver contract; refusing to patch."
             )
         provider_source = provider_source.replace(resolver_anchor, resolver_replacement, 1)
@@ -2049,7 +2049,7 @@ def patch_h3_bounded_qkv(runtime: dict) -> None:
     if phase == 'prepare':"""
         if apply_text.count(log_anchor) != 1:
             raise RuntimeError(
-                "H3-Optimizations 0.2.41 apply.py no longer matches the locked "
+                "H3-Optimizations 0.4.0 apply.py no longer matches the locked "
                 "QKV runtime telemetry contract; refusing to patch."
             )
         apply_text = apply_text.replace(log_anchor, log_replacement, 1)
@@ -2104,7 +2104,7 @@ def patch_h3_qkv_binding_lifetime(runtime: dict) -> None:
     """Keep the native ConvRot QKV binding alive while streamed Q is consumed."""
     node_dir = CUSTOM / "H3-Optimizations"
     target = node_dir / "h3_optimizations" / "qkv" / "bf16.py"
-    expected_revision = "379f9c7922b3d7831dd93ae069ba0cb82cb4cf36"
+    expected_revision = "c86419305a4563b54aa988722ef7c0dcb465a385"
     configured_revision = str(runtime.get("h3_optimization", {}).get("revision", "") or "").strip()
     if configured_revision != expected_revision:
         raise RuntimeError(
@@ -2172,7 +2172,7 @@ def patch_h3_qkv_binding_lifetime(runtime: dict) -> None:
     )
     if source.count(old) != 1:
         raise RuntimeError(
-            "H3-Optimizations 0.2.41 qkv/bf16.py no longer matches the locked "
+            "H3-Optimizations 0.4.0 qkv/bf16.py no longer matches the locked "
             "binding-lifetime source contract; refusing to patch."
         )
     patched = source.replace(old, replacement, 1)
@@ -2190,7 +2190,7 @@ def patch_h3_sage_attention(runtime: dict) -> None:
     """
     node_dir = CUSTOM / "H3-Optimizations"
     target = node_dir / "h3_optimizations" / "attention_forward.py"
-    expected_revision = "379f9c7922b3d7831dd93ae069ba0cb82cb4cf36"
+    expected_revision = "c86419305a4563b54aa988722ef7c0dcb465a385"
     configured_revision = str(runtime.get("h3_optimization", {}).get("revision", "") or "").strip()
     if configured_revision != expected_revision:
         raise RuntimeError(
@@ -2264,7 +2264,7 @@ def patch_h3_sage_attention(runtime: dict) -> None:
     end = source.find(next_marker, start)
     if start < 0 or end < 0 or end <= start:
         raise RuntimeError(
-            "H3-Optimizations 0.2.41 attention_forward.py no longer exposes the "
+            "H3-Optimizations 0.4.0 attention_forward.py no longer exposes the "
             "locked streamed-BF16 attention function boundary; refusing to patch."
         )
 
@@ -2426,9 +2426,8 @@ def patch_h3_sage_attention(runtime: dict) -> None:
 
 
 def patch_h3_embedding_memory_compatibility(runtime: dict) -> None:
-    """Verify H3-Optimizations' guarded fallback; never rewrite its versioned plugin source."""
+    """Verify the locked ComfyUI/H3-Optimizations pair; ComfyUI 0.47.5 releases embedding temporaries itself."""
     node_dir = CUSTOM / "H3-Optimizations"
-    target = node_dir / "h3_optimizations" / "memory" / "embedding.py"
     expected_revision = str(runtime.get("h3_optimization", {}).get("revision", "") or "").strip()
     expected_comfy_revision = str(runtime.get("comfyui", {}).get("revision", "") or "").strip()
     for label, revision, checkout in (("H3-Optimizations", expected_revision, node_dir), ("ComfyUI", expected_comfy_revision, COMFY)):
@@ -2437,18 +2436,15 @@ def patch_h3_embedding_memory_compatibility(runtime: dict) -> None:
         actual = subprocess.check_output(["git", "-C", str(checkout), "rev-parse", "HEAD"], text=True, stderr=subprocess.STDOUT).strip()
         if actual != revision:
             raise RuntimeError(f"{label} revision mismatch: expected={revision}, actual={actual}")
-    if not target.is_file():
-        raise RuntimeError(f"H3-Optimizations embedding source is missing: {target}")
-    source = target.read_text(encoding="utf-8")
-    try:
-        compile(source, str(target), "exec")
-    except SyntaxError as exc:
-        raise RuntimeError(f"H3-Optimizations embedding.py has invalid syntax: {exc}") from exc
-    required = ("UPSTREAM_FORWARD_SHA256", "H3EmbeddingMemoryPatchError", "def _validate_upstream_forward(forward):")
-    missing = [item for item in required if item not in source]
-    if missing:
-        raise RuntimeError("Pinned H3-Optimizations embedding guard is incomplete: " + ", ".join(missing))
-    print("[H3 OPT MEMORY] pinned embedding implementation retained; incompatible ComfyUI _forward must fall back to native path")
+    model_source = (COMFY / "comfy/ldm/minimax/model.py").read_text(encoding="utf-8")
+    if "self._embed_and_pack(" not in model_source:
+        raise RuntimeError(
+            "ComfyUI H3 _forward no longer delegates embedding assembly to _embed_and_pack; "
+            "the locked H3-Optimizations release no longer carries its own embedding patch."
+        )
+    if (node_dir / "h3_optimizations" / "memory" / "embedding.py").exists():
+        raise RuntimeError("H3-Optimizations unexpectedly ships a memory/embedding.py; re-audit this lock.")
+    print("[H3 OPT MEMORY] ComfyUI releases embedding temporaries before block 0 (_embed_and_pack); no plugin patch required")
 
 
 
@@ -2538,7 +2534,6 @@ sys.path.insert(0, str(node_dir))
 sys.path.insert(0, str(comfy))
 import h3_optimizations
 from comfy.ldm.minimax.model import MiniMaxH3Model
-from h3_optimizations.memory import embedding as h3_embedding
 from h3_optimizations.memory import forward as h3_forward
 from h3_optimizations.memory import linear as h3_linear
 from h3_optimizations.qkv import providers as h3_providers
@@ -2552,12 +2547,10 @@ if not package_file.is_relative_to(expected_package_root):
     )
 if not hasattr(MiniMaxH3Model, "_forward"):
     raise RuntimeError("ComfyUI MiniMaxH3Model._forward is unavailable for the plugin fallback test")
-try:
-    h3_embedding._validate_upstream_forward(MiniMaxH3Model._forward)
-except h3_embedding.H3EmbeddingMemoryPatchError as exc:
-    print("[H3 OPT MEMORY] ComfyUI 0.43.2 upstream forward rejected by pinned hash guard; native fallback expected:", str(exc)[:300])
-else:
-    raise RuntimeError("H3-Optimizations unexpectedly accepted a different ComfyUI H3 _forward implementation")
+import inspect
+if "self._embed_and_pack(" not in inspect.getsource(MiniMaxH3Model._forward):
+    raise RuntimeError("ComfyUI MiniMaxH3Model._forward no longer delegates embedding assembly to _embed_and_pack")
+print("[H3 OPT MEMORY] ComfyUI 0.47.5 releases embedding temporaries itself (_embed_and_pack); no plugin embedding patch is used")
 package_version = str(getattr(h3_optimizations, "__version__", "")).strip()
 if expected_version and package_version != expected_version:
     raise RuntimeError(
