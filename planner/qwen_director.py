@@ -32,7 +32,6 @@ from planner.story_contracts import (
     _scene10_enacts_climax_choice,
     word_tokens,
     _inventory_items,
-    _same_inventory_object,
     reconcile_cast_scenes,
     _fields_and_beats,
     validate_cinematic_coverage,
@@ -1947,26 +1946,6 @@ class QwenDirector(
     # ------------------------------------------------------------------
     # Story generation: bounded Architect + Author, with hard-gate-only revisions
     # ------------------------------------------------------------------
-    def _salvage_runaway_story(self, text: str) -> str:
-        """Recover a clean story from a draft that kept generating after it ended."""
-        paragraphs = [
-            part.strip()
-            for part in re.split(r"\n\s*\n+", str(text or "").replace("\r\n", "\n").strip())
-            if part.strip()
-        ]
-        seen: set[str] = set()
-        kept: list[str] = []
-        for part in paragraphs:
-            key = re.sub(r"\W+", " ", part.lower()).strip()[:160]
-            if key in seen:
-                break  # the loop starts here
-            seen.add(key)
-            kept.append(part)
-        kept = kept[:DIRECTOR_STORY_SCENES]
-        while kept and not self._ends_cleanly(kept[-1]):
-            kept.pop()
-        return "\n\n".join(kept) if len(kept) >= max(4, int(DIRECTOR_STORY_SCENES * 0.8)) else ""
-
     def _trim_to_last_sentence(self, text: str) -> str:
         """Cut a draft back to its last complete sentence; return empty if none exists."""
         value = str(text or "").replace("\r\n", "\n").strip()
@@ -3511,10 +3490,6 @@ class QwenDirector(
     _PATCH_MAX_CALLS = 6     # the single logical revision never exceeds six patch requests
     _PATCH_MAX_TOUCHES = _PATCH_MAX_CALLS  # omitted/unchanged scenes may be requeued until that shared budget is spent
 
-    def _knock_on_batches(self, current: list[str], data: dict, blocked: set[int]) -> list[tuple[list[int], bool]]:
-        fresh = [n for n in self._patch_affected_scenes([p for p in current if "SETUP_PAYOFF_MAP" not in str(p)], data) if n not in blocked]
-        return [(fresh[i:i + self._PATCH_BATCH_SCENES], False) for i in range(0, len(fresh), self._PATCH_BATCH_SCENES)]
-
     def _blueprint_findings(self, mode: str, user_input: str, data: dict, source_character_names) -> list[str]:
         """Deterministic validation of the current plan (no model call). Empty when the plan passes."""
         from planner.story_blueprint_schema import render_blueprint_text
@@ -3596,7 +3571,6 @@ class QwenDirector(
                 continue
 
             request_attempts += 1
-            before_actual = int(getattr(self, "_architect_patch_calls", 0) or 0)
             print(
                 f"[QWEN] story_architecture patch_request={request_attempts}/{self._PATCH_MAX_CALLS} "
                 f"scenes={eligible_scope} map={bool(is_map)} findings={len(relevant)}",
@@ -4243,61 +4217,6 @@ class QwenDirector(
         starved = tail_avg < 0.75 * head_avg or min(counts[-4:]) < 100
         return starved, tail_words, counts
 
-    def _maybe_rebalance_starved_tail(
-        self, result: tuple[str, bool], mode: str, user_input: str, story_system: str, story_user: str, **kwargs,
-    ) -> tuple[str, bool]:
-        """Optionally spend the one allowed revision on a passing draft whose ending is starved.
-
-        Safe by construction: the first draft already passed every hard gate and is kept unless the
-        continuation both succeeds and gives the tail more room. Any failure restores the first draft.
-        A draft with a healthy ending still costs exactly one model call.
-        """
-        if int(STORY_AUTHOR_REVISION_RETRIES) < 1 or not str(story_user or "").strip():
-            return result
-        story = str(result[0] or "")
-        starved, tail_words, counts = self._tail_starvation(story)
-        if not starved:
-            return result
-        plan = self._story_continuation_plan(story, [], base_user=story_user, force=True)
-        if not plan:
-            return result
-        revision_user, locked_prefix = plan
-        snapshot = {
-            name: deepcopy(value) for name, value in vars(self).items() if name.startswith("_last_story_")
-        }
-        print(
-            "[QWEN] story_author tail_rebalance=1/1 "
-            f"reason=starved_ending scene_words={'/'.join(str(c) for c in counts)}; first draft kept as fallback",
-            flush=True,
-        )
-        try:
-            revised = self._generate_story_once_impl(
-                mode, user_input, story_system, revision_user,
-                **{**kwargs, "locked_prefix": locked_prefix},
-            )
-        except RuntimeError as exc:
-            for name, value in snapshot.items():
-                setattr(self, name, value)
-            print(f"[QWEN] story_author tail_rebalance=rejected; keeping first draft ({str(exc)[:120]})", flush=True)
-            return result
-        revised_story = str(revised[0] or "")
-        still_starved, new_tail_words, _ = self._tail_starvation(revised_story)
-        split = int(DIRECTOR_STORY_SCENES) // 2
-        norm = lambda text: [re.sub(r"\s+", " ", part).strip() for part in re.split(r"\n\s*\n+", text) if part.strip()]
-        locked_intact = norm(story)[:split] == norm(revised_story)[:split]
-        meaningful = new_tail_words >= tail_words + max(60, int(0.10 * tail_words))
-        if not (locked_intact and not still_starved and meaningful):
-            for name, value in snapshot.items():
-                setattr(self, name, value)
-            why = (
-                "locked_scenes_changed" if not locked_intact
-                else "tail_still_starved" if still_starved else "gain_too_small"
-            )
-            print(f"[QWEN] story_author tail_rebalance=rejected reason={why}; keeping first draft", flush=True)
-            return result
-        print(f"[QWEN] story_author tail_rebalance=accepted tail_words={tail_words}->{new_tail_words}", flush=True)
-        return revised
-
     @staticmethod
     def _story_continuation_plan(
         draft: str, problems: list[str], *, base_user: str, force: bool = False,
@@ -4824,7 +4743,6 @@ class QwenDirector(
                 continue
             # Only an unexplained multi-scene disappearance followed by reappearance is hard.
             # Single-scene absences and alias/surface uncertainty remain advisory.
-            planned_index = {scene_number: index for index, scene_number in enumerate(planned)}
             missing_runs = []
             run = []
             for scene_number in planned:
@@ -8190,139 +8108,3 @@ class QwenDirector(
             )
 
         return merged
-
-
-# BEGIN H3_KAGGLE_RUNTIME_FIX_20261010
-def _h3_apply_kaggle_runtime_fix_20261010():
-    if getattr(QwenDirector, "_H3_KAGGLE_RUNTIME_FIX_20261010", False):
-        return
-
-    from copy import deepcopy
-
-    # 1) Compact extraction schema while preserving the planner contract.
-    # is_character remains required because the existing planner reads it.
-    original_schema = QwenDirector._character_extraction_json_schema
-
-    def compact_character_schema():
-        schema = deepcopy(original_schema())
-
-        candidates = schema["properties"]["candidates"]
-        candidates.pop("maxItems", None)  # no artificial cast-size limit
-
-        item = candidates["items"]
-        props = item["properties"]
-
-        props["name"] = {
-            "type": "string",
-            "maxLength": 96,
-        }
-        props["entity_type"] = {
-            "type": "string",
-            "enum": ["PERSON", "CHARACTER", "SENTIENT"],
-        }
-        props["is_character"] = {"type": "boolean"}
-        props["identity_type"] = {
-            "type": "string",
-            "enum": [
-                "named_character",
-                "relational_character",
-                "descriptive_character",
-            ],
-        }
-        props["aliases"] = {
-            "type": "array",
-            "maxItems": 2,
-            "items": {"type": "string", "maxLength": 96},
-        }
-        props["relationship_to"] = {
-            "type": "string",
-            "maxLength": 96,
-        }
-        props["relationship"] = {
-            "type": "string",
-            "maxLength": 64,
-        }
-
-        # Keep is_character=True explicit for planner compatibility.
-        # Relationship/alias metadata is optional, not mandatory boilerplate.
-        item["required"] = [
-            "name",
-            "entity_type",
-            "is_character",
-            "identity_type",
-        ]
-        item["additionalProperties"] = False
-
-        dialogue = schema["properties"]["quote_classifications"]
-        dialogue["maxItems"] = 256  # every source quote receives a bounded classification
-        dialogue["items"]["properties"]["speaker"] = {"type": "string", "maxLength": 96}
-        return schema
-
-    QwenDirector._character_extraction_json_schema = staticmethod(
-        compact_character_schema
-    )
-
-    # 2) Keep the extraction prompt single-source. Qwen returns its cast directly
-    # from the completed story; no deterministic hint list or planned cast is sent
-    # for per-name classification, and no post-hoc roster add-back is performed.
-    original_chat_json = QwenDirector._chat_json
-
-    def compact_chat_json(self, system_prompt, user_prompt, *args, **kwargs):
-        if kwargs.get("call_name") == "character_entity_extraction" and not kwargs.get("response_schema"):
-            kwargs["response_schema"] = QwenDirector._character_extraction_json_schema()
-        return original_chat_json(
-            self, system_prompt, user_prompt, *args, **kwargs
-        )
-
-    QwenDirector._chat_json = compact_chat_json
-
-    # 3) Distinguish extraction truncation from an empty validated roster.
-    class KaggleCharacterExtractionTruncated(RuntimeError):
-        def __init__(self, message, partial=""):
-            super().__init__(message)
-            self.partial = partial
-
-    QwenDirector._H3_KaggleCharacterExtractionTruncated = (
-        KaggleCharacterExtractionTruncated
-    )
-    original_post_chat = QwenDirector._post_chat
-
-    def guarded_post_chat(self, **kwargs):
-        response = original_post_chat(self, **kwargs)
-        response_format = kwargs.get("response_format") or {}
-        schema_name = (
-            (response_format.get("json_schema") or {}).get("name") or ""
-        )
-
-        if schema_name == "character_entity_extraction":
-            try:
-                choice = response["choices"][0]
-                finish_reason = str(choice.get("finish_reason", "") or "")
-                partial = str(
-                    (choice.get("message") or {}).get("content", "") or ""
-                )
-            except (KeyError, IndexError, TypeError, AttributeError):
-                finish_reason, partial = "", ""
-
-            if finish_reason == "length":
-                print(
-                    "[QWEN] character_entity_extraction finish_reason=length; "
-                    "raising explicit truncation error",
-                    flush=True,
-                )
-                raise KaggleCharacterExtractionTruncated(
-                    "QwenJsonTruncated: character_entity_extraction hit the "
-                    "completion limit before complete JSON.",
-                    partial=partial[:4000],
-                )
-
-        return response
-
-    QwenDirector._post_chat = guarded_post_chat
-
-    # Story-writing guidance is centralized in qwen_director_prompts.py.
-    # Do not append duplicate story guards or word-count subtargets here.
-
-    QwenDirector._H3_KAGGLE_RUNTIME_FIX_20261010 = True
-
-_h3_apply_kaggle_runtime_fix_20261010()
