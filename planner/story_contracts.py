@@ -831,7 +831,7 @@ _OBJECT_CUSTODY_RE = re.compile(
 _OBJECT_ACQUISITION_RE = re.compile(
     r"\b(?:find\w*|discover\w*|retriev\w*|recover\w*|grab\w*|snatch\w*|grasp\w*|"
     r"collect\w*|gather\w*|pick\w*\s+up|take\w*|obtain\w*|acqui\w*|seize\w*|"
-    r"pull\w*\s+(?:out|free)|reach\w*\s+for)\b", re.I,
+    r"pull\w*\s+(?:out|free))\b", re.I,
 )
 _OBJECT_DISPOSITION_RE = re.compile(
     r"\b(?:destroy\w*|smash\w*|shatter\w*|incinerat\w*|vaporis\w*|burn\w*|"
@@ -952,6 +952,12 @@ _OBJECT_STATE_WORDS = {
     "elena", "voss", "kael", "hale", "marcus", "dr", "by", "the", "with", "from",
 }
 _OBJECT_ENVIRONMENT_WORDS = {"storm", "weather", "wind", "snow", "ice", "darkness", "lightning", "thunder", "outside", "inside"}
+# Place nouns are not distinctive object identity: "finds the station entrance" must not be
+# mistaken for acquiring a separately declared "station's emergency override panel".
+_OBJECT_GENERIC_LOCATION_WORDS = {
+    "station", "facility", "building", "room", "bay", "corridor", "level", "floor",
+    "entrance", "doorway", "hatch", "passage", "tunnel",
+}
 
 
 def _inventory_items(value: str) -> list[str]:
@@ -974,7 +980,10 @@ def _inventory_items(value: str) -> list[str]:
 def _object_identity_tokens(item: str) -> set[str]:
     return {
         token for token in _stemmed_content_tokens(item)
-        if token not in _OBJECT_STATE_WORDS and token not in _OBJECT_ENVIRONMENT_WORDS and len(token) >= 3
+        if token not in _OBJECT_STATE_WORDS
+        and token not in _OBJECT_ENVIRONMENT_WORDS
+        and token not in _OBJECT_GENERIC_LOCATION_WORDS
+        and len(token) >= 3
     }
 
 
@@ -1010,6 +1019,21 @@ _NONPORTABLE_KEY_OBJECTS = {
     "sealed underground vault", "sealed vault", "vault", "station", "research station",
     "lab", "laboratory", "archive", "station archives", "control room", "reactor chamber",
 }
+
+
+def _event_acquires_key_object(label: str, event: str) -> bool:
+    """True only for a completed acquisition of a declared object, not a nearby place-name match."""
+    anchors = _object_identity_tokens(label)
+    if not anchors:
+        return False
+    # Multiword props need at least two distinctive identity tokens in the same EVENT window;
+    # single-token props (e.g. "keycard") still have one unambiguous anchor.
+    required_overlap = 1 if len(anchors) == 1 else 2
+    for window in _event_sentence_windows(str(event or ""), 3):
+        overlap = anchors & _stemmed_content_tokens(window)
+        if len(overlap) >= required_overlap and _OBJECT_ACQUISITION_RE.search(window) and not _OBJECT_DISPOSITION_RE.search(window):
+            return True
+    return False
 
 
 def _tracked_key_object_items(inventory: str, key_objects: str) -> list[str]:
@@ -1363,19 +1387,9 @@ def validate_blueprint_state_contract(blueprint: str, expected_scenes: int = 12)
     for scene_number in range(1, expected_scenes + 1):
         state = parse_scene_state(beats[scene_number])
         event = state.get("EVENT", "")
-        event_windows = _event_sentence_windows(event, 3)
         exit_items = _tracked_key_object_items(state.get("EXIT_OBJECTS", ""), key_objects)
         for label in declared_key_labels:
-            anchors = _object_identity_tokens(label)
-            if not anchors:
-                continue
-            acquired = any(
-                bool(anchors & _stemmed_content_tokens(window))
-                and bool(_OBJECT_ACQUISITION_RE.search(window) or _OBJECT_CUSTODY_RE.search(window))
-                and not bool(_OBJECT_DISPOSITION_RE.search(window))
-                for window in event_windows
-            )
-            if not acquired:
+            if not _event_acquires_key_object(label, event):
                 continue
             if not any(_same_inventory_object(label, item) for item in exit_items):
                 errors.append(
