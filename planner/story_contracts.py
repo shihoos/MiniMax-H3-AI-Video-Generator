@@ -848,16 +848,29 @@ _CLIMAX_ACTION_RE = re.compile(
 
 
 def _scene10_enacts_climax_choice(choice: str, event: str, cast: list[dict[str, Any]]) -> bool:
-    """Require Scene 10 to enact one of the concrete alternatives stated in CLIMAX_CHOICE."""
+    """Require Scene 10 to complete one of the concrete alternatives in CLIMAX_CHOICE, not just intend it."""
     raw = _strip_cast_surfaces(str(choice or ""), cast)
     alternatives = re.split(r"\bor\b|\brather than\b|\binstead of\b", raw, maxsplit=1, flags=re.I)
-    if len(alternatives) < 2 or not _CLIMAX_ACTION_RE.search(str(event or "")):
+    if len(alternatives) < 2:
         return False
-    event_anchors = _stemmed_content_tokens(_strip_cast_surfaces(str(event or ""), cast)) - _CLIMAX_GENERIC_TOKENS
-    event_tokens = _stemmed_content_tokens(_strip_cast_surfaces(str(event or ""), cast))
+    # An infinitive governed by decide/plan/intend/promise/try is an intention, not an enacted payoff.
+    # Only a separate subsequent completed-action clause/sentence can satisfy the climax gate.
+    enacted_parts: list[str] = []
+    intent = re.compile(r"\b(?:decide\w*|plan\w*|intend\w*|promise\w*|vow\w*|want\w*|try|tries|attempt\w*|prepare\w*)\s+to\b", re.I)
+    for sentence in _event_sentences(str(event or "")):
+        if intent.search(sentence):
+            continuation = re.search(r"\b(?:and then|then)\s+(.+)$", sentence, re.I)
+            if continuation:
+                enacted_parts.append(continuation.group(1))
+            continue
+        enacted_parts.append(sentence)
+    enacted_event = " ".join(enacted_parts)
+    if not enacted_event or not _CLIMAX_ACTION_RE.search(enacted_event):
+        return False
+    event_anchors = _stemmed_content_tokens(_strip_cast_surfaces(enacted_event, cast)) - _CLIMAX_GENERIC_TOKENS
+    event_tokens = _stemmed_content_tokens(_strip_cast_surfaces(enacted_event, cast))
     for alternative in alternatives[:2]:
         # Parenthetical text normally states cost/risk; match the selected action, not its consequence label.
-        # A following sentence ("The storm forces a decision.") describes the situation, not the option.
         action_text = re.split(r"(?<=[.!?])\s+", re.sub(r"\([^)]*\)", " ", alternative).strip())[0]
         anchors = _stemmed_content_tokens(action_text) - _CLIMAX_GENERIC_TOKENS
         if anchors and anchors & event_anchors:
@@ -893,6 +906,18 @@ def _plot_event_anchor_is_grounded(
             or KNOWLEDGE_RE.search(sentence)
             or _PLOT_EVIDENCE_ACTION_RE.search(sentence)
             or _PLOT_PERCEPTION_RE.search(sentence)
+        ):
+            return True
+    return False
+
+
+def _named_actor_plot_action_is_grounded(
+    field_value: str, event: str, cast: list[dict[str, Any]],
+) -> bool:
+    """A mapped plant/payoff requires a named on-screen cast member doing the evidence action."""
+    for sentence in _event_sentences(event):
+        if _plot_event_anchor_is_grounded(field_value, sentence, cast) and any(
+            _name_is_present(sentence, member) for member in cast
         ):
             return True
     return False
@@ -1035,17 +1060,20 @@ def validate_blueprint_state_contract(blueprint: str, expected_scenes: int = 12)
         payoff_event = parse_scene_state(beats[payoff_scene]).get("EVENT", "")
         # Character names, locations and generic verbs cannot prove that an object/evidence
         # plant or payoff actually occurs. Require a distinctive planted anchor in the named EVENT.
-        if not _plot_event_anchor_is_grounded(plant_detail, plant_event, cast):
+        if not _named_actor_plot_action_is_grounded(plant_detail, plant_event, cast):
             errors.append(
-                f"SETUP_PAYOFF_MAP plant in scene {plant_scene:02d} is not grounded in that scene's EVENT"
+                f"SETUP_PAYOFF_MAP plant in scene {plant_scene:02d} must show a named character physically discovering, "
+                "reading, inspecting, measuring, retrieving or testing the distinctive evidence in that scene's EVENT"
             )
-        if not _plot_event_anchor_is_grounded(payoff_detail, payoff_event, cast):
+        if not _named_actor_plot_action_is_grounded(payoff_detail, payoff_event, cast):
             errors.append(
-                f"SETUP_PAYOFF_MAP payoff in scene {payoff_scene:02d} is not grounded in that scene's EVENT"
+                f"SETUP_PAYOFF_MAP payoff in scene {payoff_scene:02d} must show a named character taking the mapped "
+                "consequential action in that scene's EVENT"
             )
-        if not _plot_event_anchor_is_grounded(plant_detail, payoff_event, cast):
+        if not _named_actor_plot_action_is_grounded(plant_detail, payoff_event, cast):
             errors.append(
-                f"SETUP_PAYOFF_MAP payoff scene {payoff_scene:02d} does not explicitly refer back to the planted evidence from scene {plant_scene:02d}"
+                f"SETUP_PAYOFF_MAP payoff scene {payoff_scene:02d} does not show a named character acting on the "
+                f"distinctive planted evidence from scene {plant_scene:02d}"
             )
 
     cast_names = [c["name"].casefold() for c in cast]
