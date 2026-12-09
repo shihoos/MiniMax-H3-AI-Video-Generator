@@ -114,10 +114,10 @@ class QwenDirector(
     # into dozens of scenes and therefore dozens of expensive Qwen calls.
     MAX_SCENES = DIRECTOR_STORY_SCENES
     SHOTS_PER_SCENE = DIRECTOR_SHOTS_PER_SCENE
-    # Creative shot batching may cover up to three fresh adjacent scenes.
+    # Creative shot batching may cover up to four fresh adjacent scenes; exact token preflight can shrink it.
     # Exact chat-template preflight selects the largest safe batch; deterministic
     # fallbacks complete missing fields without per-scene Qwen recovery calls.
-    MAX_SHOT_BATCH_SCENES = 3
+    MAX_SHOT_BATCH_SCENES = 4
 
     _MODE_LABELS = {
         AI_STORY_MODE: "AI STORY MODE",
@@ -754,7 +754,7 @@ class QwenDirector(
         # ----------------------------------------------------
         # PASS 2: cinematography
         #
-        # Fresh scenes are planned in bounded creative batches of up to three.
+        # Fresh scenes are planned in bounded creative batches of up to four (preflight may shrink).
         # Qwen supplies only
         # creative shot direction; deterministic compilation/rebinding
         # supplies all production identity and technical fields.
@@ -857,7 +857,7 @@ class QwenDirector(
                 # ------------------------------------------------
                 # CREATIVE SHOT PASS
                 # ------------------------------------------------
-                # One fresh batch call for up to three adjacent scenes when exact
+                # One fresh batch call for up to four adjacent scenes when exact
                 # context preflight fits. No per-scene retry or missing-shot recovery.
                 if existing_scene_shots:
                     generated_by_scene[scene_id] = list(
@@ -2261,9 +2261,105 @@ class QwenDirector(
             self.blueprint = str(blueprint or "")
 
     @staticmethod
-    def _blueprint_json_to_text(raw: str) -> str:
-        """Schema-constrained JSON plan -> the text blueprint every contract consumes (legacy text passes through)."""
+    def _demote_non_embodied_systems(data: dict) -> tuple[dict, list[str]]:
+        """Move disembodied AI/system voices out of physical cast and into operational opposition."""
+        import copy
+
+        candidate = copy.deepcopy(data)
+        cast = [item for item in (candidate.get("cast") or []) if isinstance(item, dict)]
+        scenes = candidate.get("scenes") if isinstance(candidate.get("scenes"), list) else []
+        demoted: list[str] = []
+        keep: list[dict] = []
+        system_pattern = re.compile(
+            r"\b(?:vault|station|ship|facility|security|control|terminal|shipboard)\s+"
+            r"(?:AI|system|computer|voice|intelligence|interface)\b|"
+            r"\b(?:automated system|operating system|system voice|robotic voice|"
+            r"intercom system|terminal interface|control interface|station interface)\b",
+            re.I,
+        )
+        embodiment_pattern = re.compile(
+            r"\b(?:visible (?:robot|android|body|avatar|hologram)|physical (?:robot|chassis|body)|"
+            r"robot(?:ic)? body|android body|embodied robot|hologram(?:matic)? (?:figure|avatar|body)|"
+            r"projected avatar|avatar (?:appears|materiali[sz]es|stands|walks|moves)|"
+            r"walks? on (?:its|two) (?:legs|feet)|physical embodiment)\b", re.I,
+        )
+        for member in cast:
+            name = str(member.get("name", "") or "").strip()
+            role = str(member.get("role", "") or "")
+            voice = str(member.get("voice", "") or "")
+            aliases = [str(value).strip() for value in (member.get("aliases") or []) if str(value).strip()]
+            identity_text = " ".join([name, role, voice, *aliases])
+            system_labeled = bool(
+                system_pattern.search(name)
+                or any(system_pattern.search(alias) for alias in aliases)
+                or (name.casefold() in {"ai", "the ai", "system", "station system"}
+                    and re.search(r"\b(?:voice|computer|interface|security|automated|station|vault)\b", identity_text, re.I))
+                or re.search(r"\b(?:voice-only|disembodied|non-character)\s+(?:ai|system|computer|interface)\b", role, re.I)
+            )
+            if not system_labeled:
+                keep.append(member)
+                continue
+            # A system is physical cast only if THIS identity has an explicit embodiment,
+            # not merely because another robot/avatar appears somewhere in the film.
+            identity_surfaces = [value for value in [name, *aliases] if value]
+            identity_event_contexts = []
+            for scene in scenes:
+                if not isinstance(scene, dict):
+                    continue
+                event = str(scene.get("event", "") or "")
+                for surface in identity_surfaces:
+                    for match in re.finditer(r"(?<!\w)" + re.escape(surface) + r"(?!\w)", event, re.I):
+                        identity_event_contexts.append(event[max(0, match.start()-100):min(len(event), match.end()+160)])
+            explicit_embodiment = bool(
+                embodiment_pattern.search(identity_text)
+                or any(embodiment_pattern.search(context) for context in identity_event_contexts)
+            )
+            if explicit_embodiment:
+                keep.append(member)
+                continue
+
+            demoted.append(name or "unnamed system voice")
+            hidden_names = {value.casefold() for value in [name, *aliases] if value}
+            for state in ([candidate.get("opening")] + scenes):
+                if not isinstance(state, dict):
+                    continue
+                for key in ("present", "entry_present", "on_screen_present", "exit_present"):
+                    values = state.get(key)
+                    if isinstance(values, list):
+                        state[key] = [
+                            value for value in values
+                            if str(value).strip().casefold() not in hidden_names
+                        ]
+                    elif values and str(values).strip().casefold() in hidden_names:
+                        state[key] = []
+        candidate["cast"] = keep
+        if demoted:
+            opposition = str(candidate.get("opposition", "") or "").strip().rstrip(".;")
+            for name in demoted:
+                voice_note = (
+                    f"{name}: non-character station/system voice; clipped synthetic/robotic audio through speakers, "
+                    "intercom or terminal; operational pressure via access, locks, sensors or power; no physical body "
+                    "or visual identity."
+                )
+                if name.casefold() not in opposition.casefold() or "non-character automated system voice" not in opposition.casefold():
+                    opposition = (opposition + "; " + voice_note).strip(" ;")
+            candidate["opposition"] = opposition
+        return candidate, demoted
+
+    @staticmethod
+    def _prepare_blueprint_json_data(raw: str):
         data = parse_blueprint_json(raw)
+        if data is None:
+            return None
+        data, demoted = QwenDirector._demote_non_embodied_systems(data)
+        if demoted:
+            print(f"[QWEN] story_architecture non_embodied_systems_demoted={demoted}", flush=True)
+        return data
+
+    @staticmethod
+    def _blueprint_json_to_text(raw: str) -> str:
+        """Schema-constrained JSON plan -> deterministic physical-cast text blueprint."""
+        data = QwenDirector._prepare_blueprint_json_data(raw)
         if data is None:
             return str(raw or "")
         dropped: list[str] = []
@@ -2905,8 +3001,9 @@ class QwenDirector(
             )
 
         def grounded_actor_action(detail: str, event: str) -> bool:
-            for sentence in re.split(r"(?<=[.!?])\s+", str(event or "")):
-                if named_actor_in_sentence(sentence) and _plot_event_anchor_is_grounded(detail, sentence, patch_cast):
+            from planner.story_contracts import _event_sentence_windows
+            for window in _event_sentence_windows(str(event or ""), 3):
+                if named_actor_in_sentence(window) and _plot_event_anchor_is_grounded(detail, window, patch_cast):
                     return True
             return False
 
@@ -2918,6 +3015,14 @@ class QwenDirector(
             ]
             for item in mentions:
                 notes.append(f"  FIX: {item}")
+                acquired = re.search(r"acquires key object ['\"]([^'\"]+)['\"]", item, re.I)
+                if acquired:
+                    obj = acquired.group(1)
+                    notes.append(
+                        f"  ACQUISITION/INVENTORY FIX: EVENT already shows this scene acquiring '{obj}'. "
+                        f"Add '{obj}' to EXIT_OBJECTS in THIS same scene, preserve all other starting objects, "
+                        "and let the next scene inherit it. Do not backdate it to an earlier scene."
+                    )
             if any("changes its physical location" in c for c in mentions):
                 notes.append(
                     f"  FIX HOW: the event must contain one sentence in which a named cast member moves into the "
@@ -3029,7 +3134,7 @@ class QwenDirector(
                     bucket.add("purpose")
                 if "repeats the preceding" in low:
                     bucket |= {"purpose", "event"}
-                if re.search(r"key-object|object state|object inventory|object identity|drops key object|introduces key object", low):
+                if re.search(r"key-object|object state|object inventory|object identity|drops key object|introduces key object|acquires key object", low):
                     bucket |= {"event", "exit_objects"}
                 if re.search(r"next_cause|handoff|anchored to the previous", low):
                     bucket |= {"event", "next_cause"}
@@ -3192,7 +3297,7 @@ class QwenDirector(
         # This completion budget includes reasoning tokens. Reserve the configured bounded
         # patch thinking allowance first, then enough visible JSON for each requested scene,
         # selected global field, and optional replacement map.
-        patch_thinking_reserve = min(int(DIRECTOR_STORY_PLAN_THINKING_BUDGET), 800)
+        patch_thinking_reserve = int(DIRECTOR_STORY_PLAN_THINKING_BUDGET)
         required_completion = min(
             int(DIRECTOR_STORY_PLAN_MAX_TOKENS),
             max(
@@ -3235,7 +3340,7 @@ class QwenDirector(
             disable_thinking=False,
             seed=(DIRECTOR_VLLM_SEED if mode == EXPAND_USER_STORY_MODE else random.randint(1, 2**31 - 1)),
             creative=False,
-            thinking_token_budget=min(int(DIRECTOR_STORY_PLAN_THINKING_BUDGET), 800),
+            thinking_token_budget=int(DIRECTOR_STORY_PLAN_THINKING_BUDGET),
             response_format=self._patch_response_format(
                 affected, plot_fields, include_setup_payoff_map=map_needs_patch,
                 extra_scenes=2 if map_needs_patch else 0,
@@ -3347,33 +3452,29 @@ class QwenDirector(
     _PATCH_BATCH_SCENES = 12  # all mechanical findings in ONE call
 
     def _patch_batches(self, problems: list[str], data: dict) -> list[tuple[list[int], bool]]:
-        """Split a repair into small batches: failing setup/payoff pairs first (two pairs at most), then other scenes."""
+        """Coalesce map and scene findings so one logical repair does not serialize redundant Qwen calls."""
         total = int(DIRECTOR_STORY_SCENES)
         map_problems = [p for p in problems if "SETUP_PAYOFF_MAP" in str(p)]
         other_problems = [p for p in problems if "SETUP_PAYOFF_MAP" not in str(p)]
-        batches: list[tuple[list[int], bool]] = []
-        in_map: set[int] = set()
+        map_scenes: set[int] = set()
         if map_problems:
             named = {int(v) for p in map_problems for v in re.findall(r"\bscenes?\s+0*(\d+)", str(p), re.I)}
-            pairs = []
             for pair in data.get("setup_payoff_map") or []:
                 try:
-                    scenes_of_pair = [int(pair.get("plant_scene")), int(pair.get("payoff_scene"))]
+                    pair_scenes = {int(pair.get("plant_scene")), int(pair.get("payoff_scene"))}
                 except (AttributeError, TypeError, ValueError):
                     continue
-                if not named or named & set(scenes_of_pair):
-                    pairs.append(scenes_of_pair)
-            for start in range(0, len(pairs), 2):
-                group = sorted({n for pair in pairs[start:start + 2] for n in pair if 1 <= n <= total})
-                if group:
-                    batches.append((group, True))
-                    in_map.update(group)
-        # Mechanical findings (moves, handoffs, objects) get their own calls, separate from the setup/payoff calls:
-        # when both kinds sit on one scene the model repeatedly dropped one of them.
-        rest = self._patch_affected_scenes(other_problems, data)
-        for start in range(0, len(rest), self._PATCH_BATCH_SCENES):
-            batches.append((rest[start:start + self._PATCH_BATCH_SCENES], False))
-        return batches
+                if not named or named & pair_scenes:
+                    map_scenes.update(n for n in pair_scenes if 1 <= n <= total)
+        scene_scenes = set(self._patch_affected_scenes(other_problems, data))
+        combined = sorted(map_scenes | scene_scenes)
+        if combined:
+            # Scene patch schema can carry all affected scenes and the corrected map together.
+            # Remaining findings are revalidated and only unresolved scenes are requeued.
+            return [(combined, bool(map_problems))]
+        if map_problems:
+            return [(sorted(map_scenes), True)]
+        return []
 
     # After the single revision, these two kinds of finding are bookkeeping about HOW a plan is worded (the sentence that
     # shows a move, the sentence that shows an object changing), not story contradictions. If nothing else is left they
@@ -3477,9 +3578,9 @@ class QwenDirector(
                 if "SETUP_PAYOFF_MAP" in text:
                     if is_map and (not numbers or numbers & scope_set):
                         relevant.append(text)
-                elif not is_map and scope_set and (numbers & scope_set):
+                elif scope_set and (numbers & scope_set):
                     relevant.append(text)
-                elif not is_map and not scope_set and requested_plot_fields:
+                elif not scope_set and requested_plot_fields:
                     if any(re.search(rf"\b{re.escape(key.upper())}\b", text, re.I) for key in requested_plot_fields):
                         relevant.append(text)
             if not relevant:
@@ -3709,6 +3810,10 @@ class QwenDirector(
                 self._last_story_quality_errors = [reason]
                 self._save_story_run_diagnostics(status="failed", stage="ai_story_architect_budget", reason=reason)
                 raise RuntimeError(reason)
+        self._emit_progress(
+            "Architect",
+            "conditional revision plan" if is_revision else "initial 12-scene blueprint",
+        )
         print(
             f"[QWEN] story_architecture=bounded thinking_budget={DIRECTOR_STORY_PLAN_THINKING_BUDGET} "
             f"max_tokens={DIRECTOR_STORY_PLAN_MAX_TOKENS} "
@@ -3772,7 +3877,7 @@ class QwenDirector(
                 raise RuntimeError(reason) from plan_error
         blueprint = ""
         if not is_revision:
-            self._last_blueprint_data = parse_blueprint_json(raw) if structured else None
+            self._last_blueprint_data = self._prepare_blueprint_json_data(raw) if structured else None
         try:
             blueprint = self._normalize_story_blueprint(self._blueprint_json_to_text(raw), DIRECTOR_STORY_SCENES)
             if revision_base:
@@ -4006,18 +4111,36 @@ class QwenDirector(
         """
         from planner.qwen_director_runtime import StoryTruncated
 
+        # Never let stale state from an earlier run turn an infrastructure/format failure into a content revision.
+        self._last_story_draft = ""
+        self._last_story_raw_output = ""
+        self._last_story_quality_errors = []
+        self._last_story_quality_warnings = []
         try:
             return self._generate_story_once_impl(mode, user_input, story_system, story_user, **kwargs)
         except RuntimeError as first:
             draft = str(getattr(self, "_last_story_draft", "") or "").strip()
+            problems = list(getattr(self, "_last_story_quality_errors", None) or []) or [str(first)]
+            revision_eligible = any(
+                (
+                    "CAST continuity:" in str(problem)
+                    and ("disappears from planned scenes" in str(problem) or "never appears in the story" in str(problem))
+                )
+                or "substantial dialogue is repeated across scenes" in str(problem)
+                or "Author plant in scene" in str(problem)
+                or "Author payoff in scene" in str(problem)
+                or "scene 10 climax choice" in str(problem).casefold()
+                or "scene 10 does not enact" in str(problem).casefold()
+                for problem in problems
+            )
             if (
                 int(STORY_AUTHOR_REVISION_RETRIES) < 1
                 or not draft
+                or not revision_eligible
                 or isinstance(first, StoryTruncated)
                 or "vLLM request failed" in str(first)
             ):
                 raise
-            problems = list(getattr(self, "_last_story_quality_errors", None) or []) or [str(first)]
             self._save_failed_story_draft(
                 str(getattr(self, "_last_story_raw_output", "") or draft),
                 raw_story=str(getattr(self, "_last_story_raw_output", "") or draft),
@@ -4314,11 +4437,22 @@ class QwenDirector(
                 creative=True,
             )
         except StoryTruncated as exc:
+            # A token-capped response is an infrastructure/output-completeness failure, not a returned
+            # story-quality draft. Preserve it for diagnosis but never salvage it into a draft or spend
+            # the one conditional quality revision on it.
             original = str(exc.partial or "")
-            raw = self._salvage_runaway_story(exc.partial) or self._trim_to_last_sentence(exc.partial)
-            if not raw:
-                raise RuntimeError(failure_prefix + str(exc)) from exc
-            return str(raw), original
+            self._last_story_raw_output = original
+            self._last_story_draft = ""
+            reason = f"{failure_prefix}Author completion hit its {budget}-token ceiling before a complete story was returned. The conditional quality revision is reserved for genuine cast-continuity, repeated substantial dialogue, or unshown decisive-payoff failures; truncation is not eligible."
+            self._last_story_quality_errors = [reason]
+            try:
+                self._save_failed_story_draft(
+                    original, raw_story=original, processed_story="", reason=reason,
+                    word_count=len(re.findall(r"\b[\w'’-]+\b", original)), stage="author_truncated_output",
+                )
+            except Exception:
+                pass
+            raise StoryTruncated(reason, partial=original) from exc
         return str(raw or ""), str(raw or "")
 
     def _generate_story_once_impl(
@@ -4370,6 +4504,10 @@ class QwenDirector(
         part_kwargs = dict(
             mode=mode, call_name=call_name, failure_prefix=failure_prefix, budget=story_budget,
             min_tokens=story_min_output_tokens, temperature=temperature, top_p=top_p,
+        )
+        self._emit_progress(
+            "Author",
+            "conditional quality revision" if "AUTHOR REVISION" in str(story_user or "") else "writing 12 scene blocks",
         )
         raw, original = self._author_write_part(story_system, story_user, **part_kwargs)
         self._last_story_raw_output = original
@@ -4743,9 +4881,10 @@ class QwenDirector(
                 payoff_map, flags=re.I,
             )
             def actor_grounded_sentence(detail: str, paragraph: str) -> bool:
-                for sentence in re.split(r"(?<=[.!?])\s+", paragraph):
-                    if _plot_event_anchor_is_grounded(detail, sentence, cast) and any(
-                        re.search(r"(?<!\w)" + re.escape(surface) + r"(?!\w)", sentence, re.I)
+                from planner.story_contracts import _event_sentence_windows
+                for window in _event_sentence_windows(paragraph, 3):
+                    if _plot_event_anchor_is_grounded(detail, window, cast) and any(
+                        re.search(r"(?<!\w)" + re.escape(surface) + r"(?!\w)", window, re.I)
                         for member in cast
                         for surface in (self._name_surfaces(str(member.get("name", ""))) + list(member.get("aliases", []) or []))
                         if str(surface).strip()
@@ -7299,9 +7438,9 @@ class QwenDirector(
         """Return the token cap for a batched shot request.
 
         The 350-token per-shot reserve is multiplied by the configured
-        shots-per-scene and scene count. The November 19 traces show roughly
+        shots-per-scene and scene count. The latest traces show roughly
         460-500 completion tokens per scene for the compact three-shot response;
-        350 per shot provides bounded headroom while allowing three-scene batches.
+        350 per shot provides bounded headroom for four-scene batches when preflight fits.
         Exact chat-template preflight still decides whether a batch fits, and the
         deterministic base-plan fallback remains responsible for missing fields.
         """
