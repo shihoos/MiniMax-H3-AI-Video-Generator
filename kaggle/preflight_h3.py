@@ -616,6 +616,48 @@ def check_upscale_contract() -> None:
             "the locked H3 2D Conv v1 latent upscaler."
         )
 
+    params = [
+        node
+        for node in graph.get("nodes", [])
+        if node.get("type") == "MMH3LatentUpscaleWithModelParams"
+    ]
+    if len(params) != 1 or params[0].get("widgets_values") != [
+        "minimax_h3_latent_upscaler_2d_conv_v1_fp16.safetensors",
+        2016,
+        1152,
+        "cuda",
+        "fp16",
+        True,
+        1,
+    ]:
+        raise RuntimeError(
+            "MMH3LatentUpscaleWithModelParams must have exactly the 7 widgets of the pinned "
+            "UltimateUpscale revision (no Steppe fields)."
+        )
+
+    source = load_json(
+        ROOT
+        / "workflows"
+        / "sources"
+        / "H3_LatentUpscaler_Source.json"
+    )
+    source_text = json.dumps(source)
+    source_types = [
+        node.get("type")
+        for node in source.get("nodes", [])
+        if str(node.get("type", "")).startswith("MinimaxH3LatentUpscaler")
+    ]
+    if (
+        source_types != ["MinimaxH3LatentUpscalerNode2D"]
+        or "minimax_h3_latent_upscaler_2d_conv_v1_fp16.safetensors" not in source_text
+        or "upscaler_3d" in source_text
+        or "LatentUpscaler3D" in source_text
+    ):
+        raise RuntimeError(
+            "Standalone upscaler source workflow must use MinimaxH3LatentUpscalerNode2D "
+            "with the 2D Conv v1 checkpoint and no 3D reference."
+        )
+
     print(
         "UPSCALE CONTRACT: PASS"
     )
