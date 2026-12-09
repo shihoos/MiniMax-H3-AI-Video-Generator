@@ -24,7 +24,6 @@ from planner.config import (
     DIRECTOR_MAX_TOKENS,
     DIRECTOR_MODEL_ENV,
     DIRECTOR_MODEL_PATH,
-    DIRECTOR_N_CTX,
     DIRECTOR_TEMPERATURE,
     DIRECTOR_TOP_P,
     DIRECTOR_STORY_THINKING_TEMPERATURE,
@@ -2111,6 +2110,9 @@ class QwenDirectorRuntimeMixin:
 
         if top_p is None:
             top_p = DIRECTOR_TOP_P
+
+        if call_name == "character_entity_extraction" and not response_schema:
+            response_schema = self._character_extraction_json_schema()
 
         if disable_thinking:
             user_prompt = user_prompt.rstrip() + NO_THINK_SUFFIX
