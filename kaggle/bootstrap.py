@@ -1838,7 +1838,7 @@ def install_and_verify_pillow_runtime(runtime: dict) -> None:
     else:
         print(
             "[PILLOW] installing the runtime-pinned Pillow without dependency resolution; "
-            "Gradio 6.31.0 still declares Pillow<13, so Pillow 13 is installed separately and smoke-tested."
+            "Pillow is installed last at the audited pin and smoke-tested with Gradio."
         )
         run(
             sys.executable, "-m", "pip", "install", "-q",
