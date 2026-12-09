@@ -3,13 +3,13 @@
 # GPU/model runtimes are installed separately because their wheels are
 # platform/CUDA-specific and are controlled by configs/runtime_versions.yaml.
 # Pillow is intentionally installed last from storyboard.pillow_version.
-# Gradio 6.31.0 metadata still caps Pillow below 13; the runtime bootstrap
-# applies the audited Pillow 13 security update with --no-deps and tests Gradio.
-PyYAML==6.0.3
-gradio==6.31.0
-websocket-client==1.9.1
+# Gradio 6.33.0 metadata allows Pillow 13 (pillow<14); the runtime bootstrap still installs the
+# audited Pillow pin last and smoke-tests Gradio with it.
+PyYAML==6.0.4
+gradio==6.33.0
+websocket-client==1.9.2
 jsonschema==4.26.0
 requests==2.34.2
-psutil==7.0.0
-transformers==5.17.0
+psutil==7.2.2
+transformers==5.25.1
 tokenizers==0.23.3
