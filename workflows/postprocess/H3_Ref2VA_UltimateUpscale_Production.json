@@ -1065,10 +1065,7 @@
         "cuda",
         "fp16",
         true,
-        1,
-        -1.0,
-        0,
-        22
+        1
       ],
       "widgets_values_named": {
         "model_name": "minimax_h3_latent_upscaler_2d_conv_v1_fp16.safetensors",
@@ -1077,10 +1074,7 @@
         "device": "cuda",
         "precision": "fp16",
         "offload_model": true,
-        "sharpness": 1,
-        "steppe_hff": -1.0,
-        "steppe_2x_frame_pass": 0,
-        "steppe_2x_frame_window": 22
+        "sharpness": 1
       }
     },
     {
