@@ -1509,7 +1509,15 @@ def build_app(
         done = threading.Event()
 
         def progress_callback(message: str):
-            progress_state["message"] = str(message or "Planning")
+            progress_state["message"] = str(message or "Preparing Director")
+
+        def progress_frame() -> str:
+            """Show the real current Director phase; heartbeat repeats state, never a guessed percentage."""
+            message = str(progress_state.get("message", "Preparing Director") or "Preparing Director")
+            stage, separator, detail = message.partition(" · ")
+            if separator:
+                return f"### {stage.upper()}\n\n{detail}"
+            return f"### DIRECTOR\n\n{message}"
 
         def worker():
             try:
@@ -1531,7 +1539,7 @@ def build_app(
         ).start()
 
         yield (
-            "### PLANNING\n" + progress_state["message"],
+            progress_frame(),
             "", "", "", "", None, "",
             dropdown_update(preserve_value=None),
             {},
@@ -1539,7 +1547,7 @@ def build_app(
 
         while not done.wait(2.0):
             yield (
-                "### PLANNING\n" + progress_state["message"],
+                progress_frame(),
                 "", "", "", "", None, "",
                 dropdown_update(preserve_value=None),
                 {},
