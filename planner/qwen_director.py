@@ -1768,6 +1768,10 @@ class QwenDirector(
                 "rejected_draft_artifact": "story_author_last_failed.txt" if rejected_draft_exists else None,
                 "recovered_after_architect_revision": bool(status == "passed" and accounting["architect_revision_cycles"] > 0),
                 "recovered_after_author_revision": bool(status == "passed" and accounting["author_revision_cycles"] > 0 and rejected_draft_exists),
+                "needs_review": {
+                    "architect": list(getattr(self, "_architect_needs_review", []) or []),
+                    "author": list(getattr(self, "_author_needs_review", []) or []),
+                },
                 "blueprint_warnings": list(getattr(self, "_last_story_blueprint_warnings", []) or []),
                 "prose_audit_warnings": list(getattr(self, "_last_story_contract_warnings", []) or []),
                 "quality_warnings": list(getattr(self, "_last_story_quality_warnings", []) or []),
@@ -3669,11 +3673,6 @@ class QwenDirector(
                 affected, plot_fields, include_setup_payoff_map=map_needs_patch,
                 extra_scenes=2 if map_needs_patch else 0,
             ),
-            candidates=self._PATCH_CANDIDATES,
-        )
-        raw = self._best_patch_candidate(
-            [raw, *getattr(self, "_last_chat_alternatives", [])],
-            data, affected, allowed_by_scene, map_needs_patch, mode, user_input, source_character_names,
         )
         try:
             patch = json.loads(raw) if isinstance(raw, str) else raw
@@ -3778,57 +3777,6 @@ class QwenDirector(
         return blueprint
 
     _PATCH_BATCH_SCENES = 12  # the single repair request carries every affected scene
-    _PATCH_CANDIDATES = 3  # candidates sampled inside the ONE repair request (shared prompt prefill); 1 disables
-
-    def _best_patch_candidate(self, raws, data, affected, allowed_by_scene, map_needs_patch, mode, user_input, names):
-        """Pick, with the deterministic validator, the repair candidate leaving the fewest blocking findings.
-
-        Nothing is written or invented: each candidate is merged into a throwaway copy and judged by the same
-        validator the final check uses. Ties keep the model's first candidate."""
-        raws = [r for r in raws if isinstance(r, str) and r.strip()]
-        if len(raws) < 2:
-            return raws[0] if raws else ""
-        advisory = tuple(getattr(self, "_POST_REVISION_ADVISORY", ()))
-        scored = []
-        for index, raw in enumerate(raws):
-            try:
-                patch = json.loads(raw)
-                trial = copy.deepcopy(data)
-                for item in (patch or {}).get("scenes", []):
-                    number = int(item.get("scene", 0))
-                    if number not in affected or not 1 <= number <= len(trial["scenes"]):
-                        continue
-                    target = trial["scenes"][number - 1]
-                    for key in self._PATCH_SCENE_FIELDS:
-                        if key not in (allowed_by_scene.get(number) or {"event"}):
-                            continue
-                        value = item.get(key)
-                        if key in {"exit_present", "on_screen_present"}:
-                            target[key] = [str(v).strip() for v in (value or []) if str(v).strip()]
-                        elif str(value or "").strip():
-                            target[key] = str(value).strip()
-                new_map = [x for x in (patch or {}).get("setup_payoff_map", []) if isinstance(x, dict)]
-                if map_needs_patch:
-                    if not new_map:
-                        raise ValueError("no map")
-                    trial["setup_payoff_map"] = new_map
-                for scene in trial["scenes"]:
-                    for key in ("entry_location", "entry_present", "entry_knows", "entry_objects"):
-                        scene.pop(key, None)
-                found = self._blueprint_findings(mode, user_input, trial, names)
-                blocking = sum(1 for f in found if not any(m in str(f) for m in advisory))
-                scored.append((blocking, len(found), index))
-            except Exception:
-                scored.append((10**6, 10**6, index))
-        scored.sort()
-        best = scored[0][2]
-        print(
-            "[QWEN] story_architecture repair_candidates="
-            + ",".join(f"#{i}:blocking={b}" for b, _, i in sorted(scored, key=lambda t: t[2]))
-            + f" picked=#{best}",
-            flush=True,
-        )
-        return raws[best]
 
     def _patch_batches(self, problems: list[str], data: dict) -> list[tuple[list[int], bool]]:
         """Return ONE repair batch containing only scenes with a diagnosed defect.
@@ -3903,18 +3851,53 @@ class QwenDirector(
         "changes location without a route/time transition",
     )
 
+    # Findings that mean the plan itself is unusable. They stay fatal. Every other finding is a narrative or
+    # bookkeeping judgement made by deterministic text rules; after the single repair it is recorded for review and
+    # production continues, so a good story is never discarded over wording.
+    _STRUCTURAL_FINDINGS = (
+        "missing structured plot/continuity fields", "missing plot architecture fields", "missing canonical CAST line",
+        "expected exactly", "CAST contains no named", "CAST line has no valid named people",
+        "duplicate canonical character", "is underdeveloped", "blueprint beat is too short",
+        "repeats the preceding scene beat", "missing state fields", "contains unrostered identity",
+        "event is too thin to dramatize", "Architect dropped source character", "has an out-of-range on-screen scene",
+        "unsupported fate metadata",
+    )
+
+    # Narrative/continuity judgements that may be recorded after the single repair. A finding that matches neither list
+    # is treated as structural, so a new kind of defect can never be downgraded by accident.
+    _SEMANTIC_FINDINGS = (
+        "SETUP_PAYOFF_MAP", "CLIMAX_CHOICE", "does not enact", "survivor fate", "CAST fate says", "death of ",
+        "kills ", "physical appearances after their planned death", "death scene must be included",
+        "NEXT_CAUSE", "CONTINUITY_LEDGER", "PURPOSE is too vague", "changes its physical location",
+        "changes location without", "changes established knowledge", "removes established knowledge",
+        "not anchored", "acquires key object", "object inventory", "object identity", "drops terminal object",
+        "key object is missing", "mid-scene", "character-specific", "has no planned on-screen scenes",
+        "repeats an on-screen scene",
+    )
+
+    def _is_structural_finding(self, finding) -> bool:
+        text = str(finding)
+        if any(marker in text for marker in self._STRUCTURAL_FINDINGS):
+            return True
+        return not any(marker in text for marker in self._SEMANTIC_FINDINGS)
+
     def _only_bookkeeping_left(self) -> bool:
         errors = list(getattr(self, "_last_story_quality_errors", None) or [])
-        return bool(errors) and all(any(m in str(e) for m in self._POST_REVISION_ADVISORY) for e in errors)
+        return bool(errors) and not any(self._is_structural_finding(e) for e in errors)
 
     def _accept_bookkeeping_remainder(self, blueprint: str) -> bool:
         if not blueprint or not self._only_bookkeeping_left():
             return False
         remaining = [str(e) for e in self._last_story_quality_errors]
-        print(f"[QWEN] story_architecture accepted_with_warnings={len(remaining)} (non-blocking: move, object or arrival/exit wording; the Author prompt lists every presence change to show)", flush=True)
+        print(
+            f"[QWEN] story_architecture needs_review unresolved_findings={len(remaining)} "
+            "(non-structural; the single repair is spent, production continues and the findings are recorded)",
+            flush=True,
+        )
         for item in remaining:
-            print(f"[QWEN]   warning: {item[:220]}", flush=True)
+            print(f"[QWEN]   unresolved: {item[:220]}", flush=True)
         self._last_story_contract_warnings = list(getattr(self, "_last_story_contract_warnings", None) or []) + remaining
+        self._architect_needs_review = list(dict.fromkeys([*getattr(self, "_architect_needs_review", []), *remaining]))
         self._last_story_quality_errors = []
         return True
 
@@ -4170,6 +4153,8 @@ class QwenDirector(
         source_character_names: list[str] | None = None,
     ) -> str:
         """One primary Architect pass; at most one revision after a returned plan fails a hard gate."""
+        self._architect_needs_review = []
+        self._author_needs_review = []
         feedback = ""
         revision_base = None
         revision_problems: list[str] | None = None
@@ -4590,6 +4575,40 @@ class QwenDirector(
             )
             raise
 
+    # Hard because they are production limits (scene topology, spoken-line length for the 141-frame shots).
+    _STRUCTURAL_STORY_FINDINGS = (
+        "scene paragraphs", "near-duplicate scene blocks", "spoken quote pairs", "spoken line longer than",
+        "unrostered", "title-contaminated", "out-of-range", "unseeded named person",
+    )
+    _SEMANTIC_STORY_FINDINGS = (
+        "CAST continuity", "Author plant in scene", "Author payoff in scene", "climax choice", "does not enact",
+        "substantial dialogue is repeated", "unseeded relationship", "unseeded/altered relationship",
+        "unseeded named project", "dead character", "does not show",
+    )
+
+    def _is_structural_story_finding(self, finding) -> bool:
+        text = str(finding)
+        if any(marker in text for marker in self._STRUCTURAL_STORY_FINDINGS):
+            return True
+        return not any(marker in text for marker in self._SEMANTIC_STORY_FINDINGS)
+
+    @staticmethod
+    def _author_revision_eligible(problems) -> bool:
+        return any(
+            (
+                "CAST continuity:" in str(problem)
+                and ("disappears from planned scenes" in str(problem) or "never appears in the story" in str(problem))
+            )
+            or "substantial dialogue is repeated across scenes" in str(problem)
+            or "Author plant in scene" in str(problem)
+            or "Author payoff in scene" in str(problem)
+            or "scene 10 climax choice" in str(problem).casefold()
+            or "scene 10 does not enact" in str(problem).casefold()
+            or "dead character" in str(problem)
+            or "unseeded relationship" in str(problem)
+            for problem in problems
+        )
+
     def _run_author_with_one_revision(self, mode, user_input, story_system, story_user, **kwargs):
         """One primary Author pass; after a returned draft fails validation, allow one informed revision.
 
@@ -4604,23 +4623,14 @@ class QwenDirector(
         self._last_story_raw_output = ""
         self._last_story_quality_errors = []
         self._last_story_quality_warnings = []
+        self._author_revision_spent = False
+        self._author_needs_review = []
         try:
             return self._generate_story_once_impl(mode, user_input, story_system, story_user, **kwargs)
         except RuntimeError as first:
             draft = str(getattr(self, "_last_story_draft", "") or "").strip()
             problems = list(getattr(self, "_last_story_quality_errors", None) or []) or [str(first)]
-            revision_eligible = any(
-                (
-                    "CAST continuity:" in str(problem)
-                    and ("disappears from planned scenes" in str(problem) or "never appears in the story" in str(problem))
-                )
-                or "substantial dialogue is repeated across scenes" in str(problem)
-                or "Author plant in scene" in str(problem)
-                or "Author payoff in scene" in str(problem)
-                or "scene 10 climax choice" in str(problem).casefold()
-                or "scene 10 does not enact" in str(problem).casefold()
-                for problem in problems
-            )
+            revision_eligible = self._author_revision_eligible(problems)
             if (
                 int(STORY_AUTHOR_REVISION_RETRIES) < 1
                 or not draft
@@ -4703,6 +4713,7 @@ class QwenDirector(
             self._last_story_scene_word_counts = {}
             if locked_prefix:
                 kwargs = {**kwargs, "locked_prefix": locked_prefix}
+            self._author_revision_spent = True
             return self._generate_story_once_impl(
                 mode, user_input, story_system, revision_user, **kwargs,
             )
@@ -5207,6 +5218,24 @@ class QwenDirector(
         self._validate_story_completion_contract(mode, candidate)
         blocking = self._story_hard_quality_errors(candidate, story_blueprint, user_input)
         self._last_story_quality_errors = list(blocking)
+        if blocking and not any(self._is_structural_story_finding(b) for b in blocking) and (
+            getattr(self, "_author_revision_spent", False)
+            or int(STORY_AUTHOR_REVISION_RETRIES) < 1
+            or not self._author_revision_eligible(blocking)
+        ):
+            print(
+                f"[QWEN] story_author needs_review unresolved_findings={len(blocking)} "
+                "(non-structural; the one revision is spent or not applicable, the story is kept and findings are recorded)",
+                flush=True,
+            )
+            for item in blocking:
+                print(f"[QWEN]   unresolved: {item[:220]}", flush=True)
+            self._author_needs_review = list(dict.fromkeys([*getattr(self, "_author_needs_review", []), *blocking]))
+            self._last_story_quality_warnings = list(dict.fromkeys([
+                *(getattr(self, "_last_story_quality_warnings", []) or []), *blocking,
+            ]))
+            self._last_story_quality_errors = []
+            blocking = []
         if blocking:
             raise RuntimeError(
                 failure_prefix + "hard story-quality gate rejected the single Author draft: "
