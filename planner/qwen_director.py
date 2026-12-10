@@ -31,6 +31,15 @@ from planner.story_contracts import (
     _distinctive_plot_tokens,
     _name_is_present,
     _plot_event_anchor_is_grounded,
+    _named_actor_plot_action_is_grounded,
+    _event_acquires_key_object,
+    _same_inventory_object,
+    _tracked_key_object_items,
+    _is_cast_identity_inventory_item,
+    _OBJECT_DISPOSITION_RE,
+    _object_identity_tokens,
+    _stemmed_content_tokens,
+    _event_sentences,
     _scene10_enacts_climax_choice,
     word_tokens,
     _inventory_items,
@@ -2779,7 +2788,15 @@ class QwenDirector(
                 affected.add(int(value))
             for value in re.findall(r"\bS0*(\d+)\b", str(problem)):
                 affected.add(int(value))
-            if re.search(r"NEXT_CAUSE|anchored", str(problem), re.I):
+            # Only a causal-handoff finding needs the preceding scene patched as well.
+            # Object-state findings also contain the word "anchored" but must not expand
+            # their scope to the previous scene (e.g. a Scene 09 radiation-badge defect
+            # must not pull Scene 08 into the repair request).
+            if re.search(
+                r"event is not anchored to the previous scene(?:'s|s)? NEXT_CAUSE|"
+                r"anchored to the previous scene(?:'s|s)? NEXT_CAUSE",
+                str(problem), re.I,
+            ):
                 for value in re.findall(r"\bscenes?\s+0*(\d+)", str(problem), re.I):
                     affected.add(max(1, int(value) - 1))
         for pair in data.get("setup_payoff_map") or []:
@@ -2915,42 +2932,91 @@ class QwenDirector(
         return {"type": "json_schema", "json_schema": {"name": "story_scene_patch", "strict": True, "schema": schema}}
 
     @staticmethod
-    def _event_has_grounded_named_plant_action(detail: str, event: str, cast: list[dict]) -> bool:
-        """Require a named actor to physically handle the exact distinctive evidence, not merely its topic."""
-        from planner.story_contracts import _event_sentence_windows
-
-        # Broad concepts such as "pressure", "seal", "evidence" and "record" are not
-        # sufficient to identify a particular planted object. Keep the unique marker
-        # (e.g. "notch", "keycard", "oxygen", "journal", "blood", "sample").
-        generic_evidence_tokens = {
-            "evidence", "information", "record", "records", "data", "document", "file",
-            "report", "proof", "clue", "item", "object", "thing", "device", "system",
-            "machine", "mechanism", "panel", "station", "facility", "room", "vault",
-            "pressure", "seal", "mark", "grid", "power", "duplicate", "original",
-            "manifest", "cargo", "route", "code", "requirement", "result", "resulting",
-        }
-        distinctive_tokens = {
-            token for token in _distinctive_plot_tokens(str(detail or ""), cast)
-            if token.casefold() not in generic_evidence_tokens and len(token) >= 4
-        }
-        if not distinctive_tokens:
-            return False
-
-        physical_plant_action = re.compile(
-            r"\b(?:find\w*|discover\w*|read\w*|inspect\w*|measur\w*|retriev\w*|"
-            r"test\w*|examin\w*|scan\w*|review\w*|check\w*|detect\w*|observ\w*)\b",
-            re.I,
+    def _acquired_key_object_from_finding(finding: str) -> str:
+        """Extract a quoted object label without truncating possessive apostrophes."""
+        match = re.search(
+            r"acquires key object ['\"](?P<object>.*?)['\"]\s+in EVENT",
+            str(finding or ""), re.I,
         )
-        for window in _event_sentence_windows(str(event or ""), 3):
-            event_tokens = _distinctive_plot_tokens(window, cast)
-            if (
-                any(_name_is_present(window, member) for member in cast if isinstance(member, dict))
-                and bool(distinctive_tokens & event_tokens)
-                and _plot_event_anchor_is_grounded(detail, window, cast)
-                and physical_plant_action.search(window)
-            ):
-                return True
-        return False
+        return str(match.group("object") or "").strip() if match else ""
+
+    @staticmethod
+    def _event_has_grounded_named_plant_action(detail: str, event: str, cast: list[dict]) -> bool:
+        """Use the shared sentence-local actor/evidence contract for map relocation."""
+        return _named_actor_plot_action_is_grounded(
+            str(detail or ""), str(event or ""), cast, physical_only=True,
+        )
+
+    @staticmethod
+    def _reconcile_explicit_key_object_inventories(data: dict) -> dict:
+        """Deterministically reconcile inventory facts already explicit in scene events.
+
+        - A declared key object acquired in EVENT is added to that scene's EXIT_OBJECTS.
+        - A key object present in ENTRY_OBJECTS remains in EXIT_OBJECTS unless the same EVENT
+          explicitly disposes of that object. This prevents model omission from silently erasing it.
+        - A cast member listed by name in an inventory is never treated as a prop.
+
+        This changes only the structured state ledger; it never rewrites EVENT prose or invents
+        an acquisition/disposition that the event does not state.
+        """
+        from planner.story_blueprint_schema import resolve_scenes
+
+        if not isinstance(data, dict):
+            return data
+        fields = data
+        key_objects = str(fields.get("key_objects", "") or "")
+        declared = _inventory_items(key_objects)
+        cast = [
+            {"name": str(member.get("name", "")), "aliases": list(member.get("aliases") or [])}
+            for member in (data.get("cast") or [])
+            if isinstance(member, dict) and str(member.get("name", "")).strip()
+        ]
+        authored_scenes = data.get("scenes") or []
+        for index in range(len(authored_scenes)):
+            # Re-resolve after every scene write. resolve_scenes derives a later scene's
+            # entry_objects from the previous scene's exit_objects; holding one initial
+            # snapshot here would hide deterministic additions/removals from all later
+            # scenes and could make a restored key object disappear one scene later.
+            resolved_scenes = resolve_scenes(data)
+            scene = resolved_scenes[index]
+            if not isinstance(scene, dict) or not isinstance(authored_scenes[index], dict):
+                continue
+            event = str(scene.get("event", "") or "")
+            entry = _inventory_items(str(scene.get("entry_objects", "") or ""))
+            exit_items = _inventory_items(str(scene.get("exit_objects", "") or ""))
+            # People and bare place labels belong in presence/location fields, not object custody.
+            exit_items = [
+                item for item in exit_items
+                if not _is_cast_identity_inventory_item(item, cast) and _object_identity_tokens(item)
+            ]
+            tracked_entry = _tracked_key_object_items(", ".join(entry), key_objects, cast)
+            tracked_exit = _tracked_key_object_items(", ".join(exit_items), key_objects, cast)
+            additions: list[str] = []
+            for item in tracked_entry:
+                if any(_same_inventory_object(item, existing) for existing in tracked_exit):
+                    continue
+                disposed = any(
+                    bool(_OBJECT_DISPOSITION_RE.search(sentence))
+                    and bool(_object_identity_tokens(item) & _stemmed_content_tokens(sentence))
+                    for sentence in _event_sentences(event)
+                )
+                if not disposed:
+                    additions.append(item)
+                    tracked_exit.append(item)
+            for label in declared:
+                if not _event_acquires_key_object(label, event):
+                    continue
+                if any(_same_inventory_object(label, existing) for existing in exit_items + additions):
+                    continue
+                additions.append(label)
+            for item in additions:
+                if not any(_same_inventory_object(item, existing) for existing in exit_items):
+                    exit_items.append(item)
+            # Persist both additions and deterministic removals (e.g. a character accidentally
+            # emitted in EXIT_OBJECTS as though they were a prop).
+            authored_scenes[index]["exit_objects"] = ", ".join(exit_items) if exit_items else "none"
+        return data
+
     def _patch_scenes_once(
         self,
         mode: str,
@@ -3093,9 +3159,12 @@ class QwenDirector(
             ]
             for item in mentions:
                 notes.append(f"  FIX: {item}")
-                acquired = re.search(r"acquires key object ['\"]([^'\"]+)['\"]", item, re.I)
-                if acquired:
-                    obj = acquired.group(1)
+                # Object labels may legitimately contain apostrophes ("Dr. Varen's
+                # biometric key", "the station's emergency seal"). Anchor the closing
+                # quote to the validator's "in EVENT" suffix instead of stopping at
+                # the first apostrophe inside the object name.
+                obj = self._acquired_key_object_from_finding(item)
+                if obj:
                     notes.append(
                         f"  ACQUISITION/INVENTORY FIX: EVENT already shows this scene acquiring '{obj}'. "
                         f"Add '{obj}' to EXIT_OBJECTS in THIS same scene, preserve all other starting objects, "
@@ -3188,6 +3257,28 @@ class QwenDirector(
                         notes.append(
                             f"  FIX HOW: the state of '{obj}' changes between start and end. The event must name the object and "
                             "show the physical action that changes it; otherwise restore its starting state in exit_objects."
+                        )
+            for item in cleaned:
+                handoff = re.search(
+                    r"scene\s+0*(\d+)\s+event is not anchored to the previous scene(?:'s|s)? NEXT_CAUSE",
+                    item, re.I,
+                )
+                if handoff:
+                    target_scene = int(handoff.group(1))
+                    if number == target_scene:
+                        prior = (data.get("scenes") or [])[number - 2] if number > 1 else {}
+                        cause = as_text(prior.get("next_cause")) if isinstance(prior, dict) else ""
+                        notes.append(
+                            f"  CAUSAL HANDOFF FIX: this scene's EVENT must begin by visibly enacting the previous scene's "
+                            f"NEXT_CAUSE ({cause or 'the preceding consequence'}). Name the carried object/person/condition "
+                            "and show the next physical decision or consequence; repeating the same topic is insufficient."
+                        )
+                    elif number == target_scene - 1:
+                        following = (data.get("scenes") or [])[number] if number < total else {}
+                        next_event = as_text(following.get("event")) if isinstance(following, dict) else ""
+                        notes.append(
+                            f"  CAUSAL HANDOFF FIX: write this scene's NEXT_CAUSE as the concrete consequence that forces "
+                            f"Scene {target_scene:02d}'s next action. The following EVENT is: {next_event[:240] or 'not supplied'}"
                         )
             if any("has no NEXT_CAUSE handoff" in c for c in mentions):
                 following = ""
@@ -3849,8 +3940,9 @@ class QwenDirector(
         problems: list[str],
         *,
         source_character_names: list[str] | None = None,
+        advisory_findings: list[str] | None = None,
     ) -> str:
-        """Use one logical Architect revision, with at most six patch requests.
+        """Use one logical Architect revision and one bounded scene-patch request.
 
         Every patch is followed by deterministic re-validation. Omitted or unchanged requested
         scenes remain unresolved and are naturally requeued from the validator's current findings;
@@ -3862,14 +3954,16 @@ class QwenDirector(
         total = int(DIRECTOR_STORY_SCENES)
         data = copy.deepcopy(base_data)
         current = list(problems or [])
+        advisory_current = list(dict.fromkeys(str(x) for x in (advisory_findings or []) if str(x).strip()))
         data, current = self._reconcile_fates_and_map(mode, user_input, data, current, source_character_names)
         request_attempts = 0
         self._last_patch_preflight_blocked = False
         touches: dict[int, int] = {}
         last_signature = None
 
-        while current and request_attempts < int(self._PATCH_MAX_CALLS):
-            batches = self._patch_batches(current, data)
+        while (current or advisory_current) and request_attempts < int(self._PATCH_MAX_CALLS):
+            repair_queue = list(dict.fromkeys([*current, *advisory_current]))
+            batches = self._patch_batches(repair_queue, data)
             if not batches and self._patch_affected_plot_fields(current):
                 batches = [([], False)]  # a global-field-only correction is a valid bounded patch request
             if not batches:
@@ -3887,8 +3981,8 @@ class QwenDirector(
                 break
             scope_set = set(eligible_scope)
             relevant = []
-            requested_plot_fields = set(self._patch_affected_plot_fields(current))
-            for finding in current:
+            requested_plot_fields = set(self._patch_affected_plot_fields(repair_queue))
+            for finding in repair_queue:
                 text = str(finding)
                 numbers = {int(v) for v in re.findall(r"\bscenes?\s+0*(\d+)", text, re.I)}
                 if "SETUP_PAYOFF_MAP" in text:
@@ -3924,6 +4018,7 @@ class QwenDirector(
                     scope=eligible_scope,
                     validate=False,
                 )
+                data = self._reconcile_explicit_key_object_inventories(data)
             except RuntimeError as unusable:
                 message = str(unusable)
                 # Exact-context preflight failures are deterministic for an unchanged prompt. Do not
@@ -3946,14 +4041,17 @@ class QwenDirector(
             for number in eligible_scope:
                 touches[number] = touches.get(number, 0) + 1
             current = self._blueprint_findings(mode, user_input, data, source_character_names)
+            advisory_current = list(getattr(self, "_last_story_blueprint_warnings", []) or [])
             data, current = self._reconcile_fates_and_map(mode, user_input, data, current, source_character_names)
             patch_result = dict(getattr(self, "_last_patch_result", {}) or {})
             patch_result["request_attempt"] = request_attempts
             patch_result["actual_model_patch_calls"] = int(getattr(self, "_architect_patch_calls", 0) or 0)
             patch_result["remaining_findings"] = list(current)
+            patch_result["advisory_findings_requested"] = list(advisory_findings or [])
+            patch_result["advisory_findings_remaining"] = list(advisory_current)
             patch_result["scene_touch_counts"] = {str(k): v for k, v in touches.items()}
             self._last_patch_result = patch_result
-            if not current:
+            if not current and not advisory_current:
                 print(
                     f"[QWEN] story_architecture patch_repair=complete requests={request_attempts} "
                     f"model_patch_calls={int(getattr(self, '_architect_patch_calls', 0) or 0)}",
@@ -4000,7 +4098,9 @@ class QwenDirector(
             "request_attempts": request_attempts,
             "request_budget": int(self._PATCH_MAX_CALLS),
             "remaining_findings": [],
-            "completed": True,
+            "advisory_findings_remaining": list(getattr(self, "_last_story_blueprint_warnings", []) or []),
+            "hard_contracts_passed": True,
+            "completed": not bool(getattr(self, "_last_story_blueprint_warnings", []) or []),
         }
         return blueprint
 
@@ -4058,6 +4158,7 @@ class QwenDirector(
                     return self._patch_story_blueprint(
                         mode, user_input, base_data, problems,
                         source_character_names=source_character_names,
+                        advisory_findings=advisory_findings,
                     )
                 feedback = self._revision_feedback(
                     problems,
