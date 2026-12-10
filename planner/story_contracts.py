@@ -50,6 +50,8 @@ ACTION_VERBS = (
     r"lift\w*|pull\w*|push\w*|kneel\w*|sits?|sitting|sat|wait\w*|watch\w*|face\w*|"
     r"step\w*|mov\w*|emerge\w*|join\w*|leaves?|leaving|left|depart\w*|return\w*|look\w*|"
     r"listen\w*|remain\w*|work\w*|lean\w*|crouch\w*|slide\w*|pause\w*|"
+    r"press\w*|clutch\w*|navigat\w*|approach\w*|descend\w*|hover\w*|harden\w*|"
+    r"stud(?:y|ies|ied|ying)|trace\w*|fumble\w*|tighten\w*|"
     r"inspect\w*|examin\w*|compare\w*|record\w*|write\w*|read\w*|"
     r"speak\w*|address\w*|signal\w*|meet\w*|introduc\w*|identify\w*|"
     r"recogniz\w*|gesture\w*|embrac\w*|point\w*|nod\w*|smil\w*|frown\w*"
@@ -94,6 +96,7 @@ TRAVEL_RE = re.compile(
     r"\b(arriv\w*|enter\w*|reach\w*|travel\w*|walk\w*|drive\w*|cross\w*|climb\w*|"
     r"descend\w*|return\w*|follow\w*|move\w*|head\w*|board\w*|sail\w*|ride\w*|"
     r"disappear\w*|withdraw\w*|vanish\w*|depart\w*|slip away|go\w*|separate\w*|"
+    r"run\w*|sprint\w*|burst\w*|rush\w*|"
     r"take shelter|seek shelter|retreat\w*|duck inside|shelter\w* inside|"
     r"hours later|next morning|by dawn|after sunset|at daybreak|the following day)\b",
     re.I,
@@ -153,7 +156,7 @@ def _event_explicitly_assigns_death(event: str, item: dict[str, Any]) -> bool:
     return False
 
 # Printed in the diagnostic artifacts so the code version that ran is unambiguous.
-CONTRACTS_REVISION = "2026-12-09.7.0"
+CONTRACTS_REVISION = "2026-12-10.1.0"
 
 # Hard findings cover structural facts and continuity contradictions: missing/invalid structure,
 # impossible cast state, ungrounded setup/payoff evidence, physical location jumps, and declared key-object
@@ -249,7 +252,7 @@ def word_tokens(value: str) -> list[str]:
     # Normalize possessives to their lexical base. Without this, "Elara's" and
     # "Elara" never intersect, creating false causal-handoff warnings.
     result: list[str] = []
-    for token in re.findall(r"[A-Za-z0-9][A-Za-z0-9'’-]*", str(value or "")):
+    for token in re.findall(r"[A-Za-z0-9](?:[A-Za-z0-9'’-]*[A-Za-z0-9])?", str(value or "")):
         normalized = token.casefold()
         normalized = re.sub(r"['’]s$", "", normalized)
         if normalized:
@@ -287,7 +290,7 @@ _SCENE_LOCAL_MOVE_RE = re.compile(
     r"tak(?:e|es|ing)\s+shelter|took\s+shelter|seek(?:s|ing)?\s+shelter|sought\s+shelter|"
     r"retreat\w*|duck(?:s|ed|ing)?\s+inside|shelter\w*\s+inside|"
     r"arriv\w*\s+(?:at|in|inside|to)|"
-    r"(?:proceed\w*|venture\w*|crawl\w*|slip\w*|sneak\w*|stumbl\w*|rush\w*|dash\w*)\s+"
+    r"(?:proceed\w*|venture\w*|crawl\w*|slip\w*|sneak\w*|stumbl\w*|rush\w*|dash\w*|sprint\w*|burst\w*)\s+"
     r"(?:to|into|inside|through|down|up|toward|towards|past|across)|"
     r"head(?:s|ed|ing)?\s+(?:to|for|toward|towards|down|up|into|out)|"
     r"(?:lead|leads|led|leading|guid(?:e|es|ed|ing)|follow(?:s|ed|ing)?|usher(?:s|ed|ing)?|drag(?:s|ged|ging)?|haul(?:s|ed|ing)?)"
@@ -769,6 +772,10 @@ _PLOT_GENERIC_ANCHORS = {
     "made", "must", "need", "needs", "needed", "because", "therefore", "warning", "warns",
     "warned", "link", "links", "linked", "death", "dies", "died", "true", "nature",
     "security", "protocol", "protocols", "contents", "access", "station", "vault", "room",
+    "label", "labels", "labeled", "labelled", "formula", "formulas",
+    "leav", "leave", "leaves", "left", "die", "dies", "died", "death", "retriev", "find",
+    "discover", "inspect", "read", "measur", "test", "examin", "scan", "review", "check",
+    "detect", "observ", "notic", "spot", "uncover", "handle", "pick", "take", "calibrat",
     "control", "archive", "archives", "laboratory", "laboratories", "lab", "arctic",
     "storm", "experiment", "instability", "unstable", "result", "results", "consequence",
 }
@@ -814,7 +821,13 @@ _PLOT_EVIDENCE_ACTION_RE = re.compile(
 _PLOT_PERCEPTION_RE = re.compile(
     r"\b(?:notic\w*|spot\w*|sees?|saw|seen|hear\w*|heard|sens\w*|watch\w*|examin\w*|inspect\w*|"
     r"stud(?:y|ies|ied|ying)|scan\w*|analy[sz]\w*|review\w*|check\w*|detect\w*|observ\w*|"
-    r"bypass\w*|overrid\w*|insert\w*|swipe\w*|operat\w*|deploy\w*|authori[sz]\w*|uncover\w*|glimps\w*)\b", re.I,
+    r"bypass\w*|overrid\w*|insert\w*|swipe\w*|operat\w*|deploy\w*|authori[sz]\w*|uncover\w*|glimps\w*|measur\w*|weigh\w*|calibrat\w*)\b", re.I,
+)
+_PLOT_PHYSICAL_EVIDENCE_ACTION_RE = re.compile(
+    r"\b(?:find\w*|discover\w*|read\w*|inspect\w*|measur\w*|retriev\w*|"
+    r"test\w*|examin\w*|scan\w*|review\w*|check\w*|detect\w*|observ\w*|search\w*|"
+    r"notic\w*|spot\w*|uncover\w*|handle\w*|pick\w*\s+up|take\w*|"
+    r"calibrat\w*|weigh\w*|analy[sz]\w*)\b", re.I,
 )
 # An object shown for the first time ("revealing a canister") is a discovery, like find/locate.
 _OBJECT_DISCOVERY_RE = re.compile(r"\b(?:reveal\w*|uncover\w*|spot\w*|notic\w*|glimps\w*|expos\w*)\b", re.I)
@@ -921,32 +934,84 @@ def _event_sentence_windows(event: str, max_sentences: int = 3) -> list[str]:
     return windows
 
 
+def _required_plot_anchor_overlap(anchors: set[str]) -> int:
+    """Require enough distinctive evidence words to avoid topic-only false matches."""
+    if not anchors:
+        return 1
+    if len(anchors) == 1:
+        return 1
+    return min(3, max(2, int(len(anchors) * 0.70 + 0.999)))
+
+
+def _plot_evidence_action_re() -> re.Pattern:
+    return re.compile(
+        r"(?:" + _PLOT_EVIDENCE_ACTION_RE.pattern + r"|" + _PLOT_PERCEPTION_RE.pattern + r"|"
+        + _OBJECT_CUSTODY_RE.pattern + r"|" + KNOWLEDGE_RE.pattern + r")",
+        re.I,
+    )
+
+
+def _actor_is_subject_of_plot_action(sentence: str, member: dict[str, Any]) -> bool:
+    """Require a canonical name/alias before the action in the same sentence.
+
+    This deliberately rejects a person mentioned as the object of someone else's action
+    (for example, "They find Dr. Varen") and rejects actor/action/evidence joins across
+    sentence boundaries. A few modifiers between the name and verb are allowed.
+    """
+    action = _plot_evidence_action_re().pattern
+    for surface in _name_surfaces(str(member.get("name", "")), member.get("aliases", [])):
+        if not surface:
+            continue
+        actor_action = re.compile(
+            r"(?<!\w)" + re.escape(surface)
+            + r"(?:(?:\s+|[,;:]\s+)(?![.!?])[A-Za-z][A-Za-z'’-]*){0,12}\s+"
+            + action,
+            re.I,
+        )
+        if actor_action.search(sentence):
+            return True
+    return False
+
+
 def _plot_event_anchor_is_grounded(
     field_value: str, event: str, cast: list[dict[str, Any]],
 ) -> bool:
-    """Require distinctive evidence and a real action inside one EVENT, allowing adjacent sentences."""
+    """Require distinctive evidence and its handling/interpretation in one EVENT sentence."""
     anchors = _distinctive_plot_tokens(field_value, cast)
     if not anchors:
         return False
-    for window in _event_sentence_windows(event, 3):
-        window_anchors = _distinctive_plot_tokens(window, cast)
-        if anchors & window_anchors and (
-            OBJECT_CHANGE_RE.search(window)
-            or KNOWLEDGE_RE.search(window)
-            or _PLOT_EVIDENCE_ACTION_RE.search(window)
-            or _PLOT_PERCEPTION_RE.search(window)
-        ):
+    required = _required_plot_anchor_overlap(anchors)
+    action = _plot_evidence_action_re()
+    for sentence in _event_sentences(event):
+        sentence = sentence.strip()
+        if not sentence:
+            continue
+        shared = anchors & _distinctive_plot_tokens(sentence, cast)
+        if len(shared) >= required and action.search(sentence):
             return True
     return False
 
 
 def _named_actor_plot_action_is_grounded(
-    field_value: str, event: str, cast: list[dict[str, Any]],
+    field_value: str, event: str, cast: list[dict[str, Any]], *, physical_only: bool = False,
 ) -> bool:
-    """A mapped plant/payoff requires a named on-screen person and the evidence action in one scene."""
-    for window in _event_sentence_windows(event, 3):
-        if _plot_event_anchor_is_grounded(field_value, window, cast) and any(
-            _name_is_present(window, member) for member in cast
+    """A mapped plant/payoff requires one named actor, distinctive evidence and action in one sentence.
+
+    ``physical_only`` is used for PLANTs: learning about a topic or repeating a warning does not
+    prove that a character physically discovered, read, inspected, measured, retrieved or tested it.
+    """
+    anchors = _distinctive_plot_tokens(field_value, cast)
+    if not anchors:
+        return False
+    required = _required_plot_anchor_overlap(anchors)
+    action = _PLOT_PHYSICAL_EVIDENCE_ACTION_RE if physical_only else _plot_evidence_action_re()
+    for sentence in _event_sentences(event):
+        sentence = sentence.strip()
+        if not sentence or len(anchors & _distinctive_plot_tokens(sentence, cast)) < required:
+            continue
+        if action.search(sentence) and any(
+            _actor_is_subject_of_plot_action(sentence, member)
+            for member in cast if isinstance(member, dict)
         ):
             return True
     return False
@@ -965,7 +1030,7 @@ _OBJECT_ENVIRONMENT_WORDS = {"storm", "weather", "wind", "snow", "ice", "darknes
 # mistaken for acquiring a separately declared "station's emergency override panel".
 _OBJECT_GENERIC_LOCATION_WORDS = {
     "station", "facility", "building", "room", "bay", "corridor", "level", "floor",
-    "entrance", "doorway", "hatch", "passage", "tunnel",
+    "entrance", "doorway", "hatch", "passage", "tunnel", "vault", "access",
 }
 
 
@@ -1031,25 +1096,70 @@ _NONPORTABLE_KEY_OBJECTS = {
 
 
 def _event_acquires_key_object(label: str, event: str) -> bool:
-    """True only for a completed acquisition of a declared object, not a nearby place-name match."""
+    """Require a completed acquisition of the declared prop in the same sentence.
+
+    A three-sentence window can accidentally combine "finds Dr. Varen" with a later
+    mention of a "biometric key requirement", or treat "discovers the emergency seal
+    is failing" as physically acquiring the seal. Neither is an inventory acquisition.
+    """
     anchors = _object_identity_tokens(label)
     if not anchors:
         return False
-    # Multiword props need at least two distinctive identity tokens in the same EVENT window;
-    # single-token props (e.g. "keycard") still have one unambiguous anchor.
     required_overlap = 1 if len(anchors) == 1 else 2
-    for window in _event_sentence_windows(str(event or ""), 3):
-        overlap = anchors & _stemmed_content_tokens(window)
-        if len(overlap) >= required_overlap and _OBJECT_ACQUISITION_RE.search(window) and not _OBJECT_DISPOSITION_RE.search(window):
-            return True
+    status_predicate = re.compile(
+        r"\b(?:is|are|was|were|has|have|had|remains?|appears?|seems?)\s+"
+        r"(?:failing|damaged|broken|sealed|unsealed|missing|active|inactive|offline|"
+        r"leaking|overheating|unstable|destroyed|locked|unlocked)\b",
+        re.I,
+    )
+    for sentence in _event_sentences(str(event or "")):
+        tokens = _stemmed_content_tokens(sentence)
+        overlap = anchors & tokens
+        acquisition = _OBJECT_ACQUISITION_RE.search(sentence)
+        if len(overlap) < required_overlap or not acquisition or _OBJECT_DISPOSITION_RE.search(sentence):
+            continue
+        # If the alleged object is followed by a state predicate, the character has
+        # discovered its condition, not taken custody of the physical object.
+        anchor_positions = [
+            match.start() for match in re.finditer(r"\b[A-Za-z][A-Za-z'-]*\b", sentence)
+            if _stemmed_content_tokens(match.group(0)) & anchors
+        ]
+        if anchor_positions:
+            last_anchor_end = max(
+                match.end() for match in re.finditer(r"\b[A-Za-z][A-Za-z'-]*\b", sentence)
+                if _stemmed_content_tokens(match.group(0)) & anchors
+            )
+            tail = sentence[last_anchor_end:last_anchor_end + 48]
+            if status_predicate.match(tail.strip()):
+                continue
+        return True
     return False
 
 
-def _tracked_key_object_items(inventory: str, key_objects: str) -> list[str]:
-    """Restrict continuity enforcement to props explicitly declared as story key objects.
+def _is_cast_identity_inventory_item(item: str, cast: list[dict[str, Any]] | None = None) -> bool:
+    """Return true only when an inventory entry is a person's exact name/alias, not their prop."""
+    raw_item = TITLE_RE.sub("", str(item or "").strip())
+    item_norm = re.sub(r"[^a-z0-9]+", " ", raw_item.casefold()).strip()
+    if not item_norm:
+        return False
+    for member in cast or []:
+        if not isinstance(member, dict):
+            continue
+        for surface in _name_surfaces(str(member.get("name", "")), member.get("aliases", [])):
+            surface = TITLE_RE.sub("", str(surface).strip())
+            surface_norm = re.sub(r"[^a-z0-9]+", " ", surface.casefold()).strip()
+            if item_norm == surface_norm:
+                return True
+    return False
 
-    Scene ledgers may also mention weather, voices, debris, bodies, doors and fixed set pieces.
-    Those are not automatically portable plot props and should not trigger a false object-custody failure.
+
+def _tracked_key_object_items(
+    inventory: str, key_objects: str, cast: list[dict[str, Any]] | None = None,
+) -> list[str]:
+    """Track declared portable props, never a cast member mistaken for their namesake prop.
+
+    Scene ledgers may also mention weather, voices, debris, bodies, doors, fixed set pieces,
+    or people. Those are not portable plot props and must not satisfy a key-object ledger.
     """
     declared = _inventory_items(key_objects)
     portable = [
@@ -1059,7 +1169,9 @@ def _tracked_key_object_items(inventory: str, key_objects: str) -> list[str]:
     ]
     return [
         item for item in _inventory_items(inventory)
-        if any(_same_inventory_object(item, key_item) for key_item in portable)
+        if not _is_cast_identity_inventory_item(item, cast)
+        and bool(_object_identity_tokens(item))
+        and any(_same_inventory_object(item, key_item) for key_item in portable)
     ]
 
 
@@ -1113,7 +1225,7 @@ def validate_blueprint_state_contract(blueprint: str, expected_scenes: int = 12)
         payoff_event = parse_scene_state(beats[payoff_scene]).get("EVENT", "")
         # Character names, locations and generic verbs cannot prove that an object/evidence
         # plant or payoff actually occurs. Require a distinctive planted anchor in the named EVENT.
-        if not _named_actor_plot_action_is_grounded(plant_detail, plant_event, cast):
+        if not _named_actor_plot_action_is_grounded(plant_detail, plant_event, cast, physical_only=True):
             errors.append(
                 f"SETUP_PAYOFF_MAP plant in scene {plant_scene:02d} must show a named character physically discovering, "
                 "reading, inspecting, measuring, retrieving or testing the distinctive evidence in that scene's EVENT"
@@ -1342,8 +1454,8 @@ def validate_blueprint_state_contract(blueprint: str, expected_scenes: int = 12)
         prior_exit_text = str(prior.get("EXIT_OBJECTS", "") or "").strip()
         current_entry_text = str(current.get("ENTRY_OBJECTS", "") or "").strip()
         key_objects = fields.get("KEY_OBJECTS", "")
-        prior_items = _tracked_key_object_items(prior_exit_text, key_objects)
-        entry_items = _tracked_key_object_items(current_entry_text, key_objects)
+        prior_items = _tracked_key_object_items(prior_exit_text, key_objects, cast)
+        entry_items = _tracked_key_object_items(current_entry_text, key_objects, cast)
         unmatched_entry = list(entry_items)
         for prior_item in prior_items:
             match_index = next((i for i, item in enumerate(unmatched_entry)
@@ -1363,8 +1475,8 @@ def validate_blueprint_state_contract(blueprint: str, expected_scenes: int = 12)
 
         # Validate only declared plot-critical props. Fixed set pieces, atmosphere, voices and debris
         # may appear in the descriptive inventory without becoming portable custody-tracked objects.
-        entry_items = _tracked_key_object_items(current.get("ENTRY_OBJECTS", ""), key_objects)
-        exit_items = _tracked_key_object_items(current.get("EXIT_OBJECTS", ""), key_objects)
+        entry_items = _tracked_key_object_items(current.get("ENTRY_OBJECTS", ""), key_objects, cast)
+        exit_items = _tracked_key_object_items(current.get("EXIT_OBJECTS", ""), key_objects, cast)
         remaining_exit = list(exit_items)
         changed_items: list[str] = []
         for entry_item in entry_items:
@@ -1396,7 +1508,7 @@ def validate_blueprint_state_contract(blueprint: str, expected_scenes: int = 12)
     for scene_number in range(1, expected_scenes + 1):
         state = parse_scene_state(beats[scene_number])
         event = state.get("EVENT", "")
-        exit_items = _tracked_key_object_items(state.get("EXIT_OBJECTS", ""), key_objects)
+        exit_items = _tracked_key_object_items(state.get("EXIT_OBJECTS", ""), key_objects, cast)
         for label in declared_key_labels:
             if not _event_acquires_key_object(label, event):
                 continue
@@ -1533,7 +1645,7 @@ def _is_isolated_sentence_opener(story: str, match: re.Match, candidate: str) ->
 
 POSSESSIVE_BODY = (
     r"hands?|fingers?|eyes?|voice|breath|arms?|shoulders?|face|lips?|feet|footsteps?|gaze|head|knees?|"
-    r"mouth|jaw|palms?|pulse|heartbeat|chest|legs?|thumbs?|knuckles?|wrists?|fists?"
+    r"mouth|jaw|palms?|pulse|heartbeat|chest|legs?|thumbs?|knuckles?|wrists?|fists?|expression"
 )
 POSSESSIVE_ACTION_EXTRA = (
     r"tighten\w*|trembl\w*|clench\w*|curl\w*|twitch\w*|flutter\w*|shak\w*|grip\w*|grasp\w*|press\w*|"
