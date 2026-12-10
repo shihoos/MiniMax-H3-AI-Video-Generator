@@ -3430,7 +3430,7 @@ class QwenDirector(
                 continue
             if plant_scene in affected and re.search(rf"plant in scene 0*{plant_scene}\b", joined_findings, re.I):
                 required_event_lines.append(
-                    f"S{plant_scene:02d} EVENT must show a named cast member physically finding, reading or inspecting: "
+                    f"S{plant_scene:02d} EVENT must show a named cast member physically finding, reading, inspecting or testing the distinctive evidence of this plant: "
                     f"{short_text(pair.get('plant'))}"
                 )
             if payoff_scene in affected and re.search(
@@ -3704,7 +3704,7 @@ class QwenDirector(
         if not blueprint or not self._only_bookkeeping_left():
             return False
         remaining = [str(e) for e in self._last_story_quality_errors]
-        print(f"[QWEN] story_architecture accepted_with_warnings={len(remaining)} (move, object or arrival/exit wording only)", flush=True)
+        print(f"[QWEN] story_architecture accepted_with_warnings={len(remaining)} (non-blocking: move, object or arrival/exit wording; the Author prompt lists every presence change to show)", flush=True)
         for item in remaining:
             print(f"[QWEN]   warning: {item[:220]}", flush=True)
         self._last_story_contract_warnings = list(getattr(self, "_last_story_contract_warnings", None) or []) + remaining
@@ -4448,8 +4448,17 @@ class QwenDirector(
                 # Rebuild from the validated Architect plan. Do not lock the revision to a defective draft's
                 # duplicated/unfinished events; use the failed prose only to target thin or repeated scenes.
                 print("[QWEN] story_author revision=1/1 mode=rebuild_from_validated_architecture", flush=True)
+            elif (scene_plan := self._story_scene_patch_plan(draft, problems, base_user=story_user)):
+                revision_user, patch_scenes = scene_plan
+                kwargs = {**kwargs, "scene_patch": {"draft": draft, "scenes": patch_scenes}}
+                print(
+                    f"[QWEN] story_author revision=1/1 mode=rewrite_flagged_scenes scenes={patch_scenes}; "
+                    "all other scenes kept verbatim, no repair call",
+                    flush=True,
+                )
             else:
                 revision_user = story_user + self._revision_feedback(problems, "story")
+                revision_user = revision_user.replace("Return the complete revised story in the required JSON schema only.", "")
                 found = [int(m) for m in re.findall(r"(?im)^[ \t]*\[\[SCENE_(\d{2})\]\]", draft)]
                 if found and found != list(range(1, DIRECTOR_STORY_SCENES + 1)):
                     spent = len(re.findall(r"\b[\w'’-]+\b", draft)) // max(1, len(found))
@@ -4478,6 +4487,128 @@ class QwenDirector(
             return self._generate_story_once_impl(
                 mode, user_input, story_system, revision_user, **kwargs,
             )
+
+    @staticmethod
+    def _splice_scene_patch(draft: str, model_text: str, scenes: list[int]) -> str:
+        """Re-attach every approved scene of the first draft verbatim and take only the requested scenes from the model."""
+        marker = re.compile(r"(?im)^[ \t]*\[\[SCENE_(\d{2})\]\][ \t]*(?:\n|[ \t]+|$)")
+        old = [re.sub(r"^\s*\[\[SCENE_\d{2}\]\]\s*", "", part.strip()) for part in re.split(r"\n\s*\n+", str(draft or "")) if part.strip()]
+        wanted = sorted(set(int(n) for n in scenes))
+        hits = list(marker.finditer(model_text))
+        found = [int(m.group(1)) for m in hits]
+        if len(old) != int(DIRECTOR_STORY_SCENES) or found != wanted:
+            raise ValueError(
+                f"Scene revision must contain exactly scene markers {wanted} (found {found}). "
+                "The approved scenes were not changed and nothing was repaired locally."
+            )
+        new_text: dict[int, str] = {}
+        for index, hit in enumerate(hits):
+            end = hits[index + 1].start() if index + 1 < len(hits) else len(model_text)
+            body = re.sub(r"\s*\n\s*", " ", model_text[hit.end():end].strip())
+            if not body:
+                raise ValueError(f"Scene revision returned an empty SCENE_{found[index]:02d}.")
+            new_text[found[index]] = body
+        return "\n\n".join(
+            f"[[SCENE_{number:02d}]] {new_text.get(number, old[number - 1])}"
+            for number in range(1, int(DIRECTOR_STORY_SCENES) + 1)
+        )
+
+    @staticmethod
+    def _story_scene_patch_plan(draft: str, problems: list[str], *, base_user: str) -> tuple[str, list[int]] | None:
+        """Plan an Author revision that rewrites only the scenes the hard gate named (one request, local splice).
+
+        A full re-ask makes Qwen summarize: the last run shrank from 1,660 to 1,036 words and died on the 1,400 floor.
+        Returns (revision_user, scene_numbers) or None when any finding cannot be tied to specific scenes.
+        """
+        if not base_user.strip():
+            return None
+        paragraphs = [
+            re.sub(r"^\s*\[\[SCENE_\d{2}\]\]\s*", "", part.strip())
+            for part in re.split(r"\n\s*\n+", str(draft or "")) if part.strip()
+        ]
+        total = int(DIRECTOR_STORY_SCENES)
+        if len(paragraphs) != total:
+            return None
+        targets: set[int] = set()
+        for problem in problems:
+            text = str(problem)
+            found = False
+            for pattern in (
+                r"Author (?:payoff|plant) in scene\s+0*(\d+)",
+                r"^Scene\s+0*(\d+)\s+does not (?:show|enact)",
+                r"scene\s+0*(\d+)\s+climax choice",
+                r"scene\s+0*(\d+)\s+does not enact",
+            ):
+                match = re.search(pattern, text, re.I)
+                if match:
+                    targets.add(int(match.group(1)))
+                    found = True
+                    break
+            if found:
+                continue
+            term = re.search(r"unseeded[^:]*(?:relationship|relative)[^:]*:\s*([A-Za-z' -]+?)\s*$", text, re.I)
+            if term:
+                word = term.group(1).strip().split()[-1]
+                hit = [i for i, para in enumerate(paragraphs, 1) if re.search(rf"\b{re.escape(word)}s?\b", para, re.I)]
+                if not hit:
+                    return None
+                targets.update(hit)
+                continue
+            cast = re.search(r"CAST continuity: '[^']+' disappears from planned scenes? ([\d,\- and]+?) and reappears in scene\s+0*(\d+)", text, re.I)
+            if cast:
+                span = [int(v) for v in re.findall(r"\d+", cast.group(1))]
+                hit = list(range(min(span), max(span) + 1)) if span else []
+                if not hit or len(hit) > 3:
+                    return None
+                targets.update(hit)
+                continue
+            dead = re.search(r"dead character '([^']+)' physically acts/speaks after scene\s+0*(\d+)", text, re.I)
+            if dead:
+                names = [n for n in re.split(r"\s+", dead.group(1)) if len(n) >= 3]
+                after = int(dead.group(2))
+                hit = [
+                    i for i, para in enumerate(paragraphs, 1)
+                    if i > after and any(re.search(rf"\b{re.escape(n)}\b", para) for n in names)
+                ]
+                if not hit:
+                    return None
+                targets.update(hit)
+                continue
+            return None
+        targets = {n for n in targets if 1 <= n <= total}
+        if not targets or len(targets) > 5:
+            return None
+        order = sorted(targets)
+        findings = "\n".join("- " + " ".join(str(p).split())[:300] for p in problems)
+        current = []
+        for n in order:
+            current.append(f"CURRENT SCENE {n:02d} ({len(paragraphs[n - 1].split())} words):\n{paragraphs[n - 1]}")
+        context = []
+        for n in order:
+            if n > 1 and (n - 1) not in targets:
+                context.append(f"Scene {n - 1:02d} ends: ...{' '.join(paragraphs[n - 2].split()[-45:])}")
+            if n < total and (n + 1) not in targets:
+                context.append(f"Scene {n + 1:02d} begins: {' '.join(paragraphs[n].split()[:45])}...")
+        wanted_words = max(int(STORY_WORDS_PER_SCENE), max(len(paragraphs[n - 1].split()) for n in order))
+        wanted_words = min(wanted_words, int(STORY_WRITER_WORDS_PER_SCENE))
+        revision_user = (
+            base_user.rstrip()
+            + "\n\nAUTHOR SCENE REVISION — THIS OVERRIDES THE EARLIER INSTRUCTION TO WRITE ALL "
+            + f"{total} BLOCKS. The draft is approved except for the scenes named below; every other scene is kept "
+            + "word for word by the application. These hard checks failed:\n"
+            + findings
+            + "\n\nREWRITE ONLY SCENE " + ", ".join(f"{n:02d}" for n in order) + ".\n\n"
+            + "\n\n".join(current)
+            + ("\n\nCONTEXT (do not rewrite):\n" + "\n".join(context) if context else "")
+            + f"\n\nFor each rewritten scene follow the VALIDATED PLOT ARCHITECTURE for that scene. Show the named "
+            + "character physically doing the required action inside the scene itself, with its visible consequence "
+            + "(an intention or a later claim does not count). Keep what already works in the current text. "
+            + f"Write about {wanted_words} words per scene (firm ceiling {int(STORY_WRITER_WORDS_PER_SCENE)}), one "
+            + "paragraph each. Do not mention a wife, husband, child, parent or other relative unless the "
+            + "architecture's RELATIONSHIPS lists it, and never let a dead character act or speak after their "
+            + "death scene. Return ONLY the rewritten scene blocks, each starting with its [[SCENE_NN]] marker, in order."
+        )
+        return revision_user, order
 
     @staticmethod
     def _splice_locked_prefix(locked_text: str, model_text: str) -> str:
@@ -4678,6 +4809,7 @@ class QwenDirector(
         source_character_names: list[str],
         story_blueprint: str | None = None,
         locked_prefix: str = "",
+        scene_patch: dict | None = None,
     ) -> tuple[str, bool]:
         """Write one complete story completion in non-thinking mode from the causal blueprint.
 
@@ -4737,6 +4869,14 @@ class QwenDirector(
             # approved first half verbatim, locally (no model call).
             try:
                 raw = self._splice_locked_prefix(locked_text, str(raw or ""))
+            except ValueError as exc:
+                self._last_story_draft = str(raw or "")
+                raise RuntimeError(failure_prefix + str(exc)) from exc
+        if scene_patch:
+            # Scene revision: accept ONLY the rewritten scenes from the model; every other scene of the first draft
+            # is re-attached verbatim, locally (no model call). A rejected scene cannot shrink the whole story.
+            try:
+                raw = self._splice_scene_patch(str(scene_patch.get("draft") or ""), str(raw or ""), list(scene_patch.get("scenes") or []))
             except ValueError as exc:
                 self._last_story_draft = str(raw or "")
                 raise RuntimeError(failure_prefix + str(exc)) from exc
