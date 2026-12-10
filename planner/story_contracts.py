@@ -860,7 +860,16 @@ _CLIMAX_ACTION_RE = re.compile(
 def _scene10_enacts_climax_choice(choice: str, event: str, cast: list[dict[str, Any]]) -> bool:
     """Require Scene 10 to complete one of the concrete alternatives in CLIMAX_CHOICE, not just intend it."""
     raw = _strip_cast_surfaces(str(choice or ""), cast)
-    alternatives = re.split(r"\bor\b|\brather than\b|\binstead of\b", raw, maxsplit=1, flags=re.I)
+    # Qwen often numbers the alternatives, "(1) Release the cure ... (2) Seal the vault ...", with no "or" between them.
+    numbered = re.split(
+        r"\(\s*(?:[1-9]|[A-Ba-b])\s*\)|(?<![\w.])(?:[1-9]|[A-Ba-b])\)\s|\boption\s*(?:[1-9]|[A-Ba-b])\s*[:.\-]",
+        raw,
+    )
+    numbered = [part.strip(" ;,.:") for part in numbered[1:] if part.strip(" ;,.:")]
+    if len(numbered) >= 2:
+        alternatives = numbered
+    else:
+        alternatives = re.split(r"\bor\b|\brather than\b|\binstead of\b|\bversus\b|\bvs\.?(?=\s)", raw, maxsplit=1, flags=re.I)
     if len(alternatives) < 2:
         return False
     # An infinitive governed by decide/plan/intend/promise/try is an intention, not an enacted payoff.
