@@ -1664,8 +1664,8 @@ def test_architect_and_author_get_only_informed_hard_gate_revisions():
         )
 
         still_rejected, users = architect([json.dumps(broken), *([json.dumps(broken)] * 6)])
-        _assert(isinstance(still_rejected, RuntimeError) and len(users) == 7,
-                "unchanged requested scenes must be requeued, but the one logical revision must stop at six patch requests")
+        _assert(isinstance(still_rejected, RuntimeError) and len(users) == 2,
+                "the Architect repair is ONE request: initial call + one patch call, never a requeue of unchanged scenes")
 
         # An Author draft rejected by a content contract may receive one informed revision.
         author = QwenDirector.__new__(QwenDirector)
@@ -2597,8 +2597,8 @@ def test_author_prompt_scene_budget_and_architect_reasoning_budgets_are_trace_al
     _assert("patch_thinking_reserve = int(DIRECTOR_STORY_PLAN_THINKING_BUDGET)" in source
             and "thinking_token_budget=int(DIRECTOR_STORY_PLAN_THINKING_BUDGET)" in source,
             "initial Architect and scene patch calls must use the same runtime-configured reasoning budget")
-    _assert("_PATCH_MAX_CALLS = 6" in source or "patch_call_budget = 6" in source,
-            "the six-request Architect patch ceiling must remain available for omitted/unchanged-scene requeues")
+    _assert("_PATCH_MAX_CALLS = 1" in source,
+            "the Architect repair must be exactly one model request carrying every repairable finding")
 
 def test_camera_vocabulary_is_enforced_and_aliases_are_normalized():
     from planner.qwen_director import QwenDirector
@@ -3041,7 +3041,7 @@ def test_scene10_climax_reference_does_not_request_global_choice_rewrite():
 
 
 
-def test_architect_patch_batches_do_not_send_all_failed_scenes_in_one_prompt():
+def test_architect_repair_is_one_call_carrying_every_failed_scene():
     from planner.qwen_director import QwenDirector
 
     director = QwenDirector.__new__(QwenDirector)
@@ -3066,13 +3066,11 @@ def test_architect_patch_batches_do_not_send_all_failed_scenes_in_one_prompt():
         "scene 12 has no NEXT_CAUSE handoff",
     ]
     batches = director._patch_batches(problems, data)
-    _assert(batches[0] == ([4, 5, 7, 10], True),
-            f"both failed setup/payoff pairs should be repaired together first, got {batches!r}")
-    _assert(all(0 < len(scenes) <= 5 for scenes, _ in batches),
-            f"scene repair batches must remain at or below five scenes: {batches!r}")
-    covered = set().union(*(set(scenes) for scenes, _ in batches))
-    _assert({1, 3, 7, 9, 11, 12}.issubset(covered),
-            f"non-map scene findings must also be queued after the map pair: {batches!r}")
+    _assert(len(batches) == 1 and batches[0][1] is True,
+            f"all findings must go into ONE repair batch, got {batches!r}")
+    covered = set(batches[0][0])
+    _assert({1, 3, 4, 5, 7, 9, 10, 11, 12}.issubset(covered),
+            f"the single batch must carry map-pair and ordinary scene findings together: {batches!r}")
 
 
 def test_object_acquisition_gate_ignores_generic_station_location_and_reach_intent():
@@ -3842,7 +3840,7 @@ def main():
         test_compact_shot_batch_schema_omits_derived_and_empty_fields,
         test_compact_shot_prompt_example_is_valid_json,
         test_author_prompt_pair_is_consistent_about_scene_allocation,
-        test_architect_patch_batches_do_not_send_all_failed_scenes_in_one_prompt,
+        test_architect_repair_is_one_call_carrying_every_failed_scene,
         test_object_acquisition_gate_ignores_generic_station_location_and_reach_intent,
         test_architect_budget_preflight_failure_is_not_retried_six_times,
         test_character_schema_does_not_silently_cap_qwen_cast_at_32,
