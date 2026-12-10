@@ -3244,6 +3244,44 @@ class QwenDirector(
                 "rewrite the originally mapped scene event; do not relocate the map.\n\n"
             )
         field_lines = [f"{key}: {as_text(data.get(key))}" for key in plot_fields]
+        # Spell out, from the Architect's own map and climax text, what each failing scene's EVENT must literally show.
+        # Qwen tends to edit the map or leave the scene unchanged instead; the application invents no story text here.
+        def short_text(value, limit: int = 30) -> str:
+            words = as_text(value).split()
+            return " ".join(words[:limit]) + (" ..." if len(words) > limit else "")
+        required_event_lines: list[str] = []
+        joined_findings = "\n".join(cleaned)
+        for pair in (data.get("setup_payoff_map") or []):
+            if not isinstance(pair, dict):
+                continue
+            try:
+                plant_scene, payoff_scene = int(pair.get("plant_scene")), int(pair.get("payoff_scene"))
+            except (TypeError, ValueError):
+                continue
+            if plant_scene in affected and re.search(rf"plant in scene 0*{plant_scene}\b", joined_findings, re.I):
+                required_event_lines.append(
+                    f"S{plant_scene:02d} EVENT must show a named cast member physically finding, reading or inspecting: "
+                    f"{short_text(pair.get('plant'))}"
+                )
+            if payoff_scene in affected and re.search(
+                rf"payoff (?:in )?scene 0*{payoff_scene}\b", joined_findings, re.I
+            ):
+                required_event_lines.append(
+                    f"S{payoff_scene:02d} EVENT must show a named cast member taking this action with the same planted "
+                    f"evidence: {short_text(pair.get('payoff'))}"
+                )
+        for match in re.finditer(r"scene 0*(\d+) EVENT does not enact a distinctive option from CLIMAX_CHOICE", joined_findings, re.I):
+            number = int(match.group(1))
+            if number in affected:
+                required_event_lines.append(
+                    f"S{number:02d} EVENT must show the protagonist physically carrying out the chosen CLIMAX CHOICE option "
+                    f"as an irreversible action in THIS scene, not in an earlier scene, not an intention and not a discovery: "
+                    f"{short_text(data.get('climax_choice'), 40)}"
+                )
+        required_events_text = (
+            "REQUIRED EVENT CONTENT (rewrite these scenes' EVENT; do not satisfy this by editing the map or leaving the "
+            "scene unchanged):\n- " + "\n- ".join(dict.fromkeys(required_event_lines)) + "\n\n"
+        ) if required_event_lines else ""
         user_prompt = (
             "PREMISE: " + self._compact_story_context(user_input, 600) + "\n"
             f"CAST (canonical names only): {cast_names}\n"
@@ -3251,6 +3289,7 @@ class QwenDirector(
             f"CLIMAX CHOICE: {as_text(data.get('climax_choice'))}\n"
             f"SETUP_PAYOFF_MAP: {map_text}\n\n"
             "VALIDATION FINDINGS TO FIX:\n- " + "\n- ".join(cleaned) + "\n\n"
+            + required_events_text +
             "GLOBAL PLOT FIELDS TO REWRITE (return only these exact keys):\n"
             + ("\n".join(field_lines) if field_lines else "none") + "\n\n"
             + other_scenes_text +
@@ -3499,6 +3538,103 @@ class QwenDirector(
     _PATCH_MAX_CALLS = 1     # ONE Architect repair request, carrying every repairable finding
     _PATCH_MAX_TOUCHES = _PATCH_MAX_CALLS
 
+    def _reconcile_fates_and_map(self, mode: str, user_input: str, data: dict, findings: list[str], source_character_names):
+        """No-model reconciliation of two pure data contradictions inside the Architect's own plan.
+
+        1. CAST fate says a character dies in scene N but scene N's EXIT_PRESENT still lists them: remove them from that
+           list (the plan's own declared fate wins). Whether the death is shown in the EVENT stays a separate gate.
+        2. A setup/payoff map entry that points at the wrong scene: re-point it at the scene whose EVENT already shows it.
+        Every change is kept only if it introduces no new blocking finding. The application writes no story text.
+        """
+        import copy
+        advisory = self._POST_REVISION_ADVISORY
+        current = list(findings)
+        for item in list(current):
+            match = re.search(r"scene\s+0*(\d+)\s+CAST fate says '([^']+)' dies here but EXIT_PRESENT still includes", str(item), re.I)
+            if not match:
+                continue
+            number, name = int(match.group(1)), match.group(2).strip().casefold()
+            scenes = data.get("scenes") or []
+            if not (1 <= number <= len(scenes)) or not isinstance(scenes[number - 1], dict):
+                continue
+            present = scenes[number - 1].get("exit_present")
+            if not isinstance(present, list):
+                continue
+            def same_person(who) -> bool:
+                label = str(who).strip().casefold()
+                return bool(label) and (label == name or name in label or label in name)
+            kept = [who for who in present if not same_person(who)]
+            if len(kept) == len(present):
+                continue
+            trial = copy.deepcopy(data)
+            trial["scenes"][number - 1]["exit_present"] = kept
+            trial_findings = self._blueprint_findings(mode, user_input, trial, source_character_names)
+            old_set = set(current)
+            introduced = [f for f in trial_findings if f not in old_set and not any(m in str(f) for m in advisory)]
+            if len(trial_findings) < len(current) and not introduced:
+                print(
+                    f"[QWEN] story_architecture fate_reconciled scene={number} removed_from_exit_present={match.group(2)!r}; no model call",
+                    flush=True,
+                )
+                data, current = trial, trial_findings
+        if any("SETUP_PAYOFF_MAP" in str(f) for f in current):
+            data, current = self._relocate_map_scenes(mode, user_input, data, current, source_character_names)
+        return data, current
+
+    def _relocate_map_scenes(self, mode: str, user_input: str, data: dict, findings: list[str], source_character_names):
+        """Deterministically re-point a setup/payoff map entry at the scene whose EVENT already shows it.
+
+        Qwen frequently writes the planted evidence into a neighbouring scene's EVENT and leaves the map pointing at the
+        old scene. The application never writes story text; it only moves the map's scene number, and only when the
+        validator itself then accepts the pair. No model call. Returns (data, findings).
+        """
+        import copy
+        total = int(DIRECTOR_STORY_SCENES)
+        advisory = self._POST_REVISION_ADVISORY
+
+        def is_hard(item: str) -> bool:
+            return not any(marker in str(item) for marker in advisory)
+
+        current = list(findings)
+        pairs = data.get("setup_payoff_map") or []
+        for index, pair in enumerate(pairs):
+            if not isinstance(pair, dict) or not any("SETUP_PAYOFF_MAP" in str(f) for f in current):
+                continue
+            try:
+                plant_scene, payoff_scene = int(pair.get("plant_scene")), int(pair.get("payoff_scene"))
+            except (TypeError, ValueError):
+                continue
+            touching = [
+                f for f in current if "SETUP_PAYOFF_MAP" in str(f)
+                and any(int(v) in (plant_scene, payoff_scene) for v in re.findall(r"scene\s+0*(\d+)", str(f), re.I))
+            ]
+            if not touching:
+                continue
+            candidates: list[tuple[str, int]] = []
+            for number in sorted(range(1, payoff_scene), key=lambda n: (abs(n - plant_scene), n)):
+                if number != plant_scene:
+                    candidates.append(("plant_scene", number))
+            for number in sorted(range(plant_scene + 1, total + 1), key=lambda n: (abs(n - payoff_scene), n)):
+                if number != payoff_scene:
+                    candidates.append(("payoff_scene", number))
+            old_set = set(current)
+            old_map_count = sum("SETUP_PAYOFF_MAP" in str(f) for f in current)
+            for key, number in candidates:
+                trial = copy.deepcopy(data)
+                trial["setup_payoff_map"][index][key] = number
+                trial_findings = self._blueprint_findings(mode, user_input, trial, source_character_names)
+                new_map_count = sum("SETUP_PAYOFF_MAP" in str(f) for f in trial_findings)
+                introduced_hard = [f for f in trial_findings if f not in old_set and is_hard(f)]
+                if new_map_count < old_map_count and not introduced_hard:
+                    print(
+                        f"[QWEN] story_architecture map_relocated pair={index + 1} {key}={number} "
+                        f"(was {pair.get(key)}); the EVENT already showed it; no model call",
+                        flush=True,
+                    )
+                    data, current = trial, trial_findings
+                    break
+        return data, current
+
     def _blueprint_findings(self, mode: str, user_input: str, data: dict, source_character_names) -> list[str]:
         """Deterministic validation of the current plan (no model call). Empty when the plan passes."""
         from planner.story_blueprint_schema import render_blueprint_text
@@ -3532,6 +3668,7 @@ class QwenDirector(
         total = int(DIRECTOR_STORY_SCENES)
         data = copy.deepcopy(base_data)
         current = list(problems or [])
+        data, current = self._reconcile_fates_and_map(mode, user_input, data, current, source_character_names)
         request_attempts = 0
         self._last_patch_preflight_blocked = False
         touches: dict[int, int] = {}
@@ -3615,6 +3752,7 @@ class QwenDirector(
             for number in eligible_scope:
                 touches[number] = touches.get(number, 0) + 1
             current = self._blueprint_findings(mode, user_input, data, source_character_names)
+            data, current = self._reconcile_fates_and_map(mode, user_input, data, current, source_character_names)
             patch_result = dict(getattr(self, "_last_patch_result", {}) or {})
             patch_result["request_attempt"] = request_attempts
             patch_result["actual_model_patch_calls"] = int(getattr(self, "_architect_patch_calls", 0) or 0)
