@@ -3293,7 +3293,18 @@ class QwenDirector(
             f"thinking_reserve={patch_thinking_reserve}",
             flush=True,
         )
+        patch_thinking = True
         if room < required_completion:
+            # The single repair must still go out: drop the reasoning reserve and answer directly.
+            required_direct = min(int(DIRECTOR_STORY_PLAN_MAX_TOKENS), max(900, required_completion - patch_thinking_reserve))
+            if room >= required_direct:
+                patch_thinking = False
+                print(
+                    f"[QWEN] story_architecture scene_patch thinking=off (room {room} < {required_completion}); "
+                    f"direct JSON needs about {required_direct}",
+                    flush=True,
+                )
+        if patch_thinking and room < required_completion:
             reason = (
                 f"{call_name} scene-patch prompt is {prompt_tokens} exact chat-template tokens and leaves only "
                 f"{room} completion tokens; {len(affected)} affected scenes require a conservative "
@@ -3316,7 +3327,7 @@ class QwenDirector(
             top_p=float(DIRECTOR_STORY_THINKING_TOP_P),
             call_name=call_name,
             max_completion=min(int(DIRECTOR_STORY_PLAN_MAX_TOKENS), int(DIRECTOR_STORY_MAX_TOKENS)),
-            disable_thinking=False,
+            disable_thinking=not patch_thinking,
             seed=(DIRECTOR_VLLM_SEED if mode == EXPAND_USER_STORY_MODE else random.randint(1, 2**31 - 1)),
             creative=False,
             thinking_token_budget=int(DIRECTOR_STORY_PLAN_THINKING_BUDGET),
@@ -3427,78 +3438,35 @@ class QwenDirector(
             raise self._BlueprintRejected(str(rejection), blueprint=blueprint) from rejection
         return blueprint
 
-    _PATCH_SINGLE_CALL_SCENES = 5
-    _PATCH_BATCH_SCENES = 5  # scene-only repairs stay inside the validated per-call batch size
+    _PATCH_BATCH_SCENES = 12  # the single repair request carries every affected scene
 
     def _patch_batches(self, problems: list[str], data: dict) -> list[tuple[list[int], bool]]:
-        """Queue setup/payoff pairs together, then split unrelated scene repairs into bounded calls.
+        """Return ONE repair batch: every scene named by a finding, plus any setup/payoff pair scenes.
 
-        A map pair is repaired with both its plant and payoff scenes in one call. Unrelated findings
-        are not appended to that pair: this keeps the exact rendered prompt and completion reserve
-        inside the model context instead of repeatedly rejecting the same oversized 10+ scene batch.
+        The Architect repair is a single model request. Splitting findings across several calls only
+        let each call create new collateral findings, so all repairable findings go out together.
         """
         total = int(DIRECTOR_STORY_SCENES)
         map_problems = [p for p in problems if "SETUP_PAYOFF_MAP" in str(p)]
         other_problems = [p for p in problems if "SETUP_PAYOFF_MAP" not in str(p)]
-        map_batches: list[tuple[list[int], bool]] = []
-        map_scene_union: set[int] = set()
+        map_scenes: set[int] = set()
         if map_problems:
-            named = {
-                int(value)
-                for problem in map_problems
-                for value in re.findall(r"\bscenes?\s+0*(\d+)", str(problem), re.I)
-            }
-            pair_groups: list[set[int]] = []
-            for pair in data.get("setup_payoff_map") or []:
+            named = {int(v) for p in map_problems for v in re.findall(r"\bscenes?\s+0*(\d+)", str(p), re.I)}
+            for pair in (data.get("setup_payoff_map") or []):
                 try:
-                    pair_scenes = {
-                        int(pair.get("plant_scene")), int(pair.get("payoff_scene"))
-                    }
-                except (AttributeError, TypeError, ValueError):
+                    pair_scenes = {int(pair.get("plant_scene")), int(pair.get("payoff_scene"))}
+                except (TypeError, ValueError):
                     continue
-                pair_scenes = {n for n in pair_scenes if 1 <= n <= total}
-                if not pair_scenes or (named and not (named & pair_scenes)):
-                    continue
-                # Merge only pairs that share a scene; separate pairs can be repaired independently.
-                overlapping = [group for group in pair_groups if group & pair_scenes]
-                if overlapping:
-                    merged = set(pair_scenes)
-                    for group in overlapping:
-                        merged.update(group)
-                        pair_groups.remove(group)
-                    pair_groups.append(merged)
-                else:
-                    pair_groups.append(set(pair_scenes))
-            limit = max(1, int(self._PATCH_BATCH_SCENES))
-            # The common case (one or two failing pairs) fits as one map batch. If many distinct
-            # pairs fail, retain pair integrity and give each pair its own bounded repair call.
-            union = set().union(*pair_groups) if pair_groups else set()
-            if union and len(union) <= limit:
-                map_batches.append((sorted(union), True))
-                map_scene_union.update(union)
-            else:
-                for group in sorted(pair_groups, key=lambda value: min(value)):
-                    if len(group) <= limit:
-                        map_batches.append((sorted(group), True))
-                    else:
-                        # Defensive fallback for an unusually connected map: smaller chunks still
-                        # receive the complete map, and any relocated scene must be map-grounded.
-                        ordered = sorted(group)
-                        map_batches.extend((ordered[i:i + limit], True) for i in range(0, len(ordered), limit))
-                    map_scene_union.update(group)
+                if not named or named & pair_scenes:
+                    map_scenes.update(n for n in pair_scenes if 1 <= n <= total)
+        scene_scenes = set(self._patch_affected_scenes(other_problems, data))
+        combined = sorted(map_scenes | scene_scenes)
+        if combined:
+            return [(combined, bool(map_problems))]
+        if map_problems:
+            return [(sorted(map_scenes), True)]
+        return []
 
-        scene_scenes = set(self._patch_affected_scenes(other_problems, data)) - map_scene_union
-        limit = max(1, int(self._PATCH_BATCH_SCENES))
-        ordered_scenes = sorted(scene_scenes)
-        scene_batches = [
-            (ordered_scenes[index:index + limit], False)
-            for index in range(0, len(ordered_scenes), limit)
-        ]
-        return map_batches + scene_batches
-
-    # After the single revision, these two kinds of finding are bookkeeping about HOW a plan is worded (the sentence that
-    # shows a move, the sentence that shows an object changing), not story contradictions. If nothing else is left they
-    # are recorded as warnings and the run continues; every other finding still rejects the plan.
     _POST_REVISION_ADVISORY = (
         "changes its physical location without an explicit transition",
         "key-object state change is not anchored",
@@ -3528,8 +3496,8 @@ class QwenDirector(
         self._last_story_quality_errors = []
         return True
 
-    _PATCH_MAX_CALLS = 6     # the single logical revision never exceeds six patch requests
-    _PATCH_MAX_TOUCHES = _PATCH_MAX_CALLS  # omitted/unchanged scenes may be requeued until that shared budget is spent
+    _PATCH_MAX_CALLS = 1     # ONE Architect repair request, carrying every repairable finding
+    _PATCH_MAX_TOUCHES = _PATCH_MAX_CALLS
 
     def _blueprint_findings(self, mode: str, user_input: str, data: dict, source_character_names) -> list[str]:
         """Deterministic validation of the current plan (no model call). Empty when the plan passes."""
@@ -4219,6 +4187,15 @@ class QwenDirector(
                         f"about {spent} words per scene. Return all {DIRECTOR_STORY_SCENES} scenes at about "
                         f"{per_scene} words each, with a complete final resolution."
                     )
+                prev_words = len(re.findall(r"\b[\w'’-]+\b", draft))
+                revision_user += (
+                    f"\nLENGTH GUARD: the previous draft had {prev_words} words. Fix ONLY the findings above; keep every "
+                    f"other scene's events and detail, and do not shorten or summarize. The corrected story must again "
+                    f"have all {DIRECTOR_STORY_SCENES} scenes at about {int(STORY_WORDS_PER_SCENE)} words each and at least "
+                    f"{int(STORY_ACCEPT_MIN_WORDS) + 100} words in total. Do not mention any wife, husband, child, parent "
+                    f"or other relative unless the Architect's RELATIONSHIPS field lists it, and do not let a character who "
+                    f"has died act or speak after their death scene."
+                )
                 print(f"[QWEN] story_author revision=1/1 mode=rewrite reason_count={len(problems)}", flush=True)
             self._last_story_raw_output = ""
             self._last_story_draft = ""
