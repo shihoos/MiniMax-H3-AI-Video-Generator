@@ -3437,8 +3437,9 @@ class QwenDirector(
                 rf"payoff (?:in )?scene 0*{payoff_scene}\b", joined_findings, re.I
             ):
                 required_event_lines.append(
-                    f"S{payoff_scene:02d} EVENT must show a named cast member taking this action with the same planted "
-                    f"evidence: {short_text(pair.get('payoff'))}"
+                    f"S{payoff_scene:02d} EVENT must show a named cast member physically USING the planted evidence from "
+                    f"scene {plant_scene:02d} ({short_text(pair.get('plant'), 14)}) to cause a visible consequence; a "
+                    f"realization, discovery or intention alone fails. Planned payoff: {short_text(pair.get('payoff'))}"
                 )
         for match in re.finditer(r"scene 0*(\d+) EVENT does not enact a distinctive option from CLIMAX_CHOICE", joined_findings, re.I):
             number = int(match.group(1))
@@ -3748,7 +3749,9 @@ class QwenDirector(
             trial_findings = self._blueprint_findings(mode, user_input, trial, source_character_names)
             old_set = set(current)
             introduced = [f for f in trial_findings if f not in old_set and not any(m in str(f) for m in advisory)]
-            if len(trial_findings) < len(current) and not introduced:
+            blocking = lambda items: sum(1 for f in items if not any(m in str(f) for m in advisory))
+            # A hard finding replaced by a non-blocking one is progress even though the total count is unchanged.
+            if blocking(trial_findings) < blocking(current) and not introduced:
                 print(
                     f"[QWEN] story_architecture fate_reconciled scene={number} removed_from_exit_present={match.group(2)!r}; no model call",
                     flush=True,
