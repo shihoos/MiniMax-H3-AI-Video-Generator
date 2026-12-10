@@ -538,11 +538,13 @@ class QwenDirectorRuntimeMixin:
         thinking_enabled: bool = False,
         thinking_token_budget: int | None = None,
         reasoning_tokens: int = 0,
+        completion_candidates: int = 1,
     ) -> None:
-        """Record and print bounded runtime telemetry for one Qwen call."""
+        """Record bounded telemetry; usage tokens may aggregate multiple returned candidates."""
         prompt_tokens = max(0, int(prompt_tokens or 0))
         completion_tokens = max(0, int(completion_tokens or 0))
         reasoning_tokens = max(0, int(reasoning_tokens or 0))
+        completion_candidates = max(1, int(completion_candidates or 1))
         elapsed = max(0.0, float(elapsed or 0.0))
 
         record = {
@@ -557,6 +559,11 @@ class QwenDirectorRuntimeMixin:
                 else 0.0
             ),
             "max_tokens": int(max_tokens or 0),
+            "max_tokens_scope": "per_candidate",
+            "completion_candidates": completion_candidates,
+            "completion_tokens_scope": (
+                "aggregate_across_candidates" if completion_candidates > 1 else "single_candidate"
+            ),
             "min_tokens": int(min_tokens or 0),
             "temperature": temperature,
             "top_p": top_p,
@@ -603,8 +610,10 @@ class QwenDirectorRuntimeMixin:
             f"completion_tokens={completion_tokens}",
             f"reasoning_tokens={reasoning_tokens}" if reasoning_tokens else "",
             f"total_tokens={prompt_tokens + completion_tokens}",
-            f"decode_tps={record['decode_tps']:.2f}",
-            f"max_tokens={int(max_tokens or 0)}",
+            f"decode_tps_aggregate={record['decode_tps']:.2f}",
+            (f"candidates={completion_candidates}" if completion_candidates > 1 else "candidates=1"),
+            (f"max_tokens_per_candidate={int(max_tokens or 0)}" if completion_candidates > 1
+             else f"max_tokens={int(max_tokens or 0)}"),
             f"min_tokens={int(min_tokens or 0)}" if int(min_tokens or 0) > 0 else "",
             (f"finish_reason={record['finish_reason']}" if record["finish_reason"] else ""),
             (f"stop_reason={record['stop_reason']}" if record["stop_reason"] else ""),
@@ -2492,6 +2501,11 @@ class QwenDirectorRuntimeMixin:
                 thinking_enabled=not disable_thinking,
                 thinking_token_budget=thinking_token_budget,
                 reasoning_tokens=reasoning_tokens,
+                completion_candidates=(
+                    len(response.get("choices", []))
+                    if isinstance(response, dict) and isinstance(response.get("choices"), list)
+                    else _h3_n
+                ),
                 error=error_text,
             )
 
