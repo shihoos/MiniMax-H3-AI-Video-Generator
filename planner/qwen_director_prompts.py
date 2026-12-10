@@ -1381,6 +1381,38 @@ class QwenDirectorPromptMixin:
         text = re.sub(r"[ \t]{2,}", " ", text)
         return re.sub(r"[ \t]+(?=[.,;:!?\u201d\"])", "", text)
 
+    @staticmethod
+    def _presence_change_directive(blueprint_text: str) -> str:
+        """List, per scene, who enters or leaves according to the plan so the Author names each movement in prose.
+
+        Derived only from the plan's own ENTRY_PRESENT/EXIT_PRESENT fields; no story text is written here. An unshown
+        departure is what later fails the Author's cast-continuity gate ('disappears ... without a clear departure').
+        """
+        lines: list[str] = []
+        for match in re.finditer(r"SCENE\s+(\d{2}):(.*?)(?=\nSCENE\s+\d{2}:|\Z)", blueprint_text, re.S):
+            body = match.group(2)
+            entry = re.search(r"ENTRY_PRESENT=([^;]*);", body)
+            exit_ = re.search(r"EXIT_PRESENT=([^;]*);", body)
+            if not entry or not exit_:
+                continue
+            split = lambda text: [n.strip() for n in text.split(",") if n.strip() and n.strip().lower() != "none"]
+            before, after = split(entry.group(1)), split(exit_.group(1))
+            left = [n for n in before if n.casefold() not in {a.casefold() for a in after}]
+            joined = [n for n in after if n.casefold() not in {b.casefold() for b in before}]
+            parts = []
+            if left:
+                parts.append(", ".join(left) + " leaves or dies during the scene")
+            if joined:
+                parts.append(", ".join(joined) + " arrives during the scene")
+            if parts:
+                lines.append(f"Scene {match.group(1)}: " + "; ".join(parts))
+        if not lines:
+            return ""
+        return (
+            "PRESENCE CHANGES TO SHOW (name the person in that scene's paragraph when they arrive, leave or die; an "
+            "unshown exit fails the cast-continuity check):\n- " + "\n- ".join(lines)
+        )
+
     def _story_text_user(
         self,
         mode: str,
@@ -1412,6 +1444,9 @@ class QwenDirectorPromptMixin:
                 "location, presence, knowledge, and object state with the ledger. Follow the declared on-screen scene map "
                 "and cast fate rules."
             )
+            presence_changes = self._presence_change_directive(str(story_blueprint))
+            if presence_changes:
+                result += "\n\n" + presence_changes
         writer_total = int(STORY_TARGET_WORDS)
         per_scene = writer_total // DIRECTOR_STORY_SCENES
         scene_cap = int(STORY_WRITER_WORDS_PER_SCENE)
