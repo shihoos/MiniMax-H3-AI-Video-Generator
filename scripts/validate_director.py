@@ -3218,6 +3218,19 @@ def test_author_revision_rewrites_only_flagged_scenes_and_keeps_the_rest_verbati
             "the Author prompt must list each planned arrival and departure")
 
 
+def test_climax_gate_understands_numbered_alternatives_without_the_word_or():
+    from planner.story_contracts import _scene10_enacts_climax_choice
+    choice = ("Elena must choose between: (1) Release the cure and risk the station's destruction (2) Seal the vault "
+              "again and let the station freeze. She chooses (1), triggering a countdown to the station's collapse.")
+    cast = [{"name": "Elena Voss"}]
+    _assert(_scene10_enacts_climax_choice(choice, "Elena releases the cure via the satellite uplink, triggering the station's collapse.", cast),
+            "a scene that performs numbered option (1) must satisfy the climax gate")
+    _assert(not _scene10_enacts_climax_choice(choice, "Elena studies the logbook and wonders what to do next in the dark corridor.", cast),
+            "a scene that only reflects must still fail the climax gate")
+    _assert(_scene10_enacts_climax_choice("Seal the vault or release the cure.", "Elena seals the vault with the access key.", cast),
+            "the original 'X or Y' form must keep working")
+
+
 def test_architect_repair_is_one_call_carrying_every_failed_scene():
     from planner.qwen_director import QwenDirector
 
@@ -4018,6 +4031,7 @@ def main():
         test_compact_shot_prompt_example_is_valid_json,
         test_author_prompt_pair_is_consistent_about_scene_allocation,
         test_architect_repair_is_one_call_carrying_every_failed_scene,
+        test_climax_gate_understands_numbered_alternatives_without_the_word_or,
         test_author_revision_rewrites_only_flagged_scenes_and_keeps_the_rest_verbatim,
         test_architect_map_stays_put_without_grounded_repair_and_fate_reconciles_without_a_model_call,
         test_architect_plant_relocation_requires_physical_named_evidence,
