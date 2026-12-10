@@ -156,7 +156,7 @@ def _event_explicitly_assigns_death(event: str, item: dict[str, Any]) -> bool:
     return False
 
 # Printed in the diagnostic artifacts so the code version that ran is unambiguous.
-CONTRACTS_REVISION = "2026-12-10.1.0"
+CONTRACTS_REVISION = "2026-12-10.2.0"
 
 # Hard findings cover structural facts and continuity contradictions: missing/invalid structure,
 # impossible cast state, ungrounded setup/payoff evidence, physical location jumps, and declared key-object
@@ -446,6 +446,23 @@ def _scene_local_transition_is_explained(
     )
     surface_re = re.compile(r"(?<!\w)(?:" + "|".join(re.escape(x) for x in surfaces) + r")(?!\w)", re.I) if surfaces else None
     pronoun_re = re.compile(r"\b(?:she|he|they|her|him|his|them|their)\b", re.I)
+
+    # Exiting a named facility to its exterior is often phrased naturally as "Elara exits
+    # the station through the main entrance, stepping into the storm outside". The site
+    # identifier (e.g. Alpha-9) need not be repeated when both boundary locations already
+    # share that site and the EVENT names the actor, exit route and outside destination.
+    source_is_enclosed = bool(re.search(r"\b(?:interior|inside|room|corridor|vault|chamber|bay|tunnel)\b", old, re.I))
+    target_is_exterior = bool(re.search(r"\b(?:exterior|outside|open air|tundra)\b", new, re.I))
+    shared_site_tokens = _location_tokens(entry_location) & _location_tokens(exit_location)
+    if source_is_enclosed and target_is_exterior and shared_site_tokens and surface_re:
+        for sentence in re.split(r"(?<=[.!?])\s+", event_text):
+            exit_verb = re.search(r"\b(?:exit\w*|leave|leaves|leaving|left|emerge\w*|step\w*|walk\w*|run\w*|escape\w*)\b", sentence, re.I)
+            if not exit_verb or not surface_re.search(sentence[:exit_verb.start()]):
+                continue
+            if re.search(r"\b(?:station|facility|building|main entrance|entrance|outer door|airlock|hatch|gate)\b", sentence, re.I) and re.search(
+                r"\b(?:outside|exterior|open air|storm|snow|tundra)\b", sentence, re.I,
+            ):
+                return True
 
     # A passage needs (1) a canonical cast member as the one moving, (2) a passage verb, and (3) the destination
     # inside THAT verb's own object phrase (the words after the verb up to the next stopper such as "carrying",
@@ -935,12 +952,15 @@ def _event_sentence_windows(event: str, max_sentences: int = 3) -> list[str]:
 
 
 def _required_plot_anchor_overlap(anchors: set[str]) -> int:
-    """Require enough distinctive evidence words to avoid topic-only false matches."""
-    if not anchors:
-        return 1
-    if len(anchors) == 1:
-        return 1
-    return min(3, max(2, int(len(anchors) * 0.70 + 0.999)))
+    """Require two distinctive anchors, while allowing harmless descriptor variation.
+
+    Long map descriptions often include motivation/risk words that need not be repeated
+    verbatim in the payoff (for example, ``emergency power cell`` versus ``backup power
+    cell``). Two distinctive tokens in the *same action sentence*, together with a
+    named actor and an accepted action, keep the match grounded without requiring every
+    descriptive modifier to be copied literally.
+    """
+    return min(2, len(anchors)) if anchors else 1
 
 
 def _plot_evidence_action_re() -> re.Pattern:
@@ -955,8 +975,8 @@ def _actor_is_subject_of_plot_action(sentence: str, member: dict[str, Any]) -> b
     """Require a canonical name/alias before the action in the same sentence.
 
     This deliberately rejects a person mentioned as the object of someone else's action
-    (for example, "They find Dr. Varen") and rejects actor/action/evidence joins across
-    sentence boundaries. A few modifiers between the name and verb are allowed.
+    (for example, "They find Dr. Varen"). A few modifiers between the name and verb are
+    allowed; pronoun resolution is handled separately with a bounded antecedent check.
     """
     action = _plot_evidence_action_re().pattern
     for surface in _name_surfaces(str(member.get("name", "")), member.get("aliases", [])):
@@ -970,6 +990,63 @@ def _actor_is_subject_of_plot_action(sentence: str, member: dict[str, Any]) -> b
         )
         if actor_action.search(sentence):
             return True
+    return False
+
+
+_EVENT_SUBJECT_PRONOUN_RE = re.compile(
+    r"^\s*(?:(?:then|and|but|so|later|afterward|afterwards|meanwhile|therefore|now)\s+)*"
+    r"(?P<pronoun>she|he|they)\b",
+    re.I,
+)
+
+
+def _named_character_is_sentence_subject(sentence: str, member: dict[str, Any]) -> bool:
+    """Conservative antecedent check: the named cast member must lead the prior sentence."""
+    for surface in _name_surfaces(str(member.get("name", "")), member.get("aliases", [])):
+        if not surface:
+            continue
+        if re.match(
+            r"^\s*(?:(?:then|and|but|so|later|afterward|afterwards|meanwhile|therefore|now)\s+)*"
+            + re.escape(surface) + r"(?=\b|[,])",
+            sentence,
+            re.I,
+        ):
+            return True
+    return False
+
+
+def _pronoun_subject_resolves_to_actor(
+    sentences: list[str], sentence_index: int, member: dict[str, Any], cast: list[dict[str, Any]],
+) -> bool:
+    """Resolve a sentence-initial she/he/they only to one unambiguous named subject.
+
+    Look back at most two EVENT sentences. Stop at the nearest sentence that names a
+    cast member; resolve only when exactly one cast member is named and that person is
+    the grammatical lead of that sentence. If another character intervenes or the
+    antecedent is ambiguous, the pronoun is not accepted. This supports natural prose
+    such as ``Elara enters the room. She inspects the terminal`` without reintroducing
+    cross-sentence joins between unrelated actors and evidence.
+    """
+    if sentence_index <= 0 or sentence_index >= len(sentences):
+        return False
+    current = str(sentences[sentence_index] or "")
+    if not _EVENT_SUBJECT_PRONOUN_RE.match(current):
+        return False
+    start = max(0, sentence_index - 2)
+    for prior in reversed(sentences[start:sentence_index]):
+        named = [
+            candidate for candidate in cast
+            if isinstance(candidate, dict) and _name_is_present(prior, candidate)
+        ]
+        if not named:
+            continue
+        if len(named) != 1:
+            return False
+        antecedent = named[0]
+        return (
+            str(antecedent.get("name", "")).casefold() == str(member.get("name", "")).casefold()
+            and _named_character_is_sentence_subject(prior, antecedent)
+        )
     return False
 
 
@@ -1005,12 +1082,15 @@ def _named_actor_plot_action_is_grounded(
         return False
     required = _required_plot_anchor_overlap(anchors)
     action = _PLOT_PHYSICAL_EVIDENCE_ACTION_RE if physical_only else _plot_evidence_action_re()
-    for sentence in _event_sentences(event):
-        sentence = sentence.strip()
-        if not sentence or len(anchors & _distinctive_plot_tokens(sentence, cast)) < required:
+    sentences = [part.strip() for part in _event_sentences(event) if part.strip()]
+    for index, sentence in enumerate(sentences):
+        if len(anchors & _distinctive_plot_tokens(sentence, cast)) < required:
             continue
-        if action.search(sentence) and any(
+        if not action.search(sentence):
+            continue
+        if any(
             _actor_is_subject_of_plot_action(sentence, member)
+            or _pronoun_subject_resolves_to_actor(sentences, index, member, cast)
             for member in cast if isinstance(member, dict)
         ):
             return True
@@ -1092,6 +1172,11 @@ def _object_state_signature(item: str) -> set[str]:
 _NONPORTABLE_KEY_OBJECTS = {
     "sealed underground vault", "sealed vault", "vault", "station", "research station",
     "lab", "laboratory", "archive", "station archives", "control room", "reactor chamber",
+    # Fixed installed equipment is scene infrastructure, not a portable prop to acquire,
+    # carry between scenes or account for in the character's object inventory.
+    "terminal", "access terminal", "vault access terminal", "computer terminal",
+    "mainframe", "station mainframe", "control console", "control panel",
+    "biometric scanner", "wall scanner", "security scanner",
 }
 
 
