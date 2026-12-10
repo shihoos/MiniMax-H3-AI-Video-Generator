@@ -3133,6 +3133,16 @@ class QwenDirector(
                     payoff_scene = int(pair.get("payoff_scene"))
                 except (TypeError, ValueError):
                     continue
+                # Relocation is only relevant when the mapped plant scene itself failed.
+                # A payoff-only defect must not cause the code to search other scenes for
+                # alternate plants or move a valid setup merely because related evidence
+                # appears elsewhere in the story.
+                plant_is_failed = any(
+                    re.search(rf"SETUP_PAYOFF_MAP plant in scene\s+0*{plant_scene}\b", finding, re.I)
+                    for finding in cleaned
+                )
+                if not plant_is_failed:
+                    continue
                 detail = str(pair.get("plant") or "")
                 candidates = [
                     number for number, candidate in enumerate(scenes, 1)
@@ -3530,17 +3540,33 @@ class QwenDirector(
             ):
                 required_event_lines.append(
                     f"S{payoff_scene:02d} EVENT must show a named cast member physically USING the planted evidence from "
-                    f"scene {plant_scene:02d} ({short_text(pair.get('plant'), 14)}) to cause a visible consequence; a "
-                    f"realization, discovery or intention alone fails. Planned payoff: {short_text(pair.get('payoff'))}"
+                    f"scene {plant_scene:02d} ({short_text(pair.get('plant'), 14)}) to cause a visible consequence. "
+                    "Repeat at least two distinctive evidence/object terms from the plant in the same action sentence; "
+                    "do not substitute a merely related object. If the planned payoff is phrased as 'realizes', "
+                    "'understands' or 'decides', turn that insight into an observable action that changes a plan, "
+                    "access state, resource, risk or outcome; a thought alone fails. "
+                    f"Planned payoff: {short_text(pair.get('payoff'))}"
                 )
         for match in re.finditer(r"scene 0*(\d+) EVENT does not enact a distinctive option from CLIMAX_CHOICE", joined_findings, re.I):
             number = int(match.group(1))
             if number in affected:
                 required_event_lines.append(
-                    f"S{number:02d} EVENT must show the protagonist physically carrying out the chosen CLIMAX CHOICE option "
-                    f"as an irreversible action in THIS scene, not in an earlier scene, not an intention and not a discovery: "
-                    f"{short_text(data.get('climax_choice'), 40)}"
+                    f"S{number:02d} EVENT must show the protagonist physically carrying out one exact alternative in "
+                    f"CLIMAX_CHOICE as an irreversible action in THIS scene. Use the selected alternative's actual "
+                    f"physical action and object (for example, breaking a containment seal is not the same as merely "
+                    f"bypassing an access lock); do not enact it in an earlier scene, and do not substitute an intention "
+                    f"or discovery: {short_text(data.get('climax_choice'), 40)}"
                 )
+                # The climax contract reserves the irreversible choice for Scene 10. Any
+                # earlier scene included in this same patch may prepare access or verify
+                # evidence, but must leave the decisive seal/choice unresolved.
+                if number == 10:
+                    required_event_lines.append(
+                        "PRE-CLIMAX ORDER: no scene before Scene 10 may already break, release or open the same "
+                        "containment seal, or retrieve the protected cure as the result of that choice. Earlier scenes "
+                        "may inspect logs, verify evidence and prepare access, but leave the containment seal intact "
+                        "until Scene 10 enacts the irreversible alternative."
+                    )
         for survivor_scene, survivor_member in survivor_repairs.items():
             canonical = str(survivor_member.get("name", "the survivor"))
             required_event_lines.append(
@@ -3805,29 +3831,61 @@ class QwenDirector(
         return raws[best]
 
     def _patch_batches(self, problems: list[str], data: dict) -> list[tuple[list[int], bool]]:
-        """Return ONE repair batch: every scene named by a finding, plus any setup/payoff pair scenes.
+        """Return ONE repair batch containing only scenes with a diagnosed defect.
 
-        The Architect repair is a single model request. Splitting findings across several calls only
-        let each call create new collateral findings, so all repairable findings go out together.
+        A setup/payoff finding is local to the endpoint it names: a plant finding targets
+        its plant scene; a payoff or plant-to-payoff linkage finding targets the payoff
+        scene. The counterpart remains in the prompt as context through SETUP_PAYOFF_MAP,
+        but is not re-emitted or counted as a repair target unless it has its own finding.
+        This prevents valid plants from being rewritten just because their payoff needs work.
         """
         total = int(DIRECTOR_STORY_SCENES)
-        map_problems = [p for p in problems if "SETUP_PAYOFF_MAP" in str(p)]
+        map_problems = [str(p) for p in problems if "SETUP_PAYOFF_MAP" in str(p)]
         other_problems = [p for p in problems if "SETUP_PAYOFF_MAP" not in str(p)]
         map_scenes: set[int] = set()
-        if map_problems:
-            named = {int(v) for p in map_problems for v in re.findall(r"\bscenes?\s+0*(\d+)", str(p), re.I)}
-            for pair in (data.get("setup_payoff_map") or []):
-                try:
-                    pair_scenes = {int(pair.get("plant_scene")), int(pair.get("payoff_scene"))}
-                except (TypeError, ValueError):
-                    continue
-                if not named or named & pair_scenes:
-                    map_scenes.update(n for n in pair_scenes if 1 <= n <= total)
+        parsed_map_target = False
+        for problem in map_problems:
+            plant = re.search(r"SETUP_PAYOFF_MAP plant in scene\s+0*(\d+)", problem, re.I)
+            if plant:
+                number = int(plant.group(1))
+                if 1 <= number <= total:
+                    map_scenes.add(number)
+                parsed_map_target = True
+            payoff = re.search(r"SETUP_PAYOFF_MAP payoff in scene\s+0*(\d+)", problem, re.I)
+            if payoff:
+                number = int(payoff.group(1))
+                if 1 <= number <= total:
+                    map_scenes.add(number)
+                parsed_map_target = True
+            # A linked-evidence failure says the payoff EVENT is wrong. Keep the plant
+            # scene untouched unless it also has its own explicit plant finding.
+            linked = re.search(
+                r"payoff scene\s+0*(\d+)\s+does not (?:explicitly refer back to the planted evidence from scene|show a named character acting on the distinctive planted evidence from scene)\s+0*(\d+)",
+                problem,
+                re.I,
+            )
+            if linked:
+                number = int(linked.group(1))
+                if 1 <= number <= total:
+                    map_scenes.add(number)
+                parsed_map_target = True
+            if not any((plant, payoff, linked)):
+                # Unknown map-level findings have no safe scene-local target. Fall back
+                # only to endpoints named in this individual finding, not every pair.
+                named = {int(v) for v in re.findall(r"\bscenes?\s+0*(\d+)", problem, re.I)}
+                for pair in (data.get("setup_payoff_map") or []):
+                    try:
+                        endpoints = {int(pair.get("plant_scene")), int(pair.get("payoff_scene"))}
+                    except (TypeError, ValueError):
+                        continue
+                    map_scenes.update(n for n in endpoints & named if 1 <= n <= total)
         scene_scenes = set(self._patch_affected_scenes(other_problems, data))
         combined = sorted(map_scenes | scene_scenes)
         if combined:
             return [(combined, bool(map_problems))]
         if map_problems:
+            # Map-level fields can still be corrected when there is no scene-specific
+            # target. The response schema permits a map-only patch.
             return [(sorted(map_scenes), True)]
         return []
 
