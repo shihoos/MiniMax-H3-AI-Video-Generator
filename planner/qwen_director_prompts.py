@@ -1447,6 +1447,25 @@ class QwenDirectorPromptMixin:
             presence_changes = self._presence_change_directive(str(story_blueprint))
             if presence_changes:
                 result += "\n\n" + presence_changes
+            result += (
+                "\n\nSCENE-BY-SCENE CAST AND CAUSAL AUDIT (mandatory): in every paragraph, each person listed in that scene's "
+                "ON_SCREEN_PRESENT must be introduced by their full canonical name or a declared alias before their first "
+                "action or dialogue attribution in that paragraph, then must perform a visible physical action, speak, or make "
+                "a consequential physical reaction in that same paragraph. Do not attribute dialogue or action only to 'he/she' "
+                "and identify the character by name afterward; establish the identity first. A person merely "
+                "mentioned, described as injured/alive, or used as the subject of someone else's recollection does not count. "
+                "Do not silently omit a planned person; dramatize their listed participation. The opening action of each scene "
+                "after Scene 01 must visibly enact the previous scene's NEXT_CAUSE by carrying forward the named person, object, "
+                "condition or immediate consequence; repeating only the same subject or atmosphere is not a hand-off. In Scene 01, "
+                "establish the protagonist's concrete objective and its target (the exact vault, evidence, person or resource) by the "
+                "end of the paragraph. In Scenes 02-04, show successive physical attempts to reach or use that target, with a "
+                "specific obstacle and the next action it forces. Do not substitute generic urgency or curiosity for the declared "
+                "PROTAGONIST_GOAL. In Scenes 01-04, keep the protagonist visibly pursuing that same goal. Before finishing, "
+                "compare all twelve paragraphs against ON_SCREEN_PRESENT, CAST on-screen scene lists, and each "
+                "prior NEXT_CAUSE. Rewrite any paragraph that leaves a planned character inactive or skips its causal hand-off. "
+                "STYLE AUDIT: vary sentence openings and grammatical subjects; never begin three consecutive sentences with the "
+                "same word or pronoun, and avoid repeating the same stock sensory/body-sensation construction across scenes."
+            )
         writer_total = int(STORY_TARGET_WORDS)
         per_scene = writer_total // DIRECTOR_STORY_SCENES
         scene_cap = int(STORY_WRITER_WORDS_PER_SCENE)
