@@ -3041,6 +3041,89 @@ def test_scene10_climax_reference_does_not_request_global_choice_rewrite():
 
 
 
+def test_architect_repair_prompt_spells_out_required_event_content():
+    import json
+    from contextlib import redirect_stdout
+    from io import StringIO
+    from tempfile import TemporaryDirectory
+    from planner.config import AI_STORY_MODE
+    from planner.qwen_director import QwenDirector
+
+    data = _blueprint_json_from_fixture()
+    pair = data["setup_payoff_map"][0]
+    plant, payoff = int(pair["plant_scene"]), int(pair["payoff_scene"])
+    findings = [
+        f"SETUP_PAYOFF_MAP plant in scene {plant:02d} must show a named character physically inspecting the distinctive evidence",
+        f"SETUP_PAYOFF_MAP payoff in scene {payoff:02d} must show a named character taking the mapped consequential action",
+        "scene 10 EVENT does not enact a distinctive option from CLIMAX_CHOICE; show the protagonist's irreversible action",
+    ]
+    captured = []
+    with TemporaryDirectory() as tmp:
+        director = QwenDirector.__new__(QwenDirector)
+        director.project_root = Path(tmp)
+        director._available_output_tokens = lambda system, user, minimum_completion=512, *, enable_thinking=False: (1000, 5400)
+        def fake_chat(system, user, **kwargs):
+            captured.append(user)
+            raise RuntimeError("stop after capturing the repair prompt")
+        director._chat_text = fake_chat
+        with redirect_stdout(StringIO()):
+            try:
+                director._patch_scenes_once(
+                    AI_STORY_MODE, "A premise.", data, findings,
+                    source_character_names=None, scope=sorted({plant, payoff, 10}), validate=False,
+                )
+            except RuntimeError:
+                pass
+    _assert(captured and "REQUIRED EVENT CONTENT" in captured[0],
+            "the single repair prompt must say what each failing scene EVENT has to literally show")
+    block = captured[0].split("REQUIRED EVENT CONTENT", 1)[1].split("GLOBAL PLOT FIELDS", 1)[0]
+    _assert(f"S{plant:02d} EVENT must show" in block and f"S{payoff:02d} EVENT must show" in block
+            and "S10 EVENT must show the protagonist" in block,
+            f"plant, payoff and climax requirements must each be listed: {block!r}")
+
+
+def test_architect_map_and_fate_contradictions_are_reconciled_without_a_model_call():
+    import copy
+    from contextlib import redirect_stdout
+    from io import StringIO
+    from tempfile import TemporaryDirectory
+    from planner.config import AI_STORY_MODE
+    from planner.qwen_director import QwenDirector
+
+    director = QwenDirector.__new__(QwenDirector)
+    calls = []
+    director._chat_text = lambda *a, **k: calls.append(1)
+    map_plan = {
+        "scenes": [{"exit_present": ["Elena Voss"]} for _ in range(10)],
+        "setup_payoff_map": [{"plant_scene": 7, "plant": "evidence", "payoff_scene": 9, "payoff": "use"}],
+    }
+    map_finding = "SETUP_PAYOFF_MAP plant in scene 07 must show a named character physically inspecting the distinctive evidence"
+    # Stand-in for the deterministic validator: the evidence is physically shown in scene 6 only.
+    director._blueprint_findings = lambda mode, user, d, names: (
+        [] if d["setup_payoff_map"][0]["plant_scene"] == 6 else [map_finding]
+    )
+    with TemporaryDirectory() as tmp:
+        director.project_root = Path(tmp)
+        with redirect_stdout(StringIO()):
+            fixed, remaining = director._reconcile_fates_and_map(AI_STORY_MODE, "A premise.", map_plan, [map_finding], [])
+        _assert(remaining == [] and fixed["setup_payoff_map"][0]["plant_scene"] == 6,
+                f"the map entry must be re-pointed at the scene whose EVENT already shows it: {fixed['setup_payoff_map']!r}")
+        _assert(map_plan["setup_payoff_map"][0]["plant_scene"] == 7, "the original plan must not be mutated")
+        _assert(not calls, "reconciliation must never call the model")
+
+        # Fate contradiction: the plan says X dies in scene 3 but still lists X as present at its end.
+        fate_plan = {"scenes": [{"exit_present": ["Dr. Raj Patel", "Elena Voss"]} for _ in range(4)], "setup_payoff_map": []}
+        finding = "scene 03 CAST fate says 'Raj Patel' dies here but EXIT_PRESENT still includes them"
+        director._blueprint_findings = lambda mode, user, d, names: (
+            [finding] if "Dr. Raj Patel" in d["scenes"][2]["exit_present"] else []
+        )
+        with redirect_stdout(StringIO()):
+            fixed, remaining = director._reconcile_fates_and_map(AI_STORY_MODE, "A premise.", fate_plan, [finding], [])
+        _assert(remaining == [] and fixed["scenes"][2]["exit_present"] == ["Elena Voss"]
+                and "Dr. Raj Patel" in fixed["scenes"][3]["exit_present"],
+                "only the dying scene's exit list may change, and an alias such as 'Dr. Raj Patel' must match 'Raj Patel'")
+
+
 def test_architect_repair_is_one_call_carrying_every_failed_scene():
     from planner.qwen_director import QwenDirector
 
@@ -3841,6 +3924,8 @@ def main():
         test_compact_shot_prompt_example_is_valid_json,
         test_author_prompt_pair_is_consistent_about_scene_allocation,
         test_architect_repair_is_one_call_carrying_every_failed_scene,
+        test_architect_map_and_fate_contradictions_are_reconciled_without_a_model_call,
+        test_architect_repair_prompt_spells_out_required_event_content,
         test_object_acquisition_gate_ignores_generic_station_location_and_reach_intent,
         test_architect_budget_preflight_failure_is_not_retried_six_times,
         test_character_schema_does_not_silently_cap_qwen_cast_at_32,
