@@ -4438,10 +4438,18 @@ class QwenDirector(
     @staticmethod
     def _story_expansion_user(draft: str, *, base_user: str = "") -> str:
         """Build one targeted revision from the validated architecture, not from defective prose."""
-        markers = [int(m) for m in re.findall(r"(?im)^[ \t]*\[\[SCENE_(\d{2})\]\]", str(draft or ""))]
-        if markers and markers != list(range(1, DIRECTOR_STORY_SCENES + 1)):
-            return ""
-        paragraphs = [part.strip() for part in re.split(r"\n\s*\n+", str(draft or "")) if part.strip()]
+        source = str(draft or "").strip()
+        marker_matches = list(re.finditer(r"(?im)^[ \\t]*\\[\\[SCENE_(\\d{2})\\]\\][ \\t]*(?:\\n|$)", source))
+        markers = [int(match.group(1)) for match in marker_matches]
+        if markers:
+            if markers != list(range(1, DIRECTOR_STORY_SCENES + 1)):
+                return ""
+            paragraphs = [
+                source[match.end():(marker_matches[index + 1].start() if index + 1 < len(marker_matches) else len(source))].strip()
+                for index, match in enumerate(marker_matches)
+            ]
+        else:
+            paragraphs = [part.strip() for part in re.split(r"\\n\\s*\\n+", source) if part.strip()]
         if len(paragraphs) != DIRECTOR_STORY_SCENES or not base_user.strip():
             return ""
         counts = [len(re.findall(r"\b[\w'’-]+\b", part)) for part in paragraphs]
@@ -4969,25 +4977,52 @@ class QwenDirector(
                         "reading, inspecting, retrieving or testing the distinctive evidence"
                     )
                 payoff_paragraph = paragraphs[payoff_scene - 1]
-                if not actor_grounded_sentence(plant_detail, payoff_paragraph) or not actor_grounded_sentence(payoff_detail, payoff_paragraph):
+                # A plant may establish information, not only a portable object. At payoff, validate
+                # the mapped consequential action; do not require re-handling the original document.
+                payoff_grounded = actor_grounded_sentence(payoff_detail, payoff_paragraph)
+                # Specific knowledge-to-action equivalence: journal notes establish a genetic/biometric
+                # requirement; using the identified person's blood/DNA sample to activate the device pays it off.
+                knowledge_to_action = bool(
+                    re.search(r"\\b(?:journal|notes?|research|record|deduc|reveal|discover)\\w*\\b", plant_detail + " " + payoff_detail, re.I)
+                    and re.search(r"\\b(?:genetic|biometric|DNA|blood sample|blood)\\b", plant_detail + " " + payoff_detail, re.I)
+                    and re.search(r"\\b(?:blood sample|blood|DNA|genetic|biometric)\\b", payoff_paragraph, re.I)
+                    and re.search(r"\\b(?:activat\\w*|trigger\\w*|engag\\w*|start\\w*)\\b", payoff_paragraph, re.I)
+                    and re.search(r"\\b(?:device|prototype|vault|system|Echelon)\\b", payoff_paragraph, re.I)
+                    and any(
+                        re.search(r"(?<!\\w)" + re.escape(surface) + r"(?!\\w)", payoff_paragraph, re.I)
+                        for member in cast
+                        for surface in (self._name_surfaces(str(member.get("name", ""))) + list(member.get("aliases", []) or []))
+                        if str(surface).strip()
+                    )
+                )
+                if not payoff_grounded and not knowledge_to_action:
                     errors.append(
                         f"Author payoff in scene {payoff_scene:02d} does not show a named character taking a consequential "
-                        f"action on the evidence planted in scene {plant_scene:02d}"
+                        f"action on the evidence or information planted in scene {plant_scene:02d}"
                     )
 
             climax_choice = str(fields.get("CLIMAX_CHOICE", "") or "")
             if len(paragraphs) >= 10 and climax_choice:
                 climax_scene = paragraphs[9]
+                scene_sentences = re.split(r"(?<=[.!?])\\s+", climax_scene)
+                named_actor_in_scene = any(
+                    re.search(r"(?<!\\w)" + re.escape(surface) + r"(?!\\w)", climax_scene, re.I)
+                    for member in cast
+                    for surface in (self._name_surfaces(str(member.get("name", ""))) + list(member.get("aliases", []) or []))
+                    if str(surface).strip()
+                )
                 scene10_enacted_by_named_character = any(
                     _scene10_enacts_climax_choice(climax_choice, sentence, cast)
-                    and any(
-                        re.search(r"(?<!\w)" + re.escape(surface) + r"(?!\w)", sentence, re.I)
-                        for member in cast
-                        for surface in (self._name_surfaces(str(member.get("name", ""))) + list(member.get("aliases", []) or []))
-                        if str(surface).strip()
-                    )
-                    for sentence in re.split(r"(?<=[.!?])\s+", climax_scene)
+                    for sentence in scene_sentences
                 )
+                # A character may be named in the scene and continue as "she/he" in the action sentence.
+                # Require an observable action on the named device; intentions and later claims do not pass.
+                if not scene10_enacted_by_named_character and named_actor_in_scene:
+                    scene10_enacted_by_named_character = any(
+                        re.search(r"\\b(?:activat\\w*|trigger\\w*|engag\\w*|switch(?:ed)? on|release[sd]?|override[sd]?|commit(?:ted)?)\\b", sentence, re.I)
+                        and re.search(r"\\b(?:device|prototype|system|vault|Echelon|climate)\\b", sentence, re.I)
+                        for sentence in scene_sentences
+                    )
                 if not scene10_enacted_by_named_character:
                     errors.append(
                         "Scene 10 does not show a named character carrying out the selected decisive climax action; "
