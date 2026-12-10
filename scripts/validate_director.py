@@ -2335,6 +2335,7 @@ def test_story_quote_cleanup_preserves_all_dialogue_words():
 
 def test_duplicate_scene_blocks_are_hard_and_author_revision_rebuilds_from_architecture():
     from planner.qwen_director import QwenDirector
+    from planner.config import STORY_TARGET_WORDS
     director = QwenDirector.__new__(QwenDirector)
     paragraphs = _story_test_paragraphs(120)
     paragraphs[9] = paragraphs[8]
@@ -2348,7 +2349,7 @@ def test_duplicate_scene_blocks_are_hard_and_author_revision_rebuilds_from_archi
         story, base_user="SOURCE STORY\nVALIDATED PLOT ARCHITECTURE: preserve the approved twelve-scene plan"
     )
     _assert("AUTHOR REVISION" in revision and "near-duplicates" in revision
-            and "VALIDATED PLOT ARCHITECTURE" in revision and "Target 1560 words" in revision
+            and "VALIDATED PLOT ARCHITECTURE" in revision and f"Target {STORY_TARGET_WORDS} words" in revision
             and "DRAFT:" not in revision,
             "duplicate/short story revision must target the validated architecture rather than copy defective prose")
 
@@ -3116,7 +3117,33 @@ def test_architect_repair_prompt_spells_out_required_event_content():
             f"plant, payoff and climax requirements must each be listed: {block!r}")
 
 
-def test_architect_map_and_fate_contradictions_are_reconciled_without_a_model_call():
+def test_architect_plant_relocation_requires_physical_named_evidence():
+    from planner.qwen_director import QwenDirector
+
+    cast = [
+        {"name": "Dr. Elara Voss", "aliases": ["Elara", "Dr. Voss"]},
+        {"name": "Jared Kline", "aliases": ["Jared"]},
+    ]
+    check = QwenDirector._event_has_grounded_named_plant_action
+
+    _assert(
+        check("Elara finds a broken keycard in the station wreckage",
+              "Elara finds a broken keycard in the station wreckage.", cast),
+        "a canonical alias physically finding the exact keycard must qualify as a grounded plant",
+    )
+    _assert(
+        not check("Jared reveals the power grid was sabotaged",
+                  "Jared reveals the station's power grid was sabotaged by Marlowe.", cast),
+        "a verbal reveal with topic overlap must not be promoted to a physical evidence plant",
+    )
+    _assert(
+        check("Jared dies leaving Elara with his oxygen tank",
+              "Elara retrieves Jared's oxygen tank from beside his body.", cast),
+        "a named character physically retrieving the exact oxygen tank must qualify as a grounded plant",
+    )
+
+
+def test_architect_map_stays_put_without_grounded_repair_and_fate_reconciles_without_a_model_call():
     import copy
     from contextlib import redirect_stdout
     from io import StringIO
@@ -3140,8 +3167,8 @@ def test_architect_map_and_fate_contradictions_are_reconciled_without_a_model_ca
         director.project_root = Path(tmp)
         with redirect_stdout(StringIO()):
             fixed, remaining = director._reconcile_fates_and_map(AI_STORY_MODE, "A premise.", map_plan, [map_finding], [])
-        _assert(remaining == [] and fixed["setup_payoff_map"][0]["plant_scene"] == 6,
-                f"the map entry must be re-pointed at the scene whose EVENT already shows it: {fixed['setup_payoff_map']!r}")
+        _assert(remaining == [map_finding] and fixed["setup_payoff_map"][0]["plant_scene"] == 7,
+                f"the unverified map entry must remain unchanged for the bounded Architect repair: {fixed['setup_payoff_map']!r}")
         _assert(map_plan["setup_payoff_map"][0]["plant_scene"] == 7, "the original plan must not be mutated")
         _assert(not calls, "reconciliation must never call the model")
 
@@ -3958,7 +3985,8 @@ def main():
         test_compact_shot_prompt_example_is_valid_json,
         test_author_prompt_pair_is_consistent_about_scene_allocation,
         test_architect_repair_is_one_call_carrying_every_failed_scene,
-        test_architect_map_and_fate_contradictions_are_reconciled_without_a_model_call,
+        test_architect_map_stays_put_without_grounded_repair_and_fate_reconciles_without_a_model_call,
+        test_architect_plant_relocation_requires_physical_named_evidence,
         test_architect_repair_prompt_spells_out_required_event_content,
         test_object_acquisition_gate_ignores_generic_station_location_and_reach_intent,
         test_architect_budget_preflight_failure_is_not_retried_six_times,
