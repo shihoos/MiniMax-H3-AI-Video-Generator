@@ -384,6 +384,15 @@ def test_author_prompt_pair_is_consistent_about_scene_allocation():
     _assert("SCENE 12:" in system and "firm drafting ceiling" in system, "system prompt must carry the full allocation and firm ceiling")
     _assert("soft maximum" not in user.lower(), "user prompt must not call the per-scene ceiling soft")
     _assert("system instructions" in user, "user prompt must defer to the system allocation instead of restating it")
+    low = user.lower()
+    _assert("scene-by-scene cast and causal audit" in low
+            and "on_screen_present" in low
+            and "visible physical action" in low
+            and "previous scene's next_cause" in low,
+            "the Author prompt must explicitly enforce per-scene cast participation and causal hand-offs")
+    _assert("never begin three consecutive sentences with the same word" in low
+            and "protagonist_goal" in low,
+            "the Author prompt must address repeated sentence openings and visible protagonist-goal pursuit")
 
 
 def test_character_schema_does_not_silently_cap_qwen_cast_at_32():
@@ -2416,6 +2425,10 @@ def test_architect_repair_recognizes_logged_location_and_object_verbs():
     _assert(not _scene_local_transition_is_explained(
         "control room", "archive room", "Elena repairs the control panel and reads the log.", cast,
     ), "an unrelated event must not satisfy a declared location transition")
+    _assert(_scene_local_transition_is_explained(
+        "Vault Core Chamber", "Arctic Station exterior",
+        "Elara Voss sprints through the collapsing hallway, bursting into the Arctic Station exterior.", cast,
+    ), "sprints/bursting + named destination must ground an explicit escape transition")
     _assert(OBJECT_CHANGE_RE.search("Elena finds the security officer's final log."),
             "finding a named object must count as an observable acquisition/discovery action")
     _assert(OBJECT_CHANGE_RE.search("Elena uses the geothermal reactor data core to stabilize the reactor."),
@@ -2576,19 +2589,24 @@ def test_declared_emergency_oxygen_canister_is_not_a_person_name():
             f"a declared capitalized object must not be classified as an unseeded person: {findings!r}")
 
 
-def test_setup_payoff_actor_action_can_span_adjacent_sentences_in_same_scene():
-    from planner.story_contracts import _event_sentence_windows, _plot_event_anchor_is_grounded
-    event = (
-        "Elara enters the supply alcove and reaches the rack. "
-        "She physically retrieves the Emergency Oxygen Canister and checks its pressure gauge."
-    )
-    windows = _event_sentence_windows(event, 3)
-    _assert(any(_plot_event_anchor_is_grounded(
-        "Elara physically discovers and retrieves the distinctive Emergency Oxygen Canister", window,
-        [{"name": "Elara Voss", "aliases": ["Elara"]}],
-    ) for window in windows),
-        "the named character's action and distinctive evidence must ground across consecutive sentences in one scene")
+def test_setup_payoff_evidence_and_actor_action_must_share_one_sentence():
+    from planner.story_contracts import _named_actor_plot_action_is_grounded
 
+    cast = [{"name": "Elara Voss", "aliases": ["Elara"]}]
+    _assert(_named_actor_plot_action_is_grounded(
+        "Elara retrieves the Emergency Oxygen Canister and checks its pressure gauge",
+        "Elara physically retrieves the Emergency Oxygen Canister and checks its pressure gauge.", cast,
+    ), "a named actor handling the exact distinctive evidence in one sentence must pass")
+    _assert(not _named_actor_plot_action_is_grounded(
+        "Elara retrieves the Emergency Oxygen Canister and checks its pressure gauge",
+        "Elara enters the supply alcove and reaches the rack. She physically retrieves a different oxygen tank.", cast,
+    ), "actor/action/evidence must not be joined across separate sentences or related objects")
+    _assert(not _named_actor_plot_action_is_grounded(
+        "Dr. Varen inspects the vault's access panel, noting the biometric requirement",
+        "They find Dr. Varen unconscious near the vault, clutching a radiation badge. "
+        "He awakens briefly, muttering about the biometric key requirement.",
+        [{"name": "Eli"}, {"name": "Dr. Varen"}, {"name": "Rhea"}, {"name": "Kai"}],
+    ), "a named person who is merely found/discussed must not become the actor inspecting evidence")
 
 
 
@@ -2635,6 +2653,27 @@ def test_author_prompt_scene_budget_and_architect_reasoning_budgets_are_trace_al
             "initial Architect and scene patch calls must use the same runtime-configured reasoning budget")
     _assert("_PATCH_MAX_CALLS = 1" in source,
             "the Architect repair must be exactly one model request carrying every repairable finding")
+    prompt_source = (ROOT / "planner/qwen_director_prompts.py").read_text(encoding="utf-8")
+    _assert("introduced by their full canonical name or a declared alias before their first" in prompt_source
+            and "establish the identity first" in prompt_source,
+            "the Author must identify a planned character before pronoun-only dialogue/action attribution")
+
+def test_prose_activity_lexicon_recognizes_visible_actions_and_reactions():
+    from planner.story_contracts import _person_acts_in
+    assert_names = ["Dr. Elara Voss", "Elara"]
+    _assert(_person_acts_in("Dr. Elara Voss pressed forward and clutched the oxygen tank.", assert_names),
+            "press/clutch actions must be visible to the prose audit")
+    _assert(_person_acts_in("Elara navigated the bay and approached the sensor array.", assert_names),
+            "navigate/approach actions must be visible to the prose audit")
+    _assert(_person_acts_in("Elara studied the device, comparing its readings.", assert_names),
+            "studied must be recognized as a visible inspection action")
+    _assert(_person_acts_in("Elara descended into the lower levels.", assert_names),
+            "descend actions must be visible to the prose audit")
+    _assert(_person_acts_in("Kira Myles's hand hovered near the keycard.", ["Kira Myles", "Kira"]),
+            "a visible hand hover must count as an embodied reaction")
+    _assert(_person_acts_in("Kira Myles's expression hardened.", ["Kira Myles", "Kira"]),
+            "a visible facial reaction must count as an embodied reaction")
+
 
 def test_camera_vocabulary_is_enforced_and_aliases_are_normalized():
     from planner.qwen_director import QwenDirector
@@ -3142,6 +3181,31 @@ def test_architect_plant_relocation_requires_physical_named_evidence():
               "Elara retrieves Jared's oxygen tank from beside his body.", cast),
         "a named character physically retrieving the exact oxygen tank must qualify as a grounded plant",
     )
+    _assert(
+        not check("Dr. Varen inspects the vault's access panel, noting the biometric requirement",
+                  "They find Dr. Varen unconscious near the vault, clutching a radiation badge. "
+                  "He awakens briefly, muttering about the biometric key requirement.",
+                  [{"name": "Eli"}, {"name": "Dr. Varen"}, {"name": "Rhea"}, {"name": "Kai"}]),
+        "a named character who is merely found/discussed must not be mistaken for the actor inspecting evidence",
+    )
+    _assert(
+        not check("Kai discovers the gas canister labeled 'Bioremediation Formula'",
+                  "Kai inspects the gas canister and finds a hidden compartment with a vial labeled 'Prototype Formula'.",
+                  [{"name": "Eli"}, {"name": "Dr. Varen"}, {"name": "Rhea"}, {"name": "Kai"}]),
+        "a related canister inspection must not relocate a plant whose distinctive bioremediation label is absent",
+    )
+    _assert(
+        QwenDirector._acquired_key_object_from_finding(
+            "scene 03 acquires key object 'Dr. Varen's biometric key' in EVENT but EXIT_OBJECTS omits it"
+        ) == "Dr. Varen's biometric key",
+        "possessive apostrophes must not truncate acquired key-object labels",
+    )
+    _assert(
+        QwenDirector._acquired_key_object_from_finding(
+            "scene 07 acquires key object 'the station's emergency seal' in EVENT but EXIT_OBJECTS omits it"
+        ) == "the station's emergency seal",
+        "possessive apostrophes must be preserved for station-owned key objects",
+    )
 
 
 def test_architect_map_stays_put_without_grounded_repair_and_fate_reconciles_without_a_model_call():
@@ -3262,6 +3326,51 @@ def test_architect_repair_is_one_call_carrying_every_failed_scene():
     covered = set(batches[0][0])
     _assert({1, 3, 4, 5, 7, 9, 10, 11, 12}.issubset(covered),
             f"the single batch must carry map-pair and ordinary scene findings together: {batches!r}")
+    _assert(8 not in covered,
+            f"a Scene 09 object-state 'not anchored' finding must not expand the patch to unrelated Scene 08: {batches!r}")
+    causal_only = director._patch_affected_scenes(
+        ["scene 09 event is not anchored to the previous scene's NEXT_CAUSE"], data
+    )
+    _assert(8 in causal_only and 9 in causal_only,
+            f"a genuine Scene 09 causal handoff defect must still include Scene 08: {causal_only!r}")
+
+
+def test_expand_user_story_repair_scope_contains_the_original_failed_plant_scenes():
+    from planner.qwen_director import QwenDirector
+
+    director = QwenDirector.__new__(QwenDirector)
+    data = {
+        "scenes": [{} for _ in range(12)],
+        "setup_payoff_map": [
+            {"plant_scene": 2, "plant": "Dr. Varen inspects the vault access panel", "payoff_scene": 10,
+             "payoff": "Eli uses the biometric release mechanism"},
+            {"plant_scene": 4, "plant": "Kai inspects the Bioremediation Formula canister", "payoff_scene": 11,
+             "payoff": "Kai uses the canister to power the beacon"},
+            {"plant_scene": 5, "plant": "Rhea inspects the radiation badge", "payoff_scene": 6,
+             "payoff": "Rhea confirms the lethal exposure"},
+        ],
+    }
+    problems = [
+        "SETUP_PAYOFF_MAP plant in scene 02 must show a named character physically inspecting the distinctive evidence",
+        "SETUP_PAYOFF_MAP payoff scene 10 does not show a named character acting on the distinctive planted evidence from scene 02",
+        "SETUP_PAYOFF_MAP plant in scene 04 must show a named character physically inspecting the distinctive evidence",
+        "SETUP_PAYOFF_MAP payoff scene 11 does not show a named character acting on the distinctive planted evidence from scene 04",
+        "SETUP_PAYOFF_MAP plant in scene 05 must show a named character physically inspecting the distinctive evidence",
+        "scene 03 acquires key object 'Dr. Varen's biometric key' in EVENT but EXIT_OBJECTS omits it",
+        "scene 04 key-object state change is not anchored to the named object and a physical action ('Dr. Varen')",
+        "scene 10 key-object state change is not anchored to the named object and a physical action ('Radiation badge')",
+        "scene 01 acquires key object 'the vault's access panel' in EVENT but EXIT_OBJECTS omits it",
+        "scene 07 acquires key object 'the station's emergency seal' in EVENT but EXIT_OBJECTS omits it",
+        "scene 09 changes its physical location without an explicit transition",
+    ]
+    batches = director._patch_batches(problems, data)
+    _assert(len(batches) == 1 and batches[0][1],
+            f"expand_user_story findings must share one combined scene/map patch: {batches!r}")
+    scope = set(batches[0][0])
+    _assert({1, 2, 3, 4, 5, 6, 7, 9, 10, 11}.issubset(scope),
+            f"the exact failed plant/payoff/object/transition scenes must be included, got {sorted(scope)!r}")
+    _assert(8 not in scope,
+            f"unrelated Scene 08 must not be dragged into the patch by possessive object wording: {sorted(scope)!r}")
 
 
 def test_architect_repair_picks_the_candidate_the_validator_likes_best():
@@ -3311,7 +3420,88 @@ def test_object_acquisition_gate_ignores_generic_station_location_and_reach_inte
         label,
         "Elena retrieves the emergency override panel's removable control module from its bracket.",
     ), "a completed retrieval of the distinctive object must still be detected")
+    _assert(not _event_acquires_key_object(
+        "Dr. Varen's biometric key",
+        "They find Dr. Varen unconscious near the vault, clutching a radiation badge. "
+        "He awakens briefly, muttering about the biometric key requirement.",
+    ), "an acquisition verb in one sentence must not combine with a key mention in a different sentence")
+    _assert(not _event_acquires_key_object(
+        "the station's emergency seal",
+        "Eli uses Dr. Varen's radiation badge to simulate a biometric key. "
+        "Kai discovers the station's emergency seal is failing.",
+    ), "discovering that fixed infrastructure is failing must not count as acquiring the infrastructure")
+    _assert("vault" not in _object_identity_tokens("the vault's access panel")
+            and "access" not in _object_identity_tokens("the vault's access panel"),
+            "vault/access chamber words must not turn a location transition into panel acquisition")
+    from planner.story_contracts import _tracked_key_object_items
+    cast = [{"name": "Dr. Varen", "aliases": ["Varen"]}]
+    _assert(_tracked_key_object_items("Dr. Varen, Radiation badge", "Dr. Varen's biometric key, Radiation badge", cast)
+            == ["Radiation badge"],
+            "a person's name cannot satisfy the inventory requirement for a biometric key")
+    from planner.story_contracts import _is_cast_identity_inventory_item
+    _assert(_is_cast_identity_inventory_item("Dr. Varen", cast)
+            and not _is_cast_identity_inventory_item("Dr. Varen's hand", cast),
+            "only an exact person identity is removed; a named person's physical prop remains distinct")
+    from planner.qwen_director import QwenDirector
+    state = {
+        "key_objects": "Radiation badge, Dr. Varen's biometric key",
+        "cast": [{"name": "Dr. Varen", "aliases": ["Varen"]}],
+        "opening": {"objects": "none"},
+        "scenes": [
+            {"event": "Dr. Varen is found beside the vault.", "exit_objects": "Dr. Varen, the station, Radiation badge"},
+            {"event": "Kai crosses into the release chamber.", "exit_objects": "Gas canister"},
+        ],
+    }
+    QwenDirector._reconcile_explicit_key_object_inventories(state)
+    _assert(state["scenes"][0]["exit_objects"] == "Radiation badge",
+            "structured reconciliation must remove cast identities and bare place labels from object inventory")
+    _assert(state["scenes"][1]["exit_objects"] == "Gas canister, Radiation badge",
+            "an undeclared disposition must carry an existing key object forward rather than silently dropping it")
 
+    # The derived entry state for each later scene must see the preceding scene's newly
+    # reconciled exit state. A one-time resolve_scenes snapshot loses restored items again.
+    multi_scene_state = {
+        "key_objects": "Radiation badge, biometric key",
+        "cast": [{"name": "Dr. Varen", "aliases": ["Varen"]}, {"name": "Eli", "aliases": []}],
+        "opening": {"objects": "Radiation badge"},
+        "scenes": [
+            {"event": "Eli checks the vault corridor.", "exit_objects": "none"},
+            {"event": "Eli crosses into the release chamber.", "exit_objects": "none"},
+            {"event": "Eli destroys the radiation badge before the vault opens.", "exit_objects": "none"},
+            {"event": "Eli reaches the surface.", "exit_objects": "none"},
+        ],
+    }
+    QwenDirector._reconcile_explicit_key_object_inventories(multi_scene_state)
+    _assert(multi_scene_state["scenes"][0]["exit_objects"] == "Radiation badge"
+            and multi_scene_state["scenes"][1]["exit_objects"] == "Radiation badge"
+            and multi_scene_state["scenes"][2]["exit_objects"] == "none"
+            and multi_scene_state["scenes"][3]["exit_objects"] == "none",
+            "key-object carry-forward must propagate scene-by-scene, then stop after an explicit disposal")
+
+
+def test_multi_candidate_token_telemetry_labels_aggregate_usage():
+    from contextlib import redirect_stdout
+    from io import StringIO
+    from planner.qwen_director import QwenDirector
+
+    director = QwenDirector.__new__(QwenDirector)
+    director._qwen_telemetry = {
+        "calls": [], "total_elapsed_seconds": 0.0, "prompt_tokens": 0,
+        "completion_tokens": 0, "retries": 0, "cache_hits": 0,
+    }
+    output = StringIO()
+    with redirect_stdout(output):
+        director._record_qwen_call(
+            call_name="architect_patch_test", elapsed=2.0, prompt_tokens=100,
+            completion_tokens=900, max_tokens=400, completion_candidates=3,
+        )
+    record = director._qwen_telemetry["calls"][0]
+    _assert(record["completion_candidates"] == 3
+            and record["completion_tokens_scope"] == "aggregate_across_candidates"
+            and record["max_tokens_scope"] == "per_candidate",
+            f"multi-candidate usage must distinguish aggregate token counts from per-candidate cap: {record!r}")
+    _assert("candidates=3" in output.getvalue() and "max_tokens_per_candidate=400" in output.getvalue(),
+            f"runtime log must explain why aggregate completion tokens can exceed one candidate's cap: {output.getvalue()!r}")
 
 
 def test_architect_budget_preflight_failure_is_not_retried_six_times():
@@ -4060,6 +4250,7 @@ def main():
         test_compact_shot_prompt_example_is_valid_json,
         test_author_prompt_pair_is_consistent_about_scene_allocation,
         test_architect_repair_is_one_call_carrying_every_failed_scene,
+        test_expand_user_story_repair_scope_contains_the_original_failed_plant_scenes,
         test_architect_repair_picks_the_candidate_the_validator_likes_best,
         test_climax_gate_understands_numbered_alternatives_without_the_word_or,
         test_author_revision_rewrites_only_flagged_scenes_and_keeps_the_rest_verbatim,
@@ -4067,6 +4258,7 @@ def main():
         test_architect_plant_relocation_requires_physical_named_evidence,
         test_architect_repair_prompt_spells_out_required_event_content,
         test_object_acquisition_gate_ignores_generic_station_location_and_reach_intent,
+        test_multi_candidate_token_telemetry_labels_aggregate_usage,
         test_architect_budget_preflight_failure_is_not_retried_six_times,
         test_character_schema_does_not_silently_cap_qwen_cast_at_32,
         test_character_semantic_schema_includes_spoken_dialogue,
@@ -4168,11 +4360,12 @@ def main():
         test_voice_only_vault_ai_is_demoted_to_system_interface_not_cast,
         test_qwen_extraction_keeps_vault_ai_as_remote_audio_source_only,
         test_declared_emergency_oxygen_canister_is_not_a_person_name,
-        test_setup_payoff_actor_action_can_span_adjacent_sentences_in_same_scene,
+        test_setup_payoff_evidence_and_actor_action_must_share_one_sentence,
         test_studio_progress_uses_real_director_stages_not_generic_heartbeat,
         test_shot_batching_tries_four_scenes_without_exceeding_completion_cap,
         test_author_prompt_scene_budget_and_architect_reasoning_budgets_are_trace_aligned,
         test_camera_vocabulary_is_enforced_and_aliases_are_normalized,
+        test_prose_activity_lexicon_recognizes_visible_actions_and_reactions,
     ]
     import contextlib
     import io
