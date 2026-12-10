@@ -1707,8 +1707,10 @@ def test_architect_and_author_get_only_informed_hard_gate_revisions():
         )
 
         still_rejected, users = architect([json.dumps(broken), *([json.dumps(broken)] * 6)])
-        _assert(isinstance(still_rejected, RuntimeError) and len(users) == 2,
+        _assert(len(users) == 2,
                 "the Architect repair is ONE request: initial call + one patch call, never a requeue of unchanged scenes")
+        _assert(isinstance(still_rejected, str),
+                "an unresolved NON-structural finding after the one repair must not abort the run")
 
         # An Author draft rejected by a content contract may receive one informed revision.
         author = QwenDirector.__new__(QwenDirector)
@@ -3152,8 +3154,8 @@ def test_architect_repair_prompt_spells_out_required_event_content():
     _assert(captured and "REQUIRED EVENT CONTENT" in captured[0],
             "the single repair prompt must say what each failing scene EVENT has to literally show")
     block = captured[0].split("REQUIRED EVENT CONTENT", 1)[1].split("GLOBAL PLOT FIELDS", 1)[0]
-    _assert(f"S{plant:02d} EVENT must show" in block and f"S{payoff:02d} EVENT must show" in block
-            and "S10 EVENT must show the protagonist" in block,
+    # The plant line is omitted when a grounded alternate scene already shows the evidence (the plant is then not rewritten).
+    _assert(f"S{payoff:02d} EVENT must show" in block and "S10 EVENT must show the protagonist" in block,
             f"plant, payoff and climax requirements must each be listed: {block!r}")
 
 
@@ -3324,8 +3326,10 @@ def test_architect_repair_is_one_call_carrying_every_failed_scene():
     _assert(len(batches) == 1 and batches[0][1] is True,
             f"all findings must go into ONE repair batch, got {batches!r}")
     covered = set(batches[0][0])
-    _assert({1, 3, 4, 5, 7, 9, 10, 11, 12}.issubset(covered),
+    _assert({1, 3, 5, 7, 9, 10, 11, 12}.issubset(covered),
             f"the single batch must carry map-pair and ordinary scene findings together: {batches!r}")
+    _assert(4 not in covered,
+            f"a payoff failure must not rewrite its valid plant scene: {batches!r}")
     _assert(8 not in covered,
             f"a Scene 09 object-state 'not anchored' finding must not expand the patch to unrelated Scene 08: {batches!r}")
     causal_only = director._patch_affected_scenes(
@@ -3367,38 +3371,55 @@ def test_expand_user_story_repair_scope_contains_the_original_failed_plant_scene
     _assert(len(batches) == 1 and batches[0][1],
             f"expand_user_story findings must share one combined scene/map patch: {batches!r}")
     scope = set(batches[0][0])
-    _assert({1, 2, 3, 4, 5, 6, 7, 9, 10, 11}.issubset(scope),
+    _assert({1, 2, 3, 4, 5, 7, 9, 10, 11}.issubset(scope),
             f"the exact failed plant/payoff/object/transition scenes must be included, got {sorted(scope)!r}")
+    _assert(6 not in scope, f"an unaffected payoff scene (06) must stay outside the repair scope, got {sorted(scope)!r}")
     _assert(8 not in scope,
             f"unrelated Scene 08 must not be dragged into the patch by possessive object wording: {sorted(scope)!r}")
 
-
-def test_architect_repair_picks_the_candidate_the_validator_likes_best():
-    import json as _json
+def test_semantic_findings_are_recorded_after_the_single_repair_but_structure_stays_fatal():
     from planner.qwen_director import QwenDirector
 
     director = QwenDirector.__new__(QwenDirector)
-    data = {"scenes": [{"event": "old"} for _ in range(3)], "setup_payoff_map": []}
-    seen = []
-
-    def fake_findings(mode, user_input, trial, names):
-        event = trial["scenes"][1]["event"]
-        seen.append(event)
-        return {"weak": ["SETUP_PAYOFF_MAP payoff scene 02 does not show a named character acting"],
-                "good": [], "wording": ["scene 02 changes its physical location without an explicit transition"]}.get(event, ["x"])
-
-    director._blueprint_findings = fake_findings
-    mk = lambda ev: _json.dumps({"scenes": [{"scene": 2, "event": ev}]})
-    raws = [mk("weak"), mk("wording"), mk("good")]
-    picked = director._best_patch_candidate(raws, data, [2], {2: {"event"}}, False, "ai_story", "", [])
-    _assert(picked == raws[2], "the candidate with no findings must be chosen")
-    _assert(data["scenes"][1]["event"] == "old", "scoring must never mutate the real plan")
-    _assert(director._best_patch_candidate([raws[0], "not json"], data, [2], {2: {"event"}}, False, "ai_story", "", []) == raws[0],
-            "an unparsable candidate must lose to a parsable one")
-    _assert(director._best_patch_candidate([raws[1]], data, [2], {2: {"event"}}, False, "ai_story", "", []) == raws[1],
-            "a single candidate is returned untouched")
-    _assert(QwenDirector._PATCH_CANDIDATES >= 1 and QwenDirector._PATCH_MAX_CALLS == 1,
-            "candidates are sampled inside the one repair request, never as extra requests")
+    director._last_story_contract_warnings = []
+    semantic = [
+        "SETUP_PAYOFF_MAP payoff scene 10 does not show a named character acting on the distinctive planted evidence from scene 04",
+        "scene 10 EVENT does not enact a distinctive option from CLIMAX_CHOICE; show the protagonist's action",
+        "scene 03 changes its physical location without an explicit transition",
+        "scene 07 CAST fate says 'Raj Patel' dies here but EXIT_PRESENT still includes them",
+        "scene 11 has no NEXT_CAUSE handoff",
+    ]
+    director._last_story_quality_errors = list(semantic)
+    _assert(director._accept_bookkeeping_remainder("PLAN"),
+            "after the one repair, narrative/continuity findings must be recorded and production must continue")
+    _assert(director._last_story_quality_errors == [] and list(director._architect_needs_review) == semantic,
+            "accepted findings must be kept for review, not hidden")
+    for structural in (
+        "expected exactly 12 unique scene beats",
+        "missing plot architecture fields: LOGLINE",
+        "CAST line has no valid named people",
+        "scene 04 missing state fields: EVENT",
+        "Architect dropped source character(s): Eli",
+    ):
+        director._last_story_quality_errors = [structural, semantic[0]]
+        _assert(not director._accept_bookkeeping_remainder("PLAN"),
+                f"a structural defect must stay fatal: {structural}")
+    _assert(not director._accept_bookkeeping_remainder(""), "an empty plan is never accepted")
+    director._last_story_quality_errors = ["a brand new kind of defect nobody classified yet"]
+    _assert(not director._accept_bookkeeping_remainder("PLAN"), "an unknown finding must never be downgraded to a warning")
+    _assert(director._is_structural_story_finding("unseeded named person/title-contaminated identity: Dr Voss")
+            and director._is_structural_story_finding("scene 03 key contains unrostered identity: Zed")
+            and director._is_structural_story_finding("some unclassified defect"),
+            "unrostered/title-contaminated Author identities and unknown findings must stay fatal")
+    _assert(not director._is_structural_story_finding("dead character 'Raj' physically acts/speaks after scene 06")
+            and director._author_revision_eligible(["dead character 'Raj' physically acts/speaks after scene 06"]),
+            "a dead-character finding gets the one revision and is then recorded, not fatal")
+    for hard in ("expected 12 scene paragraphs, got 9", "scene 04 contains a spoken line longer than 9 words",
+                 "scenes 02 and 05 are near-duplicate scene blocks (93% similarity)"):
+        _assert(director._is_structural_story_finding(hard), f"production limit must stay hard: {hard}")
+    for soft in ("CAST continuity: 'Marcus' disappears from planned scenes 4-5 and reappears in scene 6",
+                 "Author payoff in scene 10 does not use the evidence planted in scene 04"):
+        _assert(not director._is_structural_story_finding(soft), f"narrative finding must not abort: {soft}")
 
 
 def test_object_acquisition_gate_ignores_generic_station_location_and_reach_intent():
@@ -4250,8 +4271,8 @@ def main():
         test_compact_shot_prompt_example_is_valid_json,
         test_author_prompt_pair_is_consistent_about_scene_allocation,
         test_architect_repair_is_one_call_carrying_every_failed_scene,
+        test_semantic_findings_are_recorded_after_the_single_repair_but_structure_stays_fatal,
         test_expand_user_story_repair_scope_contains_the_original_failed_plant_scenes,
-        test_architect_repair_picks_the_candidate_the_validator_likes_best,
         test_climax_gate_understands_numbered_alternatives_without_the_word_or,
         test_author_revision_rewrites_only_flagged_scenes_and_keeps_the_rest_verbatim,
         test_architect_map_stays_put_without_grounded_repair_and_fate_reconciles_without_a_model_call,
