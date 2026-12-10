@@ -2350,6 +2350,7 @@ class QwenDirectorRuntimeMixin:
         creative: bool = False,
         thinking_token_budget: int | None = None,
         response_format: dict | None = None,
+        candidates: int = 1,
     ) -> str:
         if self._vllm_session is None:
             raise RuntimeError(
@@ -2372,6 +2373,7 @@ class QwenDirectorRuntimeMixin:
             enable_thinking=not disable_thinking,
         )
         preflight_prompt_tokens = prompt_tokens
+        self._last_chat_alternatives = []
 
         if max_completion is not None:
             max_tokens = min(
@@ -2408,8 +2410,9 @@ class QwenDirectorRuntimeMixin:
         response = None
         error_text = ""
 
-        # One Author completion only. No n=3 candidate fan-out, ranking, or revision pass.
-        _h3_n = 1
+        # One completion by default. Only the single Architect repair asks for a few candidates from the same
+        # prefilled prompt (one request); the deterministic validator, not the model, picks among them.
+        _h3_n = max(1, min(int(candidates or 1), 4))
 
         print(f"[QWEN] START {call_name}", flush=True)
 
@@ -2527,6 +2530,20 @@ class QwenDirectorRuntimeMixin:
                 f"Qwen text generation hit the completion limit for {call_name} before producing a complete response.",
                 partial=str(content or ""),
             )
+
+        if _h3_n > 1:
+            alternatives = []
+            for extra in (response.get("choices") or [])[1:]:
+                try:
+                    if str(extra.get("finish_reason", "") or "") == "length":
+                        continue
+                    text = str(extra["message"]["content"] or "").strip()
+                except (KeyError, TypeError, AttributeError):
+                    continue
+                text = re.sub(r"<think>.*?</think>", "", text, flags=re.IGNORECASE | re.DOTALL).strip()
+                if text and not re.search(r"<think>", text, flags=re.IGNORECASE):
+                    alternatives.append(text)
+            self._last_chat_alternatives = alternatives
 
         content = str(
             content or ""
