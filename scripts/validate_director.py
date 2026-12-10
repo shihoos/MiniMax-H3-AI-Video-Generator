@@ -13,11 +13,11 @@ def _assert(condition, message):
 
 
 def _story_blueprint_fixture(scene_count=12):
-    """Structurally complete plan without MID_SCENE_* fields (current Architect contract)."""
+    """Compact 12-scene plan fixture with no repeated narrative-state snapshots."""
     scenes = ", ".join(f"{i:02d}" for i in range(1, scene_count + 1))
     cast = (
-        "CAST: Ines Vale (protagonist; wants to recover the original shipping ledger before the flood; "
-        "pressure fears exposing her own signature; voice precise and restrained; aliases: none; "
+        "CAST: Ines Vale (kind: person; role: harbor surveyor; wants: recover the original shipping ledger before "
+        "the flood; pressure: her own signature is on the forgery; voice: precise and restrained; aliases: none; "
         "on-screen scenes: " + scenes + "; fate: survives)"
     )
     fields = [
@@ -31,37 +31,37 @@ def _story_blueprint_fixture(scene_count=12):
         "RESOLUTION: She releases the original record, the rescue route is corrected, and her public admission costs her appointment.",
         "RELATIONSHIPS: none",
         "NAMED_ENTITIES: none",
-        "KEY_OBJECTS: original shipping ledger, tide chart, pressure seal",
-        "SETUP_PAYOFF_MAP: PLANT Scene 02: Ines finds the duplicate manifest's pressure seal with a shifted notch; PAYOFF Scene 08: Ines uses that same shifted pressure seal notch to prove her correction changed the rescue route.",
-        "CONTINUITY_LEDGER: Ines remains physically present in the harbor archive throughout this plan. She knows the ledger was duplicated, then verifies the pressure mark. The original ledger and tide chart remain under her control. The tide rises toward dawn. Ines survives and accepts public responsibility.",
+        "KEY_OBJECTS: original shipping ledger, tide chart and the duplicate manifest's distinctive pressure seal",
+        "SETUP_PAYOFF_MAP: PLANT Scene 02: Ines discovers the duplicate manifest's pressure seal has a distinctive shifted notch; PAYOFF Scene 08: Ines uses that same shifted notch to prove her correction changed the rescue route.",
     ]
     beats = []
     for i in range(1, scene_count + 1):
-        cause = (
-            "none" if i == scene_count else
-            f"Because Ines records transfer clue {i}, she must verify the next cargo handoff before the rising tide blocks the archive route."
-        )
-        entry_objects = "original ledger and tide chart remain under Ines's control"
-        exit_objects = entry_objects + (", pressure seal remains with Ines" if i >= 2 else "")
-        if i >= 3:
-            entry_objects += ", pressure seal remains with Ines"
+        if i == scene_count:
+            event = ("Ines publishes the verified cargo record, acknowledges her own signature on the altered route, "
+                     "and accepts the council's decision to remove her appointment while preserving the original evidence.")
+            cause = "none"
+        elif i == 2:
+            event = ("Ines compares the duplicate manifest with the physical pressure seal, discovers the distinctive shifted notch, "
+                     "and records the evidence before the harbor clerk can remove the original paperwork.")
+            cause = "The recorded notch directs Ines to inspect the lower archive's original ledger before the tide closes access."
+        elif i == 8:
+            event = ("Ines uses the same shifted pressure-seal notch to prove her earlier correction changed the rescue route, "
+                     "then sends the verified discrepancy to the council before the clerk can suppress it.")
+            cause = "The council demands that Ines disclose who approved the altered route and produce the signed original."
+        elif i == 10:
+            event = ("Ines releases the complete ledger to the harbor council, exposes her own signature, and accepts responsibility "
+                     "rather than hiding it; the clerk loses control of the evidence in public view.")
+            cause = "The public admission forces the council to decide the clerk's access and Ines's appointment."
+        else:
+            event = (f"Ines examines cargo transfer stage {i}, compares the physical pressure mark with the approved seal, "
+                     f"and records a distinct discrepancy that narrows the search for the missing relief vessel.")
+            cause = (f"Because Ines records transfer clue {i}, she must verify the next cargo handoff before "
+                     "the rising tide blocks the archive route.")
+        purpose = (f"The surveyor loses another credible way to verify cargo transfer stage {i} and must choose "
+                   "a more consequential route toward the original evidence.")
         beats.append(
-            f"SCENE {i:02d}: PURPOSE=The surveyor loses another viable way to verify cargo transfer stage {i}; ENTRY_LOCATION=harbor archive; ENTRY_PRESENT=Ines Vale; ON_SCREEN_PRESENT=Ines Vale; "
-            "ENTRY_KNOWS=Ines knows the duplicate ledger conceals the missing relief cargo route; "
-            f"ENTRY_OBJECTS={entry_objects}; "
-            f"EVENT=" + (
-                "Ines releases the complete ledger's contents to the harbor council, exposes her own signature, "
-                "and accepts responsibility rather than hiding it; she records transfer clue 10 by comparing "
-                "the pressure-mark discrepancy before the clerk can remove the evidence. " if i == 10 else
-                f"Ines examines transfer stage {i}, compares the physical pressure mark with the approved cargo seal, "
-            )
-            + ("finds the duplicate manifest's pressure seal with a shifted notch, and records it; " if i == 2 else "")
-            + ("uses that same shifted pressure seal notch to prove her correction changed the rescue route; " if i == 8 else "")
-            + ("and records the discrepancy before the clerk can remove the evidence; " if i not in (2, 8) else "")
-            + "EXIT_LOCATION=harbor archive; EXIT_PRESENT=Ines Vale; "
-            "EXIT_KNOWS=Ines knows the duplicate ledger conceals the missing relief cargo route; "
-            f"EXIT_OBJECTS={exit_objects}; "
-            f"NEXT_CAUSE={cause}"
+            f"SCENE {i:02d}: PURPOSE={purpose}; SETTING=harbor archive lower records room; "
+            f"ON_SCREEN_PRESENT=Ines Vale; EVENT={event}; NEXT_CAUSE={cause}"
         )
     return "\n".join([cast, *fields, *beats])
 
@@ -83,122 +83,8 @@ def _planner():
     return ProductionPlanner(ROOT)
 
 
-def test_author_revision_gate_targets_genuine_story_failures_only():
-    from planner.qwen_director import QwenDirector
-
-    director = QwenDirector.__new__(QwenDirector)
-    blueprint = _story_blueprint_fixture()
-    base = _story_contract_fixture_prose().split("\n\n")
-    base[1] = (
-        "Ines finds the duplicate manifest's pressure seal with a shifted notch and inspects it, "
-        "confirming the cargo record was altered."
-    )
-    base[7] = (
-        "Ines uses that same shifted pressure seal notch to prove her correction changed the rescue route "
-        "and sends the verified ledger to the council."
-    )
-    base[9] = (
-        "Ines releases the complete ledger, exposes her own signature, and accepts responsibility rather than hiding it. "
-        "The council removes her appointment."
-    )
-    base[10] = (
-        "The harbor council suspends the clerk's access, restores the cargo vessel's route and locks the altered duplicate "
-        "in evidence custody. Ines surrenders her surveyor badge; the decision is now public."
-    )
-    base[11] = (
-        "At dawn, Ines signs the public correction and testifies to the crew, who can now follow the verified relief route. "
-        "She leaves the archive without her appointment but with the original record preserved."
-    )
-    clean_story = "\n\n".join(base)
-    _assert(not director._story_hard_quality_errors(clean_story, blueprint, ""),
-            "a grounded 12-scene story with explicit evidence, payoff and climax action must pass the hard gate")
-
-    # Real production regression: information planted in a journal can pay off through
-    # the protagonist applying that knowledge with a blood sample; the journal need not
-    # be physically re-handled in the payoff scene.
-    info_blueprint = _story_blueprint_fixture().replace("Ines Vale", "Elena Voss")
-    info_blueprint = re.sub(
-        r"SETUP_PAYOFF_MAP:.*",
-        "SETUP_PAYOFF_MAP: PLANT Scene 03: Elena opens Marcus's lab journal and reads the genetic activation requirement; "
-        "PAYOFF Scene 10: Elena uses Marcus's blood sample to activate the prototype using the journal's genetic instructions.",
-        info_blueprint,
-    )
-    info_blueprint = re.sub(
-        r"CLIMAX_CHOICE:.*",
-        "CLIMAX_CHOICE: Elena can leave the prototype sealed or use Marcus's genetic code to activate it and stabilize the Arctic; she chooses activation.",
-        info_blueprint,
-    )
-    info_scenes = _story_test_paragraphs(130)
-    info_scenes[2] = "Elena opens Marcus's lab journal and reads the genetic activation instructions, confirming the biometric requirement."
-    info_scenes[9] = "Elena inserts Marcus's blood sample into the prototype and activates it, committing to the irreversible climate release."
-    info_errors = director._story_hard_quality_errors("\\n\\n".join(info_scenes), info_blueprint, "")
-    _assert(not any("Author payoff in scene 10" in item or "Scene 10 does not show" in item for item in info_errors),
-            "journal knowledge paid off through a blood-sample activation must pass the Author evidence and climax gates")
-
-    # A valid 12-scene draft may contain multiple paragraphs per scene in raw output.
-    # Scene-marker parsing must keep each scene together and avoid an unnecessary rebuild.
-    long_blocks = []
-    for scene in range(1, 13):
-        paragraph_a = " ".join(f"scene{scene}opening{i}" for i in range(55))
-        paragraph_b = " ".join(f"scene{scene}middle{i}" for i in range(45))
-        paragraph_c = " ".join(f"scene{scene}ending{i}" for i in range(45))
-        long_blocks.append(f"[[SCENE_{scene:02d}]]\\n\\n{paragraph_a}\\n\\n{paragraph_b}\\n\\n{paragraph_c}")
-    expansion = director._story_expansion_user("\\n".join(long_blocks), base_user="BASE AUTHOR PROMPT")
-    _assert(expansion == "",
-            "a complete 12-scene draft over the word floor must not be rebuilt just because scenes contain internal paragraph breaks")
-
-    # A two-scene gap followed by an unmotivated reappearance is a genuine continuity defect.
-    gap = base.copy()
-    gap[4] = gap[4].replace("Ines", "She")
-    gap[5] = gap[5].replace("Ines", "She")
-    errors = director._story_hard_quality_errors("\n\n".join(gap), blueprint, "")
-    _assert(any("disappears from planned scenes 05-06" in item for item in errors),
-            "a character missing for two planned scenes and then returning must trigger the one Author revision")
-
-    # Substantial cross-scene dialogue repetition is hard; small/style repetition is not.
-    repeated = base.copy()
-    repeated[3] += ' “We have only twelve hours to evacuate now.”'
-    repeated[4] += ' “We have only twelve hours to evacuate now.”'
-    errors = director._story_hard_quality_errors("\n\n".join(repeated), blueprint, "")
-    _assert(any("substantial dialogue is repeated across scenes 04 and 05" in item for item in errors),
-            "repeated substantial dialogue must trigger the one Author revision")
-
-    unshown = base.copy()
-    unshown[9] = "Ines decides to release the complete ledger and accept responsibility after considering the cost."
-    errors = director._story_hard_quality_errors("\n\n".join(unshown), blueprint, "")
-    _assert(any("Scene 10 does not show a named character carrying out" in item for item in errors),
-            "an intended but unshown decisive climax action must trigger the one Author revision")
-
-    missing_payoff = base.copy()
-    missing_payoff[7] = "The tide continues to rise, and the harbor workers repeat the danger without changing their plan."
-    errors = director._story_hard_quality_errors("\n\n".join(missing_payoff), blueprint, "")
-    _assert(any("Author payoff in scene 08 does not show a named character" in item for item in errors),
-            "a claimed or absent payoff must trigger the one Author revision")
-
-    style_only = base.copy()
-    style_only[0] += " The weight of the decision settled over the harbor."
-    style_only[1] += " The weight of the choice remained with her."
-    errors = director._story_hard_quality_errors("\n\n".join(style_only), blueprint, "")
-    _assert(not errors and any("repeated stock phrases" in item for item in director._last_story_quality_warnings),
-            "style-only phrasing warnings must remain advisory and must not spend the one Author revision")
 
 
-def test_cast_absent_from_one_scene_is_advisory_but_never_appearing_is_fatal():
-    from planner.qwen_director import QwenDirector
-    director = QwenDirector.__new__(QwenDirector)
-    blueprint = _story_blueprint_fixture()
-    paragraphs = _story_contract_fixture_prose().split("\n\n")
-    one_scene = paragraphs.copy()
-    one_scene[11] = one_scene[11].replace("Ines", "She")
-    errors = director._story_hard_quality_errors("\n\n".join(one_scene), blueprint, "")
-    _assert(not any("CAST character" in error for error in errors),
-            f"a cast member named elsewhere but not in one declared scene must not discard the draft: {errors!r}")
-    _assert(any("not named in declared on-screen scene 12" in w for w in director._last_story_contract_warnings),
-            f"the missing scene must still be reported: {director._last_story_contract_warnings!r}")
-    nowhere = [p.replace("Ines", "She").replace("Vale", "") for p in paragraphs]
-    errors = director._story_hard_quality_errors("\n\n".join(nowhere), blueprint, "")
-    _assert(any("never appears in the story" in error for error in errors),
-            f"a planned character who never appears must stay a hard failure: {errors!r}")
 
 
 def _story_contract_fixture_prose():
@@ -220,22 +106,17 @@ def _story_contract_fixture_prose():
 def _two_person_blueprint(mara_scenes="02, 03, 04, 05, 06, 07, 08, 09, 10, 11, 12", mara_fate="survives", arrival="meets"):
     lines = _story_blueprint_fixture().splitlines()
     lines[0] = lines[0] + (
-        " | Mara Quill (harbor clerk; wants to keep the duplicate ledger accepted; pressure fears the audit; "
-        f"voice curt; aliases: none; on-screen scenes: {mara_scenes}; fate: {mara_fate})"
+        " | Mara Quill (kind: person; role: harbor clerk; wants: keep the duplicate ledger accepted; "
+        f"pressure: fears the audit; voice: curt; aliases: none; on-screen scenes: {mara_scenes}; fate: {mara_fate})"
     )
     out = []
     for line in lines:
         if line.startswith("SCENE "):
             number = int(line[6:8])
             if number >= 2:
-                line = line.replace("ENTRY_PRESENT=Ines Vale;", "ENTRY_PRESENT=Ines Vale, Mara Quill;")
                 line = line.replace("ON_SCREEN_PRESENT=Ines Vale;", "ON_SCREEN_PRESENT=Ines Vale, Mara Quill;")
-                line = line.replace("EXIT_PRESENT=Ines Vale;", "EXIT_PRESENT=Ines Vale, Mara Quill;")
             if number == 2 and arrival:
-                line = line.replace(
-                    "EVENT=Ines examines",
-                    f"EVENT=Mara Quill {arrival} Ines at the archive door while Ines examines",
-                )
+                line = line.replace("EVENT=Ines examines", f"EVENT=Mara Quill {arrival} Ines at the archive door while Ines examines")
         out.append(line)
     return "\n".join(out)
 
@@ -385,14 +266,13 @@ def test_author_prompt_pair_is_consistent_about_scene_allocation():
     _assert("soft maximum" not in user.lower(), "user prompt must not call the per-scene ceiling soft")
     _assert("system instructions" in user, "user prompt must defer to the system allocation instead of restating it")
     low = user.lower()
-    _assert("scene-by-scene cast and causal audit" in low
-            and "on_screen_present" in low
-            and "visible physical action" in low
-            and "previous scene's next_cause" in low,
-            "the Author prompt must explicitly enforce per-scene cast participation and causal hand-offs")
-    _assert("never begin three consecutive sentences with the same word" in low
+    _assert("only per-scene visible-cast list" in low and "meaningful action or reaction" in low
+            and "previous next_cause" in low,
+            "the Author prompt must guide visible cast participation and causal hand-offs without a duplicated ledger audit")
+    _assert("vary sentence openings" in low
             and "protagonist_goal" in low,
             "the Author prompt must address repeated sentence openings and visible protagonist-goal pursuit")
+
 
 
 def test_character_schema_does_not_silently_cap_qwen_cast_at_32():
@@ -719,21 +599,6 @@ def test_scene_008_duplicate_dialogue_ids_are_redistributed_exactly_once():
             "remote-only speaker must be removed from every visible shot in the scene")
 
 
-def test_scene_sentence_counts_are_flexible_but_dialogue_timing_is_advisory():
-    from planner.qwen_director import QwenDirector
-    from planner.config import DIRECTOR_STORY_SCENES
-    director = QwenDirector.__new__(QwenDirector)
-    story = "\n\n".join(f"Scene {i} ends." for i in range(1, DIRECTOR_STORY_SCENES + 1))
-    issues = director._story_sentence_contract_issues(story)
-    _assert(not any("sentence count" in issue.lower() for issue in issues),
-            f"sentence-count quotas must not be diagnosed as violations: {issues!r}")
-    _assert(not any("topology" in issue.lower() for issue in issues),
-            f"correct twelve-scene topology should pass: {issues!r}")
-    dialogue_story = [f"Scene {i} is complete." for i in range(1, DIRECTOR_STORY_SCENES + 1)]
-    dialogue_story[0] = 'Ana said, "One two three four five six seven eight nine ten." Then Ben left.'
-    dialogue_issues = director._story_sentence_contract_issues("\n\n".join(dialogue_story))
-    _assert(any("exceeds 9 words" in issue for issue in dialogue_issues),
-            f"overlong quoted dialogue should be flagged as advisory: {dialogue_issues!r}")
 
 
 def test_scene_local_dialogue_assignments_are_unique_and_constrained():
@@ -1153,7 +1018,7 @@ def test_story_prompt_is_open_cast_and_fully_filled():
                     _assert("distinct want" in rendered_architect and "consequential choice" in rendered_architect,
                             f"{mode}: structured Architect supporting characters must have independent agency")
                 else:
-                    _assert("independent want" in rendered_architect and "consequential action/decision" in rendered_architect,
+                    _assert("distinct want" in rendered_architect and "consequential choice" in rendered_architect,
                             f"{mode}: text Architect supporting characters must have independent agency")
                 if not structured:
                     _assert("filler" in rendered_architect or "token role" in rendered_architect or "token names" in rendered_architect
@@ -1162,39 +1027,39 @@ def test_story_prompt_is_open_cast_and_fully_filled():
         _assert("plot-driven" in blueprint and ("no preferred cast size" in blueprint or "no fixed minimum, maximum, or target" in blueprint or "no numeric quota" in blueprint or "not a minimum, maximum or quota" in blueprint or "at least three physically present" in blueprint),
                 f"{mode}: Architect must not impose a numeric cast quota")
         if mode == EXPAND_USER_STORY_MODE:
-            _assert("preserve every active source character" in blueprint
-                    and ("do not add roles to reach a number" in blueprint or "do not create a role merely to reach a number" in blueprint),
-                    "Expand mode must preserve source anchors without an artificial ensemble target")
+            _assert("preserving every source character's identity and role" in blueprint
+                    and "source's original cast size is not a limit" in blueprint,
+                    "Expand mode must preserve source identities while allowing premise-grounded additions")
             _assert("architect's approved cast may include new premise-grounded people" in low,
                     "Expand Author must honor new characters approved by the Architect")
         if mode == AI_STORY_MODE:
             _assert(("do not default to a one-person story" in blueprint or "before settling on one protagonist" in blueprint)
                     and ("3-5 person" in blueprint or "3-5 active" in blueprint or "at least three" in blueprint)
-                    and ("not a minimum, maximum or quota" in blueprint or "not a quota" in blueprint or "no numeric quota" in blueprint or "not a hard-coded cast-count validator" in blueprint or "creative design requirement" in blueprint),
+                    and ("not a minimum, maximum or quota" in blueprint or "not a quota" in blueprint or "no numeric quota" in blueprint or "not a hard-coded cast-count validator" in blueprint or "creative design requirement" in blueprint or "creative plan requirement" in blueprint),
                     "AI Story Architect must choose cast size from premise and plot necessity")
-            _assert("independent want" in blueprint and "consequential action/decision" in blueprint,
+            _assert("distinct want" in blueprint and "consequential choice" in blueprint,
                     "additional cast members must have distinct agency, not filler roles")
-        _assert("continuity ledger" in blueprint and "costly climax choice" in blueprint,
-                f"{mode}: Architect must plan continuity and meaningful climax cost")
+        _assert("causal outline" in blueprint and "two genuinely feasible but costly alternatives" in blueprint,
+                f"{mode}: Architect must plan causal continuity and meaningful climax cost")
         _assert(("create exactly 12 linked beats" in blueprint and "do not assign the same fixed function" in blueprint)
                 or ("causal chain of exactly 12 scenes" in blueprint and "different dramatic job and event" in blueprint),
                 f"{mode}: Architect must avoid fixed scene-function and sentence templates")
-        _assert("relationships" in blueprint and "named_entities" in blueprint and "entry_present" in blueprint
-                and "on_screen_present" in blueprint and "fate: survives or dies in scene nn" in blueprint,
-                f"{mode}: Architect must declare relationship/entity/fate/full-scene visibility contracts")
+        _assert("relationships" in blueprint and "named_entities" in blueprint and "on_screen_present" in blueprint
+                and "death_scene" in blueprint and "fate" in blueprint,
+                f"{mode}: Architect must declare relationship/entity/fate/scene-visibility contracts")
         blueprint_compact = " ".join(blueprint.split())
         structured_blueprint = " ".join(q._story_blueprint_system(mode, structured=True).lower().split())
         _assert("kind (`person`, `animal` or `embodied agent`)" in structured_blueprint and "weather" in structured_blueprint
                 and "remote-only voices" in structured_blueprint
                 and "visible" in structured_blueprint,
                 f"{mode}: the structured Architect must distinguish physical cast, visible agents and remote opposition")
-        _assert("each of the eleven transitions" in blueprint,
+        _assert("the next_cause of scenes 01-11" in blueprint,
                 f"{mode}: Architect must explicitly link every scene transition")
-        _assert("not as an upper limit" in blueprint and "complete continuity fields may make any scene record longer" in blueprint,
-                f"{mode}: Architect scene word range must be guidance, never an upper limit")
+        _assert("not a rigid cap" in blueprint and "do not pad it with repeated state inventories" in blueprint,
+                f"{mode}: detailed beat guidance must not become an inventory quota")
         revision_prompt = q._story_blueprint_revision_system(mode).lower()
-        _assert("no upper word cap" in revision_prompt and "never cut useful action" in revision_prompt,
-                f"{mode}: revision prompt must not ask Qwen to trim a fuller scene")
+        _assert("do not shorten a scene" in revision_prompt and "preserve useful causal detail" in revision_prompt,
+                f"{mode}: revision prompt must preserve useful causal detail rather than force arbitrary brevity")
 
 
 def test_story_prompt_values_and_dialogue_exchange_contract_are_consistent():
@@ -1228,11 +1093,14 @@ def test_story_prompt_values_and_dialogue_exchange_contract_are_consistent():
             "writer must give every scene three distinct movements and the final third full depth")
     _assert("no more than two" in system.lower() and "spoken lines per scene" in system.lower(),
             "writer must respect the two-line dialogue maximum")
-    _assert("each of the eleven transitions" in blueprint and "each scene changes" in blueprint,
+    blueprint_flat = " ".join(blueprint.split())
+    _assert("the next_cause of scenes 01-11" in blueprint_flat
+            and "the following scene's event must act on that exact result" in blueprint_flat,
             "Architect must define causal progression across all eleven transitions")
-    _assert("opposition variety" in blueprint and "clock and timeline integrity" in blueprint
-            and "family/location shortcuts" in blueprint,
-            "Architect must avoid repetitive puzzle traps, arbitrary countdowns, family shortcuts, and unmotivated geography")
+    _assert("opposition needs a coherent goal/constraint" in blueprint
+            and "do not force a midpoint at scene 06, a death, a twist, a countdown" in blueprint
+            and "change of setting must be supported by the event's actual action" in blueprint,
+            "Architect must design purposeful opposition, avoid arbitrary timers, and ground location changes")
     _assert("exact units and arithmetic" in system_flat,
             "Author must preserve any approved countdown/timestamp arithmetic across scenes")
     allocation_match = re.search(
@@ -1247,7 +1115,8 @@ def test_story_prompt_values_and_dialogue_exchange_contract_are_consistent():
     # A non-thinking writer cannot "silently count"; the model is given a budget and an expansion retry instead.
     _assert("silently check" not in system_flat and "silently verify" not in " ".join(writer.split()),
             "the Author must not be asked to count words silently")
-    _assert("premise-specific mechanism" in blueprint and "same plot would work unchanged" in blueprint,
+    _assert("make the premise indispensable" in blueprint_flat
+            and "same plot would work unchanged" in blueprint_flat,
             "Architect must anchor the plot's causal engine to the supplied premise")
     _assert("explicitly refer back to the planted evidence" in system_flat and "climax" in system_flat
             and "architect payoff map" in system_flat,
@@ -1299,7 +1168,7 @@ def test_story_blueprint_accepts_wrapped_cast_formats():
         normalized = director._normalize_story_blueprint("\n".join(text), DIRECTOR_STORY_SCENES).splitlines()
         _assert(normalized[0].startswith("CAST: Ines Vale (") and normalized[0].count("(") == normalized[0].count(")"),
                 f"CAST variant not recovered: {label}: {normalized[0][:120]!r}")
-        _assert(len(normalized) == DIRECTOR_STORY_SCENES + 14, f"variant changed blueprint shape: {label}")
+        _assert(len(normalized) == DIRECTOR_STORY_SCENES + 13, f"variant changed blueprint shape: {label}")
     try:
         director._normalize_story_blueprint("\n".join(rest), DIRECTOR_STORY_SCENES)
     except RuntimeError as exc:
@@ -1316,10 +1185,10 @@ def test_story_blueprint_normalization_requires_ordered_scene_beats():
     source = _story_blueprint_fixture(DIRECTOR_STORY_SCENES)
     normalized = director._normalize_story_blueprint(source, DIRECTOR_STORY_SCENES)
     lines = normalized.splitlines()
-    _assert(len(lines) == DIRECTOR_STORY_SCENES + 14,
+    _assert(len(lines) == DIRECTOR_STORY_SCENES + 13,
             "blueprint must have CAST, thirteen plot fields, and twelve scene beats")
     _assert(lines[0].startswith("CAST:") and lines[1].startswith("LOGLINE:")
-            and "SETUP_PAYOFF_MAP:" in lines[12] and lines[14].startswith("SCENE 01:")
+            and "SETUP_PAYOFF_MAP:" in lines[12] and lines[13].startswith("SCENE 01:")
             and lines[-1].startswith(f"SCENE {DIRECTOR_STORY_SCENES:02d}:"),
             "required plan fields and scene numbering must be normalized and ordered")
     try:
@@ -1475,12 +1344,13 @@ def test_architect_scene_purpose_is_preserved_through_shot_director_metadata():
 
 
 def test_successful_architect_plan_uses_one_native_bounded_thinking_call():
+    import json
     from planner.qwen_director import QwenDirector
     from planner.config import (AI_STORY_MODE, DIRECTOR_STORY_PLAN_MAX_TOKENS, DIRECTOR_STORY_PLAN_THINKING_BUDGET,
                                 DIRECTOR_STORY_THINKING_TEMPERATURE, DIRECTOR_STORY_THINKING_TOP_P, DIRECTOR_STORY_SCENES)
     director = QwenDirector.__new__(QwenDirector)
     calls = []
-    raw = _story_blueprint_fixture(DIRECTOR_STORY_SCENES)
+    raw = json.dumps(_blueprint_json_from_fixture())
     def fake_chat(*args, **kwargs):
         calls.append(kwargs.copy())
         return raw
@@ -1495,134 +1365,146 @@ def test_successful_architect_plan_uses_one_native_bounded_thinking_call():
     _assert(calls[0].get("temperature") == DIRECTOR_STORY_THINKING_TEMPERATURE == 0.6
             and calls[0].get("top_p") == DIRECTOR_STORY_THINKING_TOP_P == 0.95,
             f"Architect thinking sampler changed unexpectedly: {calls[0]}")
-    director._validate_story_blueprint_contract(AI_STORY_MODE, blueprint, "A premise.")
+    director._validate_story_blueprint_contract(
+        AI_STORY_MODE, blueprint, "A premise.", plan_data=director._last_blueprint_data,
+    )
     _assert(blueprint.count("SCENE ") == DIRECTOR_STORY_SCENES, "normalized blueprint must include every unique scene")
 
 
 
 def _blueprint_json_from_fixture():
-    """The structured Architect payload equivalent to _story_blueprint_fixture()."""
+    """Canonical structured Architect payload for the compact plan fixture."""
     from planner.config import DIRECTOR_STORY_SCENES
-    from planner.qwen_director import QwenDirector
-    from planner.story_contracts import parse_scene_state
-    from planner.story_blueprint_schema import AUTHORED_SCENE_FIELDS
-    text = _story_blueprint_fixture()
-    director = QwenDirector.__new__(QwenDirector)
-    scenes = []
-    opening = {}
-    for number, beat in sorted(director._blueprint_scene_beats(text).items()):
-        state = {k.lower(): v for k, v in parse_scene_state(beat).items()}
-        for key in ("entry_present", "on_screen_present", "exit_present"):
-            state[key] = [v.strip() for v in state[key].split(",") if v.strip()]
-        if number == 1:
-            opening = {"location": state["entry_location"], "present": state["entry_present"],
-                       "knows": state["entry_knows"], "objects": state["entry_objects"]}
-        scenes.append({k: state[k] for k in AUTHORED_SCENE_FIELDS})
-    fields = {k: v for k, v in (line.split(": ", 1) for line in text.splitlines()[1:14])}
     data = {
         "cast": [{"name": "Ines Vale", "kind": "person", "role": "harbor surveyor",
                   "wants": "recover the original shipping ledger before the flood",
                   "pressure": "her own signature is on the forgery", "voice": "precise and restrained",
                   "aliases": [], "fate": "survives", "death_scene": 0}],
-        "setup_payoff_map": [{"plant_scene": 2, "plant": "the duplicate manifest's pressure seal has a shifted notch",
-                              "payoff_scene": 8, "payoff": "Ines uses that same shifted notch to prove her correction changed the route"}],
-        "opening": opening,
-        "scenes": scenes,
+        "setup_payoff_map": [{"plant_scene": 2,
+                               "plant": "the duplicate manifest pressure seal has a distinctive shifted notch",
+                               "payoff_scene": 8,
+                               "payoff": "Ines uses the same shifted notch to prove her correction changed the rescue route"}],
+        "logline": "A harbor surveyor must recover a falsified shipping ledger before a flood destroys the evidence and her reputation.",
+        "protagonist_goal": "Ines needs to recover the original ledger and verify which vessel carried the missing relief cargo.",
+        "opposition": "The harbor clerk wants the duplicate accepted and uses the delivery schedule to keep Ines away from the original.",
+        "pressure": "The tide will close the lower archive and the council votes before dawn, making the evidence inaccessible.",
+        "story_engine": "The harbor's physical tide clock and paper cargo chain expose how a small correction changed the rescue route.",
+        "reversal": "A matching pressure mark proves Ines herself approved the altered route, changing the investigation into an admission.",
+        "climax_choice": "Ines can preserve her career by hiding her signature or release the complete ledger and accept responsibility.",
+        "resolution": "She releases the original record, the rescue route is corrected, and her public admission costs her appointment.",
+        "relationships": "none", "named_entities": "none",
+        "key_objects": "original shipping ledger, tide chart and the duplicate manifest's distinctive pressure seal",
+        "scenes": [],
     }
-    for key in ("logline", "protagonist_goal", "opposition", "pressure", "story_engine", "reversal",
-                "climax_choice", "resolution", "relationships", "named_entities", "key_objects", "continuity_ledger"):
-        data[key] = fields[key.upper()]
-    _assert(len(scenes) == DIRECTOR_STORY_SCENES, "fixture must yield every scene")
+    for i in range(1, DIRECTOR_STORY_SCENES + 1):
+        if i == DIRECTOR_STORY_SCENES:
+            event = ("Ines publishes the verified cargo record, acknowledges her own signature on the altered route, "
+                     "and accepts the council's decision to remove her appointment while preserving the original evidence.")
+            cause = "none"
+        elif i == 2:
+            event = ("Ines compares the duplicate manifest with the physical pressure seal, discovers the distinctive shifted notch, "
+                     "and records the evidence before the harbor clerk can remove the original paperwork.")
+            cause = "The recorded notch directs Ines to inspect the lower archive's original ledger before the tide closes access."
+        elif i == 8:
+            event = ("Ines uses the same shifted pressure-seal notch to prove her earlier correction changed the rescue route, "
+                     "then sends the verified discrepancy to the council before the clerk can suppress it.")
+            cause = "The council demands that Ines disclose who approved the altered route and produce the signed original."
+        elif i == 10:
+            event = ("Ines releases the complete ledger to the harbor council, exposes her own signature, and accepts responsibility "
+                     "rather than hiding it; the clerk loses control of the evidence in public view.")
+            cause = "The public admission forces the council to decide the clerk's access and Ines's appointment."
+        else:
+            event = (f"Ines examines cargo transfer stage {i}, compares the physical pressure mark with the approved seal, "
+                     f"and records a distinct discrepancy that narrows the search for the missing relief vessel.")
+            cause = (f"Because Ines records transfer clue {i}, she must verify the next cargo handoff before "
+                     "the rising tide blocks the archive route.")
+        purpose = (f"The surveyor loses another credible way to verify cargo transfer stage {i} and must choose "
+                   "a more consequential route toward the original evidence.")
+        data["scenes"].append({
+            "purpose": purpose, "setting": "harbor archive lower records room",
+            "on_screen_present": ["Ines Vale"], "event": event, "next_cause": cause,
+        })
+    _assert(len(data["scenes"]) == DIRECTOR_STORY_SCENES, "fixture must yield every scene")
     return data
 
 
-def test_structured_architect_json_round_trips_through_every_contract():
+def test_ledger_lite_blueprint_schema_and_rich_prompt():
     import json
     from planner.config import AI_STORY_MODE, DIRECTOR_STORY_SCENES
     from planner.qwen_director import QwenDirector
     from planner.story_blueprint_schema import blueprint_json_schema, render_blueprint_text
+    from planner.story_contracts import validate_blueprint_data_contract, validate_blueprint_state_contract
+
     data = _blueprint_json_from_fixture()
-    # Mechanically derived: the cast list never has to be authored twice, and cannot disagree with the scenes.
-    text = render_blueprint_text(data, DIRECTOR_STORY_SCENES)
-    _assert("on-screen scenes: 01, 02, 03, 04, 05, 06, 07, 08, 09, 10, 11, 12" in text.splitlines()[0],
-            f"on-screen scenes must be derived from on_screen_present: {text.splitlines()[0]}")
-    director = QwenDirector.__new__(QwenDirector)
-    normalized = QwenDirector._normalize_story_blueprint(text, DIRECTOR_STORY_SCENES)
-    director._validate_story_blueprint_contract(AI_STORY_MODE, normalized, "A premise.")
-    # The same payload through the real Architect entry point, including a fenced reply.
-    json_blueprint = director._blueprint_json_to_text("```json\n" + json.dumps(data) + "\n```")
-    _assert(json_blueprint == text, "JSON conversion must be deterministic")
+    errors = validate_blueprint_data_contract(data, DIRECTOR_STORY_SCENES)
+    _assert(not errors, f"canonical compact JSON plan must pass direct validation: {errors!r}")
+
     schema = blueprint_json_schema(DIRECTOR_STORY_SCENES)
     _assert(schema["properties"]["scenes"]["minItems"] == schema["properties"]["scenes"]["maxItems"] == DIRECTOR_STORY_SCENES,
-            "the schema must force exactly one object per scene")
+            "the schema must force exactly twelve scene objects")
+    scene_schema = schema["properties"]["scenes"]["items"]["properties"]
+    _assert(set(scene_schema) == {"purpose", "setting", "on_screen_present", "event", "next_cause"},
+            f"each scene must expose only the five compact fields: {sorted(scene_schema)}")
+    removed = {"opening", "continuity_ledger", "entry_location", "entry_present", "entry_knows", "entry_objects",
+               "exit_location", "exit_present", "exit_knows", "exit_objects"}
+    _assert(not removed.intersection(schema["properties"])
+            and not any(any(token in key for token in ("entry_", "exit_", "knows", "objects")) for key in scene_schema),
+            "the model must not be asked to emit duplicate entry/exit/knowledge/object-state inventories")
     _assert("maxItems" not in schema["properties"]["cast"],
-            "the structured Architect schema must not impose an upper cast-size limit")
-    _assert(set(schema["required"]) == set(schema["properties"]), "every plan field must be required by the schema")
+            "the Architect schema must not impose an upper cast-size limit")
     member = schema["properties"]["cast"]["items"]
     _assert({"wants", "pressure", "voice"} <= set(member["required"]),
-            "wants/pressure/voice are schema keys, so a goal can no longer be mis-labelled or omitted")
+            "cast motivation and pressure remain first-class plan inputs")
     _assert(member["properties"]["fate"]["enum"] == ["survives", "dies"]
             and member["properties"]["death_scene"]["minimum"] == 0
             and member["properties"]["death_scene"]["maximum"] == DIRECTOR_STORY_SCENES,
-            "structured cast fate must use the exact enum and a bounded death_scene integer")
-    scene_schema = schema["properties"]["scenes"]["items"]["properties"]
-    _assert(scene_schema["event"].get("maxLength", 0) >= 400
-            and scene_schema["event"].get("maxLength", 0) <= 600
-            and scene_schema["exit_objects"].get("maxLength", 0) >= 400,
-            "structured schema must bound verbose fields without truncating substantive events or object inventories")
-    from planner.qwen_director import QwenDirector
-    compact_prompt = QwenDirector.__new__(QwenDirector)._story_blueprint_system(AI_STORY_MODE, structured=True)
-    _assert(len(compact_prompt) < 13500,
-            f"live structured Architect prompt regressed in size ({len(compact_prompt)} chars)")
-    compact_lower = " ".join(compact_prompt.lower().split())
-    _assert("premise indispensable" in compact_lower
-            and "profession, skill" in compact_lower
-            and ("do not default to a one-person story" in compact_lower or "not a lone protagonist" in compact_lower or "do not default to a lone protagonist" in compact_lower)
-            and "cumulative inventory" in compact_lower and "exit_objects" in compact_lower,
-            "live structured prompt must prioritize premise-specific plot, necessary cast and cumulative objects")
-    _assert("materially shape" in compact_lower and "if the same plot would work unchanged" in compact_lower,
-            "the protagonist's profession and setting must be causally necessary, not decorative")
-    _assert("role-specific procedure" in compact_lower and "not jargon or a job title" in compact_lower
-            and "weather as decoration" in compact_lower,
-            "the protagonist's actual skill and premise-specific environment must drive the plot")
-    _assert("fate` must be exactly `survives` or `dies`" in compact_lower
-            and "death_scene` to 0 for a survivor" in compact_lower,
-            "the structured prompt must match the JSON schema's exact fate and death_scene representation")
-    _assert("a sealed place, mystery or storm does not" in compact_lower
-            and "do not invent project/protocol codenames" in compact_lower,
-            "the Architect must not add generic pathogen/project twists without premise support")
-    _assert("scene 10 event must enact the selected final irreversible choice itself" in compact_lower
-            and "scene 11 shows a distinct immediate physical consequence" in compact_lower
-            and "scene 12 completes the resolution" in compact_lower,
-            "the final three scenes must have distinct completed dramatic functions")
-    _assert("injuries, damage, access restrictions, depleted resources" in compact_lower
-            and "starting value, units and arithmetic consistent" in compact_lower,
-            "persistent physical damage and any premise-grounded timeline must remain consistent")
-    _assert("exit_objects" in compact_lower and "owner, location and condition" in compact_lower
-            and "never silently drop, rename, duplicate or reintroduce an object" in compact_lower,
-            "the live JSON prompt must preserve cumulative object custody and condition")
-    # Regression (Kaggle run): the model listed "The Storm" as cast; it is never on screen, so it must be
-    # removed (and reported) rather than failing the whole plan with an empty on-screen scene list.
-    storm = json.loads(json.dumps(data))
-    storm["cast"].append({"name": "The Storm", "kind": "embodied agent", "role": "relentless antagonist",
-                          "wants": "drown the harbor", "pressure": "none", "voice": "roaring",
-                          "aliases": [], "fate": "survives", "death_scene": 0})
+            "cast fate uses the strict enum and bounded death-scene number")
+
+    # The plan renderer is a presentation boundary only. The contract gate above consumed JSON directly.
+    rendered = render_blueprint_text(data, DIRECTOR_STORY_SCENES)
+    _assert(not any(label in rendered for label in ("CONTINUITY_LEDGER:", "ENTRY_LOCATION=", "ENTRY_KNOWS=", "EXIT_OBJECTS=")),
+            "rendered Author context must not reintroduce deleted ledger fields")
+    _assert(not validate_blueprint_state_contract(rendered, DIRECTOR_STORY_SCENES),
+            "the legacy text compatibility path must accept the compact representation")
+    director = QwenDirector.__new__(QwenDirector)
+    json_rendered = director._blueprint_json_to_text("```json\n" + json.dumps(data) + "\n```")
+    _assert(json_rendered == rendered, "JSON parsing and compact rendering must be deterministic")
+
+    prompt = director._story_blueprint_system(AI_STORY_MODE, structured=True)
+    lower = " ".join(prompt.lower().split())
+    _assert(len(prompt) > 6000 and "premise indispensable" in lower and "profession, skill" in lower,
+            "the detailed creative Architect prompt must remain substantial, not be indiscriminately shortened")
+    _assert("raise stakes, narrow the protagonist's" in lower and "two genuinely feasible but costly alternatives" in lower
+            and "setup_payoff_map" in lower and "scene 10 event must enact the selected final irreversible choice itself" in lower,
+            "the rich prompt must retain escalation, setup/payoff and climax mechanics")
+    _assert("purpose, setting, on_screen_present (array), event and next_cause" in lower
+            and "do not create a per-scene inventory or knowledge snapshot" in lower,
+            "the prompt must teach the compact causal outline, not duplicated state snapshots")
+    _assert(not any(token in lower for token in ("entry_objects", "exit_objects", "entry_knows", "exit_knows", "continuity_ledger")),
+            "the structured Architect prompt must not request removed ledger properties")
+    _assert("materially affect the plot" in lower and "key_objects" in lower,
+            "important plot objects remain available without item-by-item state tracking")
+
+    # The Author prompt keeps the established word-count and scene-shaping guidance.
+    author_prompt = director._story_text_system(AI_STORY_MODE).lower()
+    from planner.config import STORY_MIN_WORDS, STORY_TARGET_WORDS
+    _assert(STORY_MIN_WORDS >= 1400 and str(STORY_MIN_WORDS) in author_prompt
+            and str(STORY_TARGET_WORDS) in author_prompt,
+            "the Author's 1,400+ word minimum and configured target must not be reduced")
+
+    # Cast scene numbers are derived from the per-scene visible list, not redundantly authored.
+    expanded = json.loads(json.dumps(data))
+    expanded["cast"].append({"name": "Tomas Vale", "kind": "person", "role": "harbor clerk",
+                             "wants": "keep the duplicate accepted", "pressure": "the audit is imminent",
+                             "voice": "curt", "aliases": [], "fate": "survives", "death_scene": 0})
     dropped = []
-    storm_text = render_blueprint_text(storm, DIRECTOR_STORY_SCENES, dropped)
-    _assert(dropped == ["The Storm"] and "The Storm" not in storm_text.splitlines()[0], "a never-on-screen cast entry must be removed")
-    QwenDirector._normalize_story_blueprint(storm_text, DIRECTOR_STORY_SCENES)
-    # Two cast members sharing a surname are not conflated by name-part matching.
-    twin = json.loads(json.dumps(data))
-    twin["cast"].append(dict(twin["cast"][0], name="Tomas Vale"))
-    twin_dropped = []
-    twin_line = render_blueprint_text(twin, DIRECTOR_STORY_SCENES, twin_dropped).splitlines()[0]
-    _assert(twin_dropped == ["Tomas Vale"] and "Tomas Vale" not in twin_line and "Ines Vale (kind: person" in twin_line,
-            f"a shared surname must not put one person in the other's scenes (Tomas is on screen nowhere): {twin_line}")
-    twin["scenes"][5]["on_screen_present"] = ["Tomas Vale"]
-    twin_line = render_blueprint_text(twin, DIRECTOR_STORY_SCENES).splitlines()[0]
-    ines, tomas = twin_line.split(" | ")[:2]
-    _assert("on-screen scenes: 06;" in tomas and "on-screen scenes: 01, 02, 03, 04, 05, 06, 07" in ines,
-            f"Tomas gets only the scene that names him; Ines stays at both boundaries throughout: {twin_line}")
+    render_blueprint_text(expanded, DIRECTOR_STORY_SCENES, dropped)
+    _assert(dropped == ["Tomas Vale"], "cast entries with no physical scene appearance must be removed")
+    expanded["scenes"][5]["on_screen_present"] = ["Ines Vale", "Tomas Vale"]
+    expanded_text = render_blueprint_text(expanded, DIRECTOR_STORY_SCENES)
+    cast_line = expanded_text.splitlines()[0]
+    _assert('Tomas Vale' in cast_line and "on-screen scenes: 06;" in cast_line,
+            "the cast appearance list must be derived from the single visible-cast field")
 
 
 def test_architect_and_author_get_only_informed_hard_gate_revisions():
@@ -1671,46 +1553,44 @@ def test_architect_and_author_get_only_informed_hard_gate_revisions():
         broken = json.loads(good)
         broken["scenes"][10]["next_cause"] = ""
         good_data = json.loads(good)
-        patch_reply = json.dumps({
-            "scenes": [
-                {"scene": n, **{k: good_data["scenes"][n - 1][k] for k in (
-                    "event", "exit_location", "exit_present", "exit_knows", "exit_objects", "next_cause")}}
-                for n in (10, 11)
-            ],
-            "setup_payoff_map": [],
+        compact_patch = json.dumps({
+            "scenes": [{
+                "scene": 11,
+                **{key: good_data["scenes"][10][key] for key in (
+                    "purpose", "setting", "on_screen_present", "event", "next_cause",
+                )},
+            }],
         })
-        rejected_then_fixed, users = architect([json.dumps(broken), patch_reply])
+        rejected_then_fixed, users = architect([json.dumps(broken), compact_patch])
         _assert(isinstance(rejected_then_fixed, str) and len(users) == 2,
-                "a returned plan rejected by a hard gate must receive exactly one Architect revision")
-        _assert("VALIDATION FINDINGS TO FIX" in users[1][0] and "NEXT_CAUSE" in users[1][0],
-                "the Architect revision must be informed by the exact failed handoff contract")
+                "a returned plan rejected by a hard gate must receive exactly one compact Architect patch")
+        _assert("FINDINGS TO FIX" in users[1][0] and "next_cause" in users[1][0].casefold(),
+                "the Architect patch must receive the exact failed handoff finding")
         _assert(users[1][1]["json_schema"]["name"] == "story_scene_patch",
-                "the Architect revision must ask only for the failing scenes (scene patch), not a full copy")
-        _assert("SCENE 11" in users[1][0] and "SCENE 03" not in users[1][0],
-                "the scene patch must contain only the failing scene(s) and their handoff predecessor")
+                "the Architect patch must use the bounded partial-plan schema")
+        _assert('"scene": 11' in users[1][0] and '"scene": 10' not in users[1][0]
+                and '"scene": 3' not in users[1][0],
+                "the compact patch context must contain only the explicitly defective scene")
+        patch_schema = users[1][1]["json_schema"]["schema"]
+        scene_properties = patch_schema["properties"]["scenes"]["items"]["properties"]
+        _assert(set(scene_properties) == {"scene", "purpose", "setting", "on_screen_present", "event", "next_cause"},
+                "the compact patch schema must not reintroduce entry/exit/knowledge/object snapshots")
 
-        presence_feedback = QwenDirector._revision_feedback(
-            [
-                "scene 08 mid-scene entry for 'Marcus Hale' has no character-specific EVENT anchor",
-                "scene 08 mid-scene exit for 'Marcus Hale' has no character-specific EVENT anchor",
-            ],
-            "story plan",
-        )
-        _assert(
-            "Marcus Hale" in presence_feedback
-            and "Scene 07 exit_present" in presence_feedback
-            and "this scene's exit_present" in presence_feedback
-            and "BOTH arrival and later departure" in presence_feedback
-            and "Do not invent an ENTRY_PRESENT JSON field" in presence_feedback
-            and "Do not remove a valid CAST member" in presence_feedback,
-            "mid-scene presence rejection must produce character-specific boundary reconciliation instructions",
-        )
-
-        still_rejected, users = architect([json.dumps(broken), *([json.dumps(broken)] * 6)])
+        # If the one repair still violates the plan contract, fail closed without another request.
+        rejected_patch = json.dumps({
+            "scenes": [{
+                "scene": 11,
+                **{key: good_data["scenes"][10][key] for key in (
+                    "purpose", "setting", "on_screen_present", "event",
+                )},
+                "next_cause": "none",
+            }],
+        })
+        still_rejected, users = architect([json.dumps(broken), rejected_patch])
         _assert(len(users) == 2,
-                "the Architect repair is ONE request: initial call + one patch call, never a requeue of unchanged scenes")
-        _assert(isinstance(still_rejected, str),
-                "an unresolved NON-structural finding after the one repair must not abort the run")
+                "the Architect repair is ONE request: initial call plus one patch, never a requeue")
+        _assert(isinstance(still_rejected, RuntimeError),
+                "an unresolved structural finding after the one compact patch must fail closed")
 
         # An Author draft rejected by a content contract may receive one informed revision.
         author = QwenDirector.__new__(QwenDirector)
@@ -1724,7 +1604,7 @@ def test_architect_and_author_get_only_informed_hard_gate_revisions():
             if len(author_calls) == 1:
                 author._last_story_raw_output = "First completion"
                 author._last_story_draft = "Returned draft rejected by a hard quality gate."
-                author._last_story_quality_errors = ["Author payoff in scene 10 does not show a named character enacting the planted evidence's decisive action"]
+                author._last_story_quality_errors = ["story expected exactly 12 paragraphs, found 11"]
                 raise RuntimeError("hard story-contract rejection")
             return "Revised story accepted", True
         author._generate_story_once_impl = reject_then_accept
@@ -1734,8 +1614,8 @@ def test_architect_and_author_get_only_informed_hard_gate_revisions():
             )
         _assert(generated and accepted == "Revised story accepted" and len(author_calls) == 2,
                 "one returned rejected Author draft must receive exactly one conditional revision")
-        _assert("REVISION:" in author_calls[1] and "decisive action" in author_calls[1],
-                "the Author revision must include the exact hard-gate feedback")
+        _assert("REVISION REQUIRED:" in author_calls[1] and "exactly 12 paragraphs" in author_calls[1],
+                "the Author revision must include the exact objective structural-gate feedback")
 
         # Infrastructure truncation is not a content revision opportunity.
         truncated = QwenDirector.__new__(QwenDirector)
@@ -1758,37 +1638,23 @@ def test_architect_and_author_get_only_informed_hard_gate_revisions():
                 "a token-ceiling failure must not trigger a content revision")
 
 
-def test_scene_boundaries_are_derived_and_wording_only_findings_are_advisory():
-    import json
-    from planner.config import AI_STORY_MODE, DIRECTOR_STORY_SCENES as N
-    from planner.qwen_director import QwenDirector
-    from planner.story_blueprint_schema import blueprint_json_schema, render_blueprint_text, resolve_scenes
-    from planner.story_contracts import parse_scene_state, split_contract_findings, validate_blueprint_state_contract
+def test_compact_scene_contract_uses_one_visible_cast_list_and_causal_handoff():
+    from planner.config import DIRECTOR_STORY_SCENES as N
+    from planner.story_blueprint_schema import blueprint_json_schema, render_blueprint_text
+    from planner.story_contracts import validate_blueprint_data_contract
     data = _blueprint_json_from_fixture()
-    schema_scene = blueprint_json_schema(N)["properties"]["scenes"]["items"]["properties"]
-    _assert(not any(key.startswith("entry_") for key in schema_scene),
-            "the model must not be asked to write entry state; it is the previous scene's exit")
-    # A messy plan: every later scene's exit wording differs and the handoffs share no words with the next event.
-    messy = json.loads(json.dumps(data))
-    for scene in messy["scenes"][:-1]:
-        scene["next_cause"] = "an unrelated consequence nobody mentions again"
-        scene["exit_knows"] = "the situation has changed in ways that are phrased differently every time"
-    text = render_blueprint_text(messy, N)
-    beats = {int(line[6:8]): parse_scene_state(line) for line in text.splitlines() if line.startswith("SCENE ")}
-    for number in range(2, N + 1):
-        for entry, exit_ in (("ENTRY_LOCATION", "EXIT_LOCATION"), ("ENTRY_PRESENT", "EXIT_PRESENT"),
-                             ("ENTRY_KNOWS", "EXIT_KNOWS"), ("ENTRY_OBJECTS", "EXIT_OBJECTS")):
-            _assert(beats[number][entry].casefold() == beats[number - 1][exit_].casefold(),
-                    f"scene {number:02d} {entry} must equal scene {number - 1:02d} {exit_}")
-    normalized = QwenDirector._normalize_story_blueprint(text, N)
-    fatal, soft = split_contract_findings(validate_blueprint_state_contract(normalized, N))
-    _assert(not any(t in item for item in fatal for t in ("knowledge", "location", "object inventory", "NEXT_CAUSE")),
-            f"paraphrase must never be a fatal knowledge/location/object/handoff finding: {fatal!r}")
-    _assert(any("NEXT_CAUSE" in item for item in soft), f"the wording mismatch is still reported as a warning: {soft!r}")
-    # Anyone present at either boundary is on screen by definition.
-    forgetful = json.loads(json.dumps(data))
-    forgetful["scenes"][3]["on_screen_present"] = []
-    _assert(resolve_scenes(forgetful)[3]["on_screen_present"], "boundary presence must imply on-screen presence")
+    props = blueprint_json_schema(N)["properties"]["scenes"]["items"]["properties"]
+    _assert(set(props) == {"purpose", "setting", "on_screen_present", "event", "next_cause"},
+            f"scene schema must have only compact authored fields: {set(props)}")
+    # Visible cast is authored once; character scene ranges are derived for display/diagnostics.
+    data["scenes"][3]["on_screen_present"] = []
+    text = render_blueprint_text(data, N)
+    _assert("ENTRY_PRESENT=" not in text and "EXIT_PRESENT=" not in text
+            and "ENTRY_KNOWS=" not in text and "EXIT_OBJECTS=" not in text,
+            "renderer must not rebuild deleted per-scene snapshots")
+    findings = validate_blueprint_data_contract(data, N)
+    _assert(any("Ines Vale" in item and "no planned on-screen scenes" not in item for item in findings) is False,
+            f"a brief absence in one scene is permitted because cast appearances are derived: {findings!r}")
 
 
 def test_a_cut_off_draft_is_rewritten_with_pacing_not_expanded_as_if_complete():
@@ -1803,6 +1669,23 @@ def test_a_cut_off_draft_is_rewritten_with_pacing_not_expanded_as_if_complete():
     _assert("firm drafting ceiling" in system and "natural sentence lengths" in system
             and "one complete prose paragraph" in system,
             "Author must use one compact prose paragraph and the configured scene drafting ceiling")
+
+
+def test_architect_repair_prompt_keeps_causal_scene_quality_requirements():
+    from planner.qwen_director import QwenDirector
+    source = (ROOT / "planner/qwen_director.py").read_text(encoding="utf-8")
+    compact = " ".join(source.replace("\"", "").split()).casefold()
+    required = (
+        "each scene must retain a specific dramatic purpose, physical setting, visible cast, consequential event, "
+        "and causal handoff.",
+        "a scene event must be a concrete action/decision with an outcome, not an abstract summary.",
+        "keep each physical setting specific.",
+        "list only canonically named characters physically visible in the scene.",
+    )
+    missing = [phrase for phrase in required if phrase not in compact]
+    _assert(not missing, f"compact Architect repair prompt lost essential scene-quality guidance: {missing!r}")
+    _assert("do not invent entry/exit states, per-character knowledge inventories or object-custody inventories." in compact,
+            "repair prompts must not reintroduce the retired narrative ledger")
 
 
 def test_story_minimum_is_a_hard_floor_with_one_conditional_revision():
@@ -1840,8 +1723,8 @@ def test_story_minimum_is_a_hard_floor_with_one_conditional_revision():
     _assert(len(re.findall(r"\b[\w'’-]+\b", accepted_result)) >= STORY_MIN_WORDS,
             "accepted story must meet the 1,400-word boundary")
     short_result, short_generated, short_calls, short_error = run(65)
-    _assert(not short_generated and short_result is None and len(short_calls) == 1,
-            "a returned sub-1,400-word draft alone must fail without spending the quality-only revision")
+    _assert(not short_generated and short_result is None and len(short_calls) == 2,
+            "a complete returned sub-1,400-word draft must receive exactly one bounded Author revision, never a loop")
     _assert("below the configured minimum" in (short_error or "").lower(),
             f"sub-floor story should report the hard minimum: {short_error}")
     completion_probe = QwenDirector.__new__(QwenDirector)
@@ -1862,95 +1745,12 @@ def test_story_minimum_is_a_hard_floor_with_one_conditional_revision():
     distribution_probe._validate_story_completion_contract(AI_STORY_MODE, "\n\n".join(uneven))
 
 
-def test_story_hard_quality_gate_rejects_repeated_stock_phrases_and_overlong_dialogue():
-    from planner.qwen_director import QwenDirector
-    director = QwenDirector.__new__(QwenDirector)
-    paragraphs = [
-        f"{word} the surveyor changed the route, checked the instrument, and committed to a different course through the station."
-        for word in ["At", "Beyond", "Inside", "Before", "Across", "Under", "Near", "After", "Outside", "Between", "Past", "When"]
-    ]
-    clean = "\n\n".join(paragraphs)
-    _assert(director._story_hard_quality_errors(clean, None) == [],
-            "varied, non-repetitive twelve-scene prose should pass the local hard gate")
-    defective = paragraphs.copy()
-    defective[0] += ' Breath fogging covered the glass. Breath fogging covered the lens. “This line contains far too many words for the available shot duration.” “Second line.” “Third line.”'
-    errors = director._story_hard_quality_errors("\n\n".join(defective), None)
-    _assert(not any("stock phrase" in error or "stock-phrase" in error for error in errors),
-            f"stock phrasing is advisory and must never discard the single Author draft: {errors!r}")
-    _assert(any("repeated stock phrases" in warning for warning in director._last_story_contract_warnings),
-            f"repeated stock phrasing must still be reported as an advisory: {director._last_story_contract_warnings!r}")
-    _assert(any("spoken quote pairs" in error for error in errors),
-            f"more than two dialogue quote pairs per scene must fail: {errors!r}")
-    _assert(any("longer than 9 words" in error for error in errors),
-            f"overlong dialogue must fail: {errors!r}")
 
 
-def test_blueprint_state_ledger_rejects_unrostered_people_location_jumps_and_post_death_presence():
-    from planner.story_contracts import validate_blueprint_state_contract
-    blueprint = _story_blueprint_fixture()
-    _assert(not validate_blueprint_state_contract(blueprint), "valid fixture state ledger should pass")
-    unrostered = blueprint.replace(
-        "ENTRY_PRESENT=Ines Vale;", "ENTRY_PRESENT=Ines Vale, Rourke;", 1
-    )
-    issues = validate_blueprint_state_contract(unrostered)
-    _assert(any("unrostered identity" in issue for issue in issues),
-            f"state ledger must reject a person outside CAST: {issues!r}")
-    moved = []
-    for line in blueprint.splitlines():
-        if line.startswith("SCENE 02:"):
-            line = line.replace("ENTRY_LOCATION=harbor archive", "ENTRY_LOCATION=ferry office", 1)
-        moved.append(line)
-    issues = validate_blueprint_state_contract("\n".join(moved))
-    _assert(any("changes location without a route/time transition" in issue for issue in issues),
-            f"location discontinuity must fail before prose generation: {issues!r}")
-    post_death = blueprint.replace("fate: survives", "fate: dies in scene 06", 1)
-    issues = validate_blueprint_state_contract(post_death)
-    _assert(any("physical appearances after their planned death" in issue for issue in issues),
-            f"a character cannot be scheduled physically after death: {issues!r}")
 
 
-def test_a_prop_the_plan_declares_is_seeded_but_an_invented_organization_is_not():
-    """Regression (Kaggle run): 'Containment Protocol Manual' was declared in KEY_OBJECTS yet flagged as unseeded."""
-    from planner.story_contracts import audit_story_against_blueprint
-    story = _story_contract_fixture_prose()
-    with_prop = story.replace("Ines examines transfer stage 1,",
-                              "Ines opens the Containment Protocol Manual. Ines examines transfer stage 1,", 1)
-    _assert(with_prop != story, "fixture sentence to extend was not found")
-    blueprint = _story_blueprint_fixture()
-    undeclared = [i for i in audit_story_against_blueprint(with_prop, blueprint) if "unseeded named project" in i]
-    _assert(undeclared, "a protocol manual nobody planned is still an unseeded name")
-    declared = re.sub(r"(?m)^(KEY_OBJECTS: .*)$", r"\1, Containment Protocol Manual", blueprint, count=1)
-    _assert(declared != blueprint, "fixture must have a KEY_OBJECTS line")
-    issues = [i for i in audit_story_against_blueprint(with_prop, declared) if "unseeded named project" in i]
-    _assert(not issues, f"a prop declared in KEY_OBJECTS is seeded by the plan: {issues!r}")
-    invented = story.replace("Ines examines transfer stage 1,", "Ines reads about Project Hydra. Ines examines transfer stage 1,", 1)
-    _assert(any("Project Hydra" in i for i in audit_story_against_blueprint(invented, declared)),
-            "an organization the plan never mentions must still be rejected")
 
 
-def test_story_entity_relationship_and_person_grounding_is_a_hard_gate():
-    from planner.story_contracts import audit_story_against_blueprint
-    blueprint = _story_blueprint_fixture()
-    story = _story_contract_fixture_prose()
-    _assert(not audit_story_against_blueprint(story, blueprint),
-            "grounded story fixture should pass the entity and continuity audit")
-    contaminated = story.replace(
-        "Ines examines transfer stage 1,",
-        "Ines's sister Rourke entered Project Echo inside Eli's Lab. Ines examines transfer stage 1,", 1
-    )
-    issues = audit_story_against_blueprint(contaminated, blueprint)
-    for expected in ("unseeded named project/facility/organization", "unseeded relationship/relative term", "unseeded named person"):
-        _assert(any(expected in issue for issue in issues),
-                f"hard entity/relationship gate missed {expected!r}: {issues!r}")
-    seeded = blueprint.replace(
-        "RELATIONSHIPS: none", "RELATIONSHIPS: Ines's sister Mara Vale is a source-confirmed family relationship."
-    ).replace("NAMED_ENTITIES: none", "NAMED_ENTITIES: Project Echo, Eli's Lab")
-    seeded_story = story.replace(
-        "Ines examines transfer stage 1,",
-        "Ines's sister was mentioned in the letter from Project Echo at Eli's Lab. Ines examines transfer stage 1,", 1
-    )
-    _assert(not audit_story_against_blueprint(seeded_story, seeded),
-            "explicitly seeded relationship and named entities should pass the grounding gate")
 
 
 def test_story_cinematic_coverage_enforces_unique_framing_without_camera_motion_quota():
@@ -1998,26 +1798,6 @@ def test_story_completion_contract_reports_an_unresolved_final_hook_as_a_warning
             f"the ending phrase check must still be reported: {getattr(director, '_last_story_quality_warnings', None)!r}")
 
 
-def test_a_person_the_architect_named_but_never_put_on_screen_is_seeded():
-    """Regression (Kaggle run): 'Dr. Marcus Hale' was dropped from CAST (never on screen), then flagged as unseeded in prose."""
-    from planner.story_contracts import audit_story_against_blueprint
-    from planner.story_blueprint_schema import render_blueprint_text
-    from planner.config import DIRECTOR_STORY_SCENES
-    data = _blueprint_json_from_fixture()
-    data["cast"].append(dict(data["cast"][0], name="Dr. Marcus Hale", aliases=[]))
-    dropped = []
-    text = render_blueprint_text(data, DIRECTOR_STORY_SCENES, dropped)
-    _assert(dropped == ["Dr. Marcus Hale"], "a never-on-screen person is still removed from CAST")
-    _assert("Named but never on screen: Dr. Marcus Hale" in text, "the removed person must stay named in the plan")
-    story = _story_contract_fixture_prose().replace(
-        "Ines examines transfer stage 1,", "Dr. Hale's journal lay open beside the ledger. Ines examines transfer stage 1,", 1)
-    blueprint = _story_blueprint_fixture()
-    _assert(any("unseeded named person" in i for i in audit_story_against_blueprint(story, blueprint)),
-            "a person nobody planned is still an unseeded name")
-    declared = re.sub(r"(?m)^RELATIONSHIPS: .*$", "RELATIONSHIPS: Named but never on screen: Dr. Marcus Hale", blueprint, count=1)
-    _assert(declared != blueprint, "fixture must have a RELATIONSHIPS line")
-    issues = [i for i in audit_story_against_blueprint(story, declared) if "unseeded named person" in i]
-    _assert(not issues, f"a person the Architect named is seeded: {issues!r}")
 
 
 def test_story_pipeline_uses_two_bounded_stages_and_only_conditional_revisions():
@@ -2232,7 +2012,7 @@ def test_author_wrapper_preserves_draft_when_pipeline_rejects_it():
             director._last_story_raw_output = raw
             director._last_story_draft = "Processed candidate with complete sentences."
             director._last_story_quality_errors = [
-                "Author payoff in scene 10 does not show a named character enacting the decisive planted evidence"
+                "story expected exactly 12 paragraphs, found 1"
             ]
             raise RuntimeError("post-generation quality gate rejected the draft")
         director._generate_story_once_impl = reject
@@ -2351,132 +2131,56 @@ def test_duplicate_scene_blocks_are_hard_and_author_revision_rebuilds_from_archi
     director = QwenDirector.__new__(QwenDirector)
     paragraphs = _story_test_paragraphs(120)
     paragraphs[9] = paragraphs[8]
-    paragraphs[10] = paragraphs[8]
-    paragraphs[11] = paragraphs[8]
     story = "\n\n".join(paragraphs)
     errors = director._story_hard_quality_errors(story, None, "")
-    _assert(any("near-duplicate scene blocks" in error for error in errors),
+    _assert(any("duplicates scene 09" in error for error in errors),
             f"duplicating complete scene blocks must be a hard Author rejection: {errors!r}")
     revision = QwenDirector._story_expansion_user(
         story, base_user="SOURCE STORY\nVALIDATED PLOT ARCHITECTURE: preserve the approved twelve-scene plan"
     )
-    _assert("AUTHOR REVISION" in revision and "near-duplicates" in revision
+    _assert("AUTHOR REVISION" in revision and "Repeated-scene check" in revision
             and "VALIDATED PLOT ARCHITECTURE" in revision and f"Target {STORY_TARGET_WORDS} words" in revision
             and "DRAFT:" not in revision,
             "duplicate/short story revision must target the validated architecture rather than copy defective prose")
 
 
-def test_blueprint_story_structure_failures_are_hard_and_feedback_is_actionable():
+def test_blueprint_structural_findings_fail_closed_without_semantic_rule_categories():
     from planner.story_contracts import split_contract_findings
     from planner.qwen_director import QwenDirector
-    findings = [
-        "SETUP_PAYOFF_MAP plant in scene 03 is not grounded in that scene's EVENT",
-        "SETUP_PAYOFF_MAP payoff in scene 08 is not grounded in that scene's EVENT",
-        "scene 01 changes its physical location without an explicit transition ('main hall' to 'vault chamber')",
-        "scene 04 object state change is not anchored to the named object and a physical action",
-    ]
+    findings = ["scene 03 event is too thin to dramatize", "scene 07 has no NEXT_CAUSE handoff", "unrecognized plan defect"]
     fatal, warnings = split_contract_findings(findings)
-    _assert(len(fatal) == 4 and not warnings,
-            f"ungrounded plants/payoffs, unexplained movement and object-state changes must reject the blueprint: {fatal!r}")
+    _assert(fatal == findings and not warnings,
+            f"all remaining plan findings must fail closed; no semantic soft-rule categories remain: {fatal!r}, {warnings!r}")
     feedback = QwenDirector._revision_feedback(findings, "story plan")
-    for phrase in ("SETUP/PAYOFF PLANT", "SETUP/PAYOFF PAYOFF", "LOCATION CONTINUITY", "OBJECT STATE"):
-        _assert(phrase in feedback, f"Architect revision must provide field-level repair instructions for {phrase}")
+    for phrase in ("scene 03 event is too thin", "scene 07 has no NEXT_CAUSE", "unrecognized plan defect"):
+        _assert(phrase in feedback, f"one bounded revision must carry the exact supported findings: {phrase}")
+    _assert("entry/exit" not in feedback.lower() and "object custody inventory" not in feedback.lower(),
+            "revision guidance must not revive the removed narrative ledger")
+
 
 
 def _architect_repair_fixture():
-    cast = (
-        "CAST: Elena Voss (kind: person; role: polar systems engineer; wants: recover reactor data; "
-        "pressure: storm damage; voice: precise; aliases: Elena; "
-        "on-screen scenes: 01, 02, 03, 04, 05, 06, 07, 08, 09, 10, 11, 12; fate: survives)"
-    )
-    lines = [
-        cast,
-        "LOGLINE: An engineer must retrieve reactor evidence from an abandoned Arctic station.",
-        "CLIMAX_CHOICE: Elena uses the manual override although it risks destroying the station.",
-        "RESOLUTION: Elena stabilizes the reactor data and sacrifices the station to prevent a larger disaster.",
-        "SETUP_PAYOFF_MAP: PLANT Scene 02: The sealed vault access panel has a pressure lock and manual override; PAYOFF Scene 09: Elena uses the manual override code to depressurize the vault. | PLANT Scene 04: The control-room panel contains the security officer's manual override code; PAYOFF Scene 10: Elena enters the officer's PIN into the control panel to trigger the failsafe.",
-        "SCENE 02: PURPOSE=Elena discovers the override; ENTRY_OBJECTS=none; EVENT=Elena finds a control panel with a manual override function, but it requires a security officer's PIN to activate.; EXIT_OBJECTS=Control Panel (activated); NEXT_CAUSE=Elena must find the security officer's log.",
-        "SCENE 03: PURPOSE=Elena finds the log; ENTRY_LOCATION=Abandoned Arctic Research Station, control room; ENTRY_OBJECTS=Control Panel (activated); EVENT=Elena navigates through a hidden maintenance corridor to the archive room, where she finds the security officer's final log.; EXIT_LOCATION=Abandoned Arctic Research Station, archive room; EXIT_OBJECTS=Security Officer's Log (discovered); NEXT_CAUSE=Elena must return to the control room.",
-        "SCENE 04: PURPOSE=Elena activates the override; ENTRY_LOCATION=Abandoned Arctic Research Station, archive room; EVENT=Elena returns to the control room, enters the officer's PIN into the control panel, and activates the manual override.; EXIT_LOCATION=Abandoned Arctic Research Station, control room; NEXT_CAUSE=Elena must reach the hidden terminal.",
-        "SCENE 08: PURPOSE=Elena stabilizes the reactor; ENTRY_OBJECTS=Geothermal Reactor Data Core (retrieved); EVENT=Elena uses the geothermal reactor data core to stabilize the reactor.; EXIT_OBJECTS=Geothermal Reactor Data Core (stabilized); NEXT_CAUSE=The station collapses and Elena must survive the storm.",
-        "SCENE 09: PURPOSE=Elena survives; EVENT=Elena shelters from the storm and waits for rescue.; NEXT_CAUSE=The rescue team must locate Elena.",
-        "SCENE 10: PURPOSE=Elena is rescued; EVENT=Elena is rescued by a search team.; NEXT_CAUSE=none",
-        "SCENE 11: PURPOSE=Elena reaches safety; ENTRY_LOCATION=Abandoned Arctic Research Station, exterior; EVENT=Elena is transported to a recovery facility.; EXIT_LOCATION=Recovery Facility, Arctic; NEXT_CAUSE=none",
-        "SCENE 12: PURPOSE=The story resolves; EVENT=Elena receives confirmation that the reactor data prevented a larger disaster.; NEXT_CAUSE=none",
-    ]
-    return "\n".join(lines)
+    from planner.story_blueprint_schema import render_blueprint_text
+    return render_blueprint_text(_blueprint_json_from_fixture(), 12)
 
 
-def test_architect_repair_recognizes_logged_location_and_object_verbs():
-    from planner.story_contracts import _scene_local_transition_is_explained, OBJECT_CHANGE_RE
-    cast = [{"name": "Elena Voss", "aliases": ["Elena"]}]
-    _assert(_scene_local_transition_is_explained(
-        "Abandoned Arctic Research Station, control room",
-        "Abandoned Arctic Research Station, archive room",
-        "Elena navigates through a hidden maintenance corridor to the archive room.", cast,
-    ), "navigates + named destination should ground the logged control-room to archive-room move")
-    _assert(_scene_local_transition_is_explained(
-        "Abandoned Arctic Research Station, archive room",
-        "Abandoned Arctic Research Station, control room",
-        "Elena returns to the control room and enters the officer's PIN.", cast,
-    ), "returns + control-room anchor should ground the logged return transition")
-    _assert(_scene_local_transition_is_explained(
-        "Abandoned Arctic Research Station, exterior", "Recovery Facility, Arctic",
-        "Elena is transported to a recovery facility.", cast,
-    ), "transported + recovery-facility anchor should ground the logged transport")
-    _assert(not _scene_local_transition_is_explained(
-        "control room", "archive room", "Elena repairs the control panel and reads the log.", cast,
-    ), "an unrelated event must not satisfy a declared location transition")
-    _assert(_scene_local_transition_is_explained(
-        "Vault Core Chamber", "Arctic Station exterior",
-        "Elara Voss sprints through the collapsing hallway, bursting into the Arctic Station exterior.", cast,
-    ), "sprints/bursting + named destination must ground an explicit escape transition")
-    _assert(OBJECT_CHANGE_RE.search("Elena finds the security officer's final log."),
-            "finding a named object must count as an observable acquisition/discovery action")
-    _assert(OBJECT_CHANGE_RE.search("Elena uses the geothermal reactor data core to stabilize the reactor."),
-            "using a named data core to stabilize the reactor must count as a physical state action")
-    _assert(not OBJECT_CHANGE_RE.search("Elena considers the consequences of the decision."),
-            "an event with no object-action verb must not validate an object-state change")
 
 
-def test_architect_revision_context_preserves_the_failed_plan_and_compacts_findings():
+
+def test_architect_revision_context_preserves_the_compact_failed_plan():
     from planner.qwen_director import QwenDirector
     blueprint = _architect_repair_fixture()
-    problems = [
-        "SETUP_PAYOFF_MAP payoff scene 09 does not explicitly refer back to the planted evidence from scene 02",
-        "SETUP_PAYOFF_MAP payoff in scene 10 is not grounded in that scene's EVENT",
-        "SETUP_PAYOFF_MAP payoff scene 10 does not explicitly refer back to the planted evidence from scene 04",
-        "scene 03 changes its physical location without an explicit transition ('control room' to 'archive room')",
-        "scene 04 changes its physical location without an explicit transition ('archive room' to 'control room')",
-        "scene 03 object state change is not anchored to the named object and a physical action",
-        "scene 08 object state change is not anchored to the named object and a physical action",
-        "scene 10 has no NEXT_CAUSE handoff",
-        "scene 11 has no NEXT_CAUSE handoff",
-    ]
+    problems = ["scene 03 event is too thin to dramatize", "SETUP_PAYOFF_MAP has invalid ordering/range: plant scene 02, payoff scene 01"]
     context = QwenDirector._story_blueprint_revision_context(blueprint, problems)
     original_cast = next(line for line in blueprint.splitlines() if line.startswith("CAST:"))
-    _assert("IDENTITY LOCK:" in context and original_cast in context,
-            "revision context must preserve the exact canonical CAST line")
-    _assert("FULL ORIGINAL BLUEPRINT" in context and "SCENE 02:" in context and "SCENE 10:" in context,
-            "revision context must contain the full rejected plan, not only selected excerpts")
-    _assert(context.index("PLANT Scene 02") < context.index("PAYOFF Scene 09"),
-            "the plant scene must not be reversed with the payoff scene in revision context")
-    _assert(context.index("PLANT Scene 04") < context.index("PAYOFF Scene 10"),
-            "the second plant/payoff pair must preserve its scene order")
-    _assert("Control Panel (activated)" in context and "navigates through a hidden maintenance corridor" in context,
-            "revision context must preserve object states and the exact movement event")
-    _assert("NEXT_CAUSE=none" in context,
-            "revision context must retain the missing handoff location")
-    _assert(len(context) < 10000,
-            f"full-plan revision context must remain bounded: {len(context)} chars")
-    warnings = [f"scene {n} event is not anchored to the previous scene's NEXT_CAUSE" for n in (10, 11, 12)]
-    feedback = QwenDirector._revision_feedback(
-        problems, "story plan", previous_plan_context=context, advisory_findings=warnings,
-    )
-    for phrase in ("SETUP/PAYOFF", "LOCATION CONTINUITY", "OBJECT STATE", "NEXT_CAUSE", "FULL ORIGINAL BLUEPRINT"):
-        _assert(phrase in feedback, f"revised Architect feedback must preserve {phrase} repair guidance")
-    _assert(len(feedback) < 13000,
-            f"revision feedback must stay bounded despite carrying the full original plan: {len(feedback)} chars")
+    _assert(original_cast in context, "revision context must preserve the exact original cast line")
+    _assert("ORIGINAL COMPACT PLAN" in context and "SCENE 02:" in context and "SCENE 03:" in context,
+            "revision context must include the rejected compact plan")
+    _assert("PLANT Scene 02" in context, "revision context must retain the plan's setup/payoff map")
+    _assert("entry/exit" not in context.lower() and "knowledge inventory" not in context.lower(),
+            "revision context must not recreate the removed narrative state ledger")
+    assert len(context) < 10000
+
 
 
 def test_architect_revision_retry_receives_the_actual_rejected_blueprint():
@@ -2504,12 +2208,30 @@ def test_architect_revision_retry_receives_the_actual_rejected_blueprint():
     result = QwenDirector._generate_story_blueprint(director, "ai_story", "A polar engineer finds a vault.")
     _assert(result == "repaired blueprint" and len(calls) == 2,
             "the Architect should retain one conditional revision and no extra call")
-    _assert("FULL ORIGINAL BLUEPRINT" in calls[1]["feedback"] and "Elena Voss" in calls[1]["feedback"]
+    _assert("ORIGINAL COMPACT PLAN" in calls[1]["feedback"] and "Ines Vale" in calls[1]["feedback"]
             and "SCENE 10:" in calls[1]["feedback"] and "SCENE 11:" in calls[1]["feedback"],
-            "the revision request must include the complete exact rejected blueprint")
+            "the compatibility revision context must include the exact rejected compact plan")
     _assert(calls[1]["revision_base"] == candidate and calls[1]["revision_problems"] == director._last_story_quality_errors,
             "the retry must also pass the rejected blueprint and its scoped failures to the deterministic merger")
 
+
+
+def test_environmental_opposition_never_becomes_physical_cast():
+    from planner.story_contracts import is_non_person_cast_entry
+    _assert(
+        is_non_person_cast_entry(
+            "Arctic Storm", "kind: environmental force; role: opposition; voice: none",
+            {"OPPOSITION": "Arctic Storm and failing station infrastructure threaten the vault."},
+        ),
+        "an explicitly typed environmental force must not become a physical cast member",
+    )
+    _assert(
+        not is_non_person_cast_entry(
+            "Dr. Kael", "kind: person; role: opposition; voice: terse and restrained",
+            {"OPPOSITION": "Dr. Kael blocks the archive entrance."},
+        ),
+        "an explicitly typed person must remain physical cast even when they are the opposition",
+    )
 
 
 def test_voice_only_vault_ai_is_demoted_to_system_interface_not_cast():
@@ -2524,15 +2246,12 @@ def test_voice_only_vault_ai_is_demoted_to_system_interface_not_cast():
         "fate": "survives", "death_scene": 0,
     }
     data["cast"].append(system)
-    data["opening"]["present"].append("Vault AI")
     for scene in data["scenes"]:
         scene["on_screen_present"].append("Vault AI")
-        scene["exit_present"].append("Vault AI")
     normalized = QwenDirector._prepare_blueprint_json_data(json.dumps(data))
     _assert(all(item["name"] != "Vault AI" for item in normalized["cast"]),
             "a voice-only AI must never be canonicalized as a visual/physical cast character")
-    _assert(all("Vault AI" not in scene["on_screen_present"] and "Vault AI" not in scene["exit_present"]
-                for scene in normalized["scenes"]),
+    _assert(all("Vault AI" not in scene["on_screen_present"] for scene in normalized["scenes"]),
             "the system voice must be removed from physical scene-presence arrays")
     _assert("non-character station/system voice" in normalized["opposition"].lower()
             and "synthetic/robotic" in normalized["opposition"].lower(),
@@ -2574,41 +2293,8 @@ def test_qwen_extraction_keeps_vault_ai_as_remote_audio_source_only():
     _assert(director._qwen_telemetry["deterministic_recoveries"] == 1,
             "filtering a system voice must be included in deterministic recovery telemetry")
 
-def test_declared_emergency_oxygen_canister_is_not_a_person_name():
-    from planner.story_contracts import audit_story_against_blueprint
-    blueprint = _story_blueprint_fixture().replace(
-        "KEY_OBJECTS: original shipping ledger, tide chart, pressure seal",
-        "KEY_OBJECTS: original shipping ledger, tide chart, pressure seal, Emergency Oxygen Canister",
-    )
-    story = _story_contract_fixture_prose().replace(
-        "Ines examines transfer stage 1,",
-        "The Emergency Oxygen Canister hissed beside the console. Ines examines transfer stage 1,",
-        1,
-    )
-    findings = audit_story_against_blueprint(story, blueprint)
-    _assert(not any("unseeded named person/title-contaminated identity: Emergency Oxygen Canister" in issue
-                    for issue in findings),
-            f"a declared capitalized object must not be classified as an unseeded person: {findings!r}")
 
 
-def test_setup_payoff_evidence_and_actor_action_must_share_one_sentence():
-    from planner.story_contracts import _named_actor_plot_action_is_grounded
-
-    cast = [{"name": "Elara Voss", "aliases": ["Elara"]}]
-    _assert(_named_actor_plot_action_is_grounded(
-        "Elara retrieves the Emergency Oxygen Canister and checks its pressure gauge",
-        "Elara physically retrieves the Emergency Oxygen Canister and checks its pressure gauge.", cast,
-    ), "a named actor handling the exact distinctive evidence in one sentence must pass")
-    _assert(not _named_actor_plot_action_is_grounded(
-        "Elara retrieves the Emergency Oxygen Canister and checks its pressure gauge",
-        "Elara enters the supply alcove and reaches the rack. She physically retrieves a different oxygen tank.", cast,
-    ), "actor/action/evidence must not be joined across separate sentences or related objects")
-    _assert(not _named_actor_plot_action_is_grounded(
-        "Dr. Varen inspects the vault's access panel, noting the biometric requirement",
-        "They find Dr. Varen unconscious near the vault, clutching a radiation badge. "
-        "He awakens briefly, muttering about the biometric key requirement.",
-        [{"name": "Eli"}, {"name": "Dr. Varen"}, {"name": "Rhea"}, {"name": "Kai"}],
-    ), "a named person who is merely found/discussed must not become the actor inspecting evidence")
 
 
 
@@ -2618,7 +2304,7 @@ def test_studio_progress_uses_real_director_stages_not_generic_heartbeat():
     for stage in ("Architect", "Author", "Character extraction", "Shot planning"):
         _assert(f'"{stage}"' in director_source,
                 f"Director must emit the actual {stage} stage to the Studio callback")
-    _assert("patch {self._architect_patch_calls}/{self._PATCH_MAX_CALLS}" in director_source
+    _assert("compact patch {self._architect_patch_calls}" in director_source
             and "batch {batch_number}" in director_source,
             "progress must show actual patch and shot-batch counters, not fabricated percentages")
     _assert("def progress_frame()" in ui_source and "### {stage.upper()}" in ui_source
@@ -2650,7 +2336,8 @@ def test_author_prompt_scene_budget_and_architect_reasoning_budgets_are_trace_al
         and STORY_WRITER_WORDS_PER_SCENE >= STORY_WORDS_PER_SCENE,
         "the shared Architect budget must remain 1,280 and the configured scene ceiling must remain independent of total story length",
     )
-    _assert("patch_thinking_reserve = int(DIRECTOR_STORY_PLAN_THINKING_BUDGET)" in source
+    _assert("thinking_reserve = int(DIRECTOR_STORY_PLAN_THINKING_BUDGET)" in source
+            and "thinking_token_budget=thinking_reserve" in source
             and "thinking_token_budget=int(DIRECTOR_STORY_PLAN_THINKING_BUDGET)" in source,
             "initial Architect and scene patch calls must use the same runtime-configured reasoning budget")
     _assert("_PATCH_MAX_CALLS = 1" in source,
@@ -2660,21 +2347,6 @@ def test_author_prompt_scene_budget_and_architect_reasoning_budgets_are_trace_al
             and "establish the identity first" in prompt_source,
             "the Author must identify a planned character before pronoun-only dialogue/action attribution")
 
-def test_prose_activity_lexicon_recognizes_visible_actions_and_reactions():
-    from planner.story_contracts import _person_acts_in
-    assert_names = ["Dr. Elara Voss", "Elara"]
-    _assert(_person_acts_in("Dr. Elara Voss pressed forward and clutched the oxygen tank.", assert_names),
-            "press/clutch actions must be visible to the prose audit")
-    _assert(_person_acts_in("Elara navigated the bay and approached the sensor array.", assert_names),
-            "navigate/approach actions must be visible to the prose audit")
-    _assert(_person_acts_in("Elara studied the device, comparing its readings.", assert_names),
-            "studied must be recognized as a visible inspection action")
-    _assert(_person_acts_in("Elara descended into the lower levels.", assert_names),
-            "descend actions must be visible to the prose audit")
-    _assert(_person_acts_in("Kira Myles's hand hovered near the keycard.", ["Kira Myles", "Kira"]),
-            "a visible hand hover must count as an embodied reaction")
-    _assert(_person_acts_in("Kira Myles's expression hardened.", ["Kira Myles", "Kira"]),
-            "a visible facial reaction must count as an embodied reaction")
 
 
 def test_camera_vocabulary_is_enforced_and_aliases_are_normalized():
@@ -2706,78 +2378,11 @@ def test_camera_vocabulary_is_enforced_and_aliases_are_normalized():
     _assert(all(item["camera_movement"] in CAMERA_MOVEMENT_OPTIONS for item in sanitized), "sanitizer emitted illegal camera movement")
 
 
-def test_environmental_opposition_is_not_cast_and_boundary_presence_is_reconciled():
-    from planner.qwen_director import QwenDirector
-    from planner.story_contracts import (
-        _event_explicitly_assigns_death, is_non_person_cast_entry, parse_cast,
-        parse_scene_state, split_contract_findings, validate_blueprint_state_contract,
-    )
-
-    director = QwenDirector.__new__(QwenDirector)
-    lines = _story_blueprint_fixture().splitlines()
-    lines[0] += (
-        " | Dr. Kael (kind: person; role: station biologist; wants to escape the storm; pressure guilt over abandoning his team; "
-        "voice terse; aliases: none; on-screen scenes: 02, 04, 08; fate: dies in scene 08)"
-        " | Arctic Storm (opposition; wants to destroy all life; pressure none; voice: none; "
-        "aliases: none; on-screen scenes: all; fate: none)"
-    )
-    for index, line in enumerate(lines):
-        if line.startswith("OPPOSITION:"):
-            lines[index] = "OPPOSITION: Arctic Storm and failing station infrastructure threaten the sealed vault."
-        elif line.startswith("SCENE 02:"):
-            line = line.replace(
-                "EVENT=Ines examines",
-                "EVENT=Kael arrives at the harbor archive and meets Ines while Ines examines",
-                1,
-            )
-            line = line.replace("EXIT_PRESENT=Ines Vale;", "EXIT_PRESENT=Ines Vale, Kael;", 1)
-            lines[index] = line
-        elif line.startswith("SCENE 03:"):
-            line = line.replace("ENTRY_PRESENT=Ines Vale;", "ENTRY_PRESENT=Ines Vale, Kael;", 1)
-            line = line.replace("EVENT=Ines examines", "EVENT=Kael leaves the harbor archive while Ines examines", 1)
-            lines[index] = line
-        elif line.startswith("SCENE 08:"):
-            line = line.replace(
-                "EVENT=Ines examines",
-                "EVENT=Kael emerges from the lower archive, helps Ines secure the ledger, then dies when the collapsing ceiling strikes him; Ines examines",
-                1,
-            )
-            lines[index] = line
-
-    normalized = director._normalize_story_blueprint("\n".join(lines), 12)
-    cast = {item["name"]: item for item in parse_cast(normalized)}
-    _assert(set(cast) == {"Ines Vale", "Kael"}, f"environmental opposition must not be a physical cast member: {sorted(cast)!r}")
-    _assert("Arctic Storm" not in next(line for line in normalized.splitlines() if line.startswith("CAST:")),
-            "the exact legacy generic-opposition Arctic Storm entry must be removed from canonical CAST")
-    _assert(is_non_person_cast_entry("Arctic Storm", "kind: environmental force; role: opposition; voice: none", {"OPPOSITION": "Arctic Storm approaches"}),
-            "explicit environmental-force types must be excluded from physical CAST")
-    _assert(not is_non_person_cast_entry("Arctic Storm", "kind: person; role: opposition; voice: none", {"OPPOSITION": "Arctic Storm approaches"}),
-            "explicit person type must override a generic opposition role")
-    _assert(not _event_explicitly_assigns_death("Elara Voss kills Kael, then escapes.", {"name": "Elara Voss", "aliases": []}),
-            "the killer must not be misclassified as the victim")
-    _assert(_event_explicitly_assigns_death("Elara Voss kills Kael, then escapes.", {"name": "Kael", "aliases": []}),
-            "the named victim of a transitive death predicate must be identified")
-    scene02 = parse_scene_state(next(line for line in normalized.splitlines() if line.startswith("SCENE 02:")))
-    scene03 = parse_scene_state(next(line for line in normalized.splitlines() if line.startswith("SCENE 03:")))
-    scene08 = parse_scene_state(next(line for line in normalized.splitlines() if line.startswith("SCENE 08:")))
-    _assert("Kael" in scene02["ON_SCREEN_PRESENT"], "an EXIT_PRESENT person must be included in full-scene visibility")
-    _assert("Kael" in scene03["ON_SCREEN_PRESENT"], "an ENTRY_PRESENT person must be included in full-scene visibility")
-    _assert("Kael" in scene08["ON_SCREEN_PRESENT"], "a character declared dead in this scene must appear in its full-scene visibility")
-    _assert(cast["Kael"]["scenes"] == [2, 3, 8], f"CAST scene inventory must follow reconciled physical visibility: {cast['Kael']!r}")
-    findings = validate_blueprint_state_contract(normalized, 12)
-    fatal, _warnings = split_contract_findings(findings)
-    _assert(not fatal, f"reconciled weather opposition and physical boundary state must not be fatal: {fatal!r}")
 
 
 
-def test_prose_presence_audit_accepts_common_departure_and_behavior_cues():
-    from planner.story_contracts import TRAVEL_RE, ACTION_VERBS
-    _assert(TRAVEL_RE.search("Kael disappeared down the corridor toward the power grid room.") is not None,
-            "common prose departure 'disappeared' must be recognized")
-    _assert(re.search(r"\b(?:" + ACTION_VERBS + r")\b", "Elara hesitated, then nodded.", re.I) is not None,
-            "observable hesitation must count as a character behavior cue")
 
-def test_duplicate_adjacent_scene_block_is_cleaned_without_retry_and_isolated_repetition_is_advisory():
+def test_duplicate_adjacent_scene_block_is_removed_without_retry():
     from planner.qwen_director import QwenDirector
     director = QwenDirector.__new__(QwenDirector)
     director._last_story_contract_warnings = []
@@ -2792,9 +2397,6 @@ def test_duplicate_adjacent_scene_block_is_cleaned_without_retry_and_isolated_re
     )
     paragraphs[9] += " " + copied
     paragraphs[10] = "Elara reached the emergency exit. " + copied + " The control lights faded beyond the sealed door."
-    isolated = "The white station lights flickered above the empty harbor archive."
-    paragraphs[0] += " " + isolated
-    paragraphs[1] += " " + isolated
     source = "\n\n".join(paragraphs)
     cleaned, events = director._remove_repeated_adjacent_scene_block(source, minimum_words=1400)
     count = len(re.findall(r"\b[\w'’-]+\b", cleaned))
@@ -2805,9 +2407,7 @@ def test_duplicate_adjacent_scene_block_is_cleaned_without_retry_and_isolated_re
             f"the exact copied five-sentence block should be removed deterministically: {events!r}")
     _assert(copied not in scenes[10], "the later scene must not retain the copied passage")
     errors = director._story_hard_quality_errors(cleaned, None, "")
-    _assert(not errors, f"an isolated exact sentence repetition must not fail the one-pass draft: {errors!r}")
-    _assert(any("exact sentence repeated" in item for item in director._last_story_quality_warnings),
-            f"an isolated repeat should remain visible as an advisory: {director._last_story_quality_warnings!r}")
+    _assert(not errors, f"an exact duplicate-block cleanup must leave a valid one-pass draft: {errors!r}")
 
 
 def test_story_run_diagnostics_and_rejected_draft_are_in_trace_bundle():
@@ -2943,45 +2543,8 @@ def test_story_run_diagnostics_and_rejected_draft_are_in_trace_bundle():
 
 
 
-def test_continuity_ledger_is_derived_from_authoritative_json_state():
-    import json
-    from planner.config import DIRECTOR_STORY_SCENES
-    from planner.qwen_director import QwenDirector
-    from planner.story_blueprint_schema import blueprint_json_schema, derive_continuity_ledger, render_blueprint_text
-    data = _blueprint_json_from_fixture()
-    data["continuity_ledger"] = "none"
-    ledger = derive_continuity_ledger(data)
-    words = re.findall(r"\b[\w'’-]+\b", ledger)
-    _assert(35 <= len(words) <= 70, f"derived continuity ledger must satisfy the 35-70 word range: {len(words)} {ledger!r}")
-    _assert("Ines Vale" in ledger and "original shipping ledger" in ledger.lower(),
-            f"derived ledger must include protagonist and declared plot-critical objects: {ledger!r}")
-    import json
-    from planner.qwen_director import QwenDirector
-    text = QwenDirector._blueprint_json_to_text(json.dumps(data))
-    rendered = next(line for line in text.splitlines() if line.startswith("CONTINUITY_LEDGER:"))
-    _assert(rendered.split(":", 1)[1].strip() == ledger,
-            "renderer must ignore the model's empty/duplicate ledger and derive one from authoritative states")
-    schema = blueprint_json_schema(DIRECTOR_STORY_SCENES)
-    _assert("continuity_ledger" not in schema["properties"] and "continuity_ledger" not in schema["required"],
-            "the model must not be asked to emit a redundant global ledger")
-    normalized = QwenDirector._normalize_story_blueprint(text, DIRECTOR_STORY_SCENES)
-    _assert("CONTINUITY_LEDGER:" in normalized and len(normalized.split("CONTINUITY_LEDGER:", 1)[1].splitlines()[0].split()) >= 35,
-            "normalization must receive the derived ledger and avoid spending an Architect revision")
 
 
-def test_structured_architect_prompt_marks_ledger_as_application_derived():
-    from planner.config import AI_STORY_MODE
-    from planner.qwen_director import QwenDirector
-    prompt = QwenDirector.__new__(QwenDirector)._story_blueprint_system(AI_STORY_MODE, structured=True).lower()
-    _assert("do not emit `continuity_ledger`" in prompt and "application derives" in prompt,
-            "live JSON-mode prompt must tell Qwen that the application owns the derived ledger")
-    _assert("specific change this scene causes in 10-14 words" in prompt and "anything under 7 is rejected" in prompt,
-            "live JSON prompt must retain the consequential scene-purpose word contract (aim long, 7 is the floor)")
-    compact = " ".join(prompt.split())
-    _assert("scene 10 event must enact the selected final irreversible choice itself" in compact
-            and "scene 11 shows a distinct immediate physical consequence" in compact
-            and "scene 12 completes the resolution" in compact,
-            "live prompt must preserve three distinct ending functions")
 
 
 def test_global_field_patch_schema_supports_field_only_and_combined_repairs():
@@ -3050,67 +2613,32 @@ def test_story_purpose_contract_enforces_the_prompted_consequential_length():
     text = _story_blueprint_fixture()
     lines = text.splitlines()
     scene = next(i for i, line in enumerate(lines) if line.startswith("SCENE 04:"))
-    lines[scene] = lines[scene].replace(
-        "PURPOSE=The surveyor loses another viable way to verify cargo transfer stage 4",
-        "PURPOSE=Reveal the log",
+    lines[scene] = re.sub(
+        r"PURPOSE=.*?; SETTING=", "PURPOSE=Reveal the log; SETTING=", lines[scene], count=1,
     )
     findings = validate_blueprint_state_contract("\n".join(lines))
     _assert(any("scene 04 PURPOSE is too vague" in item for item in findings),
             f"a generic short purpose must be rejected in agreement with the 7-12-word prompt: {findings!r}")
 
 
-def test_scene10_must_enact_one_of_the_actual_climax_options():
-    from planner.story_contracts import _scene10_enacts_climax_choice, validate_blueprint_state_contract
-    cast = [{"name": "Elena Voss", "aliases": ["Elena"]}]
-    choice = "Destroy the vault risking pathogen release or leave it sealed risking a future outbreak."
-    _assert(not _scene10_enacts_climax_choice(
-        choice, "Elena reads Dr. Hale's final note and learns the pathogen may be a cure.", cast,
-    ), "a reveal that only discusses the threat must not count as the final irreversible choice")
-    _assert(_scene10_enacts_climax_choice(
-        choice, "Elena triggers the vault's self-destruct, destroying the chamber while its sealed capsule remains intact.", cast,
-    ), "an event that enacts the declared destroy option must pass")
-    text = _story_blueprint_fixture()
-    good_issues = validate_blueprint_state_contract(text)
-    _assert(not any("scene 10 EVENT does not enact" in issue for issue in good_issues),
-            f"a fixture that releases the ledger contents and accepts responsibility must satisfy the climax contract: {good_issues!r}")
-    lines = text.splitlines()
-    index = next(i for i, line in enumerate(lines) if line.startswith("SCENE 10:"))
-    lines[index] = re.sub(
-        r"EVENT=.*?; EXIT_LOCATION=",
-        "EVENT=Ines reads the pressure seal and notes the clerk's hesitation; EXIT_LOCATION=",
-        lines[index], count=1,
-    )
-    issues = validate_blueprint_state_contract("\n".join(lines))
-    _assert(any("scene 10 EVENT does not enact a distinctive option from CLIMAX_CHOICE" in issue for issue in issues),
-            f"a scene 10 reveal without a selected option must fail: {issues!r}")
-
-
-def test_legacy_none_ledger_is_replaced_before_normalization_and_does_not_trigger_revision():
-    import json
-    from planner.config import DIRECTOR_STORY_SCENES
+def test_scene10_climax_is_a_prompted_story_design_requirement():
     from planner.qwen_director import QwenDirector
-    from planner.story_blueprint_schema import blueprint_json_schema, render_blueprint_text
-    data = _blueprint_json_from_fixture()
-    data["continuity_ledger"] = "none"  # exact failure mode from the 2026-11-15 trace
-    schema = blueprint_json_schema(DIRECTOR_STORY_SCENES)
-    _assert("continuity_ledger" not in schema["properties"] and "continuity_ledger" not in schema["required"],
-            "Qwen schema must not require or accept a model-authored redundant ledger")
-    blueprint = QwenDirector._blueprint_json_to_text(json.dumps(data))
-    ledger = next(line.split(":", 1)[1].strip() for line in blueprint.splitlines() if line.startswith("CONTINUITY_LEDGER:"))
-    _assert(len(re.findall(r"\b[\w'’-]+\b", ledger)) >= 35 and ledger.casefold() != "none",
-            f"renderer must derive a meaningful ledger even when an old/raw response says none: {ledger!r}")
-    normalized = QwenDirector._normalize_story_blueprint(blueprint, DIRECTOR_STORY_SCENES)
-    _assert("CONTINUITY_LEDGER: none" not in normalized,
-            "the exact traced one-word ledger must be replaced before the normalization floor runs")
-    fields = QwenDirector._patch_affected_plot_fields([
-        "Story Architect field CONTINUITY_LEDGER is underdeveloped (1 words; minimum 21)."
-    ])
-    _assert(fields == [], "a derived ledger failure must not be sent to a Qwen scene patch")
+    from planner.config import AI_STORY_MODE
+    director = QwenDirector.__new__(QwenDirector)
+    for structured in (False, True):
+        prompt = " ".join(director._story_blueprint_system(AI_STORY_MODE, structured=structured).lower().split())
+        _assert("scene 10 event must enact the selected final irreversible choice itself" in prompt,
+                "the Architect prompt must place the irreversible climax choice on screen in Scene 10")
+        _assert("climax_choice" in prompt and "resolution" in prompt,
+                "the plan must retain an explicit climax choice and completed resolution")
+
+
+
 
 
 def test_scene10_climax_reference_does_not_request_global_choice_rewrite():
     from planner.qwen_director import QwenDirector
-    finding = "scene 10 EVENT does not enact a distinctive option from CLIMAX_CHOICE; show the protagonist's action."
+    finding = "scene 10 EVENT needs repair to enact the selected climax choice."
     _assert(QwenDirector._patch_affected_plot_fields([finding]) == [],
             "a Scene 10 execution defect must patch Scene 10, not rewrite the global CLIMAX_CHOICE")
     _assert(QwenDirector._patch_affected_scenes([finding], {}) == [10],
@@ -3118,386 +2646,67 @@ def test_scene10_climax_reference_does_not_request_global_choice_rewrite():
 
 
 
-def test_architect_repair_prompt_spells_out_required_event_content():
-    import json
-    from contextlib import redirect_stdout
-    from io import StringIO
-    from tempfile import TemporaryDirectory
-    from planner.config import AI_STORY_MODE
+def test_architect_map_repair_does_not_expand_to_all_map_scenes():
     from planner.qwen_director import QwenDirector
-
-    data = _blueprint_json_from_fixture()
-    pair = data["setup_payoff_map"][0]
-    plant, payoff = int(pair["plant_scene"]), int(pair["payoff_scene"])
     findings = [
-        f"SETUP_PAYOFF_MAP plant in scene {plant:02d} must show a named character physically inspecting the distinctive evidence",
-        f"SETUP_PAYOFF_MAP payoff in scene {payoff:02d} must show a named character taking the mapped consequential action",
-        "scene 10 EVENT does not enact a distinctive option from CLIMAX_CHOICE; show the protagonist's irreversible action",
+        "SETUP_PAYOFF_MAP plant in scene 02 has invalid ordering",
+        "SETUP_PAYOFF_MAP payoff in scene 10 has invalid ordering",
+        "scene 09 has no NEXT_CAUSE handoff",
     ]
-    captured = []
-    with TemporaryDirectory() as tmp:
-        director = QwenDirector.__new__(QwenDirector)
-        director.project_root = Path(tmp)
-        director._available_output_tokens = lambda system, user, minimum_completion=512, *, enable_thinking=False: (1000, 5400)
-        def fake_chat(system, user, **kwargs):
-            captured.append(user)
-            raise RuntimeError("stop after capturing the repair prompt")
-        director._chat_text = fake_chat
-        with redirect_stdout(StringIO()):
-            try:
-                director._patch_scenes_once(
-                    AI_STORY_MODE, "A premise.", data, findings,
-                    source_character_names=None, scope=sorted({plant, payoff, 10}), validate=False,
-                )
-            except RuntimeError:
-                pass
-    _assert(captured and "REQUIRED EVENT CONTENT" in captured[0],
-            "the single repair prompt must say what each failing scene EVENT has to literally show")
-    block = captured[0].split("REQUIRED EVENT CONTENT", 1)[1].split("GLOBAL PLOT FIELDS", 1)[0]
-    # The plant line is omitted when a grounded alternate scene already shows the evidence (the plant is then not rewritten).
-    _assert(f"S{payoff:02d} EVENT must show" in block and "S10 EVENT must show the protagonist" in block,
-            f"plant, payoff and climax requirements must each be listed: {block!r}")
+    _assert(QwenDirector._patch_affected_scenes(findings, {}) == [9],
+            "map-only defects must not fan out into plant/payoff scenes; only the independent Scene 09 defect is scene-patched")
 
 
-def test_architect_plant_relocation_requires_physical_named_evidence():
+
+
+
+
+
+def test_author_revision_uses_one_bounded_full_rebuild_without_scene_splicing():
+    import inspect
     from planner.qwen_director import QwenDirector
-
-    cast = [
-        {"name": "Dr. Elara Voss", "aliases": ["Elara", "Dr. Voss"]},
-        {"name": "Jared Kline", "aliases": ["Jared"]},
-    ]
-    check = QwenDirector._event_has_grounded_named_plant_action
-
-    _assert(
-        check("Elara finds a broken keycard in the station wreckage",
-              "Elara finds a broken keycard in the station wreckage.", cast),
-        "a canonical alias physically finding the exact keycard must qualify as a grounded plant",
-    )
-    _assert(
-        not check("Jared reveals the power grid was sabotaged",
-                  "Jared reveals the station's power grid was sabotaged by Marlowe.", cast),
-        "a verbal reveal with topic overlap must not be promoted to a physical evidence plant",
-    )
-    _assert(
-        check("Jared dies leaving Elara with his oxygen tank",
-              "Elara retrieves Jared's oxygen tank from beside his body.", cast),
-        "a named character physically retrieving the exact oxygen tank must qualify as a grounded plant",
-    )
-    _assert(
-        not check("Dr. Varen inspects the vault's access panel, noting the biometric requirement",
-                  "They find Dr. Varen unconscious near the vault, clutching a radiation badge. "
-                  "He awakens briefly, muttering about the biometric key requirement.",
-                  [{"name": "Eli"}, {"name": "Dr. Varen"}, {"name": "Rhea"}, {"name": "Kai"}]),
-        "a named character who is merely found/discussed must not be mistaken for the actor inspecting evidence",
-    )
-    _assert(
-        not check("Kai discovers the gas canister labeled 'Bioremediation Formula'",
-                  "Kai inspects the gas canister and finds a hidden compartment with a vial labeled 'Prototype Formula'.",
-                  [{"name": "Eli"}, {"name": "Dr. Varen"}, {"name": "Rhea"}, {"name": "Kai"}]),
-        "a related canister inspection must not relocate a plant whose distinctive bioremediation label is absent",
-    )
-    _assert(
-        QwenDirector._acquired_key_object_from_finding(
-            "scene 03 acquires key object 'Dr. Varen's biometric key' in EVENT but EXIT_OBJECTS omits it"
-        ) == "Dr. Varen's biometric key",
-        "possessive apostrophes must not truncate acquired key-object labels",
-    )
-    _assert(
-        QwenDirector._acquired_key_object_from_finding(
-            "scene 07 acquires key object 'the station's emergency seal' in EVENT but EXIT_OBJECTS omits it"
-        ) == "the station's emergency seal",
-        "possessive apostrophes must be preserved for station-owned key objects",
-    )
+    source = inspect.getsource(QwenDirector._run_author_with_one_revision)
+    _assert("_story_scene_patch_plan" not in source and "_splice_scene_patch" not in source,
+            "Author revision must not keep the deleted per-scene prose-splicing subsystem")
+    _assert("STORY_AUTHOR_REVISION_RETRIES" in source or "revision" in source.lower(),
+            "the Author's single bounded revision path must remain explicit")
 
 
-def test_architect_map_stays_put_without_grounded_repair_and_fate_reconciles_without_a_model_call():
-    import copy
-    from contextlib import redirect_stdout
-    from io import StringIO
-    from tempfile import TemporaryDirectory
-    from planner.config import AI_STORY_MODE
+
+
+
+
+
+def test_architect_repair_schema_carries_only_explicitly_failed_scenes():
     from planner.qwen_director import QwenDirector
-
-    director = QwenDirector.__new__(QwenDirector)
-    calls = []
-    director._chat_text = lambda *a, **k: calls.append(1)
-    map_plan = {
-        "scenes": [{"exit_present": ["Elena Voss"]} for _ in range(10)],
-        "setup_payoff_map": [{"plant_scene": 7, "plant": "evidence", "payoff_scene": 9, "payoff": "use"}],
-    }
-    map_finding = "SETUP_PAYOFF_MAP plant in scene 07 must show a named character physically inspecting the distinctive evidence"
-    # Stand-in for the deterministic validator: the evidence is physically shown in scene 6 only.
-    director._blueprint_findings = lambda mode, user, d, names: (
-        [] if d["setup_payoff_map"][0]["plant_scene"] == 6 else [map_finding]
-    )
-    with TemporaryDirectory() as tmp:
-        director.project_root = Path(tmp)
-        with redirect_stdout(StringIO()):
-            fixed, remaining = director._reconcile_fates_and_map(AI_STORY_MODE, "A premise.", map_plan, [map_finding], [])
-        _assert(remaining == [map_finding] and fixed["setup_payoff_map"][0]["plant_scene"] == 7,
-                f"the unverified map entry must remain unchanged for the bounded Architect repair: {fixed['setup_payoff_map']!r}")
-        _assert(map_plan["setup_payoff_map"][0]["plant_scene"] == 7, "the original plan must not be mutated")
-        _assert(not calls, "reconciliation must never call the model")
-
-        # Fate contradiction: the plan says X dies in scene 3 but still lists X as present at its end.
-        fate_plan = {"scenes": [{"exit_present": ["Dr. Raj Patel", "Elena Voss"]} for _ in range(4)], "setup_payoff_map": []}
-        finding = "scene 03 CAST fate says 'Raj Patel' dies here but EXIT_PRESENT still includes them"
-        director._blueprint_findings = lambda mode, user, d, names: (
-            [finding] if "Dr. Raj Patel" in d["scenes"][2]["exit_present"] else []
-        )
-        with redirect_stdout(StringIO()):
-            fixed, remaining = director._reconcile_fates_and_map(AI_STORY_MODE, "A premise.", fate_plan, [finding], [])
-        _assert(remaining == [] and fixed["scenes"][2]["exit_present"] == ["Elena Voss"]
-                and "Dr. Raj Patel" in fixed["scenes"][3]["exit_present"],
-                "only the dying scene's exit list may change, and an alias such as 'Dr. Raj Patel' must match 'Raj Patel'")
+    findings = ["scene 03 event is too thin to dramatize", "scene 07 has no NEXT_CAUSE handoff", "SETUP_PAYOFF_MAP has invalid ordering"]
+    _assert(QwenDirector._patch_affected_scenes(findings, {}) == [3, 7],
+            "the repair scope must include explicit failed scenes only and not map-linked scenes")
+    schema = QwenDirector._patch_response_format([3, 7], [], include_setup_payoff_map=True)["json_schema"]["schema"]
+    scene = schema["properties"]["scenes"]["items"]["properties"]
+    _assert(scene["scene"]["enum"] == [3, 7], "patch schema must constrain scene IDs to the reported defects")
+    _assert(set(scene) == {"scene", "purpose", "setting", "on_screen_present", "event", "next_cause"},
+            "scene repair schema must use the compact authored plan, not ledger fields")
+    from planner.config import STORY_ARCHITECT_REVISION_RETRIES
+    assert STORY_ARCHITECT_REVISION_RETRIES <= 1
 
 
-def test_author_revision_rewrites_only_flagged_scenes_and_keeps_the_rest_verbatim():
+
+def test_expand_user_story_repair_scope_keeps_unaffected_scene_out():
     from planner.qwen_director import QwenDirector
-    from planner.qwen_director_prompts import QwenDirectorPromptMixin
-
-    draft = "\n\n".join(f"[[SCENE_{i:02d}]] " + ("word " * 130).strip() + f" Marcus s{i}" for i in range(1, 13))
-    problems = [
-        "CAST continuity: 'Marcus Hale' disappears from planned scenes 03-04 and reappears in scene 06 without a clear on-screen departure, explanation and return",
-        "Author payoff in scene 09 does not show a named character taking a consequential action on the evidence or information planted in scene 04",
-        "Author plant in scene 05 does not show a named character physically discovering, reading, inspecting, retrieving or testing the distinctive evidence",
-    ]
-    plan = QwenDirector._story_scene_patch_plan(draft, problems, base_user="BASE PROMPT")
-    _assert(plan is not None and plan[1] == [3, 4, 5, 9], f"flagged scenes must be derived from the findings: {plan!r}")
-    _assert("REWRITE ONLY SCENE 03, 04, 05, 09" in plan[0] and "Return ONLY the rewritten scene blocks" in plan[0],
-            "the revision prompt must ask for the flagged scenes only")
-    _assert(QwenDirector._story_scene_patch_plan(draft, problems + ["some unknown structural problem"], base_user="BASE") is None,
-            "a finding that cannot be tied to scenes must fall back to the existing full revision")
-    spliced = QwenDirector._splice_scene_patch(draft, "[[SCENE_03]] new three\n\n[[SCENE_04]] new four\n[[SCENE_05]] n5\n[[SCENE_09]] n9", plan[1])
-    blocks = [part for part in spliced.split("\n\n") if part.strip()]
-    _assert(len(blocks) == 12 and blocks[2].endswith("new three") and blocks[8].endswith("n9"), "rewritten scenes must be spliced in")
-    kept = [i for i in range(1, 13) if i not in (3, 4, 5, 9)]
-    _assert(all(blocks[i - 1].endswith(f"Marcus s{i}") for i in kept), "unflagged scenes must stay word for word")
-    try:
-        QwenDirector._splice_scene_patch(draft, "[[SCENE_03]] only one", plan[1])
-        _assert(False, "a reply missing requested scenes must be rejected")
-    except ValueError:
-        pass
-    text = ("SCENE 01: PURPOSE=x; ENTRY_PRESENT=Elena Voss, Marcus Hale; EXIT_PRESENT=Elena Voss; EXIT_KNOWS=a\n"
-            "SCENE 02: PURPOSE=y; ENTRY_PRESENT=Elena Voss; EXIT_PRESENT=Elena Voss, Priya Rana; EXIT_OBJECTS=z")
-    directive = QwenDirectorPromptMixin._presence_change_directive(text)
-    _assert("Scene 01: Marcus Hale leaves or dies" in directive and "Scene 02: Priya Rana arrives" in directive,
-            "the Author prompt must list each planned arrival and departure")
-
-
-def test_climax_gate_understands_numbered_alternatives_without_the_word_or():
-    from planner.story_contracts import _scene10_enacts_climax_choice
-    choice = ("Elena must choose between: (1) Release the cure and risk the station's destruction (2) Seal the vault "
-              "again and let the station freeze. She chooses (1), triggering a countdown to the station's collapse.")
-    cast = [{"name": "Elena Voss"}]
-    _assert(_scene10_enacts_climax_choice(choice, "Elena releases the cure via the satellite uplink, triggering the station's collapse.", cast),
-            "a scene that performs numbered option (1) must satisfy the climax gate")
-    _assert(not _scene10_enacts_climax_choice(choice, "Elena studies the logbook and wonders what to do next in the dark corridor.", cast),
-            "a scene that only reflects must still fail the climax gate")
-    _assert(_scene10_enacts_climax_choice("Seal the vault or release the cure.", "Elena seals the vault with the access key.", cast),
-            "the original 'X or Y' form must keep working")
-
-
-def test_architect_repair_is_one_call_carrying_every_failed_scene():
-    from planner.qwen_director import QwenDirector
-
-    director = QwenDirector.__new__(QwenDirector)
-    data = {
-        "setup_payoff_map": [
-            {"plant_scene": 2, "payoff_scene": 3, "plant": "keycard is found", "payoff": "keycard unlocks vault"},
-            {"plant_scene": 4, "payoff_scene": 7, "plant": "oxygen reserve evidence", "payoff": "decision changes"},
-            {"plant_scene": 5, "payoff_scene": 10, "plant": "damaged support beam", "payoff": "collapse is triggered"},
-        ],
-        "scenes": [{} for _ in range(12)],
-    }
-    problems = [
-        "SETUP_PAYOFF_MAP payoff scene 07 does not show a named character acting on the distinctive planted evidence from scene 04",
-        "SETUP_PAYOFF_MAP plant in scene 05 must show a named character physically inspecting the distinctive evidence",
-        "SETUP_PAYOFF_MAP payoff in scene 10 must show a named character taking the mapped consequential action",
-        "SETUP_PAYOFF_MAP payoff scene 10 does not show a named character acting on the distinctive planted evidence from scene 05",
-        "scene 01 acquires key object 'station's emergency override panel' in EVENT but EXIT_OBJECTS omits it",
-        "scene 03 changes its physical location without an explicit transition",
-        "scene 07 CAST fate says 'Raj Patel' dies here but EXIT_PRESENT still includes them",
-        "scene 09 changes its physical location without an explicit transition",
-        "scene 11 has no NEXT_CAUSE handoff",
-        "scene 12 has no NEXT_CAUSE handoff",
-    ]
-    batches = director._patch_batches(problems, data)
-    _assert(len(batches) == 1 and batches[0][1] is True,
-            f"all findings must go into ONE repair batch, got {batches!r}")
-    covered = set(batches[0][0])
-    _assert({1, 3, 5, 7, 9, 10, 11, 12}.issubset(covered),
-            f"the single batch must carry map-pair and ordinary scene findings together: {batches!r}")
-    _assert(4 not in covered,
-            f"a payoff failure must not rewrite its valid plant scene: {batches!r}")
-    _assert(8 not in covered,
-            f"a Scene 09 object-state 'not anchored' finding must not expand the patch to unrelated Scene 08: {batches!r}")
-    causal_only = director._patch_affected_scenes(
-        ["scene 09 event is not anchored to the previous scene's NEXT_CAUSE"], data
-    )
-    _assert(8 in causal_only and 9 in causal_only,
-            f"a genuine Scene 09 causal handoff defect must still include Scene 08: {causal_only!r}")
-
-
-def test_expand_user_story_repair_scope_contains_the_original_failed_plant_scenes():
-    from planner.qwen_director import QwenDirector
-
-    director = QwenDirector.__new__(QwenDirector)
-    data = {
-        "scenes": [{} for _ in range(12)],
-        "setup_payoff_map": [
-            {"plant_scene": 2, "plant": "Dr. Varen inspects the vault access panel", "payoff_scene": 10,
-             "payoff": "Eli uses the biometric release mechanism"},
-            {"plant_scene": 4, "plant": "Kai inspects the Bioremediation Formula canister", "payoff_scene": 11,
-             "payoff": "Kai uses the canister to power the beacon"},
-            {"plant_scene": 5, "plant": "Rhea inspects the radiation badge", "payoff_scene": 6,
-             "payoff": "Rhea confirms the lethal exposure"},
-        ],
-    }
-    problems = [
-        "SETUP_PAYOFF_MAP plant in scene 02 must show a named character physically inspecting the distinctive evidence",
-        "SETUP_PAYOFF_MAP payoff scene 10 does not show a named character acting on the distinctive planted evidence from scene 02",
-        "SETUP_PAYOFF_MAP plant in scene 04 must show a named character physically inspecting the distinctive evidence",
-        "SETUP_PAYOFF_MAP payoff scene 11 does not show a named character acting on the distinctive planted evidence from scene 04",
-        "SETUP_PAYOFF_MAP plant in scene 05 must show a named character physically inspecting the distinctive evidence",
-        "scene 03 acquires key object 'Dr. Varen's biometric key' in EVENT but EXIT_OBJECTS omits it",
-        "scene 04 key-object state change is not anchored to the named object and a physical action ('Dr. Varen')",
-        "scene 10 key-object state change is not anchored to the named object and a physical action ('Radiation badge')",
-        "scene 01 acquires key object 'the vault's access panel' in EVENT but EXIT_OBJECTS omits it",
-        "scene 07 acquires key object 'the station's emergency seal' in EVENT but EXIT_OBJECTS omits it",
-        "scene 09 changes its physical location without an explicit transition",
-    ]
-    batches = director._patch_batches(problems, data)
-    _assert(len(batches) == 1 and batches[0][1],
-            f"expand_user_story findings must share one combined scene/map patch: {batches!r}")
-    scope = set(batches[0][0])
-    _assert({1, 2, 3, 4, 5, 7, 9, 10, 11}.issubset(scope),
-            f"the exact failed plant/payoff/object/transition scenes must be included, got {sorted(scope)!r}")
-    _assert(6 not in scope, f"an unaffected payoff scene (06) must stay outside the repair scope, got {sorted(scope)!r}")
-    _assert(8 not in scope,
-            f"unrelated Scene 08 must not be dragged into the patch by possessive object wording: {sorted(scope)!r}")
-
-def test_semantic_findings_are_recorded_after_the_single_repair_but_structure_stays_fatal():
-    from planner.qwen_director import QwenDirector
-
-    director = QwenDirector.__new__(QwenDirector)
-    director._last_story_contract_warnings = []
-    semantic = [
-        "SETUP_PAYOFF_MAP payoff scene 10 does not show a named character acting on the distinctive planted evidence from scene 04",
-        "scene 10 EVENT does not enact a distinctive option from CLIMAX_CHOICE; show the protagonist's action",
-        "scene 03 changes its physical location without an explicit transition",
-        "scene 07 CAST fate says 'Raj Patel' dies here but EXIT_PRESENT still includes them",
+    findings = [
+        "SETUP_PAYOFF_MAP plant in scene 02 is invalid",
+        "SETUP_PAYOFF_MAP payoff in scene 10 is invalid",
+        "scene 04 event is too thin to dramatize",
         "scene 11 has no NEXT_CAUSE handoff",
     ]
-    director._last_story_quality_errors = list(semantic)
-    _assert(director._accept_bookkeeping_remainder("PLAN"),
-            "after the one repair, narrative/continuity findings must be recorded and production must continue")
-    _assert(director._last_story_quality_errors == [] and list(director._architect_needs_review) == semantic,
-            "accepted findings must be kept for review, not hidden")
-    for structural in (
-        "expected exactly 12 unique scene beats",
-        "missing plot architecture fields: LOGLINE",
-        "CAST line has no valid named people",
-        "scene 04 missing state fields: EVENT",
-        "Architect dropped source character(s): Eli",
-    ):
-        director._last_story_quality_errors = [structural, semantic[0]]
-        _assert(not director._accept_bookkeeping_remainder("PLAN"),
-                f"a structural defect must stay fatal: {structural}")
-    _assert(not director._accept_bookkeeping_remainder(""), "an empty plan is never accepted")
-    director._last_story_quality_errors = ["a brand new kind of defect nobody classified yet"]
-    _assert(not director._accept_bookkeeping_remainder("PLAN"), "an unknown finding must never be downgraded to a warning")
-    _assert(director._is_structural_story_finding("unseeded named person/title-contaminated identity: Dr Voss")
-            and director._is_structural_story_finding("scene 03 key contains unrostered identity: Zed")
-            and director._is_structural_story_finding("some unclassified defect"),
-            "unrostered/title-contaminated Author identities and unknown findings must stay fatal")
-    _assert(not director._is_structural_story_finding("dead character 'Raj' physically acts/speaks after scene 06")
-            and director._author_revision_eligible(["dead character 'Raj' physically acts/speaks after scene 06"]),
-            "a dead-character finding gets the one revision and is then recorded, not fatal")
-    for hard in ("expected 12 scene paragraphs, got 9", "scene 04 contains a spoken line longer than 9 words",
-                 "scenes 02 and 05 are near-duplicate scene blocks (93% similarity)"):
-        _assert(director._is_structural_story_finding(hard), f"production limit must stay hard: {hard}")
-    for soft in ("CAST continuity: 'Marcus' disappears from planned scenes 4-5 and reappears in scene 6",
-                 "Author payoff in scene 10 does not use the evidence planted in scene 04"):
-        _assert(not director._is_structural_story_finding(soft), f"narrative finding must not abort: {soft}")
+    scope = QwenDirector._patch_affected_scenes(findings, {})
+    _assert(scope == [4, 11], f"only explicitly failed scenes should be patched, not plant/payoff scenes: {scope!r}")
+    _assert(6 not in scope and 8 not in scope, "unaffected scenes, including Scene 06, must remain outside repair scope")
 
 
-def test_object_acquisition_gate_ignores_generic_station_location_and_reach_intent():
-    from planner.story_contracts import _event_acquires_key_object, _object_identity_tokens
 
-    label = "station's emergency override panel"
-    anchors = _object_identity_tokens(label)
-    _assert("station" not in anchors and {"emergency", "override", "panel"}.issubset(anchors),
-            f"object identity must ignore generic place nouns but preserve the actual panel identity: {anchors!r}")
-    _assert(not _event_acquires_key_object(
-        label,
-        "Elena navigates through the storm to reach the station's entrance, finding it partially sealed.",
-    ), "finding a station entrance must not count as acquiring its emergency override panel")
-    _assert(not _event_acquires_key_object(
-        label,
-        "Elena reaches for the station's emergency override panel but stops before touching it.",
-    ), "reaching toward a fixed panel is not a completed acquisition")
-    _assert(_event_acquires_key_object(
-        label,
-        "Elena retrieves the emergency override panel's removable control module from its bracket.",
-    ), "a completed retrieval of the distinctive object must still be detected")
-    _assert(not _event_acquires_key_object(
-        "Dr. Varen's biometric key",
-        "They find Dr. Varen unconscious near the vault, clutching a radiation badge. "
-        "He awakens briefly, muttering about the biometric key requirement.",
-    ), "an acquisition verb in one sentence must not combine with a key mention in a different sentence")
-    _assert(not _event_acquires_key_object(
-        "the station's emergency seal",
-        "Eli uses Dr. Varen's radiation badge to simulate a biometric key. "
-        "Kai discovers the station's emergency seal is failing.",
-    ), "discovering that fixed infrastructure is failing must not count as acquiring the infrastructure")
-    _assert("vault" not in _object_identity_tokens("the vault's access panel")
-            and "access" not in _object_identity_tokens("the vault's access panel"),
-            "vault/access chamber words must not turn a location transition into panel acquisition")
-    from planner.story_contracts import _tracked_key_object_items
-    cast = [{"name": "Dr. Varen", "aliases": ["Varen"]}]
-    _assert(_tracked_key_object_items("Dr. Varen, Radiation badge", "Dr. Varen's biometric key, Radiation badge", cast)
-            == ["Radiation badge"],
-            "a person's name cannot satisfy the inventory requirement for a biometric key")
-    from planner.story_contracts import _is_cast_identity_inventory_item
-    _assert(_is_cast_identity_inventory_item("Dr. Varen", cast)
-            and not _is_cast_identity_inventory_item("Dr. Varen's hand", cast),
-            "only an exact person identity is removed; a named person's physical prop remains distinct")
-    from planner.qwen_director import QwenDirector
-    state = {
-        "key_objects": "Radiation badge, Dr. Varen's biometric key",
-        "cast": [{"name": "Dr. Varen", "aliases": ["Varen"]}],
-        "opening": {"objects": "none"},
-        "scenes": [
-            {"event": "Dr. Varen is found beside the vault.", "exit_objects": "Dr. Varen, the station, Radiation badge"},
-            {"event": "Kai crosses into the release chamber.", "exit_objects": "Gas canister"},
-        ],
-    }
-    QwenDirector._reconcile_explicit_key_object_inventories(state)
-    _assert(state["scenes"][0]["exit_objects"] == "Radiation badge",
-            "structured reconciliation must remove cast identities and bare place labels from object inventory")
-    _assert(state["scenes"][1]["exit_objects"] == "Gas canister, Radiation badge",
-            "an undeclared disposition must carry an existing key object forward rather than silently dropping it")
 
-    # The derived entry state for each later scene must see the preceding scene's newly
-    # reconciled exit state. A one-time resolve_scenes snapshot loses restored items again.
-    multi_scene_state = {
-        "key_objects": "Radiation badge, biometric key",
-        "cast": [{"name": "Dr. Varen", "aliases": ["Varen"]}, {"name": "Eli", "aliases": []}],
-        "opening": {"objects": "Radiation badge"},
-        "scenes": [
-            {"event": "Eli checks the vault corridor.", "exit_objects": "none"},
-            {"event": "Eli crosses into the release chamber.", "exit_objects": "none"},
-            {"event": "Eli destroys the radiation badge before the vault opens.", "exit_objects": "none"},
-            {"event": "Eli reaches the surface.", "exit_objects": "none"},
-        ],
-    }
-    QwenDirector._reconcile_explicit_key_object_inventories(multi_scene_state)
-    _assert(multi_scene_state["scenes"][0]["exit_objects"] == "Radiation badge"
-            and multi_scene_state["scenes"][1]["exit_objects"] == "Radiation badge"
-            and multi_scene_state["scenes"][2]["exit_objects"] == "none"
-            and multi_scene_state["scenes"][3]["exit_objects"] == "none",
-            "key-object carry-forward must propagate scene-by-scene, then stop after an explicit disposal")
 
 
 def test_multi_candidate_token_telemetry_labels_aggregate_usage():
@@ -3525,35 +2734,33 @@ def test_multi_candidate_token_telemetry_labels_aggregate_usage():
             f"runtime log must explain why aggregate completion tokens can exceed one candidate's cap: {output.getvalue()!r}")
 
 
-def test_architect_budget_preflight_failure_is_not_retried_six_times():
-    from tempfile import TemporaryDirectory
+def test_architect_budget_preflight_failure_is_not_retried_or_sent():
     from planner.config import AI_STORY_MODE
     from planner.qwen_director import QwenDirector
-
     director = QwenDirector.__new__(QwenDirector)
+    director._last_patch_result = {}
     calls = []
-    finding = "scene 03 changes its physical location without an explicit transition"
-    director._save_story_run_diagnostics = lambda **kwargs: None
-    director._patch_scenes_once = lambda *args, **kwargs: calls.append(1) or (_ for _ in ()).throw(
-        RuntimeError("ai_story_architecture_patch scene-patch prompt is 6288 exact chat-template tokens and leaves only 3824 completion tokens")
+    director._compact_story_context = lambda *args, **kwargs: "premise"
+    director._emit_progress = lambda *args, **kwargs: None
+    director._available_output_tokens = lambda system, user, minimum_completion=512, *, enable_thinking=False: (
+        (6288, 1200) if enable_thinking else (6288, 100)
     )
-    director._blueprint_findings = lambda *args, **kwargs: [finding]
-    director._normalize_story_blueprint = lambda *args, **kwargs: "blueprint"
-    director._validate_story_blueprint_contract = lambda *args, **kwargs: (_ for _ in ()).throw(RuntimeError(finding))
-    director._accept_bookkeeping_remainder = lambda *args, **kwargs: False
-    director._last_story_quality_errors = [finding]
-    with TemporaryDirectory() as tmp:
-        director.project_root = Path(tmp)
-        try:
-            director._patch_story_blueprint(
-                AI_STORY_MODE, "premise", _blueprint_json_from_fixture(), [finding]
-            )
-        except RuntimeError:
-            pass
-    _assert(len(calls) == 1, f"deterministic preflight failure must not be repeated; calls={len(calls)}")
+    director._chat_text = lambda *args, **kwargs: calls.append(1) or "{}"
+    finding = "scene 03 event is too thin to dramatize"
+    try:
+        director._patch_scenes_once(
+            AI_STORY_MODE, "premise", _blueprint_json_from_fixture(), [finding],
+            scope=[3], validate=False,
+        )
+    except RuntimeError as exc:
+        _assert("cannot fit" in str(exc).lower(), f"unexpected preflight error: {exc!r}")
+    else:
+        raise AssertionError("a patch below the completion budget must be blocked before generation")
     result = director._last_patch_result
+    _assert(not calls, f"no Qwen request should be sent after a blocked preflight: {calls!r}")
     _assert(result.get("request_attempts") == 0 and result.get("preflight_blocked") is True,
             f"a blocked preflight must be reported as zero model patch requests: {result!r}")
+
 
 
 def test_global_field_only_revision_does_not_require_a_scene_number():
@@ -3582,8 +2789,8 @@ def test_global_field_only_revision_does_not_require_a_scene_number():
         )
         _assert("STORY_ENGINE: The harbor tide clock and paper cargo chain" in result,
                 "a global-field-only rejection must be repaired without requiring a scene identifier")
-        _assert("CONTINUITY_LEDGER: none" not in result,
-                "global-field patching must continue to derive the application-owned continuity ledger")
+        _assert("CONTINUITY_LEDGER:" not in result,
+                "global-field patching must not reintroduce the removed narrative ledger")
 
 # ── Runner ────────────────────────────────────────────────────────────────
 
@@ -3638,219 +2845,62 @@ def test_critic_cannot_break_cinematic_coverage():
     _assert(("S01_03", "camera_shot") not in applied and ("S02_03", "camera_shot") in applied, "applied-patch ledger must match what was kept")
 
 
-def test_story_contract_regressions_found_by_audit():
-    from planner.story_contracts import (
-        ACTION_VERBS, audit_story_against_blueprint, validate_blueprint_state_contract,
-        parse_cast, reconcile_cast_scenes, split_contract_findings,
-    )
 
-    ranked = _story_blueprint_fixture().replace(
-        "CAST: Ines Vale (", "CAST: Lieutenant Ines Vale (", 1
-    )
-    _assert(parse_cast(ranked)[0]["name"] == "Ines Vale",
-            "military ranks must normalize out of canonical character names")
 
-    # An empty visibility ledger must NOT silently zero out the CAST scene list;
-    # the CAST/ledger mismatch surfaces per scene in validate_blueprint_state_contract.
-    no_presence = _story_blueprint_fixture().replace(
-        "ON_SCREEN_PRESENT=Ines Vale", "ON_SCREEN_PRESENT=none"
-    ).replace(
-        "ENTRY_PRESENT=Ines Vale", "ENTRY_PRESENT=none"
-    ).replace(
-        "EXIT_PRESENT=Ines Vale", "EXIT_PRESENT=none"
-    )
-    reconciled_cast = parse_cast(reconcile_cast_scenes(no_presence))[0]
-    _assert(reconciled_cast["scenes"] == list(range(1, 13)),
-            "CAST reconciliation must preserve declared scenes when the ledger has no appearances")
-    issues = validate_blueprint_state_contract(no_presence)
-    _assert(any("CAST appearance for 'Ines Vale' is absent from ON_SCREEN_PRESENT" in i for i in issues),
-            f"an empty ledger with declared CAST scenes must fail the state contract: {issues!r}")
-
-    # Cross-scene: a new person in ENTRY_PRESENT must be named in that scene's EVENT.
-    issues = validate_blueprint_state_contract(_two_person_blueprint(arrival=None))
-    _assert(any("without a character-specific arrival EVENT anchor" in i for i in issues),
-            f"an unexplained new person must still be rejected: {issues!r}")
-    fatal, _warnings = split_contract_findings(issues)
-    _assert(any("Mara Quill" in i for i in fatal),
-            f"a missing character-specific arrival must be a blocking plan-contract finding: {fatal!r}")
-
-    valid_arrival_findings = [
-        issue for issue in validate_blueprint_state_contract(_two_person_blueprint())
-        if "arrival EVENT anchor" in issue
-    ]
-    _assert(not valid_arrival_findings,
-            "a new character named in the arriving scene's EVENT must satisfy the arrival anchor")
-    for verb in ("joins", "is introduced to", "greets"):
-        text = _two_person_blueprint(arrival=verb)
-        issues = [i for i in validate_blueprint_state_contract(text) if "arrival EVENT anchor" in i]
-        _assert(not issues, f"'{verb}' with the person named in EVENT must satisfy the anchor: {issues!r}")
-
-    # Mid-scene: a person on screen but absent at the entry boundary must be named in EVENT.
-    def _mid_scene_blueprint(event: str) -> str:
-        lines = _story_blueprint_fixture().splitlines()
-        lines[0] += (
-            " | Mara Quill (harbor clerk; wants to preserve the duplicate ledger; pressure fears the audit; "
-            "voice curt; aliases: none; on-screen scenes: 02; fate: survives)"
-        )
-        scene_two = next(i for i, line in enumerate(lines) if line.startswith("SCENE 02:"))
-        lines[scene_two] = lines[scene_two].replace(
-            "ON_SCREEN_PRESENT=Ines Vale;", "ON_SCREEN_PRESENT=Ines Vale, Mara Quill;"
-        )
-        lines[scene_two] = re.sub(
-            r"EVENT=.*?;\s*EXIT_LOCATION=",
-            f"EVENT={event}; EXIT_LOCATION=",
-            lines[scene_two],
-            count=1,
-        )
-        return "\n".join(lines)
-
-    valid_mid = _mid_scene_blueprint(
-        "Mara Quill checks the corridor and then slips through the side passage after joining Ines at the ledger table"
-    )
-    issues = validate_blueprint_state_contract(valid_mid)
-    _assert(not any("mid-scene entry" in i or "mid-scene exit" in i for i in issues),
-            f"a named mid-scene entrant should pass: {issues!r}")
-    unexplained_entry = _mid_scene_blueprint(
-        "Ines examines the transfer stage and records the discrepancy before the clerk can remove the evidence"
-    )
-    issues = validate_blueprint_state_contract(unexplained_entry)
-    _assert(any("mid-scene entry for 'Mara Quill'" in i for i in issues),
-            f"an unnamed mid-scene entrant must fail: {issues!r}")
-
-    # CAST presence is enforced in both directions (blueprint state ledger and prose).
-    issues = validate_blueprint_state_contract(_two_person_blueprint(mara_scenes="02"))
-    _assert(any("on-screen scene list omits it" in i for i in issues),
-            f"state ledger presence outside the CAST scene list must fail: {issues!r}")
-
-    paragraphs = _story_contract_fixture_prose().split("\n\n")
-    for index in (1, 3):
-        paragraphs[index] += " Mara Quill waits by the door."
-    issues = audit_story_against_blueprint("\n\n".join(paragraphs), _two_person_blueprint(mara_scenes="02"))
-    _assert(any("Mara Quill" in i and "scene 04" in i and "omits" in i for i in issues),
-            f"prose activity outside the CAST scene list must fail: {issues!r}")
-
-    # Possessive physical activity after death is caught; a possessive object is not.
-    dead = _two_person_blueprint(mara_scenes="02, 03, 04, 05, 06", mara_fate="dies in scene 06")
-    paragraphs = _story_contract_fixture_prose().split("\n\n")
-    for index in range(1, 6):
-        paragraphs[index] += " Mara Quill waits by the door."
-    paragraphs[7] += " Mara Quill's fingers close around the brass latch."
-    issues = audit_story_against_blueprint("\n\n".join(paragraphs), dead)
-    _assert(any("dead character 'Mara Quill'" in i for i in issues),
-            f"possessive post-death activity missed: {issues!r}")
-    paragraphs[7] = paragraphs[7].replace(
-        "Mara Quill's fingers close around the brass latch.",
-        "Mara Quill's ledger stays on the shelf.",
-    )
-    issues = audit_story_against_blueprint("\n\n".join(paragraphs), dead)
-    _assert(not any("dead character" in i for i in issues),
-            f"a possessive object must not read as activity: {issues!r}")
-
-    # Ordinary sentence-initial capitalized words are not people; unrostered names still are.
-    base = _story_contract_fixture_prose()
-    winter = base.replace(
-        "Ines examines transfer stage 1,",
-        "Winter followed the surveyor through the harbor archive. Ines examines transfer stage 1,", 1,
-    )
-    _assert(not audit_story_against_blueprint(winter, _story_blueprint_fixture()),
-            "'Winter followed...' must not be read as an unseeded person")
-    # A single capitalized word that opens one sentence, never speaks and is never repeated ("Permafrost followed ...")
-    # cannot be told from an ordinary noun: advisory only. A name that recurs or speaks is still an unseeded person.
-    once = base.replace(
-        "Ines examines transfer stage 1,",
-        "Permafrost followed the surveyor through the harbor archive. Ines examines transfer stage 1,", 1,
-    )
-    once_issues = audit_story_against_blueprint(once, _story_blueprint_fixture())
-    _assert(not any("unseeded named person" in i for i in once_issues)
-            and any("possible unrostered name opening a sentence" in i for i in once_issues),
-            f"a lone sentence-opening noun must be an advisory, not an unseeded person: {once_issues!r}")
-    stranger = base.replace(
-        "Ines examines transfer stage 1,",
-        "Rourke followed the surveyor through the harbor archive. Rourke waited by the door. Ines examines transfer stage 1,", 1,
-    )
-    _assert(any("unseeded named person" in i for i in audit_story_against_blueprint(stranger, _story_blueprint_fixture())),
-            "an unrostered name that recurs must still be rejected")
-
-    # Generic 'dead' is not a precise fate; present-tense inflections count as actions.
-    issues = validate_blueprint_state_contract(_story_blueprint_fixture().replace("fate: survives", "fate: dead", 1))
-    _assert(any("unsupported fate" in i for i in issues),
-            f"a fate without a death scene must fail: {issues!r}")
-    for word in ("stands", "runs", "holds", "sits", "leaves", "standing", "holding", "sitting", "running"):
-        _assert(re.search(r"\b(?:" + ACTION_VERBS + r")\b", "Ines " + word + " there"),
-                f"{word!r} must be an action verb")
 
 
 def test_architect_beat_length_gate_is_tolerant_but_not_empty():
     from planner.qwen_director import QwenDirector
-    from planner.config import DIRECTOR_STORY_SCENES as N, STORY_PLAN_BEAT_MIN_WORDS
+    from planner.config import DIRECTOR_STORY_SCENES as N
     director = QwenDirector.__new__(QwenDirector)
     lines = _story_blueprint_fixture(N).splitlines()
-    short = ("SCENE 01: ENTRY_LOCATION=archive; ENTRY_PRESENT=Ines; ON_SCREEN_PRESENT=Ines; ENTRY_KNOWS=ledger duplicated; "
-             "ENTRY_OBJECTS=ledger; EVENT=Ines checks the pressure mark and records a discrepancy; EXIT_LOCATION=archive; "
-             "EXIT_PRESENT=Ines; EXIT_KNOWS=route changed; EXIT_OBJECTS=ledger; "
-             "NEXT_CAUSE=Because Ines records clue one, she must verify the next handoff before the tide closes the route")
-    words = len(re.findall(r"\b[\w'’-]+\b", short))
-    _assert(words < STORY_PLAN_BEAT_MIN_WORDS, "fixture beat must be below the prompted minimum to test tolerance")
-    lines = [short if l.startswith("SCENE 01:") else l for l in lines]
+    short = ("SCENE 01: PURPOSE=Ines records one clue and changes her approach toward the original cargo record; "
+             "SETTING=harbor archive room; ON_SCREEN_PRESENT=Ines Vale; "
+             "EVENT=Ines checks the pressure mark and records the discrepancy; "
+             "NEXT_CAUSE=Because the mark differs, she must verify the next transfer before the tide closes access")
+    tiny = ("SCENE 01: PURPOSE=Ines looks; SETTING=archive; ON_SCREEN_PRESENT=Ines Vale; "
+            "EVENT=Ines looks; NEXT_CAUSE=none")
+    lines = [short if line.startswith("SCENE 01:") else line for line in lines]
+    # A shorter-but-substantive scene is tolerated; only an empty/thin event fails.
     director._normalize_story_blueprint("\n".join(lines), N)
-    tiny = [("SCENE 01: ENTRY_LOCATION=archive; EVENT=Ines looks." if l.startswith("SCENE 01:") else l) for l in lines]
+    tiny_lines = [tiny if line.startswith("SCENE 01:") else line for line in lines]
     try:
-        director._normalize_story_blueprint("\n".join(tiny), N)
+        director._normalize_story_blueprint("\n".join(tiny_lines), N)
     except RuntimeError as exc:
-        _assert("scene 01 beat has" in str(exc), f"unexpected error {exc!r}")
+        _assert("scene 01" in str(exc).lower(), f"unexpected error {exc!r}")
     else:
-        raise AssertionError("a beat too thin to hold the state fields must still fail")
+        raise AssertionError("a beat too thin to dramatize must still fail")
+
 
 
 def test_architect_long_beats_are_accepted_in_both_modes():
     from planner.qwen_director import QwenDirector
-    from planner.config import (
-        AI_STORY_MODE, EXPAND_USER_STORY_MODE, DIRECTOR_STORY_SCENES as N,
-        STORY_PLAN_BEAT_MAX_WORDS,
-    )
+    from planner.config import AI_STORY_MODE, EXPAND_USER_STORY_MODE, DIRECTOR_STORY_SCENES as N
     director = QwenDirector.__new__(QwenDirector)
     director._save_story_run_diagnostics = lambda **kwargs: None
     director._last_story_quality_errors = []
     director._last_story_blueprint_warnings = []
-
-    extra_event = (
-        " She repeats the measurement from the opposite edge, checks that the displaced notch belongs to the metal seal "
-        "rather than a surface scratch, compares it with the approved reference dimensions, and verifies that the same "
-        "discrepancy appears on the duplicate transfer entry. She records the exact measurement and its position in the "
-        "ledger, checks the sequence against the original approval, and confirms that the discrepancy is consistent "
-        "across the available records. The additional inspection makes the evidence usable without changing the scene's "
-        "location, cast, object custody, or established outcome."
-    )
+    extra_event = (" She repeats the measurement, compares it with the approved dimensions, checks it against the duplicate "
+                   "transfer entry, records the exact position, and confirms that the discrepancy is consistent across "
+                   "the available records. The added inspection makes the evidence usable without changing the setting, "
+                   "visible cast, or established event outcome.")
     lines = []
     for line in _story_blueprint_fixture(N).splitlines():
         if line.startswith("SCENE 09:"):
-            line = re.sub(
-                r"(EVENT=.*?)(; EXIT_LOCATION=)",
-                lambda match: match.group(1) + extra_event + match.group(2),
-                line,
-                count=1,
-            )
+            line = line.replace("; NEXT_CAUSE=", extra_event + "; NEXT_CAUSE=", 1)
         lines.append(line)
-
     blueprint = "\n".join(lines)
+    from planner.config import STORY_PLAN_BEAT_MAX_WORDS
     long_scene = next(line for line in lines if line.startswith("SCENE 09:"))
     long_count = len(re.findall(r"\b[\w'’-]+\b", long_scene))
-    old_cap = max(STORY_PLAN_BEAT_MAX_WORDS + 35, 120)
-    _assert(long_count > old_cap, f"regression fixture must exceed old {old_cap}-word cap; found {long_count}")
-
-    for mode, source_names in (
-        (AI_STORY_MODE, []),
-        (EXPAND_USER_STORY_MODE, ["Ines Vale"]),
-    ):
+    _assert(long_count > STORY_PLAN_BEAT_MAX_WORDS, "regression fixture must exceed the old beat cap")
+    for mode, source_names in ((AI_STORY_MODE, []), (EXPAND_USER_STORY_MODE, ["Ines Vale"])):
         normalized = director._normalize_story_blueprint(blueprint, N)
         director._last_story_quality_errors = []
-        director._validate_story_blueprint_contract(
-            mode, normalized, "", source_character_names=source_names,
-        )
-        _assert(
-            not any("overlong" in str(item).lower() for item in director._last_story_quality_errors),
-            f"{mode} must not create a word-excess repair finding",
-        )
+        director._validate_story_blueprint_contract(mode, normalized, "", source_character_names=source_names)
+        _assert(not any("overlong" in str(item).lower() for item in director._last_story_quality_errors),
+                f"{mode} must not create a word-excess repair finding")
+
 
 
 def test_blueprint_size_floors_are_shared_and_tolerant():
@@ -3858,17 +2908,10 @@ def test_blueprint_size_floors_are_shared_and_tolerant():
     from planner.qwen_director import QwenDirector
     director = QwenDirector.__new__(QwenDirector)
     blueprint = _story_blueprint_fixture(N)
-    lines = []
-    for line in blueprint.splitlines():
-        if line.startswith("CONTINUITY_LEDGER:"):
-            line = ("CONTINUITY_LEDGER: Ines remains in the harbor archive and knows the ledger was duplicated, then verifies "
-                    "the pressure mark. The original ledger and tide chart stay with her as the tide rises. Ines survives.")
-        lines.append(line)
-    text = "\n".join(lines)
-    words = len(re.findall(r"\b[\w'’-]+\b", text.split("CONTINUITY_LEDGER:")[1].splitlines()[0]))
-    _assert(24 <= words < 35, f"test ledger must sit between the floor and the prompted minimum, has {words}")
-    normalized = director._normalize_story_blueprint(text, N)
+    normalized = director._normalize_story_blueprint(blueprint, N)
     director._validate_story_blueprint_contract("ai_story", normalized, "a harbor story", source_character_names=[])
+    _assert(not director._last_story_quality_errors, "the compact plan should satisfy the retained structural floors")
+
 
 
 def test_optional_plot_fields_accept_every_way_of_saying_none():
@@ -3921,311 +2964,48 @@ def test_cast_entry_variants_are_repaired_not_rejected():
         "the honorific must move into the role")
 
 
-def test_cast_and_state_ledger_are_reconciled_like_the_real_failure():
-    from planner.config import DIRECTOR_STORY_SCENES as N
-    from planner.qwen_director import QwenDirector
-    from planner.story_contracts import parse_cast, validate_blueprint_state_contract
-    director = QwenDirector.__new__(QwenDirector)
-    lines = _story_blueprint_fixture(N).splitlines()
-    lines[0] = (
-        "CAST: Dr. Elara Voss (protagonist; wants to recover the original shipping ledger before the flood; pressure fears exposing "
-        "her signature; voice precise; aliases: none; on-screen scenes: 01, 03, 06; fate: survives)"
-        " | Renn Tolk (harbor clerk; wants to keep the duplicate accepted; pressure fears the audit; voice curt; aliases: none; "
-        "on-screen scenes: 02, 03; fate: survives)"
-        " | The Vault (location; wants to stay sealed; pressure none; voice none; aliases: none; on-screen scenes: 04; fate: survives)"
-    )
-    out = []
-    for line in lines:
-        if line.startswith("SCENE "):
-            number = int(line[6:8])
-            line = line.replace("Ines Vale", "Dr. Elara Voss").replace("Ines", "Elara")
-            if number >= 3:
-                line = line.replace("ENTRY_PRESENT=Dr. Elara Voss;", "ENTRY_PRESENT=Dr. Elara Voss, Renn Tolk;")
-                line = line.replace("ON_SCREEN_PRESENT=Dr. Elara Voss;", "ON_SCREEN_PRESENT=Dr. Elara Voss, Renn Tolk;")
-                line = line.replace("EXIT_PRESENT=Dr. Elara Voss;", "EXIT_PRESENT=Dr. Elara Voss, Renn Tolk;")
-            if number == 3:
-                line = line.replace(
-                    "EVENT=Elara examines",
-                    "EVENT=Renn Tolk meets Elara at the archive door while Elara examines",
-                )
-        else:
-            line = line.replace("Ines Vale", "Dr. Elara Voss").replace("Ines", "Elara") if not line.startswith("CAST:") else line
-        out.append(line)
-    normalized = director._normalize_story_blueprint("\n".join(out), N)
-    cast = {c["name"]: c for c in parse_cast(normalized)}
-    _assert(set(cast) == {"Elara Voss", "Renn Tolk"}, f"a place led by an article must not be a cast member: {sorted(cast)!r}")
-    _assert(cast["Elara Voss"]["scenes"] == list(range(1, N + 1)), f"CAST scenes must follow the ledger: {cast['Elara Voss']['scenes']!r}")
-    _assert(cast["Renn Tolk"]["scenes"] == list(range(3, N + 1)), f"CAST scenes must follow the ledger: {cast['Renn Tolk']['scenes']!r}")
-    issues = validate_blueprint_state_contract(normalized, N)
-    _assert(not issues, f"reconciled blueprint must pass the state contract: {issues!r}")
 
 
-def test_second_real_failure_surnames_call_signs_final_cause_and_connectors():
-    from planner.config import DIRECTOR_STORY_SCENES as N
-    from planner.qwen_director import QwenDirector
-    from planner.story_contracts import parse_cast, validate_blueprint_state_contract
-    director = QwenDirector.__new__(QwenDirector)
-    lines = _story_blueprint_fixture(N).splitlines()
-    lines[0] = (
-        "CAST: Elara Voss (lead engineer; wants to recover the original shipping ledger before the flood; pressure fears exposing her own "
-        "signature; voice precise; aliases: none; on-screen scenes: 01, 03, 12; fate: survives)"
-        " | K-9 Unit \"Rook\" (search robot; wants to follow the scent of the ledger; pressure low battery; voice synthetic; aliases: none; "
-        "on-screen scenes: 02, 05, 08; fate: survives)"
-        " | Sergei Petrov (harbor clerk; wants to keep the duplicate accepted; pressure fears the audit; voice curt; aliases: none; "
-        "on-screen scenes: 04, 07, 10; fate: survives)"
-    )
-    out = []
-    for line in lines:
-        if line.startswith("SCENE "):
-            number = int(line[6:8])
-            line = line.replace("Ines Vale", "Voss").replace("Ines", "Voss")
-            if number >= 3:
-                line = line.replace("ENTRY_PRESENT=Voss;", "ENTRY_PRESENT=Voss, Rook, Petrov;")
-                line = line.replace("ON_SCREEN_PRESENT=Voss;", "ON_SCREEN_PRESENT=Voss, Rook, Petrov;")
-                line = line.replace("EXIT_PRESENT=Voss;", "EXIT_PRESENT=Voss, Rook, Petrov;")
-            if number == 3:
-                line = line.replace(
-                    "EVENT=Voss examines",
-                    "EVENT=Rook meets Petrov and Voss at the archive door while Voss examines",
-                )
-            line = re.sub(
-                r"NEXT_CAUSE=Because [^;]*?clue (\d+), she must verify the next cargo handoff before the rising tide blocks the archive route\.",
-                r"NEXT_CAUSE=Voss's record of transfer clue \1 reveals the next cargo handoff before the tide closes the archive route.",
-                line,
-            )
-            if number == N:
-                line = line.replace("NEXT_CAUSE=none", "NEXT_CAUSE=Voss prepares the next expedition to the northern station")
-        else:
-            line = line.replace("Ines Vale", "Elara Voss").replace("Ines", "Voss") if not line.startswith("CAST:") else line
-        out.append(line)
-    normalized = director._normalize_story_blueprint("\n".join(out), N)
-    cast = {c["name"]: c["scenes"] for c in parse_cast(normalized)}
-    _assert(cast["Elara Voss"] == list(range(1, N + 1)), f"surname presence must match the ledger: {cast!r}")
-    _assert(cast['K-9 Unit "Rook"'] == list(range(3, N + 1)) and cast["Sergei Petrov"] == list(range(3, N + 1)),
-            f"call-sign and surname presence must match the ledger: {cast!r}")
-    _assert("SCENE 12:" in normalized and normalized.rstrip().endswith("NEXT_CAUSE=none"), "the final NEXT_CAUSE must become none")
-    issues = validate_blueprint_state_contract(normalized, N)
-    _assert(not issues, f"second real failure must now pass the state contract: {issues!r}")
 
 
-def test_third_real_failure_semantic_handoffs_block_and_death_scene_is_kept():
-    from planner.config import DIRECTOR_STORY_SCENES as N
-    from planner.qwen_director import QwenDirector
-    from planner.story_contracts import parse_cast, split_contract_findings, validate_blueprint_state_contract
-    director = QwenDirector.__new__(QwenDirector)
-    lines = _story_blueprint_fixture(N).splitlines()
-    lines[0] = (
-        "CAST: Ines Vale (lead engineer; wants to recover the original shipping ledger before the flood; pressure fears exposing her own "
-        "signature; voice precise; aliases: none; on-screen scenes: 01, 02, 03, 04, 05, 06, 07, 08, 09, 10, 11, 12; fate: survives)"
-        " | Rian Kael (harbor guard; wants to protect the archive keys; pressure old debts; voice gruff; aliases: none; "
-        "on-screen scenes: 02, 03; fate: dies in scene 06)"
-    )
-    out = []
-    for line in lines:
-        if line.startswith("SCENE "):
-            number = int(line[6:8])
-            if number in (2, 3):
-                line = line.replace("ENTRY_PRESENT=Ines;", "ENTRY_PRESENT=Ines, Rian;")
-                line = line.replace("ON_SCREEN_PRESENT=Ines;", "ON_SCREEN_PRESENT=Ines, Rian;")
-                line = line.replace("EXIT_PRESENT=Ines;", "EXIT_PRESENT=Ines, Rian;")
-            line = re.sub(r"NEXT_CAUSE=[^;]*?(?=;|$)", "NEXT_CAUSE=Ines hides the key", line) if number < N else line
-        out.append(line)
-    normalized = director._normalize_story_blueprint("\n".join(out), N)
-    cast = {c["name"]: c for c in parse_cast(normalized)}
-    _assert(6 in cast["Rian Kael"]["scenes"] and max(cast["Rian Kael"]["scenes"]) == 6,
-            f"death scene must stay on screen and nothing follows it: {cast['Rian Kael']!r}")
-    fatal, soft = split_contract_findings(validate_blueprint_state_contract(normalized, N))
-    _assert(not any("death scene" in item for item in fatal), f"death-scene error must not return: {fatal!r}")
-    # Wording overlap between NEXT_CAUSE and the next EVENT is advisory: it is reported, it does not reject the plan.
-    _assert(not any("event is not anchored to the previous scene's NEXT_CAUSE" in item for item in fatal)
-            and any("event is not anchored to the previous scene's NEXT_CAUSE" in item for item in soft),
-            f"a paraphrased handoff must be a warning, not a fatal rejection: fatal={fatal!r} soft={soft!r}")
-    _assert(not any("lacks an explicit causal connector" in item for item in soft),
-            f"literal connector wording must not create false warnings: {soft!r}")
 
 
-def test_setup_payoff_requires_distinctive_evidence_in_the_declared_event():
-    from planner.story_contracts import validate_blueprint_state_contract
-    text = _story_blueprint_fixture()
-    # A character/location/topic overlap must not satisfy a planted object that is absent from EVENT.
-    text = text.replace(
-        "PAYOFF Scene 08: Ines uses that same shifted pressure seal notch to prove her correction changed the rescue route.",
-        "PAYOFF Scene 08: Ines uses the brass access keycard to override the station security protocol.",
-    )
-    issues = validate_blueprint_state_contract(text)
-    _assert(any("SETUP_PAYOFF_MAP payoff in scene 08" in item for item in issues),
-            f"an unrelated payoff must not pass through generic character/location overlap: {issues!r}")
 
 
-def test_object_inventory_is_checked_per_item_and_cannot_drop_a_keycard():
-    from planner.story_contracts import validate_blueprint_state_contract
-    text = _story_blueprint_fixture()
-    lines = text.splitlines()
-    key_line = next(i for i, line in enumerate(lines) if line.startswith("KEY_OBJECTS:"))
-    lines[key_line] = lines[key_line].replace("KEY_OBJECTS:", "KEY_OBJECTS: brass keycard,", 1)
-    s2 = next(i for i, line in enumerate(lines) if line.startswith("SCENE 02:"))
-    lines[s2] = lines[s2].replace(
-        "EVENT=", "EVENT=Ines finds and lifts the brass keycard from the desk. ", 1,
-    )
-    lines[s2] = lines[s2].replace(
-        "EXIT_OBJECTS=original ledger and tide chart remain under Ines's control",
-        "EXIT_OBJECTS=original ledger and tide chart remain under Ines's control, brass keycard held by Ines",
-    )
-    s3 = next(i for i, line in enumerate(lines) if line.startswith("SCENE 03:"))
-    lines[s3] = lines[s3].replace(
-        "ENTRY_OBJECTS=original ledger and tide chart remain under Ines's control",
-        "ENTRY_OBJECTS=original ledger and tide chart remain under Ines's control, brass keycard held by Ines",
-    )
-    lines[s3] = lines[s3].replace(
-        "EXIT_OBJECTS=original ledger and tide chart remain under Ines's control",
-        "EXIT_OBJECTS=original ledger and tide chart remain under Ines's control, brass keycard held by Ines",
-    )
-    s4 = next(i for i, line in enumerate(lines) if line.startswith("SCENE 04:"))
-    lines[s4] = lines[s4].replace(
-        "ENTRY_OBJECTS=original ledger and tide chart remain under Ines's control, brass keycard held by Ines",
-        "ENTRY_OBJECTS=original ledger and tide chart remain under Ines's control",
-    )
-    issues = validate_blueprint_state_contract("\n".join(lines))
-    _assert(any("object inventory drops key object '" in item and "brass keycard" in item for item in issues),
-            f"one surviving object must not be masked by other matching inventory tokens: {issues!r}")
 
 
 def test_architect_revision_merge_preserves_cast_and_unaffected_scenes():
     from planner.qwen_director import QwenDirector
-    from planner.story_contracts import parse_scene_state
-    original_lines = _story_blueprint_fixture().splitlines()
-    # The original Scene 04 already contains an explicit return from the annex to the archive.
-    scene4_index = next(i for i, line in enumerate(original_lines) if line.startswith("SCENE 04:"))
-    original_lines[scene4_index] = original_lines[scene4_index].replace(
-        "EVENT=Ines examines transfer stage 4,",
-        "EVENT=Ines descends from the archive annex into the harbor archive, then examines transfer stage 4,",
-    )
-    original = "\n".join(original_lines)
-
-    revised_lines = original.splitlines()
-    revised_lines[0] = revised_lines[0].replace("Ines Vale", "Ines Nova").replace("kind: person", "kind: embodied agent")
-    scene3_index = next(i for i, line in enumerate(revised_lines) if line.startswith("SCENE 03:"))
-    revised_lines[scene3_index] = revised_lines[scene3_index].replace(
-        "EVENT=Ines examines transfer stage 3,",
-        "EVENT=Ines unlocks the service hatch, climbs the ladder, and enters the archive annex to examine transfer stage 3,",
-    ).replace("EXIT_LOCATION=harbor archive", "EXIT_LOCATION=archive annex")
-    revised_lines[scene4_index] = revised_lines[scene4_index].replace(
-        "ENTRY_LOCATION=harbor archive", "ENTRY_LOCATION=archive annex",
+    original = _story_blueprint_fixture()
+    original_lines = original.splitlines()
+    revised_lines = list(original_lines)
+    index = next(i for i, line in enumerate(revised_lines) if line.startswith("SCENE 03:"))
+    revised_lines[index] = revised_lines[index].replace(
+        "EVENT=Ines examines cargo transfer stage 3,",
+        "EVENT=Ines opens the sealed archive drawer, verifies cargo transfer stage 3, and records the matching pressure mark,",
     )
     revised = "\n".join(revised_lines)
-    problems = ["scene 03 changes its physical location without an explicit transition ('harbor archive' to 'archive annex')"]
+    problems = ["scene 03 event is too thin to dramatize"]
     merged = QwenDirector._merge_story_blueprint_revision(original, revised, problems)
-    _assert(merged.splitlines()[0] == original.splitlines()[0],
-            "a revision must preserve the complete original canonical CAST line")
-    original_scenes = {line[:9]: line for line in original.splitlines() if line.startswith("SCENE ")}
-    merged_scenes = {line[:9]: line for line in merged.splitlines() if line.startswith("SCENE ")}
-    _assert(merged_scenes["SCENE 12:"] == original_scenes["SCENE 12:"],
-            "an unrelated scene must remain byte-for-byte unchanged")
-    scene3 = parse_scene_state(merged_scenes["SCENE 03:"])
-    scene4 = parse_scene_state(merged_scenes["SCENE 04:"])
-    _assert(scene3["EXIT_LOCATION"] == scene4["ENTRY_LOCATION"] == "archive annex",
-            "a repaired exit location must be merged with the next scene's inherited entry location")
-
-
-def test_architect_revision_merge_preserves_object_boundary_and_rejects_duplicate_patch():
-    from planner.qwen_director import QwenDirector
-    from planner.story_contracts import parse_scene_state
-    original_lines = _story_blueprint_fixture().splitlines()
-    key_line = next(i for i, line in enumerate(original_lines) if line.startswith("KEY_OBJECTS:"))
-    original_lines[key_line] = original_lines[key_line] + ", brass keycard"
-    ledger_line = next(i for i, line in enumerate(original_lines) if line.startswith("CONTINUITY_LEDGER:"))
-    original_lines[ledger_line] += " The brass keycard remains tracked as a critical prop."
-    for i, line in enumerate(original_lines):
-        if not line.startswith("SCENE "):
-            continue
-        scene_number = int(line[6:8])
-        entry_state = "intact" if scene_number <= 2 else "broken"
-        exit_state = "broken" if scene_number >= 2 else "intact"
-        line = line.replace(
-            "ENTRY_OBJECTS=original ledger and tide chart remain under Ines's control;",
-            f"ENTRY_OBJECTS=original ledger and tide chart remain under Ines's control, brass keycard {entry_state};",
-        )
-        line = line.replace(
-            "EXIT_OBJECTS=original ledger and tide chart remain under Ines's control;",
-            f"EXIT_OBJECTS=original ledger and tide chart remain under Ines's control, brass keycard {exit_state};",
-        )
-        original_lines[i] = line
-    original = "\n".join(original_lines)
-    from planner.story_contracts import validate_blueprint_state_contract
-    object_findings = validate_blueprint_state_contract(original)
-    target = next((item for item in object_findings if "scene 02 key-object state change" in item), None)
-    _assert(target is not None, f"fixture must expose a Scene 02 keycard action gap: {object_findings!r}")
-
-    revised_lines = original.splitlines()
-    scene2_index = next(i for i, line in enumerate(revised_lines) if line.startswith("SCENE 02:"))
-    revised_lines[scene2_index] = revised_lines[scene2_index].replace(
-        "EVENT=Ines examines transfer stage 2,",
-        "EVENT=Ines breaks the brass keycard against the iron console while examining transfer stage 2,",
-    )
-    revised = "\n".join(revised_lines)
-    merged = QwenDirector._merge_story_blueprint_revision(original, revised, [target])
-    scene2 = parse_scene_state(next(line for line in merged.splitlines() if line.startswith("SCENE 02:")))
-    scene3 = parse_scene_state(next(line for line in merged.splitlines() if line.startswith("SCENE 03:")))
-    _assert("breaks the brass keycard" in scene2["EVENT"],
-            "a key-object revision finding must be recognized and its corrected physical action merged")
-    _assert(scene2["EXIT_OBJECTS"] == scene3["ENTRY_OBJECTS"],
-            "an accepted object-state repair must keep the prior exit and next entry inventories synchronized")
-
-    duplicate_lines = _story_blueprint_fixture().splitlines()
-    scene11 = next(line for line in duplicate_lines if line.startswith("SCENE 11:"))
-    scene12_index = next(i for i, line in enumerate(duplicate_lines) if line.startswith("SCENE 12:"))
-    scene11_event = scene11.split("EVENT=", 1)[1].split("; EXIT_LOCATION=", 1)[0]
-    duplicate_lines[scene12_index] = re.sub(
-        r"EVENT=.*?; EXIT_LOCATION=", "EVENT=" + scene11_event + "; EXIT_LOCATION=",
-        duplicate_lines[scene12_index], count=1,
-    )
-    duplicate_candidate = "\n".join(duplicate_lines)
-    preserved = QwenDirector._merge_story_blueprint_revision(
-        _story_blueprint_fixture(), duplicate_candidate,
-        ["scene 12 changes its physical location without an explicit transition ('harbor archive' to 'coast')"],
-    )
-    source12 = parse_scene_state(next(line for line in _story_blueprint_fixture().splitlines() if line.startswith("SCENE 12:")))
-    merged12 = parse_scene_state(next(line for line in preserved.splitlines() if line.startswith("SCENE 12:")))
-    _assert(merged12["EVENT"] == source12["EVENT"],
-            "the merge must not import a candidate event that duplicates the preceding scene")
-
-
-def test_scene_local_location_validator_accepts_explicit_shelter_entry():
-    from planner.story_contracts import _scene_local_transition_is_explained
-    cast = [{"name": "Elena Voss", "aliases": ["Elena"]}]
-    _assert(_scene_local_transition_is_explained(
-        "Arctic station exterior during a storm", "Station interior",
-        "Elena Voss takes shelter inside the station after crossing the broken threshold.", cast,
-    ), "an explicit physical retreat inside must satisfy the location transition")
+    _assert(merged.splitlines()[0] == original.splitlines()[0], "revision must preserve canonical cast")
+    before = {line[:9]: line for line in original.splitlines() if line.startswith("SCENE ")}
+    after = {line[:9]: line for line in merged.splitlines() if line.startswith("SCENE ")}
+    _assert(after["SCENE 03:"] != before["SCENE 03:"], "the explicitly failed scene should be replaced")
+    _assert(after["SCENE 04:"] == before["SCENE 04:"], "adjacent unaffected scene must remain byte-for-byte unchanged")
+    _assert(after["SCENE 12:"] == before["SCENE 12:"], "unrelated final scene must remain byte-for-byte unchanged")
 
 
 
-def test_legacy_none_ledger_is_replaced_before_normalization_and_does_not_trigger_revision():
-    import json
-    from planner.config import DIRECTOR_STORY_SCENES
-    from planner.qwen_director import QwenDirector
-    from planner.story_blueprint_schema import blueprint_json_schema, render_blueprint_text
-    data = _blueprint_json_from_fixture()
-    data["continuity_ledger"] = "none"  # exact failure mode from the 2026-11-15 trace
-    schema = blueprint_json_schema(DIRECTOR_STORY_SCENES)
-    _assert("continuity_ledger" not in schema["properties"] and "continuity_ledger" not in schema["required"],
-            "Qwen schema must not require or accept a model-authored redundant ledger")
-    blueprint = QwenDirector._blueprint_json_to_text(json.dumps(data))
-    ledger = next(line.split(":", 1)[1].strip() for line in blueprint.splitlines() if line.startswith("CONTINUITY_LEDGER:"))
-    _assert(len(re.findall(r"\b[\w'’-]+\b", ledger)) >= 35 and ledger.casefold() != "none",
-            f"renderer must derive a meaningful ledger even when an old/raw response says none: {ledger!r}")
-    normalized = QwenDirector._normalize_story_blueprint(blueprint, DIRECTOR_STORY_SCENES)
-    _assert("CONTINUITY_LEDGER: none" not in normalized,
-            "the exact traced one-word ledger must be replaced before the normalization floor runs")
-    fields = QwenDirector._patch_affected_plot_fields([
-        "Story Architect field CONTINUITY_LEDGER is underdeveloped (1 words; minimum 21)."
-    ])
-    _assert(fields == [], "a derived ledger failure must not be sent to a Qwen scene patch")
+
+
+
+
+
 
 
 def test_scene10_climax_reference_does_not_request_global_choice_rewrite():
     from planner.qwen_director import QwenDirector
-    finding = "scene 10 EVENT does not enact a distinctive option from CLIMAX_CHOICE; show the protagonist's action."
+    finding = "scene 10 EVENT needs repair to enact the selected climax choice."
     _assert(QwenDirector._patch_affected_plot_fields([finding]) == [],
             "a Scene 10 execution defect must patch Scene 10, not rewrite the global CLIMAX_CHOICE")
     _assert(QwenDirector._patch_affected_scenes([finding], {}) == [10],
@@ -4258,29 +3038,23 @@ def test_global_field_only_revision_does_not_require_a_scene_number():
         )
         _assert("STORY_ENGINE: The harbor tide clock and paper cargo chain" in result,
                 "a global-field-only rejection must be repaired without requiring a scene identifier")
-        _assert("CONTINUITY_LEDGER: none" not in result,
-                "global-field patching must continue to derive the application-owned continuity ledger")
+        _assert("CONTINUITY_LEDGER:" not in result,
+                "global-field patching must not reintroduce the removed narrative ledger")
 
 # ── Runner ────────────────────────────────────────────────────────────────
 
 def main():
     tests = [
-        test_author_revision_gate_targets_genuine_story_failures_only,
         test_shot_schema_tracks_instance_topology,
         test_compact_shot_batch_schema_omits_derived_and_empty_fields,
         test_compact_shot_prompt_example_is_valid_json,
         test_author_prompt_pair_is_consistent_about_scene_allocation,
-        test_architect_repair_is_one_call_carrying_every_failed_scene,
-        test_semantic_findings_are_recorded_after_the_single_repair_but_structure_stays_fatal,
-        test_expand_user_story_repair_scope_contains_the_original_failed_plant_scenes,
-        test_climax_gate_understands_numbered_alternatives_without_the_word_or,
-        test_author_revision_rewrites_only_flagged_scenes_and_keeps_the_rest_verbatim,
-        test_architect_map_stays_put_without_grounded_repair_and_fate_reconciles_without_a_model_call,
-        test_architect_plant_relocation_requires_physical_named_evidence,
-        test_architect_repair_prompt_spells_out_required_event_content,
-        test_object_acquisition_gate_ignores_generic_station_location_and_reach_intent,
+        test_architect_repair_schema_carries_only_explicitly_failed_scenes,
+        test_architect_map_repair_does_not_expand_to_all_map_scenes,
+        test_expand_user_story_repair_scope_keeps_unaffected_scene_out,
+        test_author_revision_uses_one_bounded_full_rebuild_without_scene_splicing,
         test_multi_candidate_token_telemetry_labels_aggregate_usage,
-        test_architect_budget_preflight_failure_is_not_retried_six_times,
+        test_architect_budget_preflight_failure_is_not_retried_or_sent,
         test_character_schema_does_not_silently_cap_qwen_cast_at_32,
         test_character_semantic_schema_includes_spoken_dialogue,
         test_qwen_can_choose_any_cast_size,
@@ -4296,7 +3070,6 @@ def main():
         test_shot_batch_dialogue_references_restore_exact_source_text_and_deduplicate,
         test_scene_local_dialogue_balancer_spreads_lines_and_preserves_source_constraints,
         test_scene_008_duplicate_dialogue_ids_are_redistributed_exactly_once,
-        test_scene_sentence_counts_are_flexible_but_dialogue_timing_is_advisory,
         test_scene_local_dialogue_assignments_are_unique_and_constrained,
         test_batch_normalizer_expands_scene_level_dialogue_assignments,
         test_repeated_dialogue_text_maps_to_the_exact_source_paragraph,
@@ -4320,7 +3093,6 @@ def main():
         test_story_blueprint_accepts_wrapped_cast_formats,
         test_director_checkpoint_is_accepted_by_orchestrator_resume,
         test_critic_cannot_break_cinematic_coverage,
-        test_story_contract_regressions_found_by_audit,
         test_architect_beat_length_gate_is_tolerant_but_not_empty,
         test_architect_long_beats_are_accepted_in_both_modes,
         test_blueprint_size_floors_are_shared_and_tolerant,
@@ -4328,33 +3100,20 @@ def main():
         test_cast_entry_variants_are_repaired_not_rejected,
         test_cast_wants_label_spellings_match_the_prompt_example_and_reach_downstream_parsers,
         test_scene_purpose_survives_scene_sanitizer_and_scene_floor_is_enforced,
-        test_cast_and_state_ledger_are_reconciled_like_the_real_failure,
-        test_second_real_failure_surnames_call_signs_final_cause_and_connectors,
-        test_third_real_failure_semantic_handoffs_block_and_death_scene_is_kept,
-        test_environmental_opposition_is_not_cast_and_boundary_presence_is_reconciled,
-        test_prose_presence_audit_accepts_common_departure_and_behavior_cues,
-        test_duplicate_adjacent_scene_block_is_cleaned_without_retry_and_isolated_repetition_is_advisory,
+        test_duplicate_adjacent_scene_block_is_removed_without_retry,
         test_story_run_diagnostics_and_rejected_draft_are_in_trace_bundle,
         test_successful_architect_plan_uses_one_native_bounded_thinking_call,
-        test_structured_architect_json_round_trips_through_every_contract,
-        test_continuity_ledger_is_derived_from_authoritative_json_state,
-        test_structured_architect_prompt_marks_ledger_as_application_derived,
+        test_ledger_lite_blueprint_schema_and_rich_prompt,
         test_global_field_patch_schema_supports_field_only_and_combined_repairs,
         test_global_field_only_revision_does_not_require_a_scene_number,
         test_global_validation_findings_are_routed_to_plot_field_patches,
-        test_legacy_none_ledger_is_replaced_before_normalization_and_does_not_trigger_revision,
         test_scene10_climax_reference_does_not_request_global_choice_rewrite,
         test_story_purpose_contract_enforces_the_prompted_consequential_length,
-        test_scene10_must_enact_one_of_the_actual_climax_options,
+        test_scene10_climax_is_a_prompted_story_design_requirement,
         test_architect_and_author_get_only_informed_hard_gate_revisions,
-        test_scene_boundaries_are_derived_and_wording_only_findings_are_advisory,
+        test_compact_scene_contract_uses_one_visible_cast_list_and_causal_handoff,
+        test_architect_repair_prompt_keeps_causal_scene_quality_requirements,
         test_story_minimum_is_a_hard_floor_with_one_conditional_revision,
-        test_story_hard_quality_gate_rejects_repeated_stock_phrases_and_overlong_dialogue,
-        test_cast_absent_from_one_scene_is_advisory_but_never_appearing_is_fatal,
-        test_blueprint_state_ledger_rejects_unrostered_people_location_jumps_and_post_death_presence,
-        test_story_entity_relationship_and_person_grounding_is_a_hard_gate,
-        test_a_prop_the_plan_declares_is_seeded_but_an_invented_organization_is_not,
-        test_a_person_the_architect_named_but_never_put_on_screen_is_seeded,
         test_story_cinematic_coverage_enforces_unique_framing_without_camera_motion_quota,
         test_story_completion_contract_reports_an_unresolved_final_hook_as_a_warning,
         test_story_pipeline_uses_two_bounded_stages_and_only_conditional_revisions,
@@ -4369,24 +3128,17 @@ def main():
         test_story_context_compactor_keeps_causal_middle_action,
         test_story_quote_cleanup_preserves_all_dialogue_words,
         test_duplicate_scene_blocks_are_hard_and_author_revision_rebuilds_from_architecture,
-        test_blueprint_story_structure_failures_are_hard_and_feedback_is_actionable,
-        test_architect_repair_recognizes_logged_location_and_object_verbs,
-        test_architect_revision_context_preserves_the_failed_plan_and_compacts_findings,
+        test_blueprint_structural_findings_fail_closed_without_semantic_rule_categories,
+        test_architect_revision_context_preserves_the_compact_failed_plan,
         test_architect_revision_retry_receives_the_actual_rejected_blueprint,
-        test_setup_payoff_requires_distinctive_evidence_in_the_declared_event,
-        test_object_inventory_is_checked_per_item_and_cannot_drop_a_keycard,
         test_architect_revision_merge_preserves_cast_and_unaffected_scenes,
-        test_architect_revision_merge_preserves_object_boundary_and_rejects_duplicate_patch,
-        test_scene_local_location_validator_accepts_explicit_shelter_entry,
+        test_environmental_opposition_never_becomes_physical_cast,
         test_voice_only_vault_ai_is_demoted_to_system_interface_not_cast,
         test_qwen_extraction_keeps_vault_ai_as_remote_audio_source_only,
-        test_declared_emergency_oxygen_canister_is_not_a_person_name,
-        test_setup_payoff_evidence_and_actor_action_must_share_one_sentence,
         test_studio_progress_uses_real_director_stages_not_generic_heartbeat,
         test_shot_batching_tries_four_scenes_without_exceeding_completion_cap,
         test_author_prompt_scene_budget_and_architect_reasoning_budgets_are_trace_aligned,
         test_camera_vocabulary_is_enforced_and_aliases_are_normalized,
-        test_prose_activity_lexicon_recognizes_visible_actions_and_reactions,
     ]
     import contextlib
     import io
