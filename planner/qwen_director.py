@@ -28,6 +28,7 @@ from planner.story_contracts import (
     validate_blueprint_state_contract,
     _scene_local_transition_is_explained,
     _distinctive_plot_tokens,
+    _name_is_present,
     _plot_event_anchor_is_grounded,
     _scene10_enacts_climax_choice,
     word_tokens,
@@ -2766,7 +2767,7 @@ class QwenDirector(
         feedback += f"\nReturn the complete revised {subject} in the required JSON schema only."
         return feedback
 
-    _PATCH_SCENE_FIELDS = ("purpose", "event", "exit_location", "exit_present", "exit_knows", "exit_objects", "next_cause")
+    _PATCH_SCENE_FIELDS = ("purpose", "event", "exit_location", "on_screen_present", "exit_present", "exit_knows", "exit_objects", "next_cause")
 
     @staticmethod
     def _patch_affected_scenes(problems: list[str], data: dict) -> list[int]:
@@ -2829,6 +2830,11 @@ class QwenDirector(
             for label, _key in mapping:
                 if re.search(rf"\b{re.escape(label)}\s+IS\s+(?:UNDERDEVELOPED|MISSING|INVALID|TOO SHORT)\b", upper):
                     requested.add(label)
+            # A survivor-fate finding means the climax/ending currently imply death despite
+            # CAST saying the character survives. CAST is authoritative; repair both plot fields
+            # in this same bounded Architect request instead of leaving contradictory fatal wording.
+            if "SURVIVOR FATE IS UNRESOLVED" in upper:
+                requested.update({"CLIMAX_CHOICE", "RESOLUTION"})
         return [key for label, key in mapping if label in requested]
 
     @staticmethod
@@ -2849,13 +2855,15 @@ class QwenDirector(
         names = {"type": "array", "items": text}
         scene_properties = {
             "scene": {"type": "integer", "minimum": 1, "maximum": int(DIRECTOR_STORY_SCENES)},
-            "purpose": {"type": "string", "minLength": 56}, "event": text, "exit_location": text, "exit_present": names,
+            "purpose": {"type": "string", "minLength": 56}, "event": text, "exit_location": text,
+            "on_screen_present": names, "exit_present": names,
             "exit_knows": text, "exit_objects": text,
             # Only the final scene may say "none"; every earlier scene needs a real handoff sentence.
             "next_cause": text if int(DIRECTOR_STORY_SCENES) in scene_numbers else {"type": "string", "minLength": 12},
         }
         scene_required = [
-            "scene", "purpose", "event", "exit_location", "exit_present", "exit_knows", "exit_objects", "next_cause",
+            "scene", "purpose", "event", "exit_location", "on_screen_present",
+            "exit_present", "exit_knows", "exit_objects", "next_cause",
         ]
         extra_scenes = max(0, int(extra_scenes)) if scene_numbers else 0
         if scene_numbers:
@@ -2905,6 +2913,43 @@ class QwenDirector(
         }
         return {"type": "json_schema", "json_schema": {"name": "story_scene_patch", "strict": True, "schema": schema}}
 
+    @staticmethod
+    def _event_has_grounded_named_plant_action(detail: str, event: str, cast: list[dict]) -> bool:
+        """Require a named actor to physically handle the exact distinctive evidence, not merely its topic."""
+        from planner.story_contracts import _event_sentence_windows
+
+        # Broad concepts such as "pressure", "seal", "evidence" and "record" are not
+        # sufficient to identify a particular planted object. Keep the unique marker
+        # (e.g. "notch", "keycard", "oxygen", "journal", "blood", "sample").
+        generic_evidence_tokens = {
+            "evidence", "information", "record", "records", "data", "document", "file",
+            "report", "proof", "clue", "item", "object", "thing", "device", "system",
+            "machine", "mechanism", "panel", "station", "facility", "room", "vault",
+            "pressure", "seal", "mark", "grid", "power", "duplicate", "original",
+            "manifest", "cargo", "route", "code", "requirement", "result", "resulting",
+        }
+        distinctive_tokens = {
+            token for token in _distinctive_plot_tokens(str(detail or ""), cast)
+            if token.casefold() not in generic_evidence_tokens and len(token) >= 4
+        }
+        if not distinctive_tokens:
+            return False
+
+        physical_plant_action = re.compile(
+            r"\b(?:find\w*|discover\w*|read\w*|inspect\w*|measur\w*|retriev\w*|"
+            r"test\w*|examin\w*|scan\w*|review\w*|check\w*|detect\w*|observ\w*)\b",
+            re.I,
+        )
+        for window in _event_sentence_windows(str(event or ""), 3):
+            event_tokens = _distinctive_plot_tokens(window, cast)
+            if (
+                any(_name_is_present(window, member) for member in cast if isinstance(member, dict))
+                and bool(distinctive_tokens & event_tokens)
+                and _plot_event_anchor_is_grounded(detail, window, cast)
+                and physical_plant_action.search(window)
+            ):
+                return True
+        return False
     def _patch_scenes_once(
         self,
         mode: str,
@@ -2938,6 +2983,31 @@ class QwenDirector(
         affected = sorted(set(scope)) if scope else self._patch_affected_scenes(problems, data)
         plot_fields = self._patch_affected_plot_fields(problems)
         map_needs_patch = any("SETUP_PAYOFF_MAP" in str(problem) for problem in problems)
+        # If a named CAST survivor has an unresolved apparent sacrifice in Scene 10,
+        # repair both aftermath scenes in the same single call so presence cannot silently vanish.
+        survivor_repairs: dict[int, dict] = {}
+        for problem in problems:
+            match = re.search(r"survivor fate is unresolved for '([^']+)'", str(problem), re.I)
+            if not match:
+                continue
+            wanted = match.group(1).strip().casefold()
+            for member in data.get("cast") or []:
+                if not isinstance(member, dict) or str(member.get("fate", "")).casefold() != "survives":
+                    continue
+                known_names = [str(member.get("name", ""))] + [str(alias) for alias in (member.get("aliases") or [])]
+                if any(
+                    wanted in known.casefold() or known.casefold() in wanted
+                    for known in known_names if known.strip()
+                ):
+                    scene_number = next(
+                        (int(v) for v in re.findall(r"\bscene\s+0*(\d+)\b", str(problem), re.I)),
+                        0,
+                    )
+                    if 1 <= scene_number <= total:
+                        survivor_repairs[scene_number] = member
+                        if scene_number == 10:
+                            affected = sorted(set(affected) | {11, 12})
+                    break
         if not affected and not plot_fields and not map_needs_patch:
             raise RuntimeError(
                 "Cannot patch Architect plan: findings identify neither a scene nor a supported global field: "
@@ -2974,17 +3044,45 @@ class QwenDirector(
             return sorted(words, key=len, reverse=True)[:8]
 
         def named_actor_in_sentence(sentence: str) -> bool:
+            # Canonical names and registered aliases both count (e.g. "Elara" for "Dr. Elara Voss").
             return any(
-                re.search(r"(?<!\w)" + re.escape(str(member.get("name", "")).strip()) + r"(?!\w)", sentence, re.I)
-                for member in patch_cast if str(member.get("name", "")).strip()
+                _name_is_present(sentence, member)
+                for member in patch_cast if isinstance(member, dict)
             )
 
         def grounded_actor_action(detail: str, event: str) -> bool:
-            from planner.story_contracts import _event_sentence_windows
-            for window in _event_sentence_windows(str(event or ""), 3):
-                if named_actor_in_sentence(window) and _plot_event_anchor_is_grounded(detail, window, patch_cast):
-                    return True
-            return False
+            return self._event_has_grounded_named_plant_action(detail, event, patch_cast)
+
+        # A plant can move only to an intervening scene that already shows the exact evidence
+        # and a named character physically handling it in the same local EVENT window.
+        # A payoff scene is never moved automatically.
+        grounded_candidates_by_pair: dict[tuple[int, int], list[int]] = {}
+        if map_needs_patch:
+            for pair in data.get("setup_payoff_map") or []:
+                if not isinstance(pair, dict):
+                    continue
+                try:
+                    plant_scene = int(pair.get("plant_scene"))
+                    payoff_scene = int(pair.get("payoff_scene"))
+                except (TypeError, ValueError):
+                    continue
+                detail = str(pair.get("plant") or "")
+                candidates = [
+                    number for number, candidate in enumerate(scenes, 1)
+                    if plant_scene < number < payoff_scene
+                    and grounded_actor_action(detail, as_text(candidate.get("event")))
+                ]
+                if candidates:
+                    grounded_candidates_by_pair[(plant_scene, payoff_scene)] = candidates
+            non_map_scene_numbers = {
+                int(value)
+                for finding in cleaned if "SETUP_PAYOFF_MAP" not in finding
+                for value in re.findall(r"\bscenes?\s+0*(\d+)", finding, re.I)
+            }
+            for (plant_scene, _payoff_scene), candidates in grounded_candidates_by_pair.items():
+                if plant_scene not in non_map_scene_numbers:
+                    affected = [number for number in affected if number != plant_scene]
+                affected = sorted(set(affected) | set(candidates))
 
         def scene_notes(number: int, scene: dict) -> list[str]:
             notes: list[str] = []
@@ -3003,11 +3101,47 @@ class QwenDirector(
                         "and let the next scene inherit it. Do not backdate it to an earlier scene."
                     )
             if any("changes its physical location" in c for c in mentions):
+                destination = as_text(scene.get("exit_location"))
+                actor = next(
+                    (
+                        str(member.get("name", "")).strip()
+                        for member in patch_cast
+                        if _name_is_present(as_text(scene.get("entry_present")), member)
+                    ),
+                    "the named protagonist",
+                )
                 notes.append(
-                    f"  FIX HOW: the event must contain one sentence in which a named cast member moves into the "
-                    f"destination, using its name '{as_text(scene.get('exit_location'))}' "
-                    f"(for example: \"<Name> walks into the {as_text(scene.get('exit_location'))}.\"; pick the verb that fits the "
-                    "direction: enters, climbs up to, descends into, flees to); or else set exit_location to where the scene starts."
+                    f"  FIX HOW: EVENT must explicitly show {actor} physically entering/crossing to the exact destination "
+                    f"'{destination}' in a complete movement sentence. Naming, locating or opening the destination is not movement. "
+                    "If no actual movement occurs, set exit_location back to the entry location."
+                )
+            for item in mentions:
+                survivor_match = re.search(r"survivor fate is unresolved for '([^']+)'", item, re.I)
+                if survivor_match:
+                    requested_name = survivor_match.group(1).strip()
+                    member = next(
+                        (
+                            candidate for candidate in survivor_repairs.values()
+                            if requested_name.casefold() in str(candidate.get("name", "")).casefold()
+                            or any(requested_name.casefold() in str(alias).casefold() for alias in (candidate.get("aliases") or []))
+                        ),
+                        None,
+                    )
+                    if member:
+                        canonical = str(member.get("name", requested_name))
+                        notes.append(
+                            f"  AUTHORITATIVE SURVIVOR FIX: CAST fate for {canonical} is 'survives' and CAST is immutable. "
+                            "The EVENT must explicitly show this character alive after the climax action; do not state or imply "
+                            "that they die, are dead, or pay with their life. Keep them physically in the activation chamber and "
+                            "include them in exit_present. Rewrite exit_knows to remove any claim that they are dead and explicitly "
+                            "record their survival. Keep the climax costly but nonfatal."
+                        )
+            if survivor_repairs and number > min(survivor_repairs):
+                canonical = str(survivor_repairs[min(survivor_repairs)].get("name", "the survivor"))
+                notes.append(
+                    f"  SURVIVOR CONTINUITY: {canonical} survived the previous scene and remains physically present at "
+                    "this location. Include them in on_screen_present and exit_present, give them a visible plot-relevant "
+                    "action, and do not describe another character as alone. Keep exit_knows consistent with their survival."
                 )
             entry_names = as_text(scene.get("entry_present"))
             for item in mentions:
@@ -3073,6 +3207,24 @@ class QwenDirector(
                     "models usually undercount, so aim long) naming the one concrete change this scene causes, as "
                     "'<Name> <verb> <object>, <consequence that changes the next scene>'."
                 )
+            for (old_plant, payoff_scene), candidates in grounded_candidates_by_pair.items():
+                if number in candidates:
+                    pair_detail = next(
+                        (
+                            str(pair.get("plant", "") or "")
+                            for pair in (data.get("setup_payoff_map") or [])
+                            if isinstance(pair, dict)
+                            and int(pair.get("plant_scene", 0) or 0) == old_plant
+                            and int(pair.get("payoff_scene", 0) or 0) == payoff_scene
+                        ),
+                        "the mapped evidence",
+                    )
+                    notes.append(
+                        f"  GROUNDED PLANT RELOCATION: this scene is a verified existing plant for evidence "
+                        f"currently mapped to scene {old_plant:02d}. The exact named character already physically "
+                        f"handles/inspects it here: {pair_detail}. Move only plant_scene to {number}; keep payoff_scene "
+                        f"{payoff_scene} unless the replacement map explicitly proves another later consequential action."
+                    )
             for pair in data.get("setup_payoff_map") or []:
                 if not isinstance(pair, dict):
                     continue
@@ -3120,7 +3272,9 @@ class QwenDirector(
                     if "anchored to the previous" in low and number > 1:
                         allowed_by_scene.setdefault(number - 1, set()).update({"event", "next_cause"})
                 if re.search(r"cast fate|death of|dies here|mid-scene|presence|exit_present|physical appearances", low):
-                    bucket |= {"event", "exit_present"}
+                    bucket |= {"event", "exit_present", "on_screen_present"}
+                if "survivor fate" in low:
+                    bucket |= {"event", "exit_present", "exit_knows", "on_screen_present"}
                 if re.search(r"knowledge|exit_knows", low):
                     bucket |= {"event", "exit_knows"}
                 if "setup_payoff_map" in low:
@@ -3135,17 +3289,26 @@ class QwenDirector(
         for number in affected:
             if not allowed_by_scene.get(number):
                 allowed_by_scene[number] = {"event", "next_cause"}
+            if survivor_repairs and number > min(survivor_repairs):
+                allowed_by_scene[number] |= {"on_screen_present", "exit_present", "exit_knows"}
 
         blocks = []
         for number in affected:
             scene = scenes[number - 1]
+            entry_present = list(scene.get("entry_present") or [])
+            for survivor_scene, survivor_member in survivor_repairs.items():
+                if number > survivor_scene:
+                    survivor_name = str(survivor_member.get("name", "")).strip()
+                    if survivor_name and not any(str(value).casefold() == survivor_name.casefold() for value in entry_present):
+                        entry_present.append(survivor_name)
             lines = [
                 f"SCENE {number:02d} (currently starts in: {as_text(scene.get('entry_location'))}; "
-                f"present at start: {as_text(scene.get('entry_present'))})",
+                f"present at start: {as_text(entry_present)})",
                 f"  purpose: {as_text(scene.get('purpose'))}",
                 f"  objects at start: {as_text(scene.get('entry_objects'))}",
                 f"  event: {as_text(scene.get('event'))}",
                 f"  exit_location: {as_text(scene.get('exit_location'))}",
+                f"  on_screen_present: {as_text(scene.get('on_screen_present'))}",
                 f"  exit_present: {as_text(scene.get('exit_present'))}",
                 f"  exit_knows: {as_text(scene.get('exit_knows'))}",
                 f"  exit_objects: {as_text(scene.get('exit_objects'))}",
@@ -3178,7 +3341,9 @@ class QwenDirector(
             "unrequested scene/field unchanged.\n"
             "For each requested scene, correct every named finding, changing only the fields listed under ALLOWED TO CHANGE. Rewrite PURPOSE when it is named as vague; PURPOSE "
             "must state one specific scene-caused change in 10-14 words (count them; anything under 7 is rejected), not a generic label. Rewrite EVENT when continuity, object action, "
-            "causal handoff, death or setup/payoff findings require it. Returning a failing field unchanged is a failure. "
+            "causal handoff, death, survivor outcome or setup/payoff findings require it. Returning a failing field unchanged is a failure. "
+            "CAST fate is authoritative and immutable in this patch: when a finding says a character with fate='survives' has an unresolved apparent sacrifice, "
+            "make the climax and resolution nonfatal, show that character alive, and keep presence/knowledge continuous through the aftermath scenes. "
             "Keep the same characters, premise and story direction; keep each event 25-45 words.\n"
             "RULES: (1) If exit_location differs from where the scene starts, the event must name the cast member who "
             "physically moves, describe the actual passage (enter, cross, climb down, leave, flee, return) and name the "
@@ -3244,6 +3409,11 @@ class QwenDirector(
                 "rewrite the originally mapped scene event; do not relocate the map.\n\n"
             )
         field_lines = [f"{key}: {as_text(data.get(key))}" for key in plot_fields]
+        if survivor_repairs:
+            field_lines.extend([
+                "REQUIRED CONSISTENCY: CAST fate says the named survivor lives. Rewrite CLIMAX_CHOICE and RESOLUTION "
+                "so the sacrifice is costly but explicitly nonfatal; do not say the survivor pays with their life."
+            ])
         # Spell out, from the Architect's own map and climax text, what each failing scene's EVENT must literally show.
         # Qwen tends to edit the map or leave the scene unchanged instead; the application invents no story text here.
         def short_text(value, limit: int = 30) -> str:
@@ -3278,6 +3448,12 @@ class QwenDirector(
                     f"as an irreversible action in THIS scene, not in an earlier scene, not an intention and not a discovery: "
                     f"{short_text(data.get('climax_choice'), 40)}"
                 )
+        for survivor_scene, survivor_member in survivor_repairs.items():
+            canonical = str(survivor_member.get("name", "the survivor"))
+            required_event_lines.append(
+                f"S{survivor_scene:02d} EVENT must explicitly show {canonical} survives the activation and remains "
+                "physically in the Vault activation chamber; EXIT_PRESENT and EXIT_KNOWS must agree."
+            )
         required_events_text = (
             "REQUIRED EVENT CONTENT (rewrite these scenes' EVENT; do not satisfy this by editing the map or leaving the "
             "scene unchanged):\n- " + "\n- ".join(dict.fromkeys(required_event_lines)) + "\n\n"
@@ -3439,7 +3615,7 @@ class QwenDirector(
                 if key not in allowed_fields:
                     continue          # only fields the findings name may change; the rest stay as planned
                 value = patched[number].get(key)
-                if key == "exit_present":
+                if key in {"exit_present", "on_screen_present"}:
                     target[key] = [str(v).strip() for v in (value or []) if str(v).strip()]
                 elif str(value or "").strip():
                     target[key] = str(value).strip()
@@ -3543,8 +3719,9 @@ class QwenDirector(
 
         1. CAST fate says a character dies in scene N but scene N's EXIT_PRESENT still lists them: remove them from that
            list (the plan's own declared fate wins). Whether the death is shown in the EVENT stays a separate gate.
-        2. A setup/payoff map entry that points at the wrong scene: re-point it at the scene whose EVENT already shows it.
-        Every change is kept only if it introduces no new blocking finding. The application writes no story text.
+        2. Setup/payoff map scene numbers are never moved here. A map correction requires an evidence-specific
+           repair request; an aggregate reduction in validator findings is not proof of a valid plant or payoff.
+        The application writes no story text.
         """
         import copy
         advisory = self._POST_REVISION_ADVISORY
@@ -3577,63 +3754,20 @@ class QwenDirector(
                     flush=True,
                 )
                 data, current = trial, trial_findings
-        if any("SETUP_PAYOFF_MAP" in str(f) for f in current):
-            data, current = self._relocate_map_scenes(mode, user_input, data, current, source_character_names)
+        # The previous automatic map relocation searched candidate scene numbers until the aggregate
+        # validator returned fewer map errors. That can mistake a related topic for a completed plant/payoff
+        # (e.g. a relay inspection becomes the payoff for a broken-keycard discovery). Keep the map unchanged;
+        # the evidence-anchored repair request below is the only path allowed to change it.
         return data, current
 
     def _relocate_map_scenes(self, mode: str, user_input: str, data: dict, findings: list[str], source_character_names):
-        """Deterministically re-point a setup/payoff map entry at the scene whose EVENT already shows it.
+        """Deprecated no-op.
 
-        Qwen frequently writes the planted evidence into a neighbouring scene's EVENT and leaves the map pointing at the
-        old scene. The application never writes story text; it only moves the map's scene number, and only when the
-        validator itself then accepts the pair. No model call. Returns (data, findings).
+        Setup/payoff scene numbers are never inferred from a reduction in validator counts. The bounded
+        patch request may move a plant only when the exact evidence and named physical action are grounded
+        in an intervening EVENT; payoff scenes are rewritten/selected explicitly by the Architect.
         """
-        import copy
-        total = int(DIRECTOR_STORY_SCENES)
-        advisory = self._POST_REVISION_ADVISORY
-
-        def is_hard(item: str) -> bool:
-            return not any(marker in str(item) for marker in advisory)
-
-        current = list(findings)
-        pairs = data.get("setup_payoff_map") or []
-        for index, pair in enumerate(pairs):
-            if not isinstance(pair, dict) or not any("SETUP_PAYOFF_MAP" in str(f) for f in current):
-                continue
-            try:
-                plant_scene, payoff_scene = int(pair.get("plant_scene")), int(pair.get("payoff_scene"))
-            except (TypeError, ValueError):
-                continue
-            touching = [
-                f for f in current if "SETUP_PAYOFF_MAP" in str(f)
-                and any(int(v) in (plant_scene, payoff_scene) for v in re.findall(r"scene\s+0*(\d+)", str(f), re.I))
-            ]
-            if not touching:
-                continue
-            candidates: list[tuple[str, int]] = []
-            for number in sorted(range(1, payoff_scene), key=lambda n: (abs(n - plant_scene), n)):
-                if number != plant_scene:
-                    candidates.append(("plant_scene", number))
-            for number in sorted(range(plant_scene + 1, total + 1), key=lambda n: (abs(n - payoff_scene), n)):
-                if number != payoff_scene:
-                    candidates.append(("payoff_scene", number))
-            old_set = set(current)
-            old_map_count = sum("SETUP_PAYOFF_MAP" in str(f) for f in current)
-            for key, number in candidates:
-                trial = copy.deepcopy(data)
-                trial["setup_payoff_map"][index][key] = number
-                trial_findings = self._blueprint_findings(mode, user_input, trial, source_character_names)
-                new_map_count = sum("SETUP_PAYOFF_MAP" in str(f) for f in trial_findings)
-                introduced_hard = [f for f in trial_findings if f not in old_set and is_hard(f)]
-                if new_map_count < old_map_count and not introduced_hard:
-                    print(
-                        f"[QWEN] story_architecture map_relocated pair={index + 1} {key}={number} "
-                        f"(was {pair.get(key)}); the EVENT already showed it; no model call",
-                        flush=True,
-                    )
-                    data, current = trial, trial_findings
-                    break
-        return data, current
+        return data, list(findings)
 
     def _blueprint_findings(self, mode: str, user_input: str, data: dict, source_character_names) -> list[str]:
         """Deterministic validation of the current plan (no model call). Empty when the plan passes."""
@@ -4439,7 +4573,7 @@ class QwenDirector(
     def _story_expansion_user(draft: str, *, base_user: str = "") -> str:
         """Build one targeted revision from the validated architecture, not from defective prose."""
         source = str(draft or "").strip()
-        marker_matches = list(re.finditer(r"(?im)^[ \\t]*\\[\\[SCENE_(\\d{2})\\]\\][ \\t]*(?:\\n|$)", source))
+        marker_matches = list(re.finditer(r"(?im)^[ \t]*\[\[SCENE_(\d{2})\]\][ \t]*(?:\n|$)", source))
         markers = [int(match.group(1)) for match in marker_matches]
         if markers:
             if markers != list(range(1, DIRECTOR_STORY_SCENES + 1)):
@@ -4449,7 +4583,7 @@ class QwenDirector(
                 for index, match in enumerate(marker_matches)
             ]
         else:
-            paragraphs = [part.strip() for part in re.split(r"\\n\\s*\\n+", source) if part.strip()]
+            paragraphs = [part.strip() for part in re.split(r"\n\s*\n+", source) if part.strip()]
         if len(paragraphs) != DIRECTOR_STORY_SCENES or not base_user.strip():
             return ""
         counts = [len(re.findall(r"\b[\w'’-]+\b", part)) for part in paragraphs]
