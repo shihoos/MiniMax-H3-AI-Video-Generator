@@ -2039,8 +2039,9 @@ def test_story_pipeline_uses_two_bounded_stages_and_only_conditional_revisions()
     _assert("_resample_for_audit(" not in normal_path and "_pairwise_story_judgment(" not in normal_path,
             "normal path must not add challenger or judge calls")
     runtime_source = (ROOT / "planner/qwen_director_runtime.py").read_text(encoding="utf-8")
-    _assert("_h3_n = 1" in runtime_source and "H3_STORY_WRITER_SAMPLES" not in runtime_source
-            and "_h3_pick_best_story" not in runtime_source,
+    _assert("candidates: int = 1" in runtime_source and "H3_STORY_WRITER_SAMPLES" not in runtime_source
+            and "_h3_pick_best_story" not in runtime_source
+            and "candidates=" not in (ROOT / "planner/qwen_director.py").read_text(encoding="utf-8").split("def _generate_story_once_impl")[1].split("def ")[0],
             "each Author attempt must return one completion, not fan out and rank multiple stories")
     _assert("_revise_story_once" not in source and "story_revision_pass" not in source,
             "legacy unbounded revision paths must remain absent")
@@ -3263,6 +3264,34 @@ def test_architect_repair_is_one_call_carrying_every_failed_scene():
             f"the single batch must carry map-pair and ordinary scene findings together: {batches!r}")
 
 
+def test_architect_repair_picks_the_candidate_the_validator_likes_best():
+    import json as _json
+    from planner.qwen_director import QwenDirector
+
+    director = QwenDirector.__new__(QwenDirector)
+    data = {"scenes": [{"event": "old"} for _ in range(3)], "setup_payoff_map": []}
+    seen = []
+
+    def fake_findings(mode, user_input, trial, names):
+        event = trial["scenes"][1]["event"]
+        seen.append(event)
+        return {"weak": ["SETUP_PAYOFF_MAP payoff scene 02 does not show a named character acting"],
+                "good": [], "wording": ["scene 02 changes its physical location without an explicit transition"]}.get(event, ["x"])
+
+    director._blueprint_findings = fake_findings
+    mk = lambda ev: _json.dumps({"scenes": [{"scene": 2, "event": ev}]})
+    raws = [mk("weak"), mk("wording"), mk("good")]
+    picked = director._best_patch_candidate(raws, data, [2], {2: {"event"}}, False, "ai_story", "", [])
+    _assert(picked == raws[2], "the candidate with no findings must be chosen")
+    _assert(data["scenes"][1]["event"] == "old", "scoring must never mutate the real plan")
+    _assert(director._best_patch_candidate([raws[0], "not json"], data, [2], {2: {"event"}}, False, "ai_story", "", []) == raws[0],
+            "an unparsable candidate must lose to a parsable one")
+    _assert(director._best_patch_candidate([raws[1]], data, [2], {2: {"event"}}, False, "ai_story", "", []) == raws[1],
+            "a single candidate is returned untouched")
+    _assert(QwenDirector._PATCH_CANDIDATES >= 1 and QwenDirector._PATCH_MAX_CALLS == 1,
+            "candidates are sampled inside the one repair request, never as extra requests")
+
+
 def test_object_acquisition_gate_ignores_generic_station_location_and_reach_intent():
     from planner.story_contracts import _event_acquires_key_object, _object_identity_tokens
 
@@ -4031,6 +4060,7 @@ def main():
         test_compact_shot_prompt_example_is_valid_json,
         test_author_prompt_pair_is_consistent_about_scene_allocation,
         test_architect_repair_is_one_call_carrying_every_failed_scene,
+        test_architect_repair_picks_the_candidate_the_validator_likes_best,
         test_climax_gate_understands_numbered_alternatives_without_the_word_or,
         test_author_revision_rewrites_only_flagged_scenes_and_keeps_the_rest_verbatim,
         test_architect_map_stays_put_without_grounded_repair_and_fate_reconciles_without_a_model_call,
