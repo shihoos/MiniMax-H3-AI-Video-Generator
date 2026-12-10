@@ -3185,6 +3185,39 @@ def test_architect_map_stays_put_without_grounded_repair_and_fate_reconciles_wit
                 "only the dying scene's exit list may change, and an alias such as 'Dr. Raj Patel' must match 'Raj Patel'")
 
 
+def test_author_revision_rewrites_only_flagged_scenes_and_keeps_the_rest_verbatim():
+    from planner.qwen_director import QwenDirector
+    from planner.qwen_director_prompts import QwenDirectorPromptMixin
+
+    draft = "\n\n".join(f"[[SCENE_{i:02d}]] " + ("word " * 130).strip() + f" Marcus s{i}" for i in range(1, 13))
+    problems = [
+        "CAST continuity: 'Marcus Hale' disappears from planned scenes 03-04 and reappears in scene 06 without a clear on-screen departure, explanation and return",
+        "Author payoff in scene 09 does not show a named character taking a consequential action on the evidence or information planted in scene 04",
+        "Author plant in scene 05 does not show a named character physically discovering, reading, inspecting, retrieving or testing the distinctive evidence",
+    ]
+    plan = QwenDirector._story_scene_patch_plan(draft, problems, base_user="BASE PROMPT")
+    _assert(plan is not None and plan[1] == [3, 4, 5, 9], f"flagged scenes must be derived from the findings: {plan!r}")
+    _assert("REWRITE ONLY SCENE 03, 04, 05, 09" in plan[0] and "Return ONLY the rewritten scene blocks" in plan[0],
+            "the revision prompt must ask for the flagged scenes only")
+    _assert(QwenDirector._story_scene_patch_plan(draft, problems + ["some unknown structural problem"], base_user="BASE") is None,
+            "a finding that cannot be tied to scenes must fall back to the existing full revision")
+    spliced = QwenDirector._splice_scene_patch(draft, "[[SCENE_03]] new three\n\n[[SCENE_04]] new four\n[[SCENE_05]] n5\n[[SCENE_09]] n9", plan[1])
+    blocks = [part for part in spliced.split("\n\n") if part.strip()]
+    _assert(len(blocks) == 12 and blocks[2].endswith("new three") and blocks[8].endswith("n9"), "rewritten scenes must be spliced in")
+    kept = [i for i in range(1, 13) if i not in (3, 4, 5, 9)]
+    _assert(all(blocks[i - 1].endswith(f"Marcus s{i}") for i in kept), "unflagged scenes must stay word for word")
+    try:
+        QwenDirector._splice_scene_patch(draft, "[[SCENE_03]] only one", plan[1])
+        _assert(False, "a reply missing requested scenes must be rejected")
+    except ValueError:
+        pass
+    text = ("SCENE 01: PURPOSE=x; ENTRY_PRESENT=Elena Voss, Marcus Hale; EXIT_PRESENT=Elena Voss; EXIT_KNOWS=a\n"
+            "SCENE 02: PURPOSE=y; ENTRY_PRESENT=Elena Voss; EXIT_PRESENT=Elena Voss, Priya Rana; EXIT_OBJECTS=z")
+    directive = QwenDirectorPromptMixin._presence_change_directive(text)
+    _assert("Scene 01: Marcus Hale leaves or dies" in directive and "Scene 02: Priya Rana arrives" in directive,
+            "the Author prompt must list each planned arrival and departure")
+
+
 def test_architect_repair_is_one_call_carrying_every_failed_scene():
     from planner.qwen_director import QwenDirector
 
@@ -3985,6 +4018,7 @@ def main():
         test_compact_shot_prompt_example_is_valid_json,
         test_author_prompt_pair_is_consistent_about_scene_allocation,
         test_architect_repair_is_one_call_carrying_every_failed_scene,
+        test_author_revision_rewrites_only_flagged_scenes_and_keeps_the_rest_verbatim,
         test_architect_map_stays_put_without_grounded_repair_and_fate_reconciles_without_a_model_call,
         test_architect_plant_relocation_requires_physical_named_evidence,
         test_architect_repair_prompt_spells_out_required_event_content,
