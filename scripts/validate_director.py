@@ -113,6 +113,40 @@ def test_author_revision_gate_targets_genuine_story_failures_only():
     _assert(not director._story_hard_quality_errors(clean_story, blueprint, ""),
             "a grounded 12-scene story with explicit evidence, payoff and climax action must pass the hard gate")
 
+    # Real production regression: information planted in a journal can pay off through
+    # the protagonist applying that knowledge with a blood sample; the journal need not
+    # be physically re-handled in the payoff scene.
+    info_blueprint = _story_blueprint_fixture().replace("Ines Vale", "Elena Voss")
+    info_blueprint = re.sub(
+        r"SETUP_PAYOFF_MAP:.*",
+        "SETUP_PAYOFF_MAP: PLANT Scene 03: Elena opens Marcus's lab journal and reads the genetic activation requirement; "
+        "PAYOFF Scene 10: Elena uses Marcus's blood sample to activate the prototype using the journal's genetic instructions.",
+        info_blueprint,
+    )
+    info_blueprint = re.sub(
+        r"CLIMAX_CHOICE:.*",
+        "CLIMAX_CHOICE: Elena can leave the prototype sealed or use Marcus's genetic code to activate it and stabilize the Arctic; she chooses activation.",
+        info_blueprint,
+    )
+    info_scenes = _story_test_paragraphs(130)
+    info_scenes[2] = "Elena opens Marcus's lab journal and reads the genetic activation instructions, confirming the biometric requirement."
+    info_scenes[9] = "Elena inserts Marcus's blood sample into the prototype and activates it, committing to the irreversible climate release."
+    info_errors = director._story_hard_quality_errors("\\n\\n".join(info_scenes), info_blueprint, "")
+    _assert(not any("Author payoff in scene 10" in item or "Scene 10 does not show" in item for item in info_errors),
+            "journal knowledge paid off through a blood-sample activation must pass the Author evidence and climax gates")
+
+    # A valid 12-scene draft may contain multiple paragraphs per scene in raw output.
+    # Scene-marker parsing must keep each scene together and avoid an unnecessary rebuild.
+    long_blocks = []
+    for scene in range(1, 13):
+        paragraph_a = " ".join(f"scene{scene}opening{i}" for i in range(55))
+        paragraph_b = " ".join(f"scene{scene}middle{i}" for i in range(45))
+        paragraph_c = " ".join(f"scene{scene}ending{i}" for i in range(45))
+        long_blocks.append(f"[[SCENE_{scene:02d}]]\\n\\n{paragraph_a}\\n\\n{paragraph_b}\\n\\n{paragraph_c}")
+    expansion = director._story_expansion_user("\\n".join(long_blocks), base_user="BASE AUTHOR PROMPT")
+    _assert(expansion == "",
+            "a complete 12-scene draft over the word floor must not be rebuilt just because scenes contain internal paragraph breaks")
+
     # A two-scene gap followed by an unmotivated reappearance is a genuine continuity defect.
     gap = base.copy()
     gap[4] = gap[4].replace("Ines", "She")
