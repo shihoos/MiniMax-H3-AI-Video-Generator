@@ -2325,13 +2325,12 @@ def test_blueprint_story_structure_failures_are_hard_and_feedback_is_actionable(
         "SETUP_PAYOFF_MAP plant in scene 03 is not grounded in that scene's EVENT",
         "SETUP_PAYOFF_MAP payoff in scene 08 is not grounded in that scene's EVENT",
         "scene 01 changes its physical location without an explicit transition ('main hall' to 'vault chamber')",
-        "scene 04 object state change is not anchored to the named object and a physical action",
     ]
     fatal, warnings = split_contract_findings(findings)
-    _assert(len(fatal) == 4 and not warnings,
-            f"ungrounded plants/payoffs, unexplained movement and object-state changes must reject the blueprint: {fatal!r}")
+    _assert(len(fatal) == 3 and not warnings,
+            f"ungrounded plants/payoffs and unexplained movement must reject the blueprint: {fatal!r}")
     feedback = QwenDirector._revision_feedback(findings, "story plan")
-    for phrase in ("SETUP/PAYOFF PLANT", "SETUP/PAYOFF PAYOFF", "LOCATION CONTINUITY", "OBJECT STATE"):
+    for phrase in ("SETUP/PAYOFF PLANT", "SETUP/PAYOFF PAYOFF", "LOCATION CONTINUITY"):
         _assert(phrase in feedback, f"Architect revision must provide field-level repair instructions for {phrase}")
 
 
@@ -2360,7 +2359,7 @@ def _architect_repair_fixture():
 
 
 def test_architect_repair_recognizes_logged_location_and_object_verbs():
-    from planner.story_contracts import _scene_local_transition_is_explained, OBJECT_CHANGE_RE
+    from planner.story_contracts import _scene_local_transition_is_explained
     cast = [{"name": "Elena Voss", "aliases": ["Elena"]}]
     _assert(_scene_local_transition_is_explained(
         "Abandoned Arctic Research Station, control room",
@@ -2383,12 +2382,6 @@ def test_architect_repair_recognizes_logged_location_and_object_verbs():
         "Vault Core Chamber", "Arctic Station exterior",
         "Elara Voss sprints through the collapsing hallway, bursting into the Arctic Station exterior.", cast,
     ), "sprints/bursting + named destination must ground an explicit escape transition")
-    _assert(OBJECT_CHANGE_RE.search("Elena finds the security officer's final log."),
-            "finding a named object must count as an observable acquisition/discovery action")
-    _assert(OBJECT_CHANGE_RE.search("Elena uses the geothermal reactor data core to stabilize the reactor."),
-            "using a named data core to stabilize the reactor must count as a physical state action")
-    _assert(not OBJECT_CHANGE_RE.search("Elena considers the consequences of the decision."),
-            "an event with no object-action verb must not validate an object-state change")
 
 
 def test_architect_revision_context_preserves_the_failed_plan_and_compacts_findings():
@@ -2400,8 +2393,6 @@ def test_architect_revision_context_preserves_the_failed_plan_and_compacts_findi
         "SETUP_PAYOFF_MAP payoff scene 10 does not explicitly refer back to the planted evidence from scene 04",
         "scene 03 changes its physical location without an explicit transition ('control room' to 'archive room')",
         "scene 04 changes its physical location without an explicit transition ('archive room' to 'control room')",
-        "scene 03 object state change is not anchored to the named object and a physical action",
-        "scene 08 object state change is not anchored to the named object and a physical action",
         "scene 10 has no NEXT_CAUSE handoff",
         "scene 11 has no NEXT_CAUSE handoff",
     ]
@@ -2425,7 +2416,7 @@ def test_architect_revision_context_preserves_the_failed_plan_and_compacts_findi
     feedback = QwenDirector._revision_feedback(
         problems, "story plan", previous_plan_context=context, advisory_findings=warnings,
     )
-    for phrase in ("SETUP/PAYOFF", "LOCATION CONTINUITY", "OBJECT STATE", "NEXT_CAUSE", "FULL ORIGINAL BLUEPRINT"):
+    for phrase in ("SETUP/PAYOFF", "LOCATION CONTINUITY", "NEXT_CAUSE", "FULL ORIGINAL BLUEPRINT"):
         _assert(phrase in feedback, f"revised Architect feedback must preserve {phrase} repair guidance")
     _assert(len(feedback) < 13000,
             f"revision feedback must stay bounded despite carrying the full original plan: {len(feedback)} chars")
@@ -3255,7 +3246,6 @@ def test_architect_repair_is_one_call_carrying_every_failed_scene():
         "SETUP_PAYOFF_MAP plant in scene 05 must show a named character physically inspecting the distinctive evidence",
         "SETUP_PAYOFF_MAP payoff in scene 10 must show a named character taking the mapped consequential action",
         "SETUP_PAYOFF_MAP payoff scene 10 does not show a named character acting on the distinctive planted evidence from scene 05",
-        "scene 01 acquires key object 'station's emergency override panel' in EVENT but EXIT_OBJECTS omits it",
         "scene 03 changes its physical location without an explicit transition",
         "scene 07 CAST fate says 'Raj Patel' dies here but EXIT_PRESENT still includes them",
         "scene 09 changes its physical location without an explicit transition",
@@ -3266,7 +3256,7 @@ def test_architect_repair_is_one_call_carrying_every_failed_scene():
     _assert(len(batches) == 1 and batches[0][1] is True,
             f"all findings must go into ONE repair batch, got {batches!r}")
     covered = set(batches[0][0])
-    _assert({1, 3, 5, 7, 9, 10, 11, 12}.issubset(covered),
+    _assert({3, 5, 7, 9, 10, 11, 12}.issubset(covered),
             f"the single batch must carry map-pair and ordinary scene findings together: {batches!r}")
     _assert(4 not in covered,
             f"a payoff failure must not rewrite its valid plant scene: {batches!r}")
@@ -3300,19 +3290,14 @@ def test_expand_user_story_repair_scope_contains_the_original_failed_plant_scene
         "SETUP_PAYOFF_MAP plant in scene 04 must show a named character physically inspecting the distinctive evidence",
         "SETUP_PAYOFF_MAP payoff scene 11 does not show a named character acting on the distinctive planted evidence from scene 04",
         "SETUP_PAYOFF_MAP plant in scene 05 must show a named character physically inspecting the distinctive evidence",
-        "scene 03 acquires key object 'Dr. Varen's biometric key' in EVENT but EXIT_OBJECTS omits it",
-        "scene 04 key-object state change is not anchored to the named object and a physical action ('Dr. Varen')",
-        "scene 10 key-object state change is not anchored to the named object and a physical action ('Radiation badge')",
-        "scene 01 acquires key object 'the vault's access panel' in EVENT but EXIT_OBJECTS omits it",
-        "scene 07 acquires key object 'the station's emergency seal' in EVENT but EXIT_OBJECTS omits it",
         "scene 09 changes its physical location without an explicit transition",
     ]
     batches = director._patch_batches(problems, data)
     _assert(len(batches) == 1 and batches[0][1],
             f"expand_user_story findings must share one combined scene/map patch: {batches!r}")
     scope = set(batches[0][0])
-    _assert({1, 2, 3, 4, 5, 7, 9, 10, 11}.issubset(scope),
-            f"the exact failed plant/payoff/object/transition scenes must be included, got {sorted(scope)!r}")
+    _assert({2, 4, 5, 9, 10, 11}.issubset(scope),
+            f"the exact failed plant/payoff/transition scenes must be included, got {sorted(scope)!r}")
     _assert(6 not in scope, f"an unaffected payoff scene (06) must stay outside the repair scope, got {sorted(scope)!r}")
     _assert(8 not in scope,
             f"unrelated Scene 08 must not be dragged into the patch by possessive object wording: {sorted(scope)!r}")
@@ -3498,6 +3483,24 @@ def test_critic_cannot_break_cinematic_coverage():
     _assert(by_id["S02_03"]["camera_shot"] == "extreme close-up", "a framing patch that keeps three distinct framings is allowed")
     applied = {(i["shot_id"], i["field"]) for i in result["director_critique_applied"]}
     _assert(("S01_03", "camera_shot") not in applied and ("S02_03", "camera_shot") in applied, "applied-patch ledger must match what was kept")
+
+
+def test_legacy_entry_fields_delimit_on_screen_present_during_cast_reconcile():
+    from planner.story_contracts import parse_cast, reconcile_cast_scenes
+    bp = _story_blueprint_fixture().replace(
+        "ON_SCREEN_PRESENT=Ines Vale;",
+        "ON_SCREEN_PRESENT=Ines Vale; ENTRY_KNOWS=ledger duplicated; ENTRY_OBJECTS=ledger;", 1)
+    # Mara is present at the entry boundary but missing from ON_SCREEN_PRESENT, so reconcile must add her there.
+    bp = bp.replace("ENTRY_PRESENT=Ines Vale;", "ENTRY_PRESENT=Ines Vale, Mara Quill;", 1)
+    lines = bp.splitlines()
+    lines[0] += (" | Mara Quill (harbor clerk; wants to preserve the duplicate ledger; pressure fears the audit; "
+                 "voice curt; aliases: none; on-screen scenes: 01; fate: survives)")
+    out = reconcile_cast_scenes("\n".join(lines))
+    scene_one = next(l for l in out.splitlines() if l.startswith("SCENE 01:"))
+    _assert("ENTRY_KNOWS=ledger duplicated;" in scene_one and "ENTRY_OBJECTS=ledger;" in scene_one,
+            "legacy ENTRY_KNOWS / ENTRY_OBJECTS text must stay unchanged")
+    _assert(re.search(r"ON_SCREEN_PRESENT=[^;]*Mara Quill[^;]*;", scene_one),
+            f"Mara must be added to ON_SCREEN_PRESENT, not to a legacy field: {scene_one[:300]!r}")
 
 
 def test_story_contract_regressions_found_by_audit():
@@ -4067,6 +4070,7 @@ def main():
         test_director_checkpoint_is_accepted_by_orchestrator_resume,
         test_critic_cannot_break_cinematic_coverage,
         test_story_contract_regressions_found_by_audit,
+        test_legacy_entry_fields_delimit_on_screen_present_during_cast_reconcile,
         test_architect_beat_length_gate_is_tolerant_but_not_empty,
         test_architect_long_beats_are_accepted_in_both_modes,
         test_blueprint_size_floors_are_shared_and_tolerant,
