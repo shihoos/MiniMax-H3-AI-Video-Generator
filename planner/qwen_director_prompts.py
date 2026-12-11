@@ -227,9 +227,6 @@ Return JSON only.
 """
 
 
-CALIBRATION_SCENE_EXAMPLE = (
-    'Marta reached the ferry landing at dusk with her cracked lantern still swinging from her wrist, and found the ticket booth shuttered behind a rusted grille. Out on the black water, the last boat\'s engine coughed twice and began to pull away from the pier. She sprinted along the slick planks, her boots skidding on frost, and shouted for the pilot to wait. Old Teodor, coiling rope at the stern, only shrugged and pointed at a sign reading no passengers after six. Marta tugged the folded permit from her coat and held it above the widening gap, her thumb pressed over the torn corner. "Read the stamp, not the date," she called. Teodor squinted, swore under his breath, and hurled the stern line back to the pier. She caught it, hauled the hull against the bollards, and leapt aboard as the engine settled into a grudging, uneven grumble.'
-)
 
 
 _CAST_LABEL_ALIASES = {
@@ -398,20 +395,18 @@ class QwenDirectorPromptMixin:
             deepen a relationship or alter leverage, but a change that does none of those three things is not enough.
             Build a distinctive story engine from the premise's setting, profession, physical environment, social rules,
             or character contradiction. Make revelations explicitly refer back to the planted evidence and change its meaning.
-            SETUP / PAYOFF EXECUTION: honor every Architect SETUP_PAYOFF_MAP pair at its exact scene numbers. In the plant
+            SETUP / PAYOFF EXECUTION (the Architect's SETUP_PAYOFF_MAP is the binding checklist; ARCHITECT PAYOFF MAP): honor
+            every SETUP_PAYOFF_MAP pair at its exact scene numbers. If a listed plant or payoff is missing from the prose,
+            the draft is incomplete; do not silently repeat the clue, invent a substitute clue, or move the payoff. In the plant
             scene, a named character must physically discover, read, inspect, measure, retrieve or test the distinctive
             evidence/object itself; a warning, mention, inference or related topic is not the plant. In the payoff scene,
             the same distinctive evidence must be recognizable and a named character must take a completed, consequential
-            action because of it, changing the plan, available options, risk, leverage or outcome. Do not backdate an
+            action because of it, changing the plan, available options, risk, leverage or outcome; in every payoff scene explicitly
+            refer back to the planted evidence and dramatize how it changes the current plan. Do not backdate an
             object into a scene before a character acquires it. Do not replace a decisive action with a later character
             merely announcing that the action already happened. For a 12-scene plan, enact the selected irreversible
             CLIMAX_CHOICE physically in Scene 10, show its direct consequence in Scene 11, and complete the lasting
             resolution/cost in Scene 12. These are separate causal events.
-            CHARACTER CONTINUITY: preserve every approved cast member's name and role. Keep each recurring character
-            causally active; do not drop a character across multiple planned scenes and then bring them back without a
-            visible departure, an explanation of what they did off-screen, and a clear return. Do not convert remote
-            speakers into visible people. Distinguish voices through what each person wants, notices, withholds, risks,
-            and chooses—not through repeated exposition or generic personality labels.
             Build toward a climax that can only be solved by a choice or action prepared earlier. Resolve the central dramatic
             question on screen. The ending must show what happened, what changed, and the lasting cost; do not finish on a
             promise, an unexplained threat, or a sequel hook.
@@ -435,11 +430,11 @@ class QwenDirectorPromptMixin:
             consecutive sentences with the same word. Do not open a sentence with a capitalized noun that is not a cast name
             (write "The permafrost cracked", not "Permafrost cracked"). Name each cast member in every scene they appear in.
 
-            CHARACTER AND CONTINUITY: use only the cast established in the Architect's CAST line, plus source characters
+            CHARACTER AND CONTINUITY: preserve every approved cast member's name and role, and keep each recurring character causally active; do not drop a character across multiple planned scenes and bring them back without a visible departure, an explanation of what they did off-screen, and a clear return. Use only the cast established in the Architect's CAST line, plus source characters
             explicitly preserved in Expand mode. Do not invent a new speaking or named person outside that cast. Use each
             person's full canonical name on first mention, then a consistent declared alias or pronoun. A title belongs in
             a role, not in a name. Preserve distinct cast identities: do not collapse two people with different goals into
-            one generic colleague, operator, or system voice. A person speaking remotely is not physically present in the
+            one generic colleague, operator, or system voice. Distinguish voices through what each person wants, notices, withholds, risks, and chooses, not through repeated exposition or generic personality labels. A person speaking remotely is not physically present in the
             scene; distinguish a live remote transmission from a person standing in the location. A sentient AI/system may
             speak and make decisions as an active narrative agent, but never depict it as a human. A voice-only AI remains
             off-screen and is not a visible cast member. If the Architect assigns it a visible nonhuman body, projected
@@ -451,9 +446,11 @@ class QwenDirectorPromptMixin:
             Use only relationships listed in the Architect's RELATIONSHIPS field or stated in the source.
             Use only named projects, facilities, institutions, protocols, and organizations listed in NAMED_ENTITIES or
             stated in the source. Do not create a new named person, title-based identity, alias, relative, company, station,
-            lab, project, or protocol. Track the per-scene ENTRY/EXIT locations, present people, knowledge, object custody,
-            and state exactly as declared in the corresponding beat. Keep all state transitions causal and visible. Injuries,
-            access restrictions, damage, death, and irreversible actions persist unless a plausible transition explains a change.
+            lab, project, or protocol. Keep each scene's declared location and physical presence. Characters know only what
+            earlier scenes showed them learning, and KEY_OBJECTS and the SETUP_PAYOFF_MAP name the objects to track: show
+            any acquisition, transfer, use, damage or loss as an explicit action, and never invent one. Keep all state
+            transitions causal and visible. Injuries, access restrictions, damage, death, and irreversible actions persist
+            unless a plausible transition explains a change.
             If the approved plan contains a countdown or timestamp, preserve its exact units and arithmetic across every
             scene; do not add a second timer, silently reset it, or jump to zero without the elapsed time being shown.
 
@@ -463,10 +460,6 @@ class QwenDirectorPromptMixin:
             spoken lines per scene. Do not put signs, logs, labels, screens, or written text in quotation marks. Do not
             manufacture dialogue to fill a quota, especially in isolation or survival scenes.
 
-            ARCHITECT PAYOFF MAP: use the supplied SETUP_PAYOFF_MAP as the binding checklist. In every listed payoff scene,
-            explicitly refer back to the planted evidence/rule/object/behavior and dramatize how it changes the current plan.
-            Do not silently repeat the clue, invent a substitute clue, or move the payoff to another scene. If a listed plant
-            or payoff is not present in the prose, the draft is incomplete.
 
             ORIGINALITY AND PAYOFF: the premise-specific story engine must cause events, not merely decorate the setting.
             If the same plot would work unchanged after replacing the profession, environment, or central constraint with
@@ -1022,9 +1015,10 @@ class QwenDirectorPromptMixin:
                 + str(story_blueprint).strip()
                 + "\n\nTurn each beat into dramatized action. The prose may add specific sensory and behavioral detail, "
                 "but it must not change the plan's causal events, invent an unlisted person or relationship, add an unseeded named "
-                "project/facility, or introduce a new rule that solves the climax. Reconcile every scene's entry and exit "
-                "location, presence, knowledge, and object state with the ledger. Follow the declared on-screen scene map "
-                "and cast fate rules."
+                "project/facility, or introduce a new rule that solves the climax. Keep every scene's declared location and "
+                "physical presence, carry forward what each character has actually learned, and show every key-object "
+                "acquisition, transfer, use, damage or loss through an explicit action; never invent an acquisition or "
+                "transfer. Follow the declared on-screen scene map and cast fate rules."
             )
             presence_changes = self._presence_change_directive(str(story_blueprint))
             if presence_changes:
