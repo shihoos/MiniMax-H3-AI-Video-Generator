@@ -89,18 +89,8 @@ from planner.qwen_director_scene import QwenDirectorSceneMixin
 from planner.qwen_director_sanitize import QwenDirectorSanitizeMixin
 
 
-_ENTRY_FIELD_RE = re.compile(r"\s*ENTRY_(?:LOCATION|PRESENT|KNOWS|OBJECTS)=.*?;(?=\s*[A-Z_]+=)", re.S)
 
 
-def _strip_redundant_entry_fields(blueprint: str) -> str:
-    """Drop ENTRY_* fields of scenes 2+ (identical to the previous EXIT_*) to shrink the revision prompt."""
-    lines = []
-    for line in str(blueprint or "").splitlines():
-        match = re.match(r"\s*SCENE\s+(\d+)\s*:", line, re.I)
-        if match and int(match.group(1)) > 1:
-            line = _ENTRY_FIELD_RE.sub("", line)
-        lines.append(line)
-    return "\n".join(lines)
 
 
 class QwenDirector(
@@ -2353,222 +2343,6 @@ class QwenDirector(
         return text
 
     @staticmethod
-    def _story_blueprint_revision_context(blueprint: str, problems: list[str]) -> str:
-        """Give Qwen the complete rejected plan so one revision can patch it without story drift."""
-        original = str(blueprint or "").strip()
-        fields, beats, cast_line = _fields_and_beats(original)
-        if not beats or not cast_line:
-            return ""
-        affected: set[int] = set()
-        field_notes: list[str] = []
-        for problem in problems:
-            patterns = (
-                (r"scene\s+(\d+)\s+changes its physical location", "EVENT and EXIT_LOCATION"),
-                (r"scene\s+(\d+)\s+has no NEXT_CAUSE handoff", "NEXT_CAUSE"),
-                (r"scene\s+(\d+)\s+mid-scene (?:entry|exit)", "EVENT and boundary presence"),
-                (r"scene\s+(\d+)\s+death of", "EVENT and EXIT_PRESENT"),
-                (r"scene\s+(\d+)\s+repeats the preceding scene beat", "PURPOSE and EVENT"),
-            )
-            for pattern, label in patterns:
-                match = re.search(pattern, problem, re.I)
-                if match:
-                    number = int(match.group(1))
-                    if 1 <= number <= DIRECTOR_STORY_SCENES:
-                        affected.add(number)
-                        field_notes.append(f"S{number:02d}: repair only {label}")
-            handoff = re.search(r"scene\s+(\d+)\s+event is not anchored to the previous scene's NEXT_CAUSE", problem, re.I)
-            if handoff:
-                number = int(handoff.group(1))
-                if 1 <= number <= DIRECTOR_STORY_SCENES:
-                    affected.add(number)
-                    affected.add(max(1, number - 1))
-                    field_notes.append(f"S{number - 1:02d}/S{number:02d}: repair the causal handoff")
-
-        map_scenes: set[int] = set()
-        if any("SETUP_PAYOFF_MAP" in problem for problem in problems):
-            map_scenes.update(int(value) for value in re.findall(r"PLANT\s+Scene\s+(\d+)", fields.get("SETUP_PAYOFF_MAP", ""), re.I))
-            map_scenes.update(int(value) for value in re.findall(r"PAYOFF\s+Scene\s+(\d+)", fields.get("SETUP_PAYOFF_MAP", ""), re.I))
-            affected.update(n for n in map_scenes if 1 <= n <= DIRECTOR_STORY_SCENES)
-            field_notes.append("SETUP_PAYOFF_MAP and the EVENT fields of its exact plant/payoff scenes")
-
-        notes = "\n".join(dict.fromkeys(field_notes)) or "Only the exact validator findings listed in the revision request."
-        return (
-            "PREVIOUS PLAN — IMMUTABLE BASE. This is the complete rejected blueprint, not a suggestion.\n"
-            "IDENTITY LOCK: copy the CAST line exactly, including every canonical name, kind, role, wants, pressure, "
-            "voice, aliases and fate. Do not add, remove, rename, retype or reinterpret any cast member.\n"
-            "PLOT LOCK: copy every global plot field exactly, except SETUP_PAYOFF_MAP only when a setup/payoff finding "
-            "requires correcting the map. Preserve the original premise, story engine, reversal, climax choice and resolution.\n"
-            "SCENE LOCK: keep every scene and every field unchanged unless it is explicitly listed below as affected. "
-            "Do not move the climax, renumber scenes, merge scenes, or repeat a preceding EVENT.\n"
-            "AFFECTED SCENES / ALLOWED PATCH SCOPE:\n" + notes + "\n\n"
-            "FULL ORIGINAL BLUEPRINT (copy all unlisted lines/values verbatim; each scene's entry state equals the "
-            "previous scene's exit state and is omitted):\n" + _strip_redundant_entry_fields(original)
-        )
-
-    @staticmethod
-    def _merge_story_blueprint_revision(
-        original_blueprint: str,
-        revised_blueprint: str,
-        problems: list[str],
-        advisory_findings: list[str] | None = None,
-    ) -> str:
-        """Merge only validator-scoped corrections; preserve cast, plot frame and untouched scenes."""
-        original = str(original_blueprint or "").strip()
-        revised = str(revised_blueprint or "").strip()
-        old_fields, old_beats, old_cast = _fields_and_beats(original)
-        new_fields, new_beats, new_cast = _fields_and_beats(revised)
-        expected = int(DIRECTOR_STORY_SCENES)
-        required = set(range(1, expected + 1))
-        if not old_cast or not new_cast or set(old_beats) != required or set(new_beats) != required:
-            raise RuntimeError("Cannot safely merge Architect revision: original/revised blueprint structure is incomplete.")
-
-        candidate_state_errors = validate_blueprint_state_contract(revised, expected)
-        old_states = {n: parse_scene_state(old_beats[n]) for n in required}
-        new_states = {n: parse_scene_state(new_beats[n]) for n in required}
-        original_cast_entries = parse_cast(original)
-
-        def normalize_event(value: str) -> str:
-            return re.sub(r"[^a-z0-9]+", " ", str(value or "").casefold()).strip()
-
-        def boundary_pair_matches(left: str, right: str) -> bool:
-            """Only import a revised exit state when the candidate's next entry inherits it exactly."""
-            return normalize_event(left) == normalize_event(right)
-
-        def candidate_boundary_is_safe(scene_number: int, exit_key: str, next_entry_key: str) -> bool:
-            if scene_number >= expected:
-                return True
-            return boundary_pair_matches(
-                new_states[scene_number].get(exit_key, ""),
-                new_states[scene_number + 1].get(next_entry_key, ""),
-            )
-
-        # Never import a revision event that duplicates its preceding scene, even when
-        # the candidate happens to satisfy a different field-level validator.
-        repeated_candidate_scenes = {
-            n for n in range(2, expected + 1)
-            if normalize_event(new_states[n].get("EVENT", ""))
-            and normalize_event(new_states[n].get("EVENT", "")) == normalize_event(new_states[n - 1].get("EVENT", ""))
-        }
-        patched_fields = {key: value for key, value in old_fields.items()}
-        patched_states = {n: dict(state) for n, state in old_states.items()}
-
-        def candidate_has(pattern: str) -> bool:
-            return any(re.search(pattern, item, re.I) for item in candidate_state_errors)
-
-        # A changed payoff map is accepted only when every pair in the revised map is grounded
-        # by the revised plant/payoff EVENTs. The cast and all other plot fields remain locked.
-        has_map_problem = any("SETUP_PAYOFF_MAP" in item for item in problems)
-        if has_map_problem:
-            candidate_map_errors = [item for item in candidate_state_errors if "SETUP_PAYOFF_MAP" in item]
-            pair_text = new_fields.get("SETUP_PAYOFF_MAP", "")
-            map_scenes = set(int(x) for x in re.findall(r"(?:PLANT|PAYOFF)\s+Scene\s+(\d+)", pair_text, re.I))
-            if pair_text and not candidate_map_errors and not (map_scenes & repeated_candidate_scenes):
-                patched_fields["SETUP_PAYOFF_MAP"] = pair_text
-                for number in map_scenes:
-                    if number in required:
-                        patched_states[number]["EVENT"] = new_states[number].get("EVENT", patched_states[number].get("EVENT", ""))
-
-        for problem in problems:
-            location = re.search(r"scene\s+(\d+)\s+changes its physical location", problem, re.I)
-            if location:
-                n = int(location.group(1))
-                if (
-                    n in required
-                    and n not in repeated_candidate_scenes
-                    and not candidate_has(rf"scene\s+{n:02d}\s+changes its physical location")
-                    and boundary_pair_matches(new_states[n].get("ENTRY_LOCATION", ""), old_states[n].get("ENTRY_LOCATION", ""))
-                    and candidate_boundary_is_safe(n, "EXIT_LOCATION", "ENTRY_LOCATION")
-                    and (
-                        n >= expected
-                        or _scene_local_transition_is_explained(
-                            new_states[n + 1].get("ENTRY_LOCATION", ""),
-                            old_states[n + 1].get("EXIT_LOCATION", ""),
-                            old_states[n + 1].get("EVENT", ""),
-                            original_cast_entries,
-                        )
-                    )
-                ):
-                    patched_states[n]["EVENT"] = new_states[n].get("EVENT", patched_states[n].get("EVENT", ""))
-                    patched_states[n]["EXIT_LOCATION"] = new_states[n].get("EXIT_LOCATION", patched_states[n].get("EXIT_LOCATION", ""))
-                    if n < expected:
-                        patched_states[n + 1]["ENTRY_LOCATION"] = new_states[n + 1].get("ENTRY_LOCATION", patched_states[n + 1].get("ENTRY_LOCATION", ""))
-
-            handoff = re.search(r"scene\s+(\d+)\s+has no NEXT_CAUSE handoff", problem, re.I)
-            if handoff:
-                n = int(handoff.group(1))
-                if n in required and new_states[n].get("NEXT_CAUSE", "").strip().casefold() not in {"", "none", "n/a", "resolved", "complete"}:
-                    patched_states[n]["NEXT_CAUSE"] = new_states[n]["NEXT_CAUSE"]
-
-            transition = re.search(
-                r"""scene\s+(\d+)\s+mid-scene (entry|exit) for ['"]([^'"]+)['"] has no character-specific EVENT anchor""",
-                problem, re.I,
-            )
-            if transition:
-                n = int(transition.group(1))
-                if n in required and n not in repeated_candidate_scenes and not candidate_has(rf"scene\s+{n:02d}\s+mid-scene"):
-                    patched_states[n]["EVENT"] = new_states[n].get("EVENT", patched_states[n].get("EVENT", ""))
-                    patched_states[n]["ON_SCREEN_PRESENT"] = new_states[n].get("ON_SCREEN_PRESENT", patched_states[n].get("ON_SCREEN_PRESENT", ""))
-                    if candidate_boundary_is_safe(n, "EXIT_PRESENT", "ENTRY_PRESENT"):
-                        patched_states[n]["EXIT_PRESENT"] = new_states[n].get("EXIT_PRESENT", patched_states[n].get("EXIT_PRESENT", ""))
-                        if n < expected:
-                            patched_states[n + 1]["ENTRY_PRESENT"] = new_states[n + 1].get("ENTRY_PRESENT", patched_states[n + 1].get("ENTRY_PRESENT", ""))
-                    if transition.group(2).casefold() == "entry" and n > 1 and candidate_boundary_is_safe(n - 1, "EXIT_PRESENT", "ENTRY_PRESENT"):
-                        patched_states[n - 1]["EXIT_PRESENT"] = new_states[n - 1].get("EXIT_PRESENT", patched_states[n - 1].get("EXIT_PRESENT", ""))
-                        patched_states[n]["ENTRY_PRESENT"] = new_states[n].get("ENTRY_PRESENT", patched_states[n].get("ENTRY_PRESENT", ""))
-
-            death = re.search(r"scene\s+(\d+)\s+death of", problem, re.I)
-            if death:
-                n = int(death.group(1))
-                if n in required and n not in repeated_candidate_scenes and not candidate_has(rf"scene\s+{n:02d}\s+death of"):
-                    patched_states[n]["EVENT"] = new_states[n].get("EVENT", patched_states[n].get("EVENT", ""))
-                    if candidate_boundary_is_safe(n, "EXIT_PRESENT", "ENTRY_PRESENT"):
-                        patched_states[n]["EXIT_PRESENT"] = new_states[n].get("EXIT_PRESENT", patched_states[n].get("EXIT_PRESENT", ""))
-                        if n < expected:
-                            patched_states[n + 1]["ENTRY_PRESENT"] = new_states[n + 1].get("ENTRY_PRESENT", patched_states[n + 1].get("ENTRY_PRESENT", ""))
-
-            repeat = re.search(r"scene\s+(\d+)\s+repeats the preceding scene beat", problem, re.I)
-            if repeat:
-                n = int(repeat.group(1))
-                new_event = normalize_event(new_states[n].get("EVENT", ""))
-                prior_event = normalize_event(new_states[n - 1].get("EVENT", "")) if n > 1 else ""
-                if n in required and n not in repeated_candidate_scenes and new_event and new_event != prior_event:
-                    # Only replace the event/purpose; do not import a regenerated ending or identity.
-                    patched_states[n]["EVENT"] = new_states[n].get("EVENT", old_states[n].get("EVENT", ""))
-                    patched_states[n]["PURPOSE"] = new_states[n].get("PURPOSE", old_states[n].get("PURPOSE", ""))
-
-        # Causal mismatch is wording-sensitive. Accept a revised cause/event pair only if the
-        # candidate no longer produces the advisory finding for that exact transition.
-        for item in advisory_findings or []:
-            handoff = re.search(r"scene\s+(\d+)\s+event is not anchored to the previous scene's NEXT_CAUSE", item, re.I)
-            if not handoff:
-                continue
-            n = int(handoff.group(1))
-            if 1 <= n <= expected and n not in repeated_candidate_scenes and not any(
-                re.search(rf"scene\s+{n:02d}\s+event is not anchored to the previous scene's NEXT_CAUSE", warning, re.I)
-                for warning in candidate_state_errors
-            ):
-                patched_states[n]["EVENT"] = new_states[n].get("EVENT", patched_states[n].get("EVENT", ""))
-                if n > 1:
-                    patched_states[n - 1]["NEXT_CAUSE"] = new_states[n - 1].get("NEXT_CAUSE", patched_states[n - 1].get("NEXT_CAUSE", ""))
-
-        # Emit the original CAST and global fields, with only explicitly approved field patches.
-        field_order = list(old_fields)
-        lines = [old_cast]
-        for key in field_order:
-            lines.append(f"{key}: {patched_fields.get(key, old_fields[key])}")
-        scene_order = (
-            "PURPOSE", "ENTRY_LOCATION", "ENTRY_PRESENT", "ON_SCREEN_PRESENT",
-            "EVENT", "EXIT_LOCATION", "EXIT_PRESENT", "NEXT_CAUSE",
-        )
-        for number in range(1, expected + 1):
-            state = patched_states[number]
-            parts = [f"{key}={state.get(key, 'none') or 'none'}" for key in scene_order]
-            lines.append(f"SCENE {number:02d}: " + "; ".join(parts))
-        merged = "\n".join(lines)
-        # Reconcile on-screen scene ranges without changing canonical identities/metadata.
-        return reconcile_cast_scenes(merged, expected)
-
-    @staticmethod
     def _revision_feedback(
         problems: list[str],
         subject: str,
@@ -3767,6 +3541,47 @@ class QwenDirector(
                     flush=True,
                 )
                 data, current = trial, trial_findings
+        # 1b. The same rule one step further: a character whose declared fate is "dies in scene N" is not physically
+        # present in any later scene. Qwen often keeps listing them, and the text-level CAST trim then turns that
+        # single defect into one confusing "CAST omits it" finding per later scene. Remove the dead character from
+        # the later presence lists on the JSON itself, under the same acceptance rule as above.
+        for member in [m for m in (data.get("cast") or []) if isinstance(m, dict)]:
+            if str(member.get("fate", "")).casefold() != "dies":
+                continue
+            try:
+                death_scene = int(member.get("death_scene") or 0)
+            except (TypeError, ValueError):
+                continue
+            scenes = data.get("scenes") or []
+            if not 1 <= death_scene < len(scenes):
+                continue
+            who = {"name": str(member.get("name", "")), "aliases": list(member.get("aliases") or [])}
+            trial = copy.deepcopy(data)
+            removed: list[int] = []
+            for index in range(death_scene, len(scenes)):
+                scene = trial["scenes"][index]
+                if not isinstance(scene, dict):
+                    continue
+                for key in ("entry_present", "on_screen_present", "exit_present"):
+                    present = scene.get(key)
+                    if isinstance(present, list):
+                        kept = [w for w in present if not _name_is_present(str(w), who)]
+                        if len(kept) != len(present):
+                            scene[key] = kept
+                            if index + 1 not in removed:
+                                removed.append(index + 1)
+            if not removed:
+                continue
+            trial_findings = self._blueprint_findings(mode, user_input, trial, source_character_names)
+            old_set = set(current)
+            introduced = [f for f in trial_findings if f not in old_set and not any(m in str(f) for m in advisory)]
+            blocking = lambda items: sum(1 for f in items if not any(m in str(f) for m in advisory))
+            if blocking(trial_findings) <= blocking(current) and not introduced:
+                print(
+                    f"[QWEN] story_architecture fate_reconciled dead={member.get('name')!r} removed_from_scenes={removed}; no model call",
+                    flush=True,
+                )
+                data, current = trial, trial_findings
         # The previous automatic map relocation searched candidate scene numbers until the aggregate
         # validator returned fewer map errors. That can mistake a related topic for a completed plant/payoff
         # (e.g. a relay inspection becomes the payoff for a broken-keycard discovery). Keep the map unchanged;
@@ -3972,67 +3787,42 @@ class QwenDirector(
         *,
         source_character_names: list[str] | None = None,
     ) -> str:
-        """One primary Architect pass; at most one revision after a returned plan fails a hard gate."""
+        """One primary Architect pass; at most one structured patch after a returned plan fails a hard gate."""
         self._architect_needs_review = []
         self._author_needs_review = []
-        feedback = ""
-        revision_base = None
-        revision_problems: list[str] | None = None
-        revision_advisories: list[str] | None = None
         for attempt in range(int(STORY_ARCHITECT_REVISION_RETRIES) + 1):
             try:
                 return self._generate_story_blueprint_attempt(
-                    mode, user_input, source_character_names=source_character_names, feedback=feedback,
-                    revision_base=revision_base,
-                    revision_problems=revision_problems,
-                    revision_advisories=revision_advisories,
+                    mode, user_input, source_character_names=source_character_names,
                 )
             except self._BlueprintRejected as rejection:
-                if attempt >= int(STORY_ARCHITECT_REVISION_RETRIES):
+                base_data = getattr(self, "_last_blueprint_data", None)
+                if attempt >= int(STORY_ARCHITECT_REVISION_RETRIES) or not isinstance(base_data, dict):
                     raise
                 problems = list(getattr(self, "_last_story_quality_errors", None) or []) or [str(rejection)]
-                previous_context = self._story_blueprint_revision_context(rejection.blueprint, problems)
                 advisory_findings = list(getattr(self, "_last_story_blueprint_warnings", None) or [])
-                revision_base = rejection.blueprint
                 if isinstance(getattr(self, "_qwen_telemetry", None), dict):
                     self._qwen_telemetry["architect_revision_cycles"] = int(
                         self._qwen_telemetry.get("architect_revision_cycles", 0) or 0
                     ) + 1
-                revision_problems = problems
-                revision_advisories = advisory_findings
-                base_data = getattr(self, "_last_blueprint_data", None)
-                if STORY_ARCHITECT_STRUCTURED_OUTPUT and isinstance(base_data, dict):
-                    affected = self._patch_affected_scenes(problems, base_data)
-                    plot_fields = self._patch_affected_plot_fields(problems)
-                    revision_mode = (
-                        "scene_field_map_patch" if affected and plot_fields and any("SETUP_PAYOFF_MAP" in str(p) for p in problems)
-                        else "scene_and_field_patch" if affected and plot_fields
-                        else "scene_map_patch" if affected and any("SETUP_PAYOFF_MAP" in str(p) for p in problems)
-                        else "scene_patch" if affected
-                        else "field_map_patch" if plot_fields and any("SETUP_PAYOFF_MAP" in str(p) for p in problems)
-                        else "field_patch" if plot_fields
-                        else "map_patch"
-                    )
-                    print(
-                        f"[QWEN] story_architecture revision={attempt + 1}/{int(STORY_ARCHITECT_REVISION_RETRIES)} "
-                        f"reason_count={len(problems)} mode={revision_mode} scenes={affected} fields={plot_fields}",
-                        flush=True,
-                    )
-                    return self._patch_story_blueprint(
-                        mode, user_input, base_data, problems,
-                        source_character_names=source_character_names,
-                        advisory_findings=advisory_findings,
-                    )
-                feedback = self._revision_feedback(
-                    problems,
-                    "story plan",
-                    previous_plan_context=previous_context,
-                    advisory_findings=advisory_findings,
-                )
+                affected = self._patch_affected_scenes(problems, base_data)
+                plot_fields = self._patch_affected_plot_fields(problems)
+                has_map = any("SETUP_PAYOFF_MAP" in str(p) for p in problems)
+                revision_mode = "_and_".join(
+                    part for part in (
+                        "scene" if affected else "", "field" if plot_fields else "",
+                    ) if part
+                ) or "map"
                 print(
                     f"[QWEN] story_architecture revision={attempt + 1}/{int(STORY_ARCHITECT_REVISION_RETRIES)} "
-                    f"reason_count={len(problems)}",
+                    f"reason_count={len(problems)} mode={revision_mode}{'_map' if has_map and revision_mode != 'map' else ''}_patch "
+                    f"scenes={affected} fields={plot_fields}",
                     flush=True,
+                )
+                return self._patch_story_blueprint(
+                    mode, user_input, base_data, problems,
+                    source_character_names=source_character_names,
+                    advisory_findings=advisory_findings,
                 )
         raise RuntimeError("Story Architect produced no plan.")  # unreachable; keeps the type checker honest
 
@@ -4042,13 +3832,9 @@ class QwenDirector(
         user_input: str,
         *,
         source_character_names: list[str] | None = None,
-        feedback: str = "",
-        revision_base: str | None = None,
-        revision_problems: list[str] | None = None,
-        revision_advisories: list[str] | None = None,
     ) -> str:
         """Create one compact 12-scene plan with a hard Qwen reasoning-token budget."""
-        from planner.qwen_director_runtime import DIRECTOR_VLLM_SEED, NO_THINK_SUFFIX, StoryTruncated
+        from planner.qwen_director_runtime import DIRECTOR_VLLM_SEED, StoryTruncated
 
         call_name = (
             "ai_story_architecture_pass"
@@ -4060,53 +3846,13 @@ class QwenDirector(
         except OSError:
             pass
         structured = bool(STORY_ARCHITECT_STRUCTURED_OUTPUT)
-        is_revision = bool(revision_base)
-        if is_revision and structured:
-            system_prompt = self._story_blueprint_revision_system(mode)
-        else:
-            system_prompt = self._story_blueprint_system(mode, structured=structured)
+        system_prompt = self._story_blueprint_system(mode, structured=structured)
         user_prompt = self._story_blueprint_user(
             mode,
             user_input,
             source_character_names=source_character_names,
-        ) + feedback
-        if is_revision:
-            # The revision must still fit a complete 12-scene JSON reply in the context window.
-            # Log the exact budget and shed optional text before the call rather than being truncated mid-JSON.
-            needed = 3600
-            def _budget() -> tuple[int, int]:
-                # This text-mode compatibility path disables thinking on revision, so count the exact
-                # no-think user suffix and the same chat template that _post_chat will send.
-                counted_user = user_prompt.rstrip() + NO_THINK_SUFFIX
-                prompt_count, _effective = self._available_output_tokens(
-                    system_prompt,
-                    counted_user,
-                    minimum_completion=400,
-                    enable_thinking=False,
-                )
-                return prompt_count, int(DIRECTOR_N_CTX) - prompt_count - 128
-            prompt_tokens, room = _budget()
-            if room < needed:
-                user_prompt = re.sub(r"\nADVISORY handoffs to review:[^\n]*", "", user_prompt)
-                prompt_tokens, room = _budget()
-            print(
-                f"[QWEN] story_architecture revision_budget context={int(DIRECTOR_N_CTX)} "
-                f"prompt_tokens={prompt_tokens} completion_room={room} needed_minimum={needed} thinking=False",
-                flush=True,
-            )
-            if room < needed:
-                reason = (
-                    f"{call_name} revision prompt is {prompt_tokens} exact chat-template tokens and leaves only {room} "
-                    f"for the completion in a {int(DIRECTOR_N_CTX)}-token context; the complete 12-scene revision "
-                    f"requires approximately {needed}. Refusing a revision that would be predictably truncated."
-                )
-                self._last_story_quality_errors = [reason]
-                self._save_story_run_diagnostics(status="failed", stage="ai_story_architect_budget", reason=reason)
-                raise RuntimeError(reason)
-        self._emit_progress(
-            "Architect",
-            "conditional revision plan" if is_revision else "initial 12-scene blueprint",
         )
+        self._emit_progress("Architect", "initial 12-scene blueprint")
         print(
             f"[QWEN] story_architecture=bounded thinking_budget={DIRECTOR_STORY_PLAN_THINKING_BUDGET} "
             f"max_tokens={DIRECTOR_STORY_PLAN_MAX_TOKENS} "
@@ -4126,7 +3872,6 @@ class QwenDirector(
                     int(DIRECTOR_STORY_PLAN_MAX_TOKENS),
                     int(DIRECTOR_STORY_MAX_TOKENS),
                 ),
-                disable_thinking=is_revision,
                 seed=(
                     DIRECTOR_VLLM_SEED
                     if mode == EXPAND_USER_STORY_MODE
@@ -4142,10 +3887,6 @@ class QwenDirector(
             raw = str(exc.partial or "")
             try:
                 blueprint = self._normalize_story_blueprint(self._blueprint_json_to_text(raw), DIRECTOR_STORY_SCENES)
-                if revision_base:
-                    blueprint = self._merge_story_blueprint_revision(
-                        revision_base, blueprint, revision_problems or [], revision_advisories,
-                    )
                 self._validate_story_blueprint_contract(
                     mode,
                     blueprint,
@@ -4169,14 +3910,9 @@ class QwenDirector(
                 self._save_story_run_diagnostics(status="failed", stage="ai_story_architect_validation", reason=reason)
                 raise RuntimeError(reason) from plan_error
         blueprint = ""
-        if not is_revision:
-            self._last_blueprint_data = self._prepare_blueprint_json_data(raw) if structured else None
+        self._last_blueprint_data = self._prepare_blueprint_json_data(raw) if structured else None
         try:
             blueprint = self._normalize_story_blueprint(self._blueprint_json_to_text(raw), DIRECTOR_STORY_SCENES)
-            if revision_base:
-                blueprint = self._merge_story_blueprint_revision(
-                    revision_base, blueprint, revision_problems or [], revision_advisories,
-                )
             self._validate_story_blueprint_contract(
                 mode,
                 blueprint,
