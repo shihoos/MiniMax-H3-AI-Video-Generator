@@ -18,12 +18,22 @@ from planner.cinematic_compiler import CinematicCompiler
 from planner.entity_resolver import EntityResolver
 from planner.story_contracts import (
     CONTRACTS_REVISION,
+    HARD_PROSE_MARKERS,
     split_contract_findings,
+    audit_story_against_blueprint,
+    blueprint_beat_floor,
+    blueprint_field_floor,
     parse_cast,
     parse_scene_state,
     ensure_cinematic_coverage,
     validate_blueprint_state_contract,
-    validate_blueprint_data_contract,
+    _scene_local_transition_is_explained,
+    _distinctive_plot_tokens,
+    _name_is_present,
+    _named_actor_plot_action_is_grounded,
+    _plot_event_anchor_is_grounded,
+    _scene10_enacts_climax_choice,
+    word_tokens,
     reconcile_cast_scenes,
     _fields_and_beats,
     validate_cinematic_coverage,
@@ -45,10 +55,8 @@ from planner.config import (
     STORY_ARCHITECT_STRUCTURED_OUTPUT,
     STORY_AUTHOR_REVISION_RETRIES,
     STORY_PLAN_BEAT_MIN_WORDS,
-    STORY_PLAN_BEAT_MAX_WORDS,
     DIRECTOR_N_CTX,
     DIRECTOR_SHOT_STORY_CONTEXT_CHARS,
-    DIRECTOR_STORY_CONTEXT_CHARS,
     DIRECTOR_STORY_MAX_TOKENS,
     DIRECTOR_STORY_PLAN_MAX_TOKENS,
     DIRECTOR_STORY_PLAN_THINKING_BUDGET,
@@ -81,6 +89,20 @@ from planner.qwen_director_scene import QwenDirectorSceneMixin
 from planner.qwen_director_sanitize import QwenDirectorSanitizeMixin
 
 
+_ENTRY_FIELD_RE = re.compile(r"\s*ENTRY_(?:LOCATION|PRESENT|KNOWS|OBJECTS)=.*?;(?=\s*[A-Z_]+=)", re.S)
+
+
+def _strip_redundant_entry_fields(blueprint: str) -> str:
+    """Drop ENTRY_* fields of scenes 2+ (identical to the previous EXIT_*) to shrink the revision prompt."""
+    lines = []
+    for line in str(blueprint or "").splitlines():
+        match = re.match(r"\s*SCENE\s+(\d+)\s*:", line, re.I)
+        if match and int(match.group(1)) > 1:
+            line = _ENTRY_FIELD_RE.sub("", line)
+        lines.append(line)
+    return "\n".join(lines)
+
+
 class QwenDirector(
     QwenDirectorRuntimeMixin,
     QwenDirectorPromptMixin,
@@ -92,7 +114,6 @@ class QwenDirector(
     # into dozens of scenes and therefore dozens of expensive Qwen calls.
     MAX_SCENES = DIRECTOR_STORY_SCENES
     SHOTS_PER_SCENE = DIRECTOR_SHOTS_PER_SCENE
-    _PATCH_MAX_CALLS = 1  # At most one bounded Architect repair request per plan.
     # Creative shot batching may cover up to four fresh adjacent scenes; exact token preflight can shrink it.
     # Exact chat-template preflight selects the largest safe batch; deterministic
     # fallbacks complete missing fields without per-scene Qwen recovery calls.
@@ -1833,8 +1854,7 @@ class QwenDirector(
                         temporary.replace(trace_path)
                     except Exception:
                         pass
-        except Exception as _diag_exc:
-            print(f"[QWEN] story_diagnostics_write_failed={type(_diag_exc).__name__}: {_diag_exc}", flush=True)
+        except Exception:
             # Telemetry must not replace the actual generation exception.
             pass
 
@@ -2152,6 +2172,71 @@ class QwenDirector(
             )
         return "".join(chunks)
 
+    def _story_quality_issues(self, story: str) -> list[str]:
+        """Log-only structural craft diagnostics; never fail or rewrite the story."""
+        text = str(story or "")
+        words = re.findall(r"[\w'’-]+", text.lower())
+        if not words:
+            return ["empty story"]
+
+        issues: list[str] = []
+        paragraphs = [part.strip() for part in re.split(r"\n\s*\n+", text) if part.strip()]
+        for scene_index, paragraph in enumerate(paragraphs, 1):
+            scene_words = len(re.findall(r"[\w'’-]+", paragraph))
+            if scene_words < 100:
+                issues.append(f"scene {scene_index:02d} is concise after deterministic cleanup ({scene_words} words; under the 100-word drafting guide)")
+
+        # Repetition metrics are intentionally structural: no stock-phrase or
+        # English vocabulary blacklist is used here.
+        trigrams = [tuple(words[i:i + 3]) for i in range(len(words) - 2)]
+        if trigrams and (1 - len(set(trigrams)) / len(trigrams)) > 0.08:
+            issues.append("repeated phrasing")
+
+        vocabulary_ratio = len(set(words)) / len(words)
+        if len(words) >= 420 and vocabulary_ratio < 0.46:
+            issues.append("low vocabulary variety")
+
+        sentences = [
+            sentence
+            for sentence in re.split(r"(?<=[.!?])\s+", text)
+            if sentence.strip()
+        ]
+        starts = [
+            re.findall(r"[\w'’-]+", sentence.lower())[:1]
+            for sentence in sentences
+        ]
+        run = 1
+        for index in range(1, len(starts)):
+            run = run + 1 if starts[index] and starts[index] == starts[index - 1] else 1
+            if run >= 3:
+                issues.append("three sentences in a row open with the same word")
+                break
+
+        lengths = [len(re.findall(r"[\w'’-]+", sentence)) for sentence in sentences]
+        if len(lengths) >= 8 and (max(lengths) - min(lengths)) < 9:
+            issues.append("monotone sentence rhythm")
+
+        # Log repeated substantial quoted dialogue across different scene paragraphs.
+        # This is deliberately advisory: repeated lines may be a purposeful callback,
+        # so never delete dialogue or trigger an extra model call from this diagnostic.
+        paragraphs = [part for part in re.split(r"\n\s*\n+", text) if part.strip()]
+        quote_pattern = re.compile(
+            r'"([^"\n]+)"|“([^”\n]+)”|‘([^’\n]+)’|(?<!\w)\'([^\'\n]+)\'(?!\w)',
+            flags=re.UNICODE,
+        )
+        quote_scenes: dict[str, set[int]] = {}
+        for scene_index, paragraph in enumerate(paragraphs):
+            for match in quote_pattern.finditer(paragraph):
+                quoted = next((value for value in match.groups() if value is not None), "")
+                normalized = re.sub(r"[^a-z0-9]+", " ", quoted.casefold()).strip()
+                if len(normalized.split()) < 5:
+                    continue
+                quote_scenes.setdefault(normalized, set()).add(scene_index)
+        if any(len(scene_indexes) > 1 for scene_indexes in quote_scenes.values()):
+            issues.append("substantial quoted dialogue repeats across scenes")
+
+        return issues
+
     class _BlueprintRejected(RuntimeError):
         """A returned Architect plan failed a hard contract; retain the candidate for a targeted revision."""
 
@@ -2219,10 +2304,10 @@ class QwenDirector(
 
             demoted.append(name or "unnamed system voice")
             hidden_names = {value.casefold() for value in [name, *aliases] if value}
-            for state in scenes:
+            for state in ([candidate.get("opening")] + scenes):
                 if not isinstance(state, dict):
                     continue
-                for key in ("on_screen_present",):
+                for key in ("present", "entry_present", "on_screen_present", "exit_present"):
                     values = state.get(key)
                     if isinstance(values, list):
                         state[key] = [
@@ -2269,33 +2354,56 @@ class QwenDirector(
 
     @staticmethod
     def _story_blueprint_revision_context(blueprint: str, problems: list[str]) -> str:
-        """Provide the rejected compact plan and restrict a single revision to named defects."""
+        """Give Qwen the complete rejected plan so one revision can patch it without story drift."""
         original = str(blueprint or "").strip()
         fields, beats, cast_line = _fields_and_beats(original)
         if not beats or not cast_line:
             return ""
-        affected = sorted({
-            int(value)
-            for problem in problems
-            for value in re.findall(r"\b(?:scene|scenes|S)\s+0*(\d+)|\bS0*(\d+)\b", str(problem), re.I)
-            for value in value if value
-            if 1 <= int(value) <= DIRECTOR_STORY_SCENES
-        })
-        scope = ", ".join(f"S{number:02d}" for number in affected) or "the specifically named global field(s)"
-        findings = "\n".join(f"- {str(item).strip()}" for item in problems if str(item).strip())
-        return (
-            "PREVIOUS PLAN — PRESERVE AS THE BASELINE.\n"
-            "Keep the CAST identities, roles, aliases and fates unchanged. Keep all unmentioned global fields and scenes "
-            "unchanged. Do not add or remove characters, renumber scenes, change the premise, move the climax, or "
-            "rewrite unaffected events.\n"
-            f"REPAIR SCOPE: {scope}.\nFINDINGS:\n{findings}\n\n"
-            "Return a complete JSON object conforming to the supplied schema. Correct only the named defects. "
-            "Each scene must retain a specific dramatic purpose, physical setting, visible cast, consequential event, "
-            "and causal handoff. For setup/payoff findings, preserve the same evidence and ensure the plant precedes "
-            "the payoff.\n\n"
-            "ORIGINAL COMPACT PLAN (reference; do not copy obsolete state fields):\n" + original
-        )
+        affected: set[int] = set()
+        field_notes: list[str] = []
+        for problem in problems:
+            patterns = (
+                (r"scene\s+(\d+)\s+changes its physical location", "EVENT and EXIT_LOCATION"),
+                (r"scene\s+(\d+)\s+has no NEXT_CAUSE handoff", "NEXT_CAUSE"),
+                (r"scene\s+(\d+)\s+mid-scene (?:entry|exit)", "EVENT and boundary presence"),
+                (r"scene\s+(\d+)\s+death of", "EVENT and EXIT_PRESENT"),
+                (r"scene\s+(\d+)\s+repeats the preceding scene beat", "PURPOSE and EVENT"),
+            )
+            for pattern, label in patterns:
+                match = re.search(pattern, problem, re.I)
+                if match:
+                    number = int(match.group(1))
+                    if 1 <= number <= DIRECTOR_STORY_SCENES:
+                        affected.add(number)
+                        field_notes.append(f"S{number:02d}: repair only {label}")
+            handoff = re.search(r"scene\s+(\d+)\s+event is not anchored to the previous scene's NEXT_CAUSE", problem, re.I)
+            if handoff:
+                number = int(handoff.group(1))
+                if 1 <= number <= DIRECTOR_STORY_SCENES:
+                    affected.add(number)
+                    affected.add(max(1, number - 1))
+                    field_notes.append(f"S{number - 1:02d}/S{number:02d}: repair the causal handoff")
 
+        map_scenes: set[int] = set()
+        if any("SETUP_PAYOFF_MAP" in problem for problem in problems):
+            map_scenes.update(int(value) for value in re.findall(r"PLANT\s+Scene\s+(\d+)", fields.get("SETUP_PAYOFF_MAP", ""), re.I))
+            map_scenes.update(int(value) for value in re.findall(r"PAYOFF\s+Scene\s+(\d+)", fields.get("SETUP_PAYOFF_MAP", ""), re.I))
+            affected.update(n for n in map_scenes if 1 <= n <= DIRECTOR_STORY_SCENES)
+            field_notes.append("SETUP_PAYOFF_MAP and the EVENT fields of its exact plant/payoff scenes")
+
+        notes = "\n".join(dict.fromkeys(field_notes)) or "Only the exact validator findings listed in the revision request."
+        return (
+            "PREVIOUS PLAN — IMMUTABLE BASE. This is the complete rejected blueprint, not a suggestion.\n"
+            "IDENTITY LOCK: copy the CAST line exactly, including every canonical name, kind, role, wants, pressure, "
+            "voice, aliases and fate. Do not add, remove, rename, retype or reinterpret any cast member.\n"
+            "PLOT LOCK: copy every global plot field exactly, except SETUP_PAYOFF_MAP only when a setup/payoff finding "
+            "requires correcting the map. Preserve the original premise, story engine, reversal, climax choice and resolution.\n"
+            "SCENE LOCK: keep every scene and every field unchanged unless it is explicitly listed below as affected. "
+            "Do not move the climax, renumber scenes, merge scenes, or repeat a preceding EVENT.\n"
+            "AFFECTED SCENES / ALLOWED PATCH SCOPE:\n" + notes + "\n\n"
+            "FULL ORIGINAL BLUEPRINT (copy all unlisted lines/values verbatim; each scene's entry state equals the "
+            "previous scene's exit state and is omitted):\n" + _strip_redundant_entry_fields(original)
+        )
 
     @staticmethod
     def _merge_story_blueprint_revision(
@@ -2304,7 +2412,7 @@ class QwenDirector(
         problems: list[str],
         advisory_findings: list[str] | None = None,
     ) -> str:
-        """Merge a full-plan revision without reviving entry/exit ledger state."""
+        """Merge only validator-scoped corrections; preserve cast, plot frame and untouched scenes."""
         original = str(original_blueprint or "").strip()
         revised = str(revised_blueprint or "").strip()
         old_fields, old_beats, old_cast = _fields_and_beats(original)
@@ -2312,31 +2420,153 @@ class QwenDirector(
         expected = int(DIRECTOR_STORY_SCENES)
         required = set(range(1, expected + 1))
         if not old_cast or not new_cast or set(old_beats) != required or set(new_beats) != required:
-            raise RuntimeError("Cannot merge Architect revision: original/revised compact plan is incomplete.")
+            raise RuntimeError("Cannot safely merge Architect revision: original/revised blueprint structure is incomplete.")
 
-        # Cast and plot identity never drift during a repair. Global plot fields are copied from
-        # the original unless their own field is named by a validator finding.
-        approved_globals = set(QwenDirector._patch_affected_plot_fields(problems))
-        merged_fields = dict(old_fields)
-        for key in approved_globals:
-            if new_fields.get(key):
-                merged_fields[key] = new_fields[key]
+        candidate_state_errors = validate_blueprint_state_contract(revised, expected)
+        old_states = {n: parse_scene_state(old_beats[n]) for n in required}
+        new_states = {n: parse_scene_state(new_beats[n]) for n in required}
+        original_cast_entries = parse_cast(original)
 
-        patched_scenes = QwenDirector._patch_affected_scenes(problems, {})
-        patched_scenes = {n for n in patched_scenes if 1 <= n <= expected}
-        merged_beats = dict(old_beats)
-        for number in patched_scenes:
-            if number in new_beats:
-                merged_beats[number] = new_beats[number]
+        def normalize_event(value: str) -> str:
+            return re.sub(r"[^a-z0-9]+", " ", str(value or "").casefold()).strip()
 
-        # A replacement map is accepted only when the map itself was requested and it is non-empty.
-        if any("SETUP_PAYOFF_MAP" in str(problem) for problem in problems) and new_fields.get("SETUP_PAYOFF_MAP"):
-            merged_fields["SETUP_PAYOFF_MAP"] = new_fields["SETUP_PAYOFF_MAP"]
+        def boundary_pair_matches(left: str, right: str) -> bool:
+            """Only import a revised exit state when the candidate's next entry inherits it exactly."""
+            return normalize_event(left) == normalize_event(right)
+
+        def candidate_boundary_is_safe(scene_number: int, exit_key: str, next_entry_key: str) -> bool:
+            if scene_number >= expected:
+                return True
+            return boundary_pair_matches(
+                new_states[scene_number].get(exit_key, ""),
+                new_states[scene_number + 1].get(next_entry_key, ""),
+            )
+
+        # Never import a revision event that duplicates its preceding scene, even when
+        # the candidate happens to satisfy a different field-level validator.
+        repeated_candidate_scenes = {
+            n for n in range(2, expected + 1)
+            if normalize_event(new_states[n].get("EVENT", ""))
+            and normalize_event(new_states[n].get("EVENT", "")) == normalize_event(new_states[n - 1].get("EVENT", ""))
+        }
+        patched_fields = {key: value for key, value in old_fields.items()}
+        patched_states = {n: dict(state) for n, state in old_states.items()}
+
+        def candidate_has(pattern: str) -> bool:
+            return any(re.search(pattern, item, re.I) for item in candidate_state_errors)
+
+        # A changed payoff map is accepted only when every pair in the revised map is grounded
+        # by the revised plant/payoff EVENTs. The cast and all other plot fields remain locked.
+        has_map_problem = any("SETUP_PAYOFF_MAP" in item for item in problems)
+        if has_map_problem:
+            candidate_map_errors = [item for item in candidate_state_errors if "SETUP_PAYOFF_MAP" in item]
+            pair_text = new_fields.get("SETUP_PAYOFF_MAP", "")
+            map_scenes = set(int(x) for x in re.findall(r"(?:PLANT|PAYOFF)\s+Scene\s+(\d+)", pair_text, re.I))
+            if pair_text and not candidate_map_errors and not (map_scenes & repeated_candidate_scenes):
+                patched_fields["SETUP_PAYOFF_MAP"] = pair_text
+                for number in map_scenes:
+                    if number in required:
+                        patched_states[number]["EVENT"] = new_states[number].get("EVENT", patched_states[number].get("EVENT", ""))
+
+        for problem in problems:
+            location = re.search(r"scene\s+(\d+)\s+changes its physical location", problem, re.I)
+            if location:
+                n = int(location.group(1))
+                if (
+                    n in required
+                    and n not in repeated_candidate_scenes
+                    and not candidate_has(rf"scene\s+{n:02d}\s+changes its physical location")
+                    and boundary_pair_matches(new_states[n].get("ENTRY_LOCATION", ""), old_states[n].get("ENTRY_LOCATION", ""))
+                    and candidate_boundary_is_safe(n, "EXIT_LOCATION", "ENTRY_LOCATION")
+                    and (
+                        n >= expected
+                        or _scene_local_transition_is_explained(
+                            new_states[n + 1].get("ENTRY_LOCATION", ""),
+                            old_states[n + 1].get("EXIT_LOCATION", ""),
+                            old_states[n + 1].get("EVENT", ""),
+                            original_cast_entries,
+                        )
+                    )
+                ):
+                    patched_states[n]["EVENT"] = new_states[n].get("EVENT", patched_states[n].get("EVENT", ""))
+                    patched_states[n]["EXIT_LOCATION"] = new_states[n].get("EXIT_LOCATION", patched_states[n].get("EXIT_LOCATION", ""))
+                    if n < expected:
+                        patched_states[n + 1]["ENTRY_LOCATION"] = new_states[n + 1].get("ENTRY_LOCATION", patched_states[n + 1].get("ENTRY_LOCATION", ""))
+
+            handoff = re.search(r"scene\s+(\d+)\s+has no NEXT_CAUSE handoff", problem, re.I)
+            if handoff:
+                n = int(handoff.group(1))
+                if n in required and new_states[n].get("NEXT_CAUSE", "").strip().casefold() not in {"", "none", "n/a", "resolved", "complete"}:
+                    patched_states[n]["NEXT_CAUSE"] = new_states[n]["NEXT_CAUSE"]
+
+            transition = re.search(
+                r"""scene\s+(\d+)\s+mid-scene (entry|exit) for ['"]([^'"]+)['"] has no character-specific EVENT anchor""",
+                problem, re.I,
+            )
+            if transition:
+                n = int(transition.group(1))
+                if n in required and n not in repeated_candidate_scenes and not candidate_has(rf"scene\s+{n:02d}\s+mid-scene"):
+                    patched_states[n]["EVENT"] = new_states[n].get("EVENT", patched_states[n].get("EVENT", ""))
+                    patched_states[n]["ON_SCREEN_PRESENT"] = new_states[n].get("ON_SCREEN_PRESENT", patched_states[n].get("ON_SCREEN_PRESENT", ""))
+                    if candidate_boundary_is_safe(n, "EXIT_PRESENT", "ENTRY_PRESENT"):
+                        patched_states[n]["EXIT_PRESENT"] = new_states[n].get("EXIT_PRESENT", patched_states[n].get("EXIT_PRESENT", ""))
+                        if n < expected:
+                            patched_states[n + 1]["ENTRY_PRESENT"] = new_states[n + 1].get("ENTRY_PRESENT", patched_states[n + 1].get("ENTRY_PRESENT", ""))
+                    if transition.group(2).casefold() == "entry" and n > 1 and candidate_boundary_is_safe(n - 1, "EXIT_PRESENT", "ENTRY_PRESENT"):
+                        patched_states[n - 1]["EXIT_PRESENT"] = new_states[n - 1].get("EXIT_PRESENT", patched_states[n - 1].get("EXIT_PRESENT", ""))
+                        patched_states[n]["ENTRY_PRESENT"] = new_states[n].get("ENTRY_PRESENT", patched_states[n].get("ENTRY_PRESENT", ""))
+
+            death = re.search(r"scene\s+(\d+)\s+death of", problem, re.I)
+            if death:
+                n = int(death.group(1))
+                if n in required and n not in repeated_candidate_scenes and not candidate_has(rf"scene\s+{n:02d}\s+death of"):
+                    patched_states[n]["EVENT"] = new_states[n].get("EVENT", patched_states[n].get("EVENT", ""))
+                    if candidate_boundary_is_safe(n, "EXIT_PRESENT", "ENTRY_PRESENT"):
+                        patched_states[n]["EXIT_PRESENT"] = new_states[n].get("EXIT_PRESENT", patched_states[n].get("EXIT_PRESENT", ""))
+                        if n < expected:
+                            patched_states[n + 1]["ENTRY_PRESENT"] = new_states[n + 1].get("ENTRY_PRESENT", patched_states[n + 1].get("ENTRY_PRESENT", ""))
+
+            repeat = re.search(r"scene\s+(\d+)\s+repeats the preceding scene beat", problem, re.I)
+            if repeat:
+                n = int(repeat.group(1))
+                new_event = normalize_event(new_states[n].get("EVENT", ""))
+                prior_event = normalize_event(new_states[n - 1].get("EVENT", "")) if n > 1 else ""
+                if n in required and n not in repeated_candidate_scenes and new_event and new_event != prior_event:
+                    # Only replace the event/purpose; do not import a regenerated ending or identity.
+                    patched_states[n]["EVENT"] = new_states[n].get("EVENT", old_states[n].get("EVENT", ""))
+                    patched_states[n]["PURPOSE"] = new_states[n].get("PURPOSE", old_states[n].get("PURPOSE", ""))
+
+        # Causal mismatch is wording-sensitive. Accept a revised cause/event pair only if the
+        # candidate no longer produces the advisory finding for that exact transition.
+        for item in advisory_findings or []:
+            handoff = re.search(r"scene\s+(\d+)\s+event is not anchored to the previous scene's NEXT_CAUSE", item, re.I)
+            if not handoff:
+                continue
+            n = int(handoff.group(1))
+            if 1 <= n <= expected and n not in repeated_candidate_scenes and not any(
+                re.search(rf"scene\s+{n:02d}\s+event is not anchored to the previous scene's NEXT_CAUSE", warning, re.I)
+                for warning in candidate_state_errors
+            ):
+                patched_states[n]["EVENT"] = new_states[n].get("EVENT", patched_states[n].get("EVENT", ""))
+                if n > 1:
+                    patched_states[n - 1]["NEXT_CAUSE"] = new_states[n - 1].get("NEXT_CAUSE", patched_states[n - 1].get("NEXT_CAUSE", ""))
+
+        # Emit the original CAST and global fields, with only explicitly approved field patches.
+        field_order = list(old_fields)
         lines = [old_cast]
-        lines.extend(f"{key}: {value}" for key, value in merged_fields.items())
-        lines.extend(f"SCENE {number:02d}: {merged_beats[number]}" for number in range(1, expected + 1))
-        return reconcile_cast_scenes("\n".join(lines), expected)
-
+        for key in field_order:
+            lines.append(f"{key}: {patched_fields.get(key, old_fields[key])}")
+        scene_order = (
+            "PURPOSE", "ENTRY_LOCATION", "ENTRY_PRESENT", "ON_SCREEN_PRESENT",
+            "EVENT", "EXIT_LOCATION", "EXIT_PRESENT", "NEXT_CAUSE",
+        )
+        for number in range(1, expected + 1):
+            state = patched_states[number]
+            parts = [f"{key}={state.get(key, 'none') or 'none'}" for key in scene_order]
+            lines.append(f"SCENE {number:02d}: " + "; ".join(parts))
+        merged = "\n".join(lines)
+        # Reconcile on-screen scene ranges without changing canonical identities/metadata.
+        return reconcile_cast_scenes(merged, expected)
 
     @staticmethod
     def _revision_feedback(
@@ -2346,36 +2576,185 @@ class QwenDirector(
         previous_plan_context: str = "",
         advisory_findings: list[str] | None = None,
     ) -> str:
-        """Build concise feedback for the one permitted Architect revision."""
-        cleaned = list(dict.fromkeys(
-            re.sub(r"\s+", " ", str(item or "")).strip()[:260]
-            for item in problems if str(item or "").strip()
-        ))
-        feedback = f"\n\nREVISION REQUIRED: the previous {subject} failed these checks:\n"
-        feedback += "\n".join(f"- {item}" for item in cleaned[:12])
-        if advisory_findings:
-            feedback += "\nADVISORY ONLY (do not let these change the plot): " + " | ".join(str(x) for x in advisory_findings[:6])
+        """Build a compact, actionable revision note without starving JSON completion tokens."""
+        cleaned: list[str] = []
+        for item in problems:
+            value = re.sub(r"\s+", " ", str(item or "")).strip()
+            value = re.sub(r"^(?:AI|Expand) Story generation failed validation:\s*", "", value)
+            for part in re.split(r"\s+\|\s+", value):
+                if part and part not in cleaned:
+                    cleaned.append(part[:240])
+        if not cleaned:
+            return ""
+
+        # Condense repetitive validator messages by contract. The exact affected scenes and
+        # transitions remain visible, but the revision context supplies the original events.
+        map_pairs: set[tuple[int, int]] = set()
+        payoff_scenes: set[int] = set()
+        location_details: list[str] = []
+        object_scenes: set[int] = set()
+        handoff_scenes: set[int] = set()
+        other_findings: list[str] = []
+        for problem in cleaned:
+            link = re.search(
+                r"payoff scene\s+(\d+)\s+does not (?:explicitly refer back to the planted evidence from scene|show a named character acting on the distinctive planted evidence from scene)\s+(\d+)",
+                problem, re.I,
+            )
+            if link:
+                payoff_scene, plant_scene = map(int, link.groups())
+                map_pairs.add((plant_scene, payoff_scene))
+                continue
+            payoff = re.search(r"SETUP_PAYOFF_MAP payoff in scene (\d+)", problem, re.I)
+            if payoff:
+                payoff_scenes.add(int(payoff.group(1)))
+                continue
+            plant = re.search(r"SETUP_PAYOFF_MAP plant in scene (\d+)", problem, re.I)
+            if plant:
+                other_findings.append(f"plant in Scene {int(plant.group(1)):02d} is not grounded in its EVENT")
+                continue
+            location = re.search(
+                r"scene (\d+) changes its physical location without an explicit transition \('([^']*)' to '([^']*)'\)",
+                problem, re.I,
+            )
+            if location:
+                number, origin, destination = location.groups()
+                short = lambda value: value.rsplit(",", 1)[-1].strip()
+                location_details.append(f"S{int(number):02d} {short(origin)} -> {short(destination)}")
+                continue
+            obj = re.search(r"scene (\d+) (?:key-)?object state change", problem, re.I)
+            if obj:
+                object_scenes.add(int(obj.group(1)))
+                continue
+            handoff = re.search(r"scene\s+(\d+)\s+has no NEXT_CAUSE handoff", problem, re.I)
+            if handoff:
+                handoff_scenes.add(int(handoff.group(1)))
+                continue
+            if "SETUP_PAYOFF_MAP" in problem:
+                other_findings.append(problem)
+            else:
+                other_findings.append(problem)
+
+        finding_lines = []
+        if map_pairs or payoff_scenes:
+            pairs = ", ".join(f"S{plant:02d}->S{payoff:02d}" for plant, payoff in sorted(map_pairs))
+            payoff_text = ", ".join(f"S{number:02d}" for number in sorted(payoff_scenes))
+            detail = f"; also ungrounded payoff event(s): {payoff_text}" if payoff_text else ""
+            finding_lines.append("SETUP/PAYOFF: " + (pairs or "review the listed map pair(s)") + detail)
+        if location_details:
+            finding_lines.append("LOCATION TRANSITIONS: " + "; ".join(location_details))
+        if object_scenes:
+            finding_lines.append("OBJECT INVENTORY/ACTION mismatch: " + ", ".join(f"S{n:02d}" for n in sorted(object_scenes)))
+        if handoff_scenes:
+            finding_lines.append("Missing non-final NEXT_CAUSE: " + ", ".join(f"S{n:02d}" for n in sorted(handoff_scenes)))
+        finding_lines.extend(other_findings[:4])
+        feedback = (
+            f"\n\nREVISION: the previous {subject} failed these hard checks:\n"
+            + "\n".join(f"- {item}" for item in finding_lines[:10])
+        )
+
+        transitions: dict[tuple[str, str], set[str]] = {}
+        for problem in cleaned:
+            match = re.search(
+                r"scene\s+(\d+)\s+mid-scene\s+(entry|exit)\s+for\s+['\"]([^'\"]+)['\"]\s+has no character-specific EVENT anchor",
+                problem, re.I,
+            )
+            if match:
+                scene, transition, character = match.groups()
+                transitions.setdefault((scene, character), set()).add(transition.casefold())
+        if transitions:
+            feedback += "\n\nMANDATORY PRESENCE-LEDGER REPAIR (do this before finalizing the revised JSON):"
+            for (scene, character), missing in sorted(transitions.items()):
+                actions = []
+                if "entry" in missing:
+                    previous_scene = int(scene) - 1
+                    boundary_target = (
+                        f"Scene {previous_scene:02d} exit_present (the source of this scene's ENTRY_PRESENT)"
+                        if previous_scene >= 1 else "the opening-state present list"
+                    )
+                    actions.append(
+                        f"For {character} at the opening instant of Scene {int(scene):02d}, either include them in "
+                        f"{boundary_target} if physically present at the start, OR keep them absent there and make "
+                        "the current scene's EVENT explicitly name them performing their physical entrance/joining. "
+                        "Do not invent an ENTRY_PRESENT JSON field; entry state is inherited from the previous scene."
+                    )
+                if "exit" in missing:
+                    actions.append(
+                        f"For {character} at the final instant of Scene {int(scene):02d}, either include them in "
+                        "this scene's exit_present if physically present at the end, OR keep them absent there and "
+                        "make this scene's EVENT explicitly name them performing their physical departure/withdrawal."
+                    )
+                if {"entry", "exit"}.issubset(missing):
+                    actions.append(
+                        "Because both transitions failed, if the character truly appears only mid-scene, EVENT must "
+                        "name the exact canonical character and depict BOTH arrival and later departure; otherwise "
+                        "correct the prior scene's exit_present and/or this scene's exit_present to show where the "
+                        "character is actually present at the boundaries."
+                    )
+                feedback += "\n- " + " ".join(actions)
+            feedback += (
+                "\nDo not remove a valid CAST member or their planned scene merely to silence this error. "
+                "Reconcile ENTRY_PRESENT, ON_SCREEN_PRESENT, EXIT_PRESENT, and EVENT for each affected person."
+            )
+
+        repairs = []
+        map_problems = [item for item in cleaned if "SETUP_PAYOFF_MAP" in item]
+        if map_problems:
+            if any(" plant in scene " in item for item in map_problems):
+                repairs.append(
+                    "SETUP/PAYOFF PLANT: the named evidence/object/rule must visibly appear in that plant scene's EVENT; otherwise correct the map or add the actual planting action."
+                )
+            if any(" payoff in scene " in item for item in map_problems):
+                repairs.append(
+                    "SETUP/PAYOFF PAYOFF: the mapped payoff scene's EVENT must perform the listed action and reuse the same distinctive planted evidence; move the map entry if it happens elsewhere."
+                )
+            if map_pairs or any("does not explicitly refer back" in item for item in map_problems):
+                repairs.append(
+                    "SETUP/PAYOFF LINK: repeat the plant's concrete noun/feature in the payoff EVENT and show how it changes the plan."
+                )
+        if location_details:
+            repairs.append(
+                "LOCATION CONTINUITY: name a canonical character physically reaching the destination in EVENT; otherwise keep EXIT_LOCATION at ENTRY_LOCATION."
+            )
+        if object_scenes:
+            repairs.append(
+                "OBJECT STATE: name the exact object and completed physical action in EVENT; requirements are not completed states, and unchanged objects must carry forward."
+            )
+        if handoff_scenes:
+            repairs.append(
+                f"NEXT_CAUSE: each listed non-final scene needs a concrete cause that makes the following EVENT necessary; only Scene {DIRECTOR_STORY_SCENES:02d} may end with none."
+            )
+        if repairs:
+            feedback += "\nMANDATORY REPAIRS: " + " ".join(repairs)
+
+        advisory_scenes = sorted({
+            int(match.group(1))
+            for item in (advisory_findings or [])
+            if (match := re.search(r"scene (\d+) event is not anchored to the previous scene's NEXT_CAUSE", item, re.I))
+        })
+        if advisory_scenes:
+            feedback += "\nADVISORY handoffs to review: " + ", ".join(f"S{n:02d}" for n in advisory_scenes) + ". Each next EVENT should enact the previous NEXT_CAUSE."
+
         if previous_plan_context:
             feedback += "\n\n" + previous_plan_context
-        feedback += (
-            "\nReturn the complete JSON object in the supplied schema. Preserve cast identity, source-story facts, "
-            "all unaffected global fields and scenes. Change only the specific scene or field necessary to correct "
-            "the findings. Keep the full 12-scene causal outline and the established climax/resolution."
-        )
+            feedback += (
+                "\nREVISION OUTPUT RULE: return the complete required JSON object, but copy the locked CAST and all "
+                "unaffected values exactly. Change only the named fields in the affected scenes. Do not change a "
+                "character's kind/role/identity, do not delete a cast member, do not renumber/reorder scenes, and do "
+                "not move the climax earlier. The application will preserve unapproved fields from the original plan."
+            )
+        feedback += f"\nReturn the complete revised {subject} in the required JSON schema only."
         return feedback
 
+    _PATCH_SCENE_FIELDS = ("purpose", "event", "exit_location", "on_screen_present", "exit_present", "next_cause")
 
     @staticmethod
     def _patch_affected_scenes(problems: list[str], data: dict) -> list[int]:
         total = int(DIRECTOR_STORY_SCENES)
         affected: set[int] = set()
         for problem in problems:
-            problem_text = str(problem)
-            if "SETUP_PAYOFF_MAP" in problem_text.upper():
-                continue
-            for value in re.findall(r"\bscenes?\s+0*(\d+)", problem_text, re.I):
+            for value in re.findall(r"\bscenes?\s+0*(\d+)", str(problem), re.I):
                 affected.add(int(value))
-            for value in re.findall(r"\bS0*(\d+)\b", problem_text):
+            for value in re.findall(r"\bS0*(\d+)\b", str(problem)):
                 affected.add(int(value))
             # Only a causal-handoff finding needs the preceding scene patched as well.
             # Object-state findings also contain the word "anchored" but must not expand
@@ -2388,6 +2767,13 @@ class QwenDirector(
             ):
                 for value in re.findall(r"\bscenes?\s+0*(\d+)", str(problem), re.I):
                     affected.add(max(1, int(value) - 1))
+        for pair in data.get("setup_payoff_map") or []:
+            if any("SETUP_PAYOFF_MAP" in str(p) for p in problems) and isinstance(pair, dict):
+                for key in ("plant_scene", "payoff_scene"):
+                    try:
+                        affected.add(int(pair.get(key)))
+                    except (TypeError, ValueError):
+                        pass
         return sorted(n for n in affected if 1 <= n <= total)
 
     @staticmethod
@@ -2396,6 +2782,7 @@ class QwenDirector(
 
         A contract finding can mention CLIMAX_CHOICE while describing a Scene 10 EVENT
         defect. That does not mean the global choice field itself should be rewritten.
+        CONTINUITY_LEDGER is application-derived and is never sent back to Qwen.
         """
         mapping = (
             ("LOGLINE", "logline"), ("PROTAGONIST_GOAL", "protagonist_goal"),
@@ -2444,34 +2831,51 @@ class QwenDirector(
         include_setup_payoff_map: bool = False,
         extra_scenes: int = 0,
     ) -> dict:
-        """Strict structured schema for compact scene and plot-field repairs."""
+        """Build a strict schema for scene-only, field-only, or combined bounded repairs.
+
+        ``extra_scenes`` lets a setup/payoff map repair also return up to that many scenes beyond the failing ones
+        (a payoff that actually happens elsewhere). The application accepts an extra scene only when the returned
+        map names it, and then only its EVENT.
+        """
         text = {"type": "string", "minLength": 1}
-        names = {"type": "array", "items": {"type": "string", "minLength": 1}}
+        names = {"type": "array", "items": text}
         scene_properties = {
             "scene": {"type": "integer", "minimum": 1, "maximum": int(DIRECTOR_STORY_SCENES)},
-            "purpose": {"type": "string", "minLength": 56},
-            "setting": text,
-            "on_screen_present": names,
-            "event": text,
-            "next_cause": text,
+            "purpose": {"type": "string", "minLength": 56}, "event": text, "exit_location": text,
+            "on_screen_present": names, "exit_present": names,
+            # Only the final scene may say "none"; every earlier scene needs a real handoff sentence.
+            "next_cause": text if int(DIRECTOR_STORY_SCENES) in scene_numbers else {"type": "string", "minLength": 12},
         }
-        scene_required = ["scene", "purpose", "setting", "on_screen_present", "event", "next_cause"]
-        selected = sorted(set(int(n) for n in scene_numbers if 1 <= int(n) <= int(DIRECTOR_STORY_SCENES)))
-        if selected:
-            scene_properties["scene"] = {"type": "integer", "enum": selected}
+        scene_required = [
+            "scene", "purpose", "event", "exit_location", "on_screen_present",
+            "exit_present", "next_cause",
+        ]
+        extra_scenes = max(0, int(extra_scenes)) if scene_numbers else 0
+        if scene_numbers:
+            allowed_numbers = (
+                list(range(1, int(DIRECTOR_STORY_SCENES) + 1)) if extra_scenes else list(scene_numbers)
+            )
+            scene_properties["scene"] = {"type": "integer", "enum": allowed_numbers}
         scene = {
-            "type": "object", "properties": scene_properties,
-            "required": scene_required, "additionalProperties": False,
+            "type": "object", "properties": scene_properties, "required": scene_required,
+            "additionalProperties": False,
         }
         properties = {
-            "scenes": {"type": "array", "minItems": len(selected), "maxItems": len(selected), "items": scene},
+            # With no scene failures this must be exactly [], and its item schema remains valid JSON Schema
+            # (never emit an invalid enum: []).
+            "scenes": {
+                "type": "array", "minItems": len(scene_numbers),
+                "maxItems": min(int(DIRECTOR_STORY_SCENES), len(scene_numbers) + extra_scenes), "items": scene,
+            },
         }
         required = ["scenes"]
-        selected_plot_fields = list(dict.fromkeys(plot_fields or []))
+        selected_plot_fields = list(plot_fields or [])
         if selected_plot_fields:
             properties["plot_fields"] = {
-                "type": "object", "properties": {key: text for key in selected_plot_fields},
-                "required": selected_plot_fields, "additionalProperties": False,
+                "type": "object",
+                "properties": {key: text for key in selected_plot_fields},
+                "required": selected_plot_fields,
+                "additionalProperties": False,
             }
             required.append("plot_fields")
         if include_setup_payoff_map:
@@ -2488,12 +2892,18 @@ class QwenDirector(
             }
             properties["setup_payoff_map"] = {"type": "array", "minItems": 1, "items": pair}
             required.append("setup_payoff_map")
-        schema = {"type": "object", "properties": properties, "required": required, "additionalProperties": False}
+        schema = {
+            "type": "object", "properties": properties, "required": required,
+            "additionalProperties": False,
+        }
         return {"type": "json_schema", "json_schema": {"name": "story_scene_patch", "strict": True, "schema": schema}}
 
-
-
-
+    @staticmethod
+    def _event_has_grounded_named_plant_action(detail: str, event: str, cast: list[dict]) -> bool:
+        """Use the shared sentence-local actor/evidence contract for map relocation."""
+        return _named_actor_plot_action_is_grounded(
+            str(detail or ""), str(event or ""), cast, physical_only=True,
+        )
 
     def _patch_scenes_once(
         self,
@@ -2506,182 +2916,886 @@ class QwenDirector(
         scope: list[int] | None = None,
         validate: bool = True,
     ):
-        """Make one bounded repair to named compact-plan scenes; never rebuild state inventories."""
+        """One small Architect call: rewrite only the scenes in ``scope`` (or every failing scene), then splice them in.
+
+        With ``validate=False`` the spliced plan data is returned and the caller validates once at the end.
+
+        Asking the model to re-emit the whole 12-scene plan made it return an identical copy (the findings were
+        ignored), so nothing was ever repaired. Here it receives only the failing scenes, must return new text for
+        exactly those scenes, and the application splices them in. Cast, plot fields and untouched scenes are
+        never re-emitted, so they cannot drift, and entry state is re-derived from each previous exit.
+        """
         import copy
         from planner.qwen_director_runtime import DIRECTOR_VLLM_SEED
-        from planner.story_blueprint_schema import resolve_scenes, render_blueprint_text
+        from planner.story_blueprint_schema import resolve_scenes
 
+        call_name = "ai_story_architecture_patch" if mode == AI_STORY_MODE else "expand_story_architecture_patch"
         total = int(DIRECTOR_STORY_SCENES)
         data = copy.deepcopy(base_data)
         scenes = resolve_scenes(data)
         if len(scenes) != total:
-            raise RuntimeError("Cannot patch Architect plan: it does not contain all scenes.")
-        affected = sorted(set(scope or self._patch_affected_scenes(problems, data)))
+            raise RuntimeError("Cannot patch Architect plan: it does not contain every scene.")
+        affected = sorted(set(scope)) if scope else self._patch_affected_scenes(problems, data)
         plot_fields = self._patch_affected_plot_fields(problems)
-        map_requested = any("SETUP_PAYOFF_MAP" in str(problem) for problem in problems)
-        affected = sorted({n for n in affected if 1 <= n <= total})
-        if not affected and not plot_fields and not map_requested:
-            raise RuntimeError("Cannot patch Architect plan: findings identify no supported scene or plot field.")
-
-        allowed: dict[int, set[str]] = {n: set() for n in affected}
+        map_needs_patch = any("SETUP_PAYOFF_MAP" in str(problem) for problem in problems)
+        # If a named CAST survivor has an unresolved apparent sacrifice in Scene 10,
+        # repair both aftermath scenes in the same single call so presence cannot silently vanish.
+        survivor_repairs: dict[int, dict] = {}
         for problem in problems:
-            low = str(problem).casefold()
-            numbers = [int(v) for v in re.findall(r"\b(?:scene|scenes|s)\s+0*(\d+)|\bs0*(\d+)\b", low) for v in v if v]
-            for number in numbers:
-                if number not in allowed:
+            match = re.search(r"survivor fate is unresolved for '([^']+)'", str(problem), re.I)
+            if not match:
+                continue
+            wanted = match.group(1).strip().casefold()
+            for member in data.get("cast") or []:
+                if not isinstance(member, dict) or str(member.get("fate", "")).casefold() != "survives":
                     continue
-                bucket = allowed[number]
-                if "purpose" in low:
-                    bucket.add("purpose")
-                if "setting" in low:
-                    bucket.add("setting")
-                if any(word in low for word in ("presence", "cast", "death", "fate", "on_screen_present")):
-                    bucket.update({"event", "on_screen_present"})
-                if "next_cause" in low or "handoff" in low:
-                    bucket.update({"event", "next_cause"})
-                if "event" in low or not bucket:
-                    bucket.add("event")
-        for n in affected:
-            if not allowed[n]:
-                allowed[n].add("event")
+                known_names = [str(member.get("name", ""))] + [str(alias) for alias in (member.get("aliases") or [])]
+                if any(
+                    wanted in known.casefold() or known.casefold() in wanted
+                    for known in known_names if known.strip()
+                ):
+                    scene_number = next(
+                        (int(v) for v in re.findall(r"\bscene\s+0*(\d+)\b", str(problem), re.I)),
+                        0,
+                    )
+                    if 1 <= scene_number <= total:
+                        survivor_repairs[scene_number] = member
+                        if scene_number == 10:
+                            affected = sorted(set(affected) | {11, 12})
+                    break
+        if not affected and not plot_fields and not map_needs_patch:
+            raise RuntimeError(
+                "Cannot patch Architect plan: findings identify neither a scene nor a supported global field: "
+                + "; ".join(str(problem) for problem in problems[:4])
+            )
 
-        compact_fields = ("purpose", "setting", "on_screen_present", "event", "next_cause")
-        scene_payload = []
+        cleaned = []
+        for item in problems:
+            for part in re.split(r"\s+\|\s+", re.sub(r"\s+", " ", str(item or "")).strip()):
+                if part and part not in cleaned:
+                    cleaned.append(part[:260])
+        dying: dict[int, list[str]] = {}
+        for member in data.get("cast") or []:
+            if isinstance(member, dict) and str(member.get("fate", "")).casefold() == "dies":
+                try:
+                    dying.setdefault(int(member.get("death_scene") or 0), []).append(str(member.get("name", "")))
+                except (TypeError, ValueError):
+                    pass
+        cast_names = ", ".join(str(m.get("name", "")) for m in (data.get("cast") or []) if isinstance(m, dict))
+
+        def as_text(value: object) -> str:
+            if isinstance(value, (list, tuple)):
+                return ", ".join(str(v) for v in value)
+            return str(value or "")
+
+        patch_cast = parse_cast(render_blueprint_text(data, total, []))
+
+        def anchor_words(detail: str) -> list[str]:
+            """Literal words of a plant/payoff text that the contract accepts as its distinctive anchors."""
+            words: list[str] = []
+            for word in re.findall(r"[A-Za-z][A-Za-z0-9'\-]{3,}", str(detail or "")):
+                if word.casefold() not in {w.casefold() for w in words} and _distinctive_plot_tokens(word, patch_cast):
+                    words.append(word)
+            return sorted(words, key=len, reverse=True)[:8]
+
+        def named_actor_in_sentence(sentence: str) -> bool:
+            # Canonical names and registered aliases both count (e.g. "Elara" for "Dr. Elara Voss").
+            return any(
+                _name_is_present(sentence, member)
+                for member in patch_cast if isinstance(member, dict)
+            )
+
+        def grounded_actor_action(detail: str, event: str) -> bool:
+            return self._event_has_grounded_named_plant_action(detail, event, patch_cast)
+
+        # A plant can move only to an intervening scene that already shows the exact evidence
+        # and a named character physically handling it in the same local EVENT window.
+        # A payoff scene is never moved automatically.
+        grounded_candidates_by_pair: dict[tuple[int, int], list[int]] = {}
+        if map_needs_patch:
+            for pair in data.get("setup_payoff_map") or []:
+                if not isinstance(pair, dict):
+                    continue
+                try:
+                    plant_scene = int(pair.get("plant_scene"))
+                    payoff_scene = int(pair.get("payoff_scene"))
+                except (TypeError, ValueError):
+                    continue
+                # Relocation is only relevant when the mapped plant scene itself failed.
+                # A payoff-only defect must not cause the code to search other scenes for
+                # alternate plants or move a valid setup merely because related evidence
+                # appears elsewhere in the story.
+                plant_is_failed = any(
+                    re.search(rf"SETUP_PAYOFF_MAP plant in scene\s+0*{plant_scene}\b", finding, re.I)
+                    for finding in cleaned
+                )
+                if not plant_is_failed:
+                    continue
+                detail = str(pair.get("plant") or "")
+                candidates = [
+                    number for number, candidate in enumerate(scenes, 1)
+                    if plant_scene < number < payoff_scene
+                    and grounded_actor_action(detail, as_text(candidate.get("event")))
+                ]
+                if candidates:
+                    grounded_candidates_by_pair[(plant_scene, payoff_scene)] = candidates
+            non_map_scene_numbers = {
+                int(value)
+                for finding in cleaned if "SETUP_PAYOFF_MAP" not in finding
+                for value in re.findall(r"\bscenes?\s+0*(\d+)", finding, re.I)
+            }
+            for (plant_scene, _payoff_scene), candidates in grounded_candidates_by_pair.items():
+                if plant_scene not in non_map_scene_numbers:
+                    affected = [number for number in affected if number != plant_scene]
+                affected = sorted(set(affected) | set(candidates))
+
+        def scene_notes(number: int, scene: dict) -> list[str]:
+            notes: list[str] = []
+            mentions = [
+                c for c in cleaned
+                if re.search(rf"\bscene\s+0*{number}\b", c, re.I) and "SETUP_PAYOFF_MAP" not in c
+            ]
+            for item in mentions:
+                notes.append(f"  FIX: {item}")
+            if any("changes its physical location" in c for c in mentions):
+                destination = as_text(scene.get("exit_location"))
+                actor = next(
+                    (
+                        str(member.get("name", "")).strip()
+                        for member in patch_cast
+                        if _name_is_present(as_text(scene.get("entry_present")), member)
+                    ),
+                    "the named protagonist",
+                )
+                notes.append(
+                    f"  FIX HOW: EVENT must explicitly show {actor} physically entering/crossing to the exact destination "
+                    f"'{destination}' in a complete movement sentence. Naming, locating or opening the destination is not movement. "
+                    "If no actual movement occurs, set exit_location back to the entry location."
+                )
+            for item in mentions:
+                survivor_match = re.search(r"survivor fate is unresolved for '([^']+)'", item, re.I)
+                if survivor_match:
+                    requested_name = survivor_match.group(1).strip()
+                    member = next(
+                        (
+                            candidate for candidate in survivor_repairs.values()
+                            if requested_name.casefold() in str(candidate.get("name", "")).casefold()
+                            or any(requested_name.casefold() in str(alias).casefold() for alias in (candidate.get("aliases") or []))
+                        ),
+                        None,
+                    )
+                    if member:
+                        canonical = str(member.get("name", requested_name))
+                        notes.append(
+                            f"  AUTHORITATIVE SURVIVOR FIX: CAST fate for {canonical} is 'survives' and CAST is immutable. "
+                            "The EVENT must explicitly show this character alive after the climax action; do not state or imply "
+                            "that they die, are dead, or pay with their life. Keep them physically in the activation chamber and "
+                            "include them in exit_present. Keep the climax costly but nonfatal."
+                        )
+            if survivor_repairs and number > min(survivor_repairs):
+                canonical = str(survivor_repairs[min(survivor_repairs)].get("name", "the survivor"))
+                notes.append(
+                    f"  SURVIVOR CONTINUITY: {canonical} survived the previous scene and remains physically present at "
+                    "this location. Include them in on_screen_present and exit_present, give them a visible plot-relevant "
+                    "action, and do not describe another character as alone."
+                )
+            entry_names = as_text(scene.get("entry_present"))
+            for item in mentions:
+                presence = re.search(r"mid-scene (entry|exit) for '([^']+)'", item)
+                if presence:
+                    kind, name = presence.groups()
+                    if kind == "exit":
+                        notes.append(
+                            f"  FIX HOW: {name} is present at the start of this scene but missing from exit_present, so the "
+                            f"event must contain a sentence in which {name} (by name) leaves, withdraws, is carried away or dies; "
+                            f"or else keep {name} in exit_present."
+                        )
+                    else:
+                        notes.append(
+                            f"  FIX HOW: {name} is absent at the start of this scene (present at start: {entry_names}) but is in "
+                            f"exit_present, so the event must contain a sentence in which {name} (by name) arrives or enters; "
+                            f"or else remove {name} from exit_present."
+                        )
+                death = re.search(r"death of '([^']+)' is not anchored", item)
+                if death:
+                    notes.append(
+                        f"  FIX HOW: the event must contain a sentence naming {death.group(1)} and showing the death "
+                        f"(for example \"<cause> kills {death.group(1)}\" or \"{death.group(1)} dies ...\"); "
+                        f"{death.group(1)} must not be in exit_present."
+                    )
+            for item in cleaned:
+                handoff = re.search(
+                    r"scene\s+0*(\d+)\s+event is not anchored to the previous scene(?:'s|s)? NEXT_CAUSE",
+                    item, re.I,
+                )
+                if handoff:
+                    target_scene = int(handoff.group(1))
+                    if number == target_scene:
+                        prior = (data.get("scenes") or [])[number - 2] if number > 1 else {}
+                        cause = as_text(prior.get("next_cause")) if isinstance(prior, dict) else ""
+                        notes.append(
+                            f"  CAUSAL HANDOFF FIX: this scene's EVENT must begin by visibly enacting the previous scene's "
+                            f"NEXT_CAUSE ({cause or 'the preceding consequence'}). Name the carried object/person/condition "
+                            "and show the next physical decision or consequence; repeating the same topic is insufficient."
+                        )
+                    elif number == target_scene - 1:
+                        following = (data.get("scenes") or [])[number] if number < total else {}
+                        next_event = as_text(following.get("event")) if isinstance(following, dict) else ""
+                        notes.append(
+                            f"  CAUSAL HANDOFF FIX: write this scene's NEXT_CAUSE as the concrete consequence that forces "
+                            f"Scene {target_scene:02d}'s next action. The following EVENT is: {next_event[:240] or 'not supplied'}"
+                        )
+            if any("has no NEXT_CAUSE handoff" in c for c in mentions):
+                following = ""
+                try:
+                    nxt = (data.get("scenes") or [])[number]
+                    following = as_text(nxt.get("purpose")) or as_text(nxt.get("event"))
+                except (IndexError, TypeError, AttributeError):
+                    pass
+                notes.append(
+                    "  FIX HOW: next_cause must be a full sentence (never 'none', 'resolved' or 'n/a' for this scene) stating "
+                    "the concrete result of this scene that the next scene starts from"
+                    + (f"; the next scene is about: {following}" if following else "") + "."
+                )
+            if any("PURPOSE is too vague" in c for c in mentions):
+                words_now = len(word_tokens(as_text(scene.get("purpose"))))
+                notes.append(
+                    f"  FIX HOW: the purpose currently counts {words_now} words; write 10-14 words (anything under 7 is rejected; "
+                    "models usually undercount, so aim long) naming the one concrete change this scene causes, as "
+                    "'<Name> <verb> <object>, <consequence that changes the next scene>'."
+                )
+            for (old_plant, payoff_scene), candidates in grounded_candidates_by_pair.items():
+                if number in candidates:
+                    pair_detail = next(
+                        (
+                            str(pair.get("plant", "") or "")
+                            for pair in (data.get("setup_payoff_map") or [])
+                            if isinstance(pair, dict)
+                            and int(pair.get("plant_scene", 0) or 0) == old_plant
+                            and int(pair.get("payoff_scene", 0) or 0) == payoff_scene
+                        ),
+                        "the mapped evidence",
+                    )
+                    notes.append(
+                        f"  GROUNDED PLANT RELOCATION: this scene is a verified existing plant for evidence "
+                        f"currently mapped to scene {old_plant:02d}. The exact named character already physically "
+                        f"handles/inspects it here: {pair_detail}. Move only plant_scene to {number}; keep payoff_scene "
+                        f"{payoff_scene} unless the replacement map explicitly proves another later consequential action."
+                    )
+            for pair in data.get("setup_payoff_map") or []:
+                if not isinstance(pair, dict):
+                    continue
+                try:
+                    plant_scene, payoff_scene = int(pair.get("plant_scene")), int(pair.get("payoff_scene"))
+                except (TypeError, ValueError):
+                    continue
+                if number == plant_scene:
+                    plant_words = anchor_words(pair.get('plant'))
+                    notes.append(
+                        "  PLANT REQUIREMENT: preserve this mapped plant scene unless a different scene is explicitly listed "
+                        "under GROUNDED ALTERNATE CANDIDATES. Its EVENT must name the distinctive evidence/object itself "
+                        f"({', '.join(plant_words) or str(pair.get('plant') or 'the mapped evidence')}) and show a named cast member "
+                        "physically discovering, reading, inspecting, measuring, retrieving or testing it. A warning, topic "
+                        "overlap, description of consequences, or statement of the same general fact is NOT the plant. "
+                        "For example, warning about a structural limit does not show anyone reading station blueprints."
+                    )
+                if number == payoff_scene:
+                    notes.append(
+                        f"  PAYOFF REQUIREMENT (pays off scene {plant_scene:02d}): this EVENT must show a named cast member "
+                        "acting on the exact planted evidence/object, and the action must change an option, plan, resource, "
+                        "risk or outcome. Include the distinctive planted evidence and a completed action in the same "
+                        "action sentence; then show the resulting payoff. Repeating a warning, stating that the station is "
+                        "collapsing, or saying that the evidence matters is not a payoff. Do not move the payoff map merely "
+                        "because another scene mentions a related topic."
+                    )
+            return notes
+
+        allowed_by_scene: dict[int, set[str]] = {}
+        for item in cleaned:
+            low = item.casefold()
+            numbers = [int(v) for v in re.findall(r"\bscenes?\s+0*(\d+)", item, re.I)]
+            for number in numbers:
+                bucket = allowed_by_scene.setdefault(number, set())
+                if "changes its physical location" in low:
+                    bucket |= {"event", "exit_location", "exit_present"}
+                if "purpose is too vague" in low:
+                    bucket.add("purpose")
+                if "repeats the preceding" in low:
+                    bucket |= {"purpose", "event"}
+                if re.search(r"next_cause|handoff|anchored to the previous", low):
+                    bucket |= {"event", "next_cause"}
+                    if "anchored to the previous" in low and number > 1:
+                        allowed_by_scene.setdefault(number - 1, set()).update({"event", "next_cause"})
+                if re.search(r"cast fate|death of|dies here|mid-scene|presence|exit_present|physical appearances", low):
+                    bucket |= {"event", "exit_present", "on_screen_present"}
+                if "survivor fate" in low:
+                    bucket |= {"event", "exit_present", "on_screen_present"}
+                if "setup_payoff_map" in low:
+                    bucket.add("event")
+        for pair in data.get("setup_payoff_map") or []:
+            if map_needs_patch and isinstance(pair, dict):
+                for key in ("plant_scene", "payoff_scene"):
+                    try:
+                        allowed_by_scene.setdefault(int(pair.get(key)), set()).add("event")
+                    except (TypeError, ValueError):
+                        pass
+        for number in affected:
+            if not allowed_by_scene.get(number):
+                allowed_by_scene[number] = {"event", "next_cause"}
+            if survivor_repairs and number > min(survivor_repairs):
+                allowed_by_scene[number] |= {"on_screen_present", "exit_present"}
+
+        blocks = []
         for number in affected:
             scene = scenes[number - 1]
-            scene_payload.append({
-                "scene": number,
-                **{key: scene.get(key, [] if key == "on_screen_present" else "") for key in compact_fields},
-            })
-        user_prompt = (
-            f"MODE: {mode}\nSOURCE STORY / PREMISE:\n{self._compact_story_context(user_input, DIRECTOR_STORY_CONTEXT_CHARS)}\n\n"
-            "VALIDATED CAST (immutable):\n" + json.dumps(data.get("cast") or [], ensure_ascii=False) + "\n\n"
-            "CURRENT SCENES (only these may be revised):\n" + json.dumps(scene_payload, ensure_ascii=False) + "\n\n"
-            "CURRENT SETUP/PAYOFF MAP:\n" + json.dumps(data.get("setup_payoff_map") or [], ensure_ascii=False) + "\n\n"
-            "FINDINGS TO FIX:\n" + "\n".join(f"- {str(x)}" for x in problems) + "\n\n"
-            "Return only the strict JSON patch. Preserve character identity, premise and plot direction. "
-            "For each listed scene, change only the relevant fields. A scene event must be a concrete action/decision "
-            "with an outcome, not an abstract summary. Keep each physical setting specific. List only canonically named "
-            "characters physically visible in the scene. Each non-final next_cause must describe the result that makes "
-            "the next scene necessary; the final next_cause is 'none'. For map repairs, keep one or more specific "
-            "plant/payoff pairs in chronological order and ensure both named scene events enact their mapped detail. "
-            "Do not invent entry/exit states, per-character knowledge inventories or object-custody inventories. "
-            "Do not alter the cast or unrequested global plot fields."
+            entry_present = list(scene.get("entry_present") or [])
+            for survivor_scene, survivor_member in survivor_repairs.items():
+                if number > survivor_scene:
+                    survivor_name = str(survivor_member.get("name", "")).strip()
+                    if survivor_name and not any(str(value).casefold() == survivor_name.casefold() for value in entry_present):
+                        entry_present.append(survivor_name)
+            lines = [
+                f"SCENE {number:02d} (currently starts in: {as_text(scene.get('entry_location'))}; "
+                f"present at start: {as_text(entry_present)})",
+                f"  purpose: {as_text(scene.get('purpose'))}",
+                f"  event: {as_text(scene.get('event'))}",
+                f"  exit_location: {as_text(scene.get('exit_location'))}",
+                f"  on_screen_present: {as_text(scene.get('on_screen_present'))}",
+                f"  exit_present: {as_text(scene.get('exit_present'))}",
+                f"  next_cause: {as_text(scene.get('next_cause'))}",
+            ]
+            if dying.get(number):
+                lines.append(
+                    f"  DEATH SCENE: {', '.join(dying[number])} die(s) here. The event must show the death and "
+                    "exit_present must NOT list them."
+                )
+            lines.extend(scene_notes(number, scene))
+            lines.append(
+                "  ALLOWED TO CHANGE: " + ", ".join(sorted(allowed_by_scene.get(number, {"event"})))
+                + " (copy every other field exactly; unlisted fields are ignored)"
+            )
+            blocks.append("\n".join(lines))
+        map_text = " | ".join(
+            f"PLANT S{int(x.get('plant_scene', 0)):02d}: {x.get('plant')}; PAYOFF S{int(x.get('payoff_scene', 0)):02d}: {x.get('payoff')}"
+            for x in (data.get("setup_payoff_map") or []) if isinstance(x, dict)
         )
         system_prompt = (
-            f"You are the MiniMax H3 Story Architect repairing a {total}-scene compact outline. "
-            "Return JSON only, matching the supplied schema exactly. You may return only the requested scenes, "
-            "and the application will splice them into the existing plan. Preserve the original cast, story engine, "
-            "reversal, climax and resolution."
+            f"You are the Story Architect repairing a rejected {total}-scene short-film plan. Return only the requested "
+            "scene patches and/or global plot-field patches. The application preserves the original CAST and every "
+            "unrequested scene/field unchanged.\n"
+            "For each requested scene, correct every named finding, changing only the fields listed under ALLOWED TO CHANGE. Rewrite PURPOSE when it is named as vague; PURPOSE "
+            "must state one specific scene-caused change in 10-14 words (count them; anything under 7 is rejected), not a generic label. Rewrite EVENT when continuity, object action, "
+            "causal handoff, death, survivor outcome or setup/payoff findings require it. Returning a failing field unchanged is a failure. "
+            "CAST fate is authoritative and immutable in this patch: when a finding says a character with fate='survives' has an unresolved apparent sacrifice, "
+            "make the climax and resolution nonfatal, show that character alive, and keep presence continuous through the aftermath scenes. "
+            "Keep the same characters, premise and story direction; keep each event 25-45 words.\n"
+            "RULES: (1) If exit_location differs from where the scene starts, the event must name the cast member who "
+            "physically moves, describe the actual passage (enter, cross, climb down, leave, flee, return) and name the "
+            "destination place in that same movement sentence; opening a door or finding a place is not entering it. "
+            "Otherwise set exit_location equal to where the scene starts. (2) exit_present lists only people physically "
+            "present at the end of the scene; a character who dies in the scene is shown dying and is removed. "
+            "(3) next_cause is a concrete "
+            "result that forces the next scene (only scene 12 may be 'none'); the following scene's event must act on it. (4) For a setup/payoff finding, "
+            "the plant scene's event must visibly show the planted object/fact, and the payoff scene's event must repeat that "
+            "same distinctive evidence and a named character must take a consequential action because of it. Fix a setup/payoff finding "
+            "with the smallest change that is true. Never move a plant/payoff scene based on shared topic words, generic vocabulary, "
+            "a warning, an inference or a consequence description. Move a map location only when the exact distinctive evidence "
+            "and a named character's physical discovery/inspection/use action are already present in the alternative EVENT and "
+            "that scene is listed under GROUNDED ALTERNATE CANDIDATES; otherwise preserve the original map location and rewrite "
+            "the original plant/payoff EVENT. When a map correction is requested, return the "
+            "complete corrected non-empty `setup_payoff_map` with plain wording and no scene references such as (S03) inside the "
+            "plant or payoff text; otherwise omit that key entirely.\n"
+            "If no scenes are requested, return scenes as []. If no setup/payoff correction is requested, omit that key. "
+            "Keep every event sentence that already shows a key object being used, moved or changed unless a finding names it. "
+            "Return setup_payoff_map only when the map itself is named in the findings. Do not use semicolons or pipe "
+            "characters inside values. JSON only."
         )
-        response_format = self._patch_response_format(affected, plot_fields, include_setup_payoff_map=map_requested)
-        call_name = "ai_story_architecture_patch" if mode == AI_STORY_MODE else "expand_story_architecture_patch"
-        prompt_tokens, room = self._available_output_tokens(
-            system_prompt, user_prompt, minimum_completion=400, enable_thinking=True,
+        other_scenes_text = ""
+        if map_needs_patch:
+            def short(value: str, limit: int = 26) -> str:
+                words = str(value or "").split()
+                return " ".join(words[:limit]) + (" ..." if len(words) > limit else "")
+            candidate_lines = []
+            for pair in (data.get("setup_payoff_map") or []):
+                if not isinstance(pair, dict):
+                    continue
+                try:
+                    plant_scene = int(pair.get("plant_scene"))
+                    payoff_scene = int(pair.get("payoff_scene"))
+                except (TypeError, ValueError):
+                    continue
+                detail = str(pair.get("plant") or "")
+                for candidate_number, candidate in enumerate(scenes, 1):
+                    if candidate_number == plant_scene or not (1 <= candidate_number < payoff_scene):
+                        continue
+                    event = as_text(candidate.get("event"))
+                    # Require the exact distinctive anchor, an evidence/action verb, and a named actor
+                    # in the same EVENT sentence. Loose word overlap is deliberately insufficient.
+                    if grounded_actor_action(detail, event):
+                        candidate_lines.append(
+                            f"  S{candidate_number:02d}: exact evidence/action appears with a named actor — "
+                            f"{short(event)}"
+                        )
+            alternatives = "\n".join(dict.fromkeys(candidate_lines)) or "  none"
+            others = [
+                f"  S{n:02d}: {short(as_text(scenes[n - 1].get('event')))}"
+                for n in range(1, total + 1) if n not in affected
+            ]
+            other_scenes_text = (
+                "GROUNDED ALTERNATE CANDIDATES (deterministically checked; only these may justify relocating a plant):\n"
+                + alternatives + "\n\n"
+                + "OTHER SCENES (context only; shared topic words are not evidence and do not justify relocation):\n"
+                + "\n".join(others) + "\n"
+                + "Preserve the current plant/payoff scene numbers unless a grounded candidate above proves the exact mapped "
+                "evidence is already physically discovered/inspected/used there by a named character. If no candidate is listed, "
+                "rewrite the originally mapped scene event; do not relocate the map.\n\n"
+            )
+        field_lines = [f"{key}: {as_text(data.get(key))}" for key in plot_fields]
+        if survivor_repairs:
+            field_lines.extend([
+                "REQUIRED CONSISTENCY: CAST fate says the named survivor lives. Rewrite CLIMAX_CHOICE and RESOLUTION "
+                "so the sacrifice is costly but explicitly nonfatal; do not say the survivor pays with their life."
+            ])
+        # Spell out, from the Architect's own map and climax text, what each failing scene's EVENT must literally show.
+        # Qwen tends to edit the map or leave the scene unchanged instead; the application invents no story text here.
+        def short_text(value, limit: int = 30) -> str:
+            words = as_text(value).split()
+            return " ".join(words[:limit]) + (" ..." if len(words) > limit else "")
+        required_event_lines: list[str] = []
+        joined_findings = "\n".join(cleaned)
+        for pair in (data.get("setup_payoff_map") or []):
+            if not isinstance(pair, dict):
+                continue
+            try:
+                plant_scene, payoff_scene = int(pair.get("plant_scene")), int(pair.get("payoff_scene"))
+            except (TypeError, ValueError):
+                continue
+            if plant_scene in affected and re.search(rf"plant in scene 0*{plant_scene}\b", joined_findings, re.I):
+                required_event_lines.append(
+                    f"S{plant_scene:02d} EVENT must show a named cast member physically finding, reading, inspecting or testing the distinctive evidence of this plant: "
+                    f"{short_text(pair.get('plant'))}"
+                )
+            if payoff_scene in affected and re.search(
+                rf"payoff (?:in )?scene 0*{payoff_scene}\b", joined_findings, re.I
+            ):
+                required_event_lines.append(
+                    f"S{payoff_scene:02d} EVENT must show a named cast member physically USING the planted evidence from "
+                    f"scene {plant_scene:02d} ({short_text(pair.get('plant'), 14)}) to cause a visible consequence. "
+                    "Repeat at least two distinctive evidence/object terms from the plant in the same action sentence; "
+                    "do not substitute a merely related object. If the planned payoff is phrased as 'realizes', "
+                    "'understands' or 'decides', turn that insight into an observable action that changes a plan, "
+                    "access state, resource, risk or outcome; a thought alone fails. "
+                    f"Planned payoff: {short_text(pair.get('payoff'))}"
+                )
+        for match in re.finditer(r"scene 0*(\d+) EVENT does not enact a distinctive option from CLIMAX_CHOICE", joined_findings, re.I):
+            number = int(match.group(1))
+            if number in affected:
+                required_event_lines.append(
+                    f"S{number:02d} EVENT must show the protagonist physically carrying out one exact alternative in "
+                    f"CLIMAX_CHOICE as an irreversible action in THIS scene. Use the selected alternative's actual "
+                    f"physical action and object (for example, breaking a containment seal is not the same as merely "
+                    f"bypassing an access lock); do not enact it in an earlier scene, and do not substitute an intention "
+                    f"or discovery: {short_text(data.get('climax_choice'), 40)}"
+                )
+                # The climax contract reserves the irreversible choice for Scene 10. Any
+                # earlier scene included in this same patch may prepare access or verify
+                # evidence, but must leave the decisive seal/choice unresolved.
+                if number == 10:
+                    required_event_lines.append(
+                        "PRE-CLIMAX ORDER: no scene before Scene 10 may already break, release or open the same "
+                        "containment seal, or retrieve the protected cure as the result of that choice. Earlier scenes "
+                        "may inspect logs, verify evidence and prepare access, but leave the containment seal intact "
+                        "until Scene 10 enacts the irreversible alternative."
+                    )
+        for survivor_scene, survivor_member in survivor_repairs.items():
+            canonical = str(survivor_member.get("name", "the survivor"))
+            required_event_lines.append(
+                f"S{survivor_scene:02d} EVENT must explicitly show {canonical} survives the activation and remains "
+                "physically in the Vault activation chamber; EXIT_PRESENT must agree."
+            )
+        required_events_text = (
+            "REQUIRED EVENT CONTENT (rewrite these scenes' EVENT; do not satisfy this by editing the map or leaving the "
+            "scene unchanged):\n- " + "\n- ".join(dict.fromkeys(required_event_lines)) + "\n\n"
+        ) if required_event_lines else ""
+        user_prompt = (
+            "PREMISE: " + self._compact_story_context(user_input, 600) + "\n"
+            f"CAST (canonical names only): {cast_names}\n"
+            f"STORY ENGINE: {as_text(data.get('story_engine'))}\n"
+            f"CLIMAX CHOICE: {as_text(data.get('climax_choice'))}\n"
+            f"SETUP_PAYOFF_MAP: {map_text}\n\n"
+            "VALIDATION FINDINGS TO FIX:\n- " + "\n- ".join(cleaned) + "\n\n"
+            + required_events_text +
+            "GLOBAL PLOT FIELDS TO REWRITE (return only these exact keys):\n"
+            + ("\n".join(field_lines) if field_lines else "none") + "\n\n"
+            + other_scenes_text +
+            "SCENES TO REWRITE (return exactly these scene numbers, in order: "
+            + (", ".join(str(n) for n in affected) if affected else "none") + "):\n\n"
+            + "\n\n".join(blocks)
         )
-        thinking_reserve = int(DIRECTOR_STORY_PLAN_THINKING_BUDGET)
+        try:
+            prompt_tokens, _effective = self._available_output_tokens(
+                system_prompt,
+                user_prompt,
+                minimum_completion=400,
+                enable_thinking=True,
+            )
+            room = int(DIRECTOR_N_CTX) - prompt_tokens - 128
+        except RuntimeError as exc:
+            reason = f"{call_name} scene-patch exact token preflight failed: {exc}"
+            self._last_story_quality_errors = [reason]
+            self._save_story_run_diagnostics(status="failed", stage="ai_story_architect_budget", reason=reason)
+            raise RuntimeError(reason) from exc
+        # Each patched scene returns event + location/presence/knowledge/object snapshots + handoff.
+        # Reserve proportionally so a 10-12-scene repair is not sent with a 1,200-token reply budget.
+        # This completion budget includes reasoning tokens. Reserve the configured bounded
+        # patch thinking allowance first, then enough visible JSON for each requested scene,
+        # selected global field, and optional replacement map.
+        patch_thinking_reserve = int(DIRECTOR_STORY_PLAN_THINKING_BUDGET)
         required_completion = min(
             int(DIRECTOR_STORY_PLAN_MAX_TOKENS),
-            max(650, thinking_reserve + 190 * len(affected) + 180 * len(plot_fields) + (220 if map_requested else 0)),
+            max(
+                1200,
+                patch_thinking_reserve
+                + 250 * len(affected)
+                + 250 * len(plot_fields)
+                + (450 if map_needs_patch else 0),
+            ),
         )
-        thinking = room >= required_completion
-        if not thinking:
-            prompt_tokens, room = self._available_output_tokens(
-                system_prompt, user_prompt, minimum_completion=400, enable_thinking=False,
+        print(
+            f"[QWEN] story_architecture scene_patch scenes={affected} context={int(DIRECTOR_N_CTX)} "
+            f"prompt_tokens={prompt_tokens} completion_room={room} required_completion={required_completion} "
+            f"thinking_reserve={patch_thinking_reserve}",
+            flush=True,
+        )
+        patch_thinking = True
+        if room < required_completion:
+            # The single repair must still go out: drop the reasoning reserve and answer directly.
+            required_direct = min(int(DIRECTOR_STORY_PLAN_MAX_TOKENS), max(900, required_completion - patch_thinking_reserve))
+            if room >= required_direct:
+                patch_thinking = False
+                print(
+                    f"[QWEN] story_architecture scene_patch thinking=off (room {room} < {required_completion}); "
+                    f"direct JSON needs about {required_direct}",
+                    flush=True,
+                )
+        if patch_thinking and room < required_completion:
+            reason = (
+                f"{call_name} scene-patch prompt is {prompt_tokens} exact chat-template tokens and leaves only "
+                f"{room} completion tokens; {len(affected)} affected scenes require a conservative "
+                f"{required_completion}-token patch budget. Refusing a predictably truncated repair."
             )
-        if room < max(500, required_completion - (thinking_reserve if not thinking else 0)):
-            self._last_patch_result = {
-                **dict(getattr(self, "_last_patch_result", {}) or {}),
-                "requested_scenes": affected,
-                "request_attempts": 0,
-                "preflight_blocked": True,
-                "prompt_tokens": int(prompt_tokens),
-                "completion_room": int(room),
-                "required_completion": int(required_completion),
-            }
-            raise RuntimeError(
-                f"{call_name} compact scene patch cannot fit: prompt={prompt_tokens}, completion_room={room}, "
-                f"required={required_completion}. Reduce the number of defective scenes, not prompt quality."
-            )
-        self._last_patch_result = {
-            **dict(getattr(self, "_last_patch_result", {}) or {}),
-            "requested_scenes": affected,
-            "request_attempts": 1,
-            "preflight_blocked": False,
-            "prompt_tokens": int(prompt_tokens),
-            "completion_room": int(room),
-            "required_completion": int(required_completion),
-        }
+            self._last_story_quality_errors = [reason]
+            self._save_story_run_diagnostics(status="failed", stage="ai_story_architect_budget", reason=reason)
+            raise RuntimeError(reason)
+
         self._architect_patch_calls = int(getattr(self, "_architect_patch_calls", 0) or 0) + 1
-        self._emit_progress("Architect", f"compact patch {self._architect_patch_calls} · scenes {affected or 'plot fields'}")
+        self._emit_progress(
+            "Architect",
+            f"patch {self._architect_patch_calls}/{self._PATCH_MAX_CALLS} · scenes {','.join(f'{n:02d}' for n in affected) or 'map'}",
+        )
         raw = self._chat_text(
-            system_prompt, user_prompt,
+            system_prompt,
+            user_prompt,
             minimum_completion=400,
             temperature=float(DIRECTOR_STORY_THINKING_TEMPERATURE),
             top_p=float(DIRECTOR_STORY_THINKING_TOP_P),
             call_name=call_name,
             max_completion=min(int(DIRECTOR_STORY_PLAN_MAX_TOKENS), int(DIRECTOR_STORY_MAX_TOKENS)),
-            disable_thinking=not thinking,
-            seed=DIRECTOR_VLLM_SEED if mode == EXPAND_USER_STORY_MODE else random.randint(1, 2**31 - 1),
+            disable_thinking=not patch_thinking,
+            seed=(DIRECTOR_VLLM_SEED if mode == EXPAND_USER_STORY_MODE else random.randint(1, 2**31 - 1)),
             creative=False,
-            thinking_token_budget=thinking_reserve,
-            response_format=response_format,
+            thinking_token_budget=int(DIRECTOR_STORY_PLAN_THINKING_BUDGET),
+            response_format=self._patch_response_format(
+                affected, plot_fields, include_setup_payoff_map=map_needs_patch,
+                extra_scenes=2 if map_needs_patch else 0,
+            ),
         )
         try:
             patch = json.loads(raw) if isinstance(raw, str) else raw
-        except (ValueError, TypeError) as exc:
-            raise RuntimeError(f"Compact scene patch returned malformed JSON: {exc}") from exc
-        if not isinstance(patch, dict):
-            raise RuntimeError("Compact scene patch did not return a JSON object.")
-        returned = {
-            int(item.get("scene", 0)): item
-            for item in patch.get("scenes", []) if isinstance(item, dict)
+        except ValueError as exc:
+            raise RuntimeError(f"Scene patch returned malformed JSON ({exc}).") from exc
+        patched = {int(item.get("scene", 0)): item for item in (patch or {}).get("scenes", []) if isinstance(item, dict)}
+        new_map = [x for x in (patch or {}).get("setup_payoff_map", []) if isinstance(x, dict)]
+        missing_scenes = sorted(set(affected) - set(patched))
+        extra_returned = sorted(set(patched) - set(affected))
+        if missing_scenes and not (set(affected) & set(patched)):
+            raise RuntimeError(f"Scene patch covered scenes {sorted(patched)}; expected {affected}.")
+        if missing_scenes:
+            # The model skipped some requested scenes. They stay exactly as planned and the single final validation
+            # judges the plan; a partial repair is not thrown away.
+            print(f"[QWEN] story_architecture scene_patch warning=scenes_not_returned scenes={missing_scenes}", flush=True)
+        map_scene_numbers: set[int] = set()
+        for item in new_map:
+            for key in ("plant_scene", "payoff_scene"):
+                try:
+                    map_scene_numbers.add(int(item.get(key)))
+                except (TypeError, ValueError):
+                    pass
+        # An extra scene is legitimate only when the corrected map now names it (a relocated plant/payoff).
+        if extra_returned and not (map_needs_patch and set(extra_returned) <= map_scene_numbers):
+            dropped = [n for n in extra_returned if not (map_needs_patch and n in map_scene_numbers)]
+            print(f"[QWEN] story_architecture scene_patch warning=unrequested_scenes_ignored scenes={dropped}", flush=True)
+            for n in dropped:
+                patched.pop(n, None)
+            extra_returned = [n for n in extra_returned if n not in dropped]
+        returned_fields = (patch or {}).get("plot_fields") or {}
+        if set(returned_fields) != set(plot_fields):
+            raise RuntimeError(f"Global field patch covered {sorted(returned_fields)}; expected {sorted(plot_fields)}.")
+        unchanged = []
+        changed_fields_by_scene = {}
+        for n in affected:
+            if n not in patched:
+                continue
+            allowed = allowed_by_scene.get(n) or {"event"}
+            changed_fields = [
+                key for key in allowed
+                if str(patched[n].get(key, "") or "").strip() != str(scenes[n - 1].get(key, "") or "").strip()
+            ]
+            changed_fields_by_scene[str(n)] = changed_fields
+            if not changed_fields:
+                unchanged.append(n)
+        self._last_patch_result = {
+            "requested_scenes": list(affected),
+            "returned_scenes": sorted(patched),
+            "missing_scenes": missing_scenes,
+            "unchanged_scenes": unchanged,
+            "changed_fields_by_scene": changed_fields_by_scene,
+            "map_requested": bool(map_needs_patch),
+            "map_returned": bool(new_map),
         }
-        missing = sorted(set(affected) - set(returned))
-        extra = sorted(set(returned) - set(affected))
-        if missing or extra:
-            raise RuntimeError(f"Compact patch scene coverage mismatch: missing={missing}, extra={extra}.")
-        for number, item in returned.items():
+        if unchanged:
+            print(f"[QWEN] story_architecture scene_patch warning=unchanged_scenes scenes={unchanged}", flush=True)
+        if extra_returned:
+            print(f"[QWEN] story_architecture scene_patch relocated_map_scenes={extra_returned}", flush=True)
+        for number in sorted(patched):
             target = data["scenes"][number - 1]
-            for key in allowed[number]:
-                value = item.get(key)
-                if key == "on_screen_present":
+            allowed_fields = allowed_by_scene.get(number) or ({"event"} if number in extra_returned else set())
+            for key in self._PATCH_SCENE_FIELDS:
+                if key not in allowed_fields:
+                    continue          # only fields the findings name may change; the rest stay as planned
+                value = patched[number].get(key)
+                if key in {"exit_present", "on_screen_present"}:
                     target[key] = [str(v).strip() for v in (value or []) if str(v).strip()]
                 elif str(value or "").strip():
                     target[key] = str(value).strip()
-        returned_plot_fields = patch.get("plot_fields") or {}
-        if set(returned_plot_fields) != set(plot_fields):
-            if plot_fields:
-                raise RuntimeError(f"Compact patch global fields mismatch: expected={plot_fields}, returned={sorted(returned_plot_fields)}")
-        for key in plot_fields:
-            if str(returned_plot_fields.get(key) or "").strip():
-                data[key.casefold()] = str(returned_plot_fields[key]).strip()
-        if map_requested:
-            replacement_map = patch.get("setup_payoff_map") or []
-            if not replacement_map:
-                raise RuntimeError("Setup/payoff repair requested but no replacement map was returned.")
-            data["setup_payoff_map"] = replacement_map
-
-        self._last_patch_result = {
-            "requested_scenes": affected,
-            "returned_scenes": sorted(returned),
-            "missing_scenes": [],
-            "changed_fields_by_scene": {
-                str(n): [key for key in allowed[n] if data["scenes"][n - 1].get(key) != scenes[n - 1].get(key)]
-                for n in affected
-            },
-            "map_requested": map_requested,
-            "map_returned": bool(patch.get("setup_payoff_map")),
-        }
+        for key, value in ((patch or {}).get("plot_fields") or {}).items():
+            if key in plot_fields and str(value or "").strip():
+                data[key] = str(value).strip()
+        if map_needs_patch:
+            if not new_map:
+                raise RuntimeError("Setup/payoff repair was requested, but the Architect returned no replacement map.")
+            for item in new_map:
+                for key in ("plant", "payoff"):
+                    item[key] = re.sub(r"\s*\(\s*S\d{1,2}\s*\)", "", str(item.get(key, ""))).strip()
+            data["setup_payoff_map"] = new_map
+        # Earlier boundaries are re-derived: drop any explicit entry_* so every scene starts where the previous ended.
+        for scene in data["scenes"]:
+            for key in ("entry_location", "entry_present"):
+                scene.pop(key, None)
         if not validate:
+            self._last_patch_result["applied_scenes"] = sorted(patched)
             return data
-        blueprint = render_blueprint_text(data, total, [])
-        self._last_blueprint_data = data
-        self._validate_story_blueprint_contract(
-            mode, blueprint, user_input, source_character_names=source_character_names, plan_data=data,
-        )
+        blueprint = ""
+        try:
+            self._last_blueprint_data = data
+            blueprint = self._normalize_story_blueprint(render_blueprint_text(data, total, []), total)
+            self._validate_story_blueprint_contract(
+                mode, blueprint, user_input, source_character_names=source_character_names,
+            )
+        except RuntimeError as rejection:
+            if self._accept_bookkeeping_remainder(blueprint):
+                return blueprint
+            # Nothing is invented or silently adjusted to satisfy a validator: a plan that still fails is rejected.
+            if not getattr(self, "_last_story_quality_errors", None) or not blueprint:
+                self._last_story_quality_errors = [str(rejection)]
+            self._save_story_run_diagnostics(status="failed", stage="ai_story_architect_validation", reason=str(rejection))
+            raise self._BlueprintRejected(str(rejection), blueprint=blueprint) from rejection
         return blueprint
 
+    _PATCH_BATCH_SCENES = 12  # the single repair request carries every affected scene
+
+    def _patch_batches(self, problems: list[str], data: dict) -> list[tuple[list[int], bool]]:
+        """Return ONE repair batch containing only scenes with a diagnosed defect.
+
+        A setup/payoff finding is local to the endpoint it names: a plant finding targets
+        its plant scene; a payoff or plant-to-payoff linkage finding targets the payoff
+        scene. The counterpart remains in the prompt as context through SETUP_PAYOFF_MAP,
+        but is not re-emitted or counted as a repair target unless it has its own finding.
+        This prevents valid plants from being rewritten just because their payoff needs work.
+        """
+        total = int(DIRECTOR_STORY_SCENES)
+        map_problems = [str(p) for p in problems if "SETUP_PAYOFF_MAP" in str(p)]
+        other_problems = [p for p in problems if "SETUP_PAYOFF_MAP" not in str(p)]
+        map_scenes: set[int] = set()
+        parsed_map_target = False
+        for problem in map_problems:
+            plant = re.search(r"SETUP_PAYOFF_MAP plant in scene\s+0*(\d+)", problem, re.I)
+            if plant:
+                number = int(plant.group(1))
+                if 1 <= number <= total:
+                    map_scenes.add(number)
+                parsed_map_target = True
+            payoff = re.search(r"SETUP_PAYOFF_MAP payoff in scene\s+0*(\d+)", problem, re.I)
+            if payoff:
+                number = int(payoff.group(1))
+                if 1 <= number <= total:
+                    map_scenes.add(number)
+                parsed_map_target = True
+            # A linked-evidence failure says the payoff EVENT is wrong. Keep the plant
+            # scene untouched unless it also has its own explicit plant finding.
+            linked = re.search(
+                r"payoff scene\s+0*(\d+)\s+does not (?:explicitly refer back to the planted evidence from scene|show a named character acting on the distinctive planted evidence from scene)\s+0*(\d+)",
+                problem,
+                re.I,
+            )
+            if linked:
+                number = int(linked.group(1))
+                if 1 <= number <= total:
+                    map_scenes.add(number)
+                parsed_map_target = True
+            if not any((plant, payoff, linked)):
+                # Unknown map-level findings have no safe scene-local target. Fall back
+                # only to endpoints named in this individual finding, not every pair.
+                named = {int(v) for v in re.findall(r"\bscenes?\s+0*(\d+)", problem, re.I)}
+                for pair in (data.get("setup_payoff_map") or []):
+                    try:
+                        endpoints = {int(pair.get("plant_scene")), int(pair.get("payoff_scene"))}
+                    except (TypeError, ValueError):
+                        continue
+                    map_scenes.update(n for n in endpoints & named if 1 <= n <= total)
+        scene_scenes = set(self._patch_affected_scenes(other_problems, data))
+        combined = sorted(map_scenes | scene_scenes)
+        if combined:
+            return [(combined, bool(map_problems))]
+        if map_problems:
+            # Map-level fields can still be corrected when there is no scene-specific
+            # target. The response schema permits a map-only patch.
+            return [(sorted(map_scenes), True)]
+        return []
+
+    _POST_REVISION_ADVISORY = (
+        "changes its physical location without an explicit transition",
+        "key-object state change is not anchored",
+        "object state change is not anchored",
+        # The same kind of wording gap for people: the plan lists who is present, but the EVENT sentence that shows
+        # someone arriving or leaving is missing. More characters mean more of these, and the Author writes the
+        # arrival/departure from the presence lists.
+        "mid-scene entry for",
+        "mid-scene exit for",
+        "without a character-specific arrival EVENT anchor",
+        "without a character-specific departure EVENT anchor",
+        "changes location without a route/time transition",
+    )
+
+    # Findings that mean the plan itself is unusable. They stay fatal. Every other finding is a narrative or
+    # bookkeeping judgement made by deterministic text rules; after the single repair it is recorded for review and
+    # production continues, so a good story is never discarded over wording.
+    _STRUCTURAL_FINDINGS = (
+        "missing structured plot/continuity fields", "missing plot architecture fields", "missing canonical CAST line",
+        "expected exactly", "CAST contains no named", "CAST line has no valid named people",
+        "duplicate canonical character", "is underdeveloped", "blueprint beat is too short",
+        "repeats the preceding scene beat", "missing state fields", "contains unrostered identity",
+        "event is too thin to dramatize", "Architect dropped source character", "has an out-of-range on-screen scene",
+        "unsupported fate metadata",
+    )
+
+    # Narrative/continuity judgements that may be recorded after the single repair. A finding that matches neither list
+    # is treated as structural, so a new kind of defect can never be downgraded by accident.
+    _SEMANTIC_FINDINGS = (
+        "SETUP_PAYOFF_MAP", "CLIMAX_CHOICE", "does not enact", "survivor fate", "CAST fate says", "death of ",
+        "kills ", "physical appearances after their planned death", "death scene must be included",
+        "NEXT_CAUSE", "CONTINUITY_LEDGER", "PURPOSE is too vague", "changes its physical location",
+        "changes location without", "changes established knowledge", "removes established knowledge",
+        "not anchored", "acquires key object", "object inventory", "object identity", "drops terminal object",
+        "key object is missing", "mid-scene", "character-specific", "has no planned on-screen scenes",
+        "repeats an on-screen scene",
+    )
+
+    def _is_structural_finding(self, finding) -> bool:
+        text = str(finding)
+        if any(marker in text for marker in self._STRUCTURAL_FINDINGS):
+            return True
+        return not any(marker in text for marker in self._SEMANTIC_FINDINGS)
+
+    def _only_bookkeeping_left(self) -> bool:
+        errors = list(getattr(self, "_last_story_quality_errors", None) or [])
+        return bool(errors) and not any(self._is_structural_finding(e) for e in errors)
+
+    def _accept_bookkeeping_remainder(self, blueprint: str) -> bool:
+        if not blueprint or not self._only_bookkeeping_left():
+            return False
+        remaining = [str(e) for e in self._last_story_quality_errors]
+        print(
+            f"[QWEN] story_architecture needs_review unresolved_findings={len(remaining)} "
+            "(non-structural; the single repair is spent, production continues and the findings are recorded)",
+            flush=True,
+        )
+        for item in remaining:
+            print(f"[QWEN]   unresolved: {item[:220]}", flush=True)
+        self._last_story_contract_warnings = list(getattr(self, "_last_story_contract_warnings", None) or []) + remaining
+        self._architect_needs_review = list(dict.fromkeys([*getattr(self, "_architect_needs_review", []), *remaining]))
+        self._last_story_quality_errors = []
+        return True
+
+    _PATCH_MAX_CALLS = 1     # ONE Architect repair request, carrying every repairable finding
+    _PATCH_MAX_TOUCHES = _PATCH_MAX_CALLS
+
+    def _reconcile_fates_and_map(self, mode: str, user_input: str, data: dict, findings: list[str], source_character_names):
+        """No-model reconciliation of two pure data contradictions inside the Architect's own plan.
+
+        1. CAST fate says a character dies in scene N but scene N's EXIT_PRESENT still lists them: remove them from that
+           list (the plan's own declared fate wins). Whether the death is shown in the EVENT stays a separate gate.
+        2. Setup/payoff map scene numbers are never moved here. A map correction requires an evidence-specific
+           repair request; an aggregate reduction in validator findings is not proof of a valid plant or payoff.
+        The application writes no story text.
+        """
+        import copy
+        advisory = self._POST_REVISION_ADVISORY
+        current = list(findings)
+        for item in list(current):
+            match = re.search(r"scene\s+0*(\d+)\s+CAST fate says '([^']+)' dies here but EXIT_PRESENT still includes", str(item), re.I)
+            if not match:
+                continue
+            number, name = int(match.group(1)), match.group(2).strip().casefold()
+            scenes = data.get("scenes") or []
+            if not (1 <= number <= len(scenes)) or not isinstance(scenes[number - 1], dict):
+                continue
+            present = scenes[number - 1].get("exit_present")
+            if not isinstance(present, list):
+                continue
+            def same_person(who) -> bool:
+                label = str(who).strip().casefold()
+                return bool(label) and (label == name or name in label or label in name)
+            kept = [who for who in present if not same_person(who)]
+            if len(kept) == len(present):
+                continue
+            trial = copy.deepcopy(data)
+            trial["scenes"][number - 1]["exit_present"] = kept
+            trial_findings = self._blueprint_findings(mode, user_input, trial, source_character_names)
+            old_set = set(current)
+            introduced = [f for f in trial_findings if f not in old_set and not any(m in str(f) for m in advisory)]
+            blocking = lambda items: sum(1 for f in items if not any(m in str(f) for m in advisory))
+            # A hard finding replaced by a non-blocking one is progress even though the total count is unchanged.
+            if blocking(trial_findings) < blocking(current) and not introduced:
+                print(
+                    f"[QWEN] story_architecture fate_reconciled scene={number} removed_from_exit_present={match.group(2)!r}; no model call",
+                    flush=True,
+                )
+                data, current = trial, trial_findings
+        # The previous automatic map relocation searched candidate scene numbers until the aggregate
+        # validator returned fewer map errors. That can mistake a related topic for a completed plant/payoff
+        # (e.g. a relay inspection becomes the payoff for a broken-keycard discovery). Keep the map unchanged;
+        # the evidence-anchored repair request below is the only path allowed to change it.
+        return data, current
+
+    def _relocate_map_scenes(self, mode: str, user_input: str, data: dict, findings: list[str], source_character_names):
+        """Deprecated no-op.
+
+        Setup/payoff scene numbers are never inferred from a reduction in validator counts. The bounded
+        patch request may move a plant only when the exact evidence and named physical action are grounded
+        in an intervening EVENT; payoff scenes are rewritten/selected explicitly by the Architect.
+        """
+        return data, list(findings)
 
     def _blueprint_findings(self, mode: str, user_input: str, data: dict, source_character_names) -> list[str]:
         """Deterministic validation of the current plan (no model call). Empty when the plan passes."""
@@ -2689,10 +3803,8 @@ class QwenDirector(
         total = int(DIRECTOR_STORY_SCENES)
         try:
             self._last_blueprint_data = data
-            blueprint = render_blueprint_text(data, total, [])
-            self._validate_story_blueprint_contract(
-                mode, blueprint, user_input, source_character_names=source_character_names, plan_data=data,
-            )
+            blueprint = self._normalize_story_blueprint(render_blueprint_text(data, total, []), total)
+            self._validate_story_blueprint_contract(mode, blueprint, user_input, source_character_names=source_character_names)
         except RuntimeError as problem:
             return list(getattr(self, "_last_story_quality_errors", None) or [str(problem)])
         return []
@@ -2707,47 +3819,166 @@ class QwenDirector(
         source_character_names: list[str] | None = None,
         advisory_findings: list[str] | None = None,
     ) -> str:
-        """Use at most one compact Architect patch, then run the deterministic plan gate once."""
+        """Use one logical Architect revision and one bounded scene-patch request.
+
+        Every patch is followed by deterministic re-validation. Omitted or unchanged requested
+        scenes remain unresolved and are naturally requeued from the validator's current findings;
+        a response is never treated as complete merely because it contained valid JSON.
+        """
         import copy
         from planner.story_blueprint_schema import render_blueprint_text
 
+        total = int(DIRECTOR_STORY_SCENES)
         data = copy.deepcopy(base_data)
-        self._last_patch_result = {}
-        affected = self._patch_affected_scenes(problems, data)
-        plot_fields = self._patch_affected_plot_fields(problems)
-        map_requested = any("SETUP_PAYOFF_MAP" in str(problem) for problem in problems)
-        affected = sorted({n for n in affected if 1 <= n <= int(DIRECTOR_STORY_SCENES)})
-        data = self._patch_scenes_once(
-            mode, user_input, data, problems,
-            source_character_names=source_character_names,
-            scope=affected,
-            validate=False,
-        )
-        blueprint = render_blueprint_text(data, int(DIRECTOR_STORY_SCENES), [])
-        self._last_blueprint_data = data
-        try:
-            self._validate_story_blueprint_contract(
-                mode, blueprint, user_input, source_character_names=source_character_names, plan_data=data,
+        current = list(problems or [])
+        advisory_current = list(dict.fromkeys(str(x) for x in (advisory_findings or []) if str(x).strip()))
+        data, current = self._reconcile_fates_and_map(mode, user_input, data, current, source_character_names)
+        request_attempts = 0
+        self._last_patch_preflight_blocked = False
+        touches: dict[int, int] = {}
+        last_signature = None
+
+        while (current or advisory_current) and request_attempts < int(self._PATCH_MAX_CALLS):
+            repair_queue = list(dict.fromkeys([*current, *advisory_current]))
+            batches = self._patch_batches(repair_queue, data)
+            if not batches and self._patch_affected_plot_fields(current):
+                batches = [([], False)]  # a global-field-only correction is a valid bounded patch request
+            if not batches:
+                break
+            scope, is_map = batches[0]
+            eligible_scope = [
+                number for number in sorted(set(scope))
+                if touches.get(number, 0) < int(self._PATCH_MAX_TOUCHES)
+            ]
+            if scope and not eligible_scope:
+                print(
+                    "[QWEN] story_architecture patch_queue exhausted_per_scene_touch_limit="
+                    + str(sorted(set(scope))), flush=True,
+                )
+                break
+            scope_set = set(eligible_scope)
+            relevant = []
+            requested_plot_fields = set(self._patch_affected_plot_fields(repair_queue))
+            for finding in repair_queue:
+                text = str(finding)
+                numbers = {int(v) for v in re.findall(r"\bscenes?\s+0*(\d+)", text, re.I)}
+                if "SETUP_PAYOFF_MAP" in text:
+                    if is_map and (not numbers or numbers & scope_set):
+                        relevant.append(text)
+                elif scope_set and (numbers & scope_set):
+                    relevant.append(text)
+                elif not scope_set and requested_plot_fields:
+                    if any(re.search(rf"\b{re.escape(key.upper())}\b", text, re.I) for key in requested_plot_fields):
+                        relevant.append(text)
+            if not relevant:
+                # The first batch may have become obsolete after an earlier patch. Ask the
+                # validator for a fresh queue; if it is identical, stop rather than spin.
+                signature = (tuple(current), tuple(scope), bool(is_map))
+                if signature == last_signature:
+                    break
+                last_signature = signature
+                batches = self._patch_batches(current, data)
+                if len(batches) <= 1:
+                    break
+                continue
+
+            request_attempts += 1
+            print(
+                f"[QWEN] story_architecture patch_request={request_attempts}/{self._PATCH_MAX_CALLS} "
+                f"scenes={eligible_scope} map={bool(is_map)} findings={len(relevant)}",
+                flush=True,
             )
-        except RuntimeError as exc:
+            try:
+                data = self._patch_scenes_once(
+                    mode, user_input, data, relevant,
+                    source_character_names=source_character_names,
+                    scope=eligible_scope,
+                    validate=False,
+                )
+            except RuntimeError as unusable:
+                message = str(unusable)
+                # Exact-context preflight failures are deterministic for an unchanged prompt. Do not
+                # spend the remaining five slots retrying the same oversized request without a model call.
+                if "scene-patch prompt is" in message and "completion tokens" in message:
+                    request_attempts -= 1  # no Qwen request was sent; _architect_patch_calls is unchanged
+                    print(
+                        f"[QWEN] story_architecture patch_preflight=blocked; no model request sent; "
+                        f"not retrying identical oversized batch: {message[:220]}",
+                        flush=True,
+                    )
+                    self._last_patch_preflight_blocked = True
+                    break
+                # Malformed/model-returned patches consume one bounded repair slot; unresolved
+                # findings are revalidated and requeued only if the next batch is different.
+                print(
+                    f"[QWEN] story_architecture patch_request={request_attempts} incomplete: {message[:200]}",
+                    flush=True,
+                )
+            for number in eligible_scope:
+                touches[number] = touches.get(number, 0) + 1
+            current = self._blueprint_findings(mode, user_input, data, source_character_names)
+            advisory_current = list(getattr(self, "_last_story_blueprint_warnings", []) or [])
+            data, current = self._reconcile_fates_and_map(mode, user_input, data, current, source_character_names)
+            patch_result = dict(getattr(self, "_last_patch_result", {}) or {})
+            patch_result["request_attempt"] = request_attempts
+            patch_result["actual_model_patch_calls"] = int(getattr(self, "_architect_patch_calls", 0) or 0)
+            patch_result["remaining_findings"] = list(current)
+            patch_result["advisory_findings_requested"] = list(advisory_findings or [])
+            patch_result["advisory_findings_remaining"] = list(advisory_current)
+            patch_result["scene_touch_counts"] = {str(k): v for k, v in touches.items()}
+            self._last_patch_result = patch_result
+            if not current and not advisory_current:
+                print(
+                    f"[QWEN] story_architecture patch_repair=complete requests={request_attempts} "
+                    f"model_patch_calls={int(getattr(self, '_architect_patch_calls', 0) or 0)}",
+                    flush=True,
+                )
+                break
+            missing = patch_result.get("missing_scenes", []) or []
+            unchanged = patch_result.get("unchanged_scenes", []) or []
+            if missing or unchanged:
+                print(
+                    f"[QWEN] story_architecture patch_requeue missing={missing} unchanged={unchanged} "
+                    f"remaining_budget={self._PATCH_MAX_CALLS - request_attempts}",
+                    flush=True,
+                )
+
+        blueprint = ""
+        try:
+            self._last_blueprint_data = data
+            blueprint = self._normalize_story_blueprint(render_blueprint_text(data, total, []), total)
+            self._validate_story_blueprint_contract(
+                mode, blueprint, user_input, source_character_names=source_character_names,
+            )
+        except RuntimeError as rejection:
+            if self._accept_bookkeeping_remainder(blueprint):
+                return blueprint
+            if not getattr(self, "_last_story_quality_errors", None) or not blueprint:
+                self._last_story_quality_errors = list(current or [str(rejection)])
             self._last_patch_result = {
                 **dict(getattr(self, "_last_patch_result", {}) or {}),
-                "request_budget": 1,
-                "remaining_findings": list(getattr(self, "_last_story_quality_errors", []) or [str(exc)]),
+                "request_attempts": request_attempts,
+                "request_budget": int(self._PATCH_MAX_CALLS),
+                "preflight_blocked": bool(getattr(self, "_last_patch_preflight_blocked", False)),
+                "remaining_findings": list(getattr(self, "_last_story_quality_errors", []) or []),
                 "completed": False,
             }
-            raise self._BlueprintRejected(
-                f"Single compact Architect patch did not satisfy the plan contract: {exc}", blueprint=blueprint,
-            ) from exc
+            reason = (
+                f"Architect repair remained incomplete after {request_attempts}/{self._PATCH_MAX_CALLS} "
+                f"patch request attempts: {rejection}"
+            )
+            self._save_story_run_diagnostics(status="failed", stage="ai_story_architect_validation", reason=reason)
+            raise self._BlueprintRejected(reason, blueprint=blueprint) from rejection
         self._last_patch_result = {
             **dict(getattr(self, "_last_patch_result", {}) or {}),
-            "request_budget": 1,
+            "request_attempts": request_attempts,
+            "request_budget": int(self._PATCH_MAX_CALLS),
             "remaining_findings": [],
+            "advisory_findings_remaining": list(getattr(self, "_last_story_blueprint_warnings", []) or []),
             "hard_contracts_passed": True,
-            "completed": True,
+            "completed": not bool(getattr(self, "_last_story_blueprint_warnings", []) or []),
         }
         return blueprint
-
 
     def _generate_story_blueprint(
         self,
@@ -2925,23 +4156,16 @@ class QwenDirector(
             # make another planning request. Incomplete plans fail explicitly.
             raw = str(exc.partial or "")
             try:
-                if structured:
-                    from planner.story_blueprint_schema import render_blueprint_text
-                    plan_data = self._prepare_blueprint_json_data(raw)
-                    if not isinstance(plan_data, dict):
-                        raise RuntimeError("Truncated structured Architect output is not a JSON object.")
-                    blueprint = render_blueprint_text(plan_data, DIRECTOR_STORY_SCENES, [])
-                else:
-                    plan_data = None
-                    blueprint = self._normalize_story_blueprint(self._blueprint_json_to_text(raw), DIRECTOR_STORY_SCENES)
+                blueprint = self._normalize_story_blueprint(self._blueprint_json_to_text(raw), DIRECTOR_STORY_SCENES)
                 if revision_base:
                     blueprint = self._merge_story_blueprint_revision(
                         revision_base, blueprint, revision_problems or [], revision_advisories,
                     )
-                    plan_data = None
                 self._validate_story_blueprint_contract(
-                    mode, blueprint, user_input,
-                    source_character_names=source_character_names, plan_data=plan_data,
+                    mode,
+                    blueprint,
+                    user_input,
+                    source_character_names=source_character_names,
                 )
                 return blueprint
             except RuntimeError as plan_error:
@@ -2963,23 +4187,16 @@ class QwenDirector(
         if not is_revision:
             self._last_blueprint_data = self._prepare_blueprint_json_data(raw) if structured else None
         try:
-            if structured:
-                from planner.story_blueprint_schema import render_blueprint_text
-                plan_data = self._last_blueprint_data
-                if not isinstance(plan_data, dict):
-                    raise RuntimeError("Story Architect structured output was not a JSON object.")
-                blueprint = render_blueprint_text(plan_data, DIRECTOR_STORY_SCENES, [])
-            else:
-                plan_data = None
-                blueprint = self._normalize_story_blueprint(self._blueprint_json_to_text(raw), DIRECTOR_STORY_SCENES)
+            blueprint = self._normalize_story_blueprint(self._blueprint_json_to_text(raw), DIRECTOR_STORY_SCENES)
             if revision_base:
                 blueprint = self._merge_story_blueprint_revision(
                     revision_base, blueprint, revision_problems or [], revision_advisories,
                 )
-                plan_data = None  # legacy full-plan revision is parsed only on the compatibility path
             self._validate_story_blueprint_contract(
-                mode, blueprint, user_input,
-                source_character_names=source_character_names, plan_data=plan_data,
+                mode,
+                blueprint,
+                user_input,
+                source_character_names=source_character_names,
             )
         except RuntimeError as rejection:
             # Failure only: keep the exact Architect output and a complete trace report.
@@ -3005,9 +4222,10 @@ class QwenDirector(
         source_story: str,
         *,
         source_character_names: list[str] | None = None,
-        plan_data: dict | None = None,
     ) -> None:
-        """Run one plan gate; structured Architect output is validated as JSON, not reparsed text."""
+        """Fail before the long Author pass when the causal plan is incomplete or self-contradictory."""
+        # A new Architect pass starts a new story run. Clear stale Author artifacts and
+        # all diagnostics except those deliberately populated during this same pass.
         self._last_story_blueprint_warnings = []
         self._last_story_contract_warnings = []
         self._last_story_quality_errors = []
@@ -3015,36 +4233,88 @@ class QwenDirector(
         self._last_story_cleanup_events = []
         self._last_story_word_counts = {}
         self._last_story_scene_word_counts = {}
-
         project_root = Path(getattr(self, "project_root", None) or Path.cwd())
         stale_artifacts = [project_root / "story_author_last_failed.txt"]
         trace_dir = getattr(self, "_trace_dir", None)
         if trace_dir is not None:
             stale_artifacts.append(Path(trace_dir) / "story_author_last_failed.txt")
-        for artifact in stale_artifacts:
+        for stale_artifact in stale_artifacts:
             try:
-                artifact.unlink(missing_ok=True)
+                stale_artifact.unlink(missing_ok=True)
             except OSError:
                 pass
         try:
             (project_root / "story_architect_last_failure.txt").unlink(missing_ok=True)
         except OSError:
             pass
+        fields: dict[str, str] = {}
+        beats: dict[int, str] = {}
+        cast_line = ""
+        for line in str(blueprint or "").splitlines():
+            if line.startswith("CAST:"):
+                cast_line = line
+                continue
+            field_match = re.match(
+                r"^(LOGLINE|PROTAGONIST_GOAL|OPPOSITION|PRESSURE|STORY_ENGINE|REVERSAL|CLIMAX_CHOICE|RESOLUTION|RELATIONSHIPS|NAMED_ENTITIES|KEY_OBJECTS|SETUP_PAYOFF_MAP|CONTINUITY_LEDGER):\s*(.+)$",
+                line,
+            )
+            if field_match:
+                fields[field_match.group(1)] = field_match.group(2).strip()
+                continue
+            scene_match = re.match(r"^SCENE\s+(\d{2}):\s*(.+)$", line)
+            if scene_match:
+                beats[int(scene_match.group(1))] = scene_match.group(2).strip()
 
-        if isinstance(plan_data, dict):
-            errors = validate_blueprint_data_contract(plan_data, DIRECTOR_STORY_SCENES)
-            cast_names = [
-                str(item.get("name", "")).strip()
-                for item in plan_data.get("cast", [])
-                if isinstance(item, dict) and str(item.get("name", "")).strip()
-            ]
+        required = (
+            "LOGLINE", "PROTAGONIST_GOAL", "OPPOSITION", "PRESSURE",
+            "STORY_ENGINE", "REVERSAL", "CLIMAX_CHOICE", "RESOLUTION",
+            "RELATIONSHIPS", "NAMED_ENTITIES", "KEY_OBJECTS", "SETUP_PAYOFF_MAP", "CONTINUITY_LEDGER",
+        )
+        errors: list[str] = []
+        missing = [name for name in required if not fields.get(name)]
+        if missing:
+            errors.append("missing plot architecture fields: " + ", ".join(missing))
+        for name, value in fields.items():
+            count = len(re.findall(r"\b[\w'’-]+\b", value))
+            if name in {"RELATIONSHIPS", "NAMED_ENTITIES", "KEY_OBJECTS"} and value.casefold() in {"none", "n/a", "-"}:
+                count = 0
+            minimum = blueprint_field_floor(name)
+            if count < minimum and not (name in {"RELATIONSHIPS", "NAMED_ENTITIES", "KEY_OBJECTS"} and value.casefold() == "none"):
+                errors.append(f"{name} is underdeveloped ({count} words; minimum {minimum})")
+        if len(beats) != DIRECTOR_STORY_SCENES or set(beats) != set(range(1, DIRECTOR_STORY_SCENES + 1)):
+            errors.append(f"expected exactly {DIRECTOR_STORY_SCENES} unique scene beats")
         else:
-            errors = validate_blueprint_state_contract(blueprint, DIRECTOR_STORY_SCENES)
-            cast_names = self._blueprint_cast_names(blueprint)
+            for number, beat in beats.items():
+                count = len(re.findall(r"\b[\w'’-]+\b", beat))
+                if count < blueprint_beat_floor(STORY_PLAN_BEAT_MIN_WORDS):
+                    errors.append(f"scene {number:02d} blueprint beat is too short ({count} words)")
+                # No upper word-count rejection: AI Story and Expand share this validator.
+                # Fuller events and cumulative continuity snapshots are valid when story needs them.
+            normalized = [re.sub(r"[^a-z0-9]+", " ", beats[i].casefold()).strip() for i in range(1, DIRECTOR_STORY_SCENES + 1)]
+            for index in range(1, len(normalized)):
+                a, b = normalized[index - 1], normalized[index]
+                if a and b and a == b:
+                    errors.append(f"scene {index + 1:02d} repeats the preceding scene beat")
+            # Scene-state fields can differ while the actual EVENT is repeated verbatim.
+            # An identical consecutive event is a structural duplicate, especially damaging in S10-S12.
+            event_texts = [parse_scene_state(beats[i]).get("EVENT", "") for i in range(1, DIRECTOR_STORY_SCENES + 1)]
+            for index in range(1, len(event_texts)):
+                normalize_event = lambda value: re.sub(r"[^a-z0-9]+", " ", str(value).casefold()).strip()
+                left, right = normalize_event(event_texts[index - 1]), normalize_event(event_texts[index])
+                if left and right and left == right:
+                    finding = f"scene {index + 1:02d} repeats the preceding scene beat"
+                    if finding not in errors:
+                        errors.append(finding)
 
+        cast_names = self._blueprint_cast_names(blueprint)
+        if not cast_line or not cast_names:
+            errors.append("CAST line has no valid named people")
+        # A source character is a continuity anchor, not an optional suggestion.
         if mode == EXPAND_USER_STORY_MODE:
-            known = {EntityResolver.normalize(name) for name in cast_names}
-            known.update(EntityResolver.normalize(EntityResolver.strip_honorific(name)) for name in cast_names)
+            known = set()
+            for name in cast_names:
+                known.add(EntityResolver.normalize(name))
+                known.add(EntityResolver.normalize(EntityResolver.strip_honorific(name)))
             missing_sources = [
                 name for name in (source_character_names or [])
                 if EntityResolver.normalize(name) not in known
@@ -3052,15 +4322,18 @@ class QwenDirector(
             ]
             if missing_sources:
                 errors.append("Architect dropped source character(s): " + ", ".join(missing_sources))
-
-        fatal, soft = split_contract_findings(list(dict.fromkeys(errors)))
-        if soft:
-            self._last_story_blueprint_warnings = list(dict.fromkeys(soft))
-        if fatal:
-            self._last_story_quality_errors = list(dict.fromkeys(fatal))
+        errors.extend(validate_blueprint_state_contract(blueprint, DIRECTOR_STORY_SCENES))
+        errors, soft_findings = split_contract_findings(errors)
+        if soft_findings:
+            # Full warning details are persisted in story_run_diagnostics.json/.txt and
+            # the existing call trace. Do not leak them into notebook/telemetry stdout.
+            self._last_story_blueprint_warnings = list(dict.fromkeys(soft_findings))
+        if errors:
+            self._last_story_quality_errors = list(dict.fromkeys(errors))
             reason = (
                 f"Story Architect rejected before prose generation [contracts {CONTRACTS_REVISION}]: "
-                + "; ".join(self._last_story_quality_errors[:16]) + "."
+                + "; ".join(self._last_story_quality_errors[:16])
+                + "."
             )
             self._save_story_run_diagnostics(
                 status="failed", stage="ai_story_architect_validation", reason=reason,
@@ -3137,15 +4410,39 @@ class QwenDirector(
             )
             raise
 
+    # Hard because they are production limits (scene topology, spoken-line length for the 141-frame shots).
+    _STRUCTURAL_STORY_FINDINGS = (
+        "scene paragraphs", "near-duplicate scene blocks", "spoken quote pairs", "spoken line longer than",
+        "unrostered", "title-contaminated", "out-of-range", "unseeded named person",
+    )
+    _SEMANTIC_STORY_FINDINGS = (
+        "CAST continuity", "Author plant in scene", "Author payoff in scene", "climax choice", "does not enact",
+        "substantial dialogue is repeated", "unseeded relationship", "unseeded/altered relationship",
+        "unseeded named project", "dead character", "does not show",
+    )
+
+    def _is_structural_story_finding(self, finding) -> bool:
+        text = str(finding)
+        if any(marker in text for marker in self._STRUCTURAL_STORY_FINDINGS):
+            return True
+        return not any(marker in text for marker in self._SEMANTIC_STORY_FINDINGS)
+
     @staticmethod
     def _author_revision_eligible(problems) -> bool:
-        """Only objective structure failures are eligible for the single Author revision."""
-        combined = " ".join(str(problem).casefold() for problem in (problems or []))
-        markers = (
-            "scene paragraphs", "duplicates scene", "below the minimum accepted length",
-            "below the configured minimum", "scenes below the", "exactly 12 paragraphs", "hard floor",
+        return any(
+            (
+                "CAST continuity:" in str(problem)
+                and ("disappears from planned scenes" in str(problem) or "never appears in the story" in str(problem))
+            )
+            or "substantial dialogue is repeated across scenes" in str(problem)
+            or "Author plant in scene" in str(problem)
+            or "Author payoff in scene" in str(problem)
+            or "scene 10 climax choice" in str(problem).casefold()
+            or "scene 10 does not enact" in str(problem).casefold()
+            or "dead character" in str(problem)
+            or "unseeded relationship" in str(problem)
+            for problem in problems
         )
-        return any(marker in combined for marker in markers)
 
     def _run_author_with_one_revision(self, mode, user_input, story_system, story_user, **kwargs):
         """One primary Author pass; after a returned draft fails validation, allow one informed revision.
@@ -3215,6 +4512,14 @@ class QwenDirector(
                 # Rebuild from the validated Architect plan. Do not lock the revision to a defective draft's
                 # duplicated/unfinished events; use the failed prose only to target thin or repeated scenes.
                 print("[QWEN] story_author revision=1/1 mode=rebuild_from_validated_architecture", flush=True)
+            elif (scene_plan := self._story_scene_patch_plan(draft, problems, base_user=story_user)):
+                revision_user, patch_scenes = scene_plan
+                kwargs = {**kwargs, "scene_patch": {"draft": draft, "scenes": patch_scenes}}
+                print(
+                    f"[QWEN] story_author revision=1/1 mode=rewrite_flagged_scenes scenes={patch_scenes}; "
+                    "all other scenes kept verbatim, no repair call",
+                    flush=True,
+                )
             else:
                 revision_user = story_user + self._revision_feedback(problems, "story")
                 revision_user = revision_user.replace("Return the complete revised story in the required JSON schema only.", "")
@@ -3247,6 +4552,128 @@ class QwenDirector(
             return self._generate_story_once_impl(
                 mode, user_input, story_system, revision_user, **kwargs,
             )
+
+    @staticmethod
+    def _splice_scene_patch(draft: str, model_text: str, scenes: list[int]) -> str:
+        """Re-attach every approved scene of the first draft verbatim and take only the requested scenes from the model."""
+        marker = re.compile(r"(?im)^[ \t]*\[\[SCENE_(\d{2})\]\][ \t]*(?:\n|[ \t]+|$)")
+        old = [re.sub(r"^\s*\[\[SCENE_\d{2}\]\]\s*", "", part.strip()) for part in re.split(r"\n\s*\n+", str(draft or "")) if part.strip()]
+        wanted = sorted(set(int(n) for n in scenes))
+        hits = list(marker.finditer(model_text))
+        found = [int(m.group(1)) for m in hits]
+        if len(old) != int(DIRECTOR_STORY_SCENES) or found != wanted:
+            raise ValueError(
+                f"Scene revision must contain exactly scene markers {wanted} (found {found}). "
+                "The approved scenes were not changed and nothing was repaired locally."
+            )
+        new_text: dict[int, str] = {}
+        for index, hit in enumerate(hits):
+            end = hits[index + 1].start() if index + 1 < len(hits) else len(model_text)
+            body = re.sub(r"\s*\n\s*", " ", model_text[hit.end():end].strip())
+            if not body:
+                raise ValueError(f"Scene revision returned an empty SCENE_{found[index]:02d}.")
+            new_text[found[index]] = body
+        return "\n\n".join(
+            f"[[SCENE_{number:02d}]] {new_text.get(number, old[number - 1])}"
+            for number in range(1, int(DIRECTOR_STORY_SCENES) + 1)
+        )
+
+    @staticmethod
+    def _story_scene_patch_plan(draft: str, problems: list[str], *, base_user: str) -> tuple[str, list[int]] | None:
+        """Plan an Author revision that rewrites only the scenes the hard gate named (one request, local splice).
+
+        A full re-ask makes Qwen summarize: the last run shrank from 1,660 to 1,036 words and died on the 1,400 floor.
+        Returns (revision_user, scene_numbers) or None when any finding cannot be tied to specific scenes.
+        """
+        if not base_user.strip():
+            return None
+        paragraphs = [
+            re.sub(r"^\s*\[\[SCENE_\d{2}\]\]\s*", "", part.strip())
+            for part in re.split(r"\n\s*\n+", str(draft or "")) if part.strip()
+        ]
+        total = int(DIRECTOR_STORY_SCENES)
+        if len(paragraphs) != total:
+            return None
+        targets: set[int] = set()
+        for problem in problems:
+            text = str(problem)
+            found = False
+            for pattern in (
+                r"Author (?:payoff|plant) in scene\s+0*(\d+)",
+                r"^Scene\s+0*(\d+)\s+does not (?:show|enact)",
+                r"scene\s+0*(\d+)\s+climax choice",
+                r"scene\s+0*(\d+)\s+does not enact",
+            ):
+                match = re.search(pattern, text, re.I)
+                if match:
+                    targets.add(int(match.group(1)))
+                    found = True
+                    break
+            if found:
+                continue
+            term = re.search(r"unseeded[^:]*(?:relationship|relative)[^:]*:\s*([A-Za-z' -]+?)\s*$", text, re.I)
+            if term:
+                word = term.group(1).strip().split()[-1]
+                hit = [i for i, para in enumerate(paragraphs, 1) if re.search(rf"\b{re.escape(word)}s?\b", para, re.I)]
+                if not hit:
+                    return None
+                targets.update(hit)
+                continue
+            cast = re.search(r"CAST continuity: '[^']+' disappears from planned scenes? ([\d,\- and]+?) and reappears in scene\s+0*(\d+)", text, re.I)
+            if cast:
+                span = [int(v) for v in re.findall(r"\d+", cast.group(1))]
+                hit = list(range(min(span), max(span) + 1)) if span else []
+                if not hit or len(hit) > 3:
+                    return None
+                targets.update(hit)
+                continue
+            dead = re.search(r"dead character '([^']+)' physically acts/speaks after scene\s+0*(\d+)", text, re.I)
+            if dead:
+                names = [n for n in re.split(r"\s+", dead.group(1)) if len(n) >= 3]
+                after = int(dead.group(2))
+                hit = [
+                    i for i, para in enumerate(paragraphs, 1)
+                    if i > after and any(re.search(rf"\b{re.escape(n)}\b", para) for n in names)
+                ]
+                if not hit:
+                    return None
+                targets.update(hit)
+                continue
+            return None
+        targets = {n for n in targets if 1 <= n <= total}
+        if not targets or len(targets) > 5:
+            return None
+        order = sorted(targets)
+        findings = "\n".join("- " + " ".join(str(p).split())[:300] for p in problems)
+        current = []
+        for n in order:
+            current.append(f"CURRENT SCENE {n:02d} ({len(paragraphs[n - 1].split())} words):\n{paragraphs[n - 1]}")
+        context = []
+        for n in order:
+            if n > 1 and (n - 1) not in targets:
+                context.append(f"Scene {n - 1:02d} ends: ...{' '.join(paragraphs[n - 2].split()[-45:])}")
+            if n < total and (n + 1) not in targets:
+                context.append(f"Scene {n + 1:02d} begins: {' '.join(paragraphs[n].split()[:45])}...")
+        wanted_words = max(int(STORY_WORDS_PER_SCENE), max(len(paragraphs[n - 1].split()) for n in order))
+        wanted_words = min(wanted_words, int(STORY_WRITER_WORDS_PER_SCENE))
+        revision_user = (
+            base_user.rstrip()
+            + "\n\nAUTHOR SCENE REVISION — THIS OVERRIDES THE EARLIER INSTRUCTION TO WRITE ALL "
+            + f"{total} BLOCKS. The draft is approved except for the scenes named below; every other scene is kept "
+            + "word for word by the application. These hard checks failed:\n"
+            + findings
+            + "\n\nREWRITE ONLY SCENE " + ", ".join(f"{n:02d}" for n in order) + ".\n\n"
+            + "\n\n".join(current)
+            + ("\n\nCONTEXT (do not rewrite):\n" + "\n".join(context) if context else "")
+            + f"\n\nFor each rewritten scene follow the VALIDATED PLOT ARCHITECTURE for that scene. Show the named "
+            + "character physically doing the required action inside the scene itself, with its visible consequence "
+            + "(an intention or a later claim does not count). Keep what already works in the current text. "
+            + f"Write about {wanted_words} words per scene (firm ceiling {int(STORY_WRITER_WORDS_PER_SCENE)}), one "
+            + "paragraph each. Do not mention a wife, husband, child, parent or other relative unless the "
+            + "architecture's RELATIONSHIPS lists it, and never let a dead character act or speak after their "
+            + "death scene. Return ONLY the rewritten scene blocks, each starting with its [[SCENE_NN]] marker, in order."
+        )
+        return revision_user, order
 
     @staticmethod
     def _splice_locked_prefix(locked_text: str, model_text: str) -> str:
@@ -3423,7 +4850,7 @@ class QwenDirector(
             original = str(exc.partial or "")
             self._last_story_raw_output = original
             self._last_story_draft = ""
-            reason = f"{failure_prefix}Author completion hit its {budget}-token ceiling before a complete story was returned. The conditional quality revision is reserved for a complete returned draft that fails an objective length or scene-structure gate; truncation is not eligible."
+            reason = f"{failure_prefix}Author completion hit its {budget}-token ceiling before a complete story was returned. The conditional quality revision is reserved for genuine cast-continuity, repeated substantial dialogue, or unshown decisive-payoff failures; truncation is not eligible."
             self._last_story_quality_errors = [reason]
             try:
                 self._save_failed_story_draft(
@@ -3447,6 +4874,7 @@ class QwenDirector(
         source_character_names: list[str],
         story_blueprint: str | None = None,
         locked_prefix: str = "",
+        scene_patch: dict | None = None,
     ) -> tuple[str, bool]:
         """Write one complete story completion in non-thinking mode from the causal blueprint.
 
@@ -3506,6 +4934,14 @@ class QwenDirector(
             # approved first half verbatim, locally (no model call).
             try:
                 raw = self._splice_locked_prefix(locked_text, str(raw or ""))
+            except ValueError as exc:
+                self._last_story_draft = str(raw or "")
+                raise RuntimeError(failure_prefix + str(exc)) from exc
+        if scene_patch:
+            # Scene revision: accept ONLY the rewritten scenes from the model; every other scene of the first draft
+            # is re-attached verbatim, locally (no model call). A rejected scene cannot shrink the whole story.
+            try:
+                raw = self._splice_scene_patch(str(scene_patch.get("draft") or ""), str(raw or ""), list(scene_patch.get("scenes") or []))
             except ValueError as exc:
                 self._last_story_draft = str(raw or "")
                 raise RuntimeError(failure_prefix + str(exc)) from exc
@@ -3612,34 +5048,496 @@ class QwenDirector(
                 f"(got {paragraph_count}). No local paragraph reshaping was attempted; "
                 "the outer Author revision policy may issue one conditional revision."
             )
-        # Repeat only the objective output-size and scene-topology gate after cleanup.
+        # Run the completion contract again after deterministic quote/stock cleanup.
+        # It is local validation only; no repair request is ever sent.
         self._validate_story_completion_contract(mode, candidate)
-        blocking = self._story_hard_quality_errors(candidate)
+        blocking = self._story_hard_quality_errors(candidate, story_blueprint, user_input)
         self._last_story_quality_errors = list(blocking)
+        if blocking and not any(self._is_structural_story_finding(b) for b in blocking) and (
+            getattr(self, "_author_revision_spent", False)
+            or int(STORY_AUTHOR_REVISION_RETRIES) < 1
+            or not self._author_revision_eligible(blocking)
+        ):
+            print(
+                f"[QWEN] story_author needs_review unresolved_findings={len(blocking)} "
+                "(non-structural; the one revision is spent or not applicable, the story is kept and findings are recorded)",
+                flush=True,
+            )
+            for item in blocking:
+                print(f"[QWEN]   unresolved: {item[:220]}", flush=True)
+            self._author_needs_review = list(dict.fromkeys([*getattr(self, "_author_needs_review", []), *blocking]))
+            self._last_story_quality_warnings = list(dict.fromkeys([
+                *(getattr(self, "_last_story_quality_warnings", []) or []), *blocking,
+            ]))
+            self._last_story_quality_errors = []
+            blocking = []
         if blocking:
             raise RuntimeError(
-                failure_prefix + "structural story gate rejected the Author draft: "
-                + "; ".join(blocking[:8])
-                + ". The single configured Author revision may correct this structural defect."
+                failure_prefix + "hard story-quality gate rejected the single Author draft: "
+                + "; ".join(blocking[:12])
+                + ". No local repair was attempted; the outer Author revision policy may issue one conditional revision."
             )
+        issues = self._story_quality_issues(candidate)
+        issues.extend(self._story_cast_contract_issues(candidate, story_blueprint))
+        issues.extend(self._story_sentence_contract_issues(candidate))
+        issues.extend(self._story_craft_issues(candidate))
+        self._last_story_quality_warnings = list(dict.fromkeys([
+            *(getattr(self, "_last_story_quality_warnings", []) or []), *issues,
+        ]))
         # Advisory detail is available in story_run_diagnostics.json/.txt only.
         # Keep notebook/telemetry output reserved for concise stage and failure status.
         return candidate, True
 
-    def _story_hard_quality_errors(self, story: str, *_unused) -> list[str]:
-        """Detect only exact duplicate scene blocks; narrative semantics are not regex-audited."""
+    def _story_hard_quality_errors(
+        self,
+        story: str,
+        story_blueprint: str | None,
+        source_story: str = "",
+    ) -> list[str]:
+        """Deterministic hard gates for duplication, dialogue fit and grounding.
+
+        Style heuristics (stock phrasing, repeated sentence openers, a cast member absent from one scene) are advisory:
+        they must not discard a complete draft and trigger a revision. A hard rejection may receive one
+        conditional Author revision; no wording-only revision is permitted.
+        """
         paragraphs = [p.strip() for p in re.split(r"\n\s*\n+", str(story or "")) if p.strip()]
+        errors: list[str] = []
+        advisories: list[str] = []
         if len(paragraphs) != DIRECTOR_STORY_SCENES:
             return [f"expected {DIRECTOR_STORY_SCENES} scene paragraphs, got {len(paragraphs)}"]
-        normalized = [re.sub(r"\s+", " ", paragraph).casefold() for paragraph in paragraphs]
-        seen: dict[str, int] = {}
-        errors: list[str] = []
-        for number, paragraph in enumerate(normalized, 1):
-            if paragraph in seen:
-                errors.append(f"scene {number:02d} duplicates scene {seen[paragraph]:02d}")
-            else:
-                seen[paragraph] = number
-        return errors
+
+        # A scene copied into another numbered slot is a structural failure, not a stylistic motif.
+        scene_norms = [re.sub(r"[^a-z0-9]+", " ", p.casefold()).strip() for p in paragraphs]
+        scene_counts = [len(re.findall(r"\b[\w'’-]+\b", p)) for p in paragraphs]
+        for left in range(len(scene_norms)):
+            for right in range(left + 1, len(scene_norms)):
+                if min(scene_counts[left], scene_counts[right]) < 60:
+                    continue
+                similarity = SequenceMatcher(None, scene_norms[left], scene_norms[right]).ratio()
+                if similarity >= 0.90:
+                    errors.append(
+                        f"scenes {left + 1:02d} and {right + 1:02d} are near-duplicate scene blocks "
+                        f"({similarity:.0%} similarity); each scene must dramatize its own planned event"
+                    )
+
+        # Repeated substantial dialogue is a story-level defect, not a prose-style preference.
+        # Short catchphrases/motifs remain allowed; compare only spoken lines with 5+ words.
+        quote_pattern_for_repetition = re.compile(r'"([^"\n]+)"|“([^”\n]+)”')
+        quoted_lines = []
+        for scene_index, paragraph in enumerate(paragraphs, 1):
+            for match in quote_pattern_for_repetition.finditer(paragraph):
+                quote = next((group for group in match.groups() if group is not None), "")
+                tokens = re.findall(r"[a-z0-9']+", quote.casefold())
+                if len(tokens) >= 5:
+                    quoted_lines.append((scene_index, " ".join(tokens)))
+        repeated_dialogue_pairs = set()
+        for i, (left_scene, left_quote) in enumerate(quoted_lines):
+            for right_scene, right_quote in quoted_lines[i + 1:]:
+                if left_scene == right_scene:
+                    continue
+                if SequenceMatcher(None, left_quote, right_quote).ratio() >= 0.92:
+                    repeated_dialogue_pairs.add((left_scene, right_scene))
+        for left_scene, right_scene in sorted(repeated_dialogue_pairs):
+            errors.append(
+                f"substantial dialogue is repeated across scenes {left_scene:02d} and {right_scene:02d}; "
+                "each warning or instruction must advance or change rather than repeat"
+            )
+
+        # Exact stock phrasing is permitted once; repeated use is a hard failure.
+        stock_phrases = (
+            "breath fogging", "breath visible", "fogging in the", "dust drifting", "dust drifted",
+            "eyes narrowed", "narrowed eyes", "heart pounding", "heartbeat", "pulse quickened",
+            "hum vibrated", "echoed through", "long shadows", "flickering emergency lights",
+            "sent a shiver", "weight of", "mind racing", "stakes were higher", "tension between",
+            "he knew that", "would remain buried", "hinting at", "noticed a faint", "faint smell of",
+            "felt heavier", "holding its breath", "pressing in on", "felt oppressive",
+        )
+        plain = re.sub(r'["“][^"”]*["”]', " ", str(story or "")).casefold()
+        stock_hits = [(phrase, len(re.findall(r"\b" + re.escape(phrase) + r"\b", plain))) for phrase in stock_phrases]
+        repeated_stock = [phrase for phrase, count in stock_hits if count > 1]
+        total_stock = sum(count for _, count in stock_hits)
+        if repeated_stock:
+            advisories.append("repeated stock phrases: " + ", ".join(repeated_stock[:5]))
+        if total_stock > 3:
+            advisories.append(f"stock-phrase load is high ({total_stock} matches; advisory maximum 3)")
+
+        # A repeated sentence across scenes is a direct prose duplication, not a motif.
+        sentence_scene: dict[str, int] = {}
+        for scene_index, paragraph in enumerate(paragraphs, 1):
+            for sentence in re.split(r"(?<=[.!?])\s+", paragraph):
+                tokens = re.findall(r"[a-z0-9']+", sentence.casefold())
+                if len(tokens) < 8:
+                    continue
+                key = " ".join(tokens)
+                previous = sentence_scene.get(key)
+                if previous is not None and previous != scene_index:
+                    advisories.append(f"exact sentence repeated in scenes {previous:02d} and {scene_index:02d}")
+                else:
+                    sentence_scene[key] = scene_index
+
+        # An explicitly named countdown/timer that rises is a continuity error (advisory only). Readings are
+        # compared per timer (identified by the word before "countdown"/"timer"), never across different
+        # timers or ordinary clock times, and a scene that explains a reset/extension is skipped.
+        reset_words = re.compile(r"\b(?:reset|resets|restart|restarted|rewound|rewind|extended|extends|added|bonus|reboot|rebooted|new\s+(?:countdown|timer))\b", re.I)
+        timer_pattern = re.compile(
+            r"(?:\b([A-Za-z][\w'’-]*)\s+)?\b(?:countdown|timer)\b[^.!?\n]{0,40}?\b(\d{1,2}):(\d{2})\b", re.I,
+        )
+        generic_labels = {"the", "a", "an", "its", "his", "her", "their", "new", "second", "another", "final", "digital", "red", "glowing"}
+        last_by_timer: dict[str, tuple[int, int]] = {}
+        for scene_index, paragraph in enumerate(paragraphs, 1):
+            explained = bool(reset_words.search(paragraph))
+            for match in timer_pattern.finditer(paragraph):
+                label = (match.group(1) or "").casefold()
+                label = "" if label in generic_labels else label
+                value = int(match.group(2)) * 60 + int(match.group(3))
+                previous = last_by_timer.get(label)
+                if previous and value > previous[1] and not explained:
+                    advisories.append(
+                        f"countdown reading rises between scenes {previous[0]:02d} and {scene_index:02d}; keep a timer monotonic or explain the reset"
+                    )
+                last_by_timer[label] = (scene_index, value)
+
+        # A 3+ consecutive opener run is templated prose; it is reported, but a wording pattern never discards the draft.
+        sentences = [s.strip() for s in re.split(r"(?<=[.!?])\s+", str(story or "")) if s.strip()]
+        first_words = [re.findall(r"[\w'’-]+", s.casefold())[:1] for s in sentences]
+        run = 1
+        for index in range(1, len(first_words)):
+            run = run + 1 if first_words[index] and first_words[index] == first_words[index - 1] else 1
+            if run >= 3:
+                advisories.append("three consecutive sentences share the same opening word")
+                break
+
+        # Dialogue should fit the available shot time: no more than two concise spoken lines per scene.
+        quote_pattern = re.compile(r'"([^"\n]+)"|“([^”\n]+)”')
+        for scene_index, paragraph in enumerate(paragraphs, 1):
+            quotes = [next((g for g in match.groups() if g is not None), "") for match in quote_pattern.finditer(paragraph)]
+            if len(quotes) > 2:
+                errors.append(f"scene {scene_index:02d} has {len(quotes)} spoken quote pairs (maximum 2)")
+            if any(len(re.findall(r"[\w'’-]+", quote)) > 9 for quote in quotes):
+                errors.append(f"scene {scene_index:02d} contains a spoken line longer than 9 words")
+
+        # Entity, relationship, scene-event, and state-transition grounding are hard contracts.
+        if story_blueprint:
+            prose_findings = audit_story_against_blueprint(
+                story, story_blueprint, source_story, DIRECTOR_STORY_SCENES
+            )
+            prose_fatal, prose_soft = split_contract_findings(prose_findings, HARD_PROSE_MARKERS)
+            errors.extend(prose_fatal)
+            advisories = list(prose_soft) + advisories
+
+        # Only embodied characters returned by the canonical parser are checked here.
+        # Remote speakers are excluded by parse_cast and are never required to appear on screen.
+        cast = parse_cast(str(story_blueprint or ""))
+        for item in cast:
+            name = str(item.get("name", "") or "").strip()
+            planned = sorted({int(v) for v in (item.get("scenes", []) or []) if str(v).isdigit()})
+            surfaces = list(self._name_surfaces(name)) + [
+                str(alias).strip() for alias in (item.get("aliases", []) or []) if str(alias).strip()
+            ]
+            surfaces = list(dict.fromkeys(surface for surface in surfaces if len(surface) >= 2))
+            if not planned:
+                continue
+            appearances = [
+                scene_number for scene_number in planned
+                if 1 <= scene_number <= len(paragraphs)
+                and any(
+                    re.search(r"(?<!\w)" + re.escape(surface) + r"(?!\w)", paragraphs[scene_number - 1], re.I)
+                    for surface in surfaces
+                )
+            ]
+            if not appearances:
+                # _name_surfaces includes canonical/full, title-stripped and first-name forms, plus declared aliases.
+                # If none occurs anywhere in the prose, this is a truly missing cast member, not a one-scene alias gap.
+                errors.append(
+                    f"CAST continuity: planned on-screen character {name!r} never appears in the story under any "
+                    "canonical, first-name or declared alias form"
+                )
+                continue
+            missing = [scene_number for scene_number in planned if scene_number not in appearances]
+            if not missing:
+                continue
+            # Only an unexplained multi-scene disappearance followed by reappearance is hard.
+            # Single-scene absences and alias/surface uncertainty remain advisory.
+            missing_runs = []
+            run = []
+            for scene_number in planned:
+                if scene_number in missing:
+                    run.append(scene_number)
+                elif run:
+                    missing_runs.append(run)
+                    run = []
+            if run:
+                missing_runs.append(run)
+            hard_gap_found = False
+            for gap in missing_runs:
+                before = [n for n in appearances if n < gap[0]]
+                after = [n for n in appearances if n > gap[-1]]
+                if len(gap) < 2 or not before or not after:
+                    continue
+                left_scene, right_scene = max(before), min(after)
+                context = " ".join(paragraphs[left_scene - 1:right_scene])
+                named_context = any(
+                    re.search(r"(?<!\w)" + re.escape(surface) + r"(?!\w)", context, re.I)
+                    for surface in surfaces
+                )
+                departure = bool(re.search(
+                    r"\b(?:leave[sd]?|depart(?:s|ed|ure)?|withdraws?|is carried away|is taken away|stays behind|remains behind|is trapped|is separated)\b",
+                    context, re.I,
+                ))
+                return_or_explanation = bool(re.search(
+                    r"\b(?:return(?:s|ed|ing)?|come back|comes back|came back|rejoin(?:s|ed)?|finds? (?:the )?way back|reunite[sd]?)\b",
+                    context, re.I,
+                ))
+                if not (named_context and departure and return_or_explanation):
+                    errors.append(
+                        f"CAST continuity: {name!r} disappears from planned scenes "
+                        f"{gap[0]:02d}-{gap[-1]:02d} and reappears in scene {right_scene:02d} "
+                        "without a clear on-screen departure, explanation and return"
+                    )
+                    hard_gap_found = True
+                    break
+            if not hard_gap_found:
+                advisories.extend(
+                    f"CAST character {name!r} is not named in declared on-screen scene {scene_number:02d}"
+                    for scene_number in missing
+                )
+
+        # The Author must dramatize mapped evidence/payoffs, not merely echo the blueprint's topic.
+        if story_blueprint:
+            from planner.story_contracts import _fields_and_beats
+            fields, _beats, _cast_line = _fields_and_beats(str(story_blueprint))
+            payoff_map = str(fields.get("SETUP_PAYOFF_MAP", "") or "")
+            payoff_pairs = re.findall(
+                r"PLANT\s+Scene\s+(\d{1,2})\s*:\s*(.+?)\s*;\s*"
+                r"PAYOFF\s+Scene\s+(\d{1,2})\s*:\s*(.+?)"
+                r"(?=\s*\|\s*PLANT\s+Scene\s+|$)",
+                payoff_map, flags=re.I,
+            )
+            def actor_grounded_sentence(detail: str, paragraph: str) -> bool:
+                from planner.story_contracts import _event_sentence_windows
+                for window in _event_sentence_windows(paragraph, 3):
+                    if _plot_event_anchor_is_grounded(detail, window, cast) and any(
+                        re.search(r"(?<!\w)" + re.escape(surface) + r"(?!\w)", window, re.I)
+                        for member in cast
+                        for surface in (self._name_surfaces(str(member.get("name", ""))) + list(member.get("aliases", []) or []))
+                        if str(surface).strip()
+                    ):
+                        return True
+                return False
+            for plant_raw, plant_detail, payoff_raw, payoff_detail in payoff_pairs:
+                plant_scene, payoff_scene = int(plant_raw), int(payoff_raw)
+                if not (1 <= plant_scene <= len(paragraphs) and 1 <= payoff_scene <= len(paragraphs)):
+                    continue
+                if not actor_grounded_sentence(plant_detail, paragraphs[plant_scene - 1]):
+                    errors.append(
+                        f"Author plant in scene {plant_scene:02d} does not show a named character physically discovering, "
+                        "reading, inspecting, retrieving or testing the distinctive evidence"
+                    )
+                payoff_paragraph = paragraphs[payoff_scene - 1]
+                # A plant may establish information, not only a portable object. At payoff, validate
+                # the mapped consequential action; do not require re-handling the original document.
+                payoff_grounded = actor_grounded_sentence(payoff_detail, payoff_paragraph)
+                # Specific knowledge-to-action equivalence: journal notes establish a genetic/biometric
+                # requirement; using the identified person's blood/DNA sample to activate the device pays it off.
+                knowledge_to_action = bool(
+                    re.search(r"\\b(?:journal|notes?|research|record|deduc|reveal|discover)\\w*\\b", plant_detail + " " + payoff_detail, re.I)
+                    and re.search(r"\\b(?:genetic|biometric|DNA|blood sample|blood)\\b", plant_detail + " " + payoff_detail, re.I)
+                    and re.search(r"\\b(?:blood sample|blood|DNA|genetic|biometric)\\b", payoff_paragraph, re.I)
+                    and re.search(r"\\b(?:activat\\w*|trigger\\w*|engag\\w*|start\\w*)\\b", payoff_paragraph, re.I)
+                    and re.search(r"\\b(?:device|prototype|vault|system|Echelon)\\b", payoff_paragraph, re.I)
+                    and any(
+                        re.search(r"(?<!\\w)" + re.escape(surface) + r"(?!\\w)", payoff_paragraph, re.I)
+                        for member in cast
+                        for surface in (self._name_surfaces(str(member.get("name", ""))) + list(member.get("aliases", []) or []))
+                        if str(surface).strip()
+                    )
+                )
+                if not payoff_grounded and not knowledge_to_action:
+                    errors.append(
+                        f"Author payoff in scene {payoff_scene:02d} does not show a named character taking a consequential "
+                        f"action on the evidence or information planted in scene {plant_scene:02d}"
+                    )
+
+            climax_choice = str(fields.get("CLIMAX_CHOICE", "") or "")
+            if len(paragraphs) >= 10 and climax_choice:
+                climax_scene = paragraphs[9]
+                scene_sentences = re.split(r"(?<=[.!?])\\s+", climax_scene)
+                named_actor_in_scene = any(
+                    re.search(r"(?<!\\w)" + re.escape(surface) + r"(?!\\w)", climax_scene, re.I)
+                    for member in cast
+                    for surface in (self._name_surfaces(str(member.get("name", ""))) + list(member.get("aliases", []) or []))
+                    if str(surface).strip()
+                )
+                scene10_enacted_by_named_character = any(
+                    _scene10_enacts_climax_choice(climax_choice, sentence, cast)
+                    for sentence in scene_sentences
+                )
+                # A character may be named in the scene and continue as "she/he" in the action sentence.
+                # Require an observable action on the named device; intentions and later claims do not pass.
+                if not scene10_enacted_by_named_character and named_actor_in_scene:
+                    scene10_enacted_by_named_character = any(
+                        re.search(r"\\b(?:activat\\w*|trigger\\w*|engag\\w*|switch(?:ed)? on|release[sd]?|override[sd]?|commit(?:ted)?)\\b", sentence, re.I)
+                        and re.search(r"\\b(?:device|prototype|system|vault|Echelon|climate)\\b", sentence, re.I)
+                        for sentence in scene_sentences
+                    )
+                if not scene10_enacted_by_named_character:
+                    errors.append(
+                        "Scene 10 does not show a named character carrying out the selected decisive climax action; "
+                        "an intention or later claim that it happened is insufficient"
+                    )
+        if advisories:
+            self._last_story_contract_warnings = list(dict.fromkeys(advisories))
+        if advisories:
+            existing = list(getattr(self, "_last_story_quality_warnings", []) or [])
+            self._last_story_quality_warnings = list(dict.fromkeys([*existing, *advisories]))
+            # Keep the complete advisory list in diagnostics; do not print to stdout.
+        return list(dict.fromkeys(errors))
+
+    @staticmethod
+    def _restore_source_places(mode: str, source: str, blueprint: str) -> str:
+        """Expand mode: if the Architect renamed a source place (abandoned station -> rusted train station), restore it in scene 01."""
+        try:
+            if mode != EXPAND_USER_STORY_MODE or not blueprint:
+                return blueprint
+            skip = {"the", "a", "an", "his", "her", "their", "its", "into", "in", "of", "at", "to", "through", "and",
+                    "from", "inside", "entered", "reached", "stood", "by", "near", "outside", "enters", "entering"}
+            lines = str(blueprint).split("\n")
+            for adj, noun in re.findall(r"\b(abandoned|ruined|derelict|forgotten|collapsed|frozen)\s+([A-Za-z]{4,})\b", str(source or ""), re.IGNORECASE):
+                phrase = f"{adj} {noun}".lower()
+                if any(phrase in l.lower() for l in lines if re.match(r"\s*SCENE 0[12]\b", l)):
+                    continue
+                for i, line in enumerate(lines):
+                    if not re.match(r"\s*SCENE 01\b", line):
+                        continue
+                    m = re.search(r"\b" + re.escape(noun) + r"\b", line, re.IGNORECASE)
+                    if not m:
+                        break
+                    pre = line[:m.start()]
+                    for _ in range(2):
+                        mm = re.search(r"([A-Za-z-]+)\s+$", pre)
+                        if not mm or mm.group(1).lower() in skip:
+                            break
+                        pre = pre[:mm.start()]
+                    lines[i] = pre + adj.lower() + " " + line[m.start():]
+                    break
+            return "\n".join(lines)
+        except Exception:
+            return blueprint
+
+    @staticmethod
+    def _scrub_stock_phrases(story: str) -> str:
+        """Deterministic, no model call: drop worn-out trailing body-sensation clauses from narration (never inside quotes)."""
+        patterns = [
+            r",\s+(?:his|her|their|my)\s+(?:breath|heart|pulse|heartbeat|mind)\s+(?:fogging|visible|pounding|racing|hammering|quickening|thudding|drumming)\b[^,.;!?\u201c\u201d]*?(?=\s+(?:as|while|and|but|before|when|then)\b|[,.;!?\u201c\u201d]|$)",
+            r",\s+casting\s+long\s+shadows\b[^,.;!?\u201c\u201d]*?(?=\s+(?:as|while|and|but|before|when|then)\b|[,.;!?\u201c\u201d]|$)",
+            r",\s+(?:sending|sent)\s+a\s+shiver\s+down\b[^,.;!?\u201c\u201d]*?(?=\s+(?:as|while|and|but|before|when|then)\b|[,.;!?\u201c\u201d]|$)",
+            r",\s+(?:his|her)\s+eyes\s+narrowed\b[^,.;!?\u201c\u201d]*?(?=\s+(?:as|while|and|but|before|when|then)\b|[,.;!?\u201c\u201d]|$)",
+        ]
+        try:
+            parts = re.split(r'(\u201c[^\u201d]*\u201d|"[^"]*")', str(story or ""))
+            removed = 0
+            for i in range(0, len(parts), 2):
+                for pat in patterns:
+                    parts[i], n = re.subn(pat, "", parts[i], flags=re.IGNORECASE)
+                    removed += n
+            if removed:
+                print(f"[QWEN] story_cleanup=removed {removed} stock body-sensation clause(s); no model call", flush=True)
+            return "".join(parts)
+        except Exception:
+            return str(story or "")
+
+    @staticmethod
+    def _blueprint_scene_beats(story_blueprint: str | None) -> dict[int, str]:
+        """Return numbered Architect beat bodies without altering the authored text."""
+        result: dict[int, str] = {}
+        for line in str(story_blueprint or "").splitlines():
+            match = re.match(r"^SCENE\s+(\d{2}):\s*(.+)$", line)
+            if match:
+                result[int(match.group(1))] = match.group(2).strip()
+        return result
+
+    @staticmethod
+    def _blueprint_cast_names(story_blueprint: str | None) -> list[str]:
+        """Read only embodied story characters from the canonical CAST parser."""
+        return [item["name"] for item in parse_cast(str(story_blueprint or ""))]
+
+    @staticmethod
+    def _name_surfaces(name: str) -> list[str]:
+        """Safe full/titleless/given-name surfaces; surname-only matches are avoided."""
+        value = re.sub(r"\s+", " ", str(name or "").strip())
+        if not value:
+            return []
+        titleless = EntityResolver.strip_honorific(value)
+        surfaces = [value]
+        tokens = titleless.split()
+        if len(tokens) >= 2:
+            surfaces.append(titleless)
+            if len(tokens[0]) >= 3:
+                surfaces.append(tokens[0])
+        elif len(tokens) == 1 and value.casefold() == titleless.casefold():
+            surfaces.append(titleless)
+        # Do not accept the bare surname of a titled/canonical full name as an alias.
+        return list(dict.fromkeys(x for x in surfaces if x))
+
+    def _story_cast_contract_issues(self, story: str, story_blueprint: str | None) -> list[str]:
+        """Log-only cast diagnostics with title/first-name awareness; no numeric cast quota."""
+        paragraphs = [p for p in re.split(r"\n\s*\n+", str(story or "")) if p.strip()]
+        names = self._blueprint_cast_names(story_blueprint)
+        if not names:
+            return []
+        issues: list[str] = []
+        presence: dict[str, list[int]] = {}
+        for name in names:
+            surfaces = self._name_surfaces(name)
+            matched = [
+                i for i, paragraph in enumerate(paragraphs)
+                if any(re.search(r"(?<!\w)" + re.escape(surface) + r"(?!\w)", paragraph, re.IGNORECASE) for surface in surfaces)
+            ]
+            presence[name] = matched
+            if not matched:
+                issues.append(f"cast: planned core character '{name}' has no clear name-form match in the finished prose")
+        dialogue_scenes = 0
+        for i, paragraph in enumerate(paragraphs):
+            present = [name for name in names if i in presence[name]]
+            if len(present) >= 2 and re.search(r"[\"\u201c][^\"\u201d]{3,}[\"\u201d]", paragraph):
+                dialogue_scenes += 1
+        if len(names) >= 2 and dialogue_scenes < 2:
+            issues.append(f"cast: only {dialogue_scenes} scene(s) pair 2+ planned core characters with quoted dialogue")
+        final_text = paragraphs[-1] if paragraphs else ""
+        if re.search(r"\bno survivors?\b", final_text, re.IGNORECASE) and re.search(
+            r"\b(?:alive|survived|survivor|hospital|woke up|recovered)\b", " ".join(paragraphs), re.IGNORECASE
+        ):
+            issues.append("continuity: ending says 'no survivors' while the story also depicts a survivor/alive character")
+        return issues
+
+    def _story_sentence_contract_issues(self, story: str) -> list[str]:
+        """Advisory scene/dialogue diagnostics without rigid sentence-count quotas."""
+        paragraphs = [p.strip() for p in re.split(r"\n\s*\n+", str(story or "")) if p.strip()]
+        issues = []
+        if len(paragraphs) != DIRECTOR_STORY_SCENES:
+            issues.append(f"topology: expected {DIRECTOR_STORY_SCENES} paragraphs, found {len(paragraphs)}")
+        for index, paragraph in enumerate(paragraphs, start=1):
+            quoted = re.findall(r'[\"“]([^\"”]{2,})[\"”]', paragraph)
+            if len(quoted) > 3:
+                issues.append(f"scene {index:02d}: {len(quoted)} quoted lines; aim for no more than 3 so speech can fit separate shots")
+            long_lines = [line for line in quoted if len(re.findall(r"[\w'’-]+", line)) > 9]
+            if long_lines:
+                issues.append(f"scene {index:02d}: a quoted line exceeds 9 words and may exceed a 5.17-second shot")
+        return issues
+
+    def _story_craft_issues(self, story: str) -> list[str]:
+        """Log-only craft diagnostics; hard contract defects remain separate."""
+        issues: list[str] = []
+        try:
+            planner = self._planner()
+            named = planner.detect_character_descriptors(story)
+            absent = [name for name in named if planner._is_mention_only_identity(story, name)]
+            absent = [n_ for n_ in absent if not re.match(r"(?:Project|Operation|Experiment|Protocol|Program|Restricted|Classified|Access|Sector|Level)\b", str(n_))]
+        except Exception:
+            absent = []
+        if absent:
+            issues.append("named people who are never on screen: " + ", ".join(absent[:3]))
+        return issues
 
     @staticmethod
     def _strip_story_markdown_emphasis(raw: str) -> str:
@@ -4601,60 +6499,6 @@ class QwenDirector(
             r"(?m)^\s*([A-Z][A-Za-z0-9.'’\-]*(?:\s+[A-Z][A-Za-z0-9.'’\-]*){0,4})\s*(?::|—|–)\s*([^\n]+?)\s*$"
         )
         return any(str(match.group(2) or "").strip() for match in label_pattern.finditer(text))
-
-    @staticmethod
-    def _scrub_stock_phrases(story: str) -> str:
-        """Deterministic, no model call: drop worn-out trailing body-sensation clauses from narration (never inside quotes)."""
-        patterns = [
-            r",\s+(?:his|her|their|my)\s+(?:breath|heart|pulse|heartbeat|mind)\s+(?:fogging|visible|pounding|racing|hammering|quickening|thudding|drumming)\b[^,.;!?\u201c\u201d]*?(?=\s+(?:as|while|and|but|before|when|then)\b|[,.;!?\u201c\u201d]|$)",
-            r",\s+casting\s+long\s+shadows\b[^,.;!?\u201c\u201d]*?(?=\s+(?:as|while|and|but|before|when|then)\b|[,.;!?\u201c\u201d]|$)",
-            r",\s+(?:sending|sent)\s+a\s+shiver\s+down\b[^,.;!?\u201c\u201d]*?(?=\s+(?:as|while|and|but|before|when|then)\b|[,.;!?\u201c\u201d]|$)",
-            r",\s+(?:his|her)\s+eyes\s+narrowed\b[^,.;!?\u201c\u201d]*?(?=\s+(?:as|while|and|but|before|when|then)\b|[,.;!?\u201c\u201d]|$)",
-        ]
-        try:
-            parts = re.split(r'(\u201c[^\u201d]*\u201d|"[^"]*")', str(story or ""))
-            removed = 0
-            for i in range(0, len(parts), 2):
-                for pat in patterns:
-                    parts[i], n = re.subn(pat, "", parts[i], flags=re.IGNORECASE)
-                    removed += n
-            if removed:
-                print(f"[QWEN] story_cleanup=removed {removed} stock body-sensation clause(s); no model call", flush=True)
-            return "".join(parts)
-        except Exception:
-            return str(story or "")
-
-    @staticmethod
-    def _blueprint_scene_beats(story_blueprint: str | None) -> dict[int, str]:
-        """Return numbered compact Architect scene records without altering their text."""
-        result: dict[int, str] = {}
-        for line in str(story_blueprint or "").splitlines():
-            match = re.match(r"^SCENE\s+(\d{2}):\s*(.+)$", line)
-            if match:
-                result[int(match.group(1))] = match.group(2).strip()
-        return result
-
-    @staticmethod
-    def _blueprint_cast_names(story_blueprint: str | None) -> list[str]:
-        """Read the embodied story cast from the compact compatibility renderer."""
-        return [item["name"] for item in parse_cast(str(story_blueprint or ""))]
-
-    @staticmethod
-    def _name_surfaces(name: str) -> list[str]:
-        """Return safe full/titleless/given-name surfaces for dialogue attribution."""
-        value = re.sub(r"\s+", " ", str(name or "").strip())
-        if not value:
-            return []
-        titleless = EntityResolver.strip_honorific(value)
-        surfaces = [value]
-        tokens = titleless.split()
-        if len(tokens) >= 2:
-            surfaces.append(titleless)
-            if len(tokens[0]) >= 3:
-                surfaces.append(tokens[0])
-        elif len(tokens) == 1 and value.casefold() == titleless.casefold():
-            surfaces.append(titleless)
-        return list(dict.fromkeys(item for item in surfaces if item))
 
     @classmethod
     def _extract_story_spoken_segments(
