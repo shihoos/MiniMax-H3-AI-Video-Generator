@@ -2592,7 +2592,6 @@ class QwenDirector(
         map_pairs: set[tuple[int, int]] = set()
         payoff_scenes: set[int] = set()
         location_details: list[str] = []
-        object_scenes: set[int] = set()
         handoff_scenes: set[int] = set()
         other_findings: list[str] = []
         for problem in cleaned:
@@ -2621,10 +2620,6 @@ class QwenDirector(
                 short = lambda value: value.rsplit(",", 1)[-1].strip()
                 location_details.append(f"S{int(number):02d} {short(origin)} -> {short(destination)}")
                 continue
-            obj = re.search(r"scene (\d+) (?:key-)?object state change", problem, re.I)
-            if obj:
-                object_scenes.add(int(obj.group(1)))
-                continue
             handoff = re.search(r"scene\s+(\d+)\s+has no NEXT_CAUSE handoff", problem, re.I)
             if handoff:
                 handoff_scenes.add(int(handoff.group(1)))
@@ -2642,8 +2637,6 @@ class QwenDirector(
             finding_lines.append("SETUP/PAYOFF: " + (pairs or "review the listed map pair(s)") + detail)
         if location_details:
             finding_lines.append("LOCATION TRANSITIONS: " + "; ".join(location_details))
-        if object_scenes:
-            finding_lines.append("OBJECT INVENTORY/ACTION mismatch: " + ", ".join(f"S{n:02d}" for n in sorted(object_scenes)))
         if handoff_scenes:
             finding_lines.append("Missing non-final NEXT_CAUSE: " + ", ".join(f"S{n:02d}" for n in sorted(handoff_scenes)))
         finding_lines.extend(other_findings[:4])
@@ -2714,10 +2707,6 @@ class QwenDirector(
         if location_details:
             repairs.append(
                 "LOCATION CONTINUITY: name a canonical character physically reaching the destination in EVENT; otherwise keep EXIT_LOCATION at ENTRY_LOCATION."
-            )
-        if object_scenes:
-            repairs.append(
-                "OBJECT STATE: name the exact object and completed physical action in EVENT; requirements are not completed states, and unchanged objects must carry forward."
             )
         if handoff_scenes:
             repairs.append(
@@ -3445,7 +3434,7 @@ class QwenDirector(
             self._last_story_quality_errors = [reason]
             self._save_story_run_diagnostics(status="failed", stage="ai_story_architect_budget", reason=reason)
             raise RuntimeError(reason) from exc
-        # Each patched scene returns event + location/presence/knowledge/object snapshots + handoff.
+        # Each patched scene returns event + location/presence snapshots + handoff.
         # Reserve proportionally so a 10-12-scene repair is not sent with a 1,200-token reply budget.
         # This completion budget includes reasoning tokens. Reserve the configured bounded
         # patch thinking allowance first, then enough visible JSON for each requested scene,
@@ -3675,8 +3664,6 @@ class QwenDirector(
 
     _POST_REVISION_ADVISORY = (
         "changes its physical location without an explicit transition",
-        "key-object state change is not anchored",
-        "object state change is not anchored",
         # The same kind of wording gap for people: the plan lists who is present, but the EVENT sentence that shows
         # someone arriving or leaving is missing. More characters mean more of these, and the Author writes the
         # arrival/departure from the presence lists.
@@ -3705,9 +3692,7 @@ class QwenDirector(
         "SETUP_PAYOFF_MAP", "CLIMAX_CHOICE", "does not enact", "survivor fate", "CAST fate says", "death of ",
         "kills ", "physical appearances after their planned death", "death scene must be included",
         "NEXT_CAUSE", "CONTINUITY_LEDGER", "PURPOSE is too vague", "changes its physical location",
-        "changes location without", "changes established knowledge", "removes established knowledge",
-        "not anchored", "acquires key object", "object inventory", "object identity", "drops terminal object",
-        "key object is missing", "mid-scene", "character-specific", "has no planned on-screen scenes",
+        "changes location without", "mid-scene", "character-specific", "has no planned on-screen scenes",
         "repeats an on-screen scene",
     )
 
@@ -4811,7 +4796,7 @@ class QwenDirector(
             + f"{STORY_ACCEPT_MIN_WORDS}. Scene lengths (01-12): {listing}. Underdeveloped scenes: {thin_text}. "
             + f"Repeated-scene check: {duplicates}.\n"
             + f"Return a complete new version of all {DIRECTOR_STORY_SCENES} scenes using the VALIDATED PLOT ARCHITECTURE "
-            + "above as the authority for cast, events, scene order, locations, object states, climax, and resolution. "
+            + "above as the authority for cast, events, scene order, locations, key objects, climax, and resolution. "
             + f"Target {STORY_TARGET_WORDS} words overall, roughly {STORY_WORDS_PER_SCENE} per scene on average "
             + f"(up to {STORY_WRITER_WORDS_PER_SCENE} when a scene needs more room); never fall "
             + f"below {STORY_ACCEPT_MIN_WORDS} words overall. Give every scene enough room for its full event and handoff; "
