@@ -92,6 +92,11 @@ SCENE_STATE_KEYS = (
     "EVENT", "EXIT_LOCATION", "EXIT_PRESENT", "NEXT_CAUSE",
 )
 
+# Pre-ledger-lite plans carried per-scene knowledge/object snapshots. They are never validated, but they must
+# still delimit the neighbouring fields so old plan text is not absorbed into ON_SCREEN_PRESENT and friends.
+_LEGACY_SCENE_KEYS = ("ENTRY_KNOWS", "ENTRY_OBJECTS", "EXIT_KNOWS", "EXIT_OBJECTS")
+_SCENE_KEY_ALT = "|".join(SCENE_STATE_KEYS + _LEGACY_SCENE_KEYS)
+
 TRAVEL_RE = re.compile(
     r"\b(arriv\w*|enter\w*|reach\w*|travel\w*|walk\w*|drive\w*|cross\w*|climb\w*|"
     r"descend\w*|return\w*|follow\w*|move\w*|head\w*|board\w*|sail\w*|ride\w*|"
@@ -113,13 +118,6 @@ KNOWLEDGE_RE = re.compile(
     r"\b(learn\w*|discover\w*|realiz\w*|recogniz\w*|reveal\w*|tell\w*|show\w*|read\w*|"
     r"find\w*|decipher\w*|overhear\w*|explain\w*|admit\w*|confess\w*|prove\w*|identify\w*|"
     r"detect\w*|observ\w*|witness\w*|confirm\w*)\b", re.I
-)
-OBJECT_CHANGE_RE = re.compile(
-    r"\b(take\w*|hand\w*|give\w*|steal\w*|drop\w*|leave\w*|carry\w*|move\w*|hide\w*|"
-    r"open\w*|close\w*|break\w*|destroy\w*|transfer\w*|recover\w*|retriev\w*|remove\w*|place\w*|"
-    r"find\w*|discover\w*|locate\w*|return\w*|seize\w*|lock\w*|unlock\w*|burn\w*|mark\w*|sign\w*|"
-    r"inject\w*|activat\w*|dispers\w*|releas\w*|escap\w*|consum\w*|use\w*|stabiliz\w*|"
-    r"dissolv\w*|absorb\w*|seal\w*|unseal\w*)\b", re.I
 )
 
 
@@ -180,25 +178,15 @@ HARD_FINDING_MARKERS = (
     "has no character-specific arrival",
     "has no character-specific departure",
     "has no character-specific EVENT anchor",
-    "entry object inventory introduces",
-    "drops terminal object identity",
-    "key object is missing from scene inventory",
-    "acquires key object",
     "survivor fate is unresolved",
     "CAST fate says",
     "death of ",
-    "object inventory drops",
-    "object inventory introduces",
-    "object identity is not carried",
-    "object state change is not anchored",
-    "key-object state change is not anchored",
     "has no NEXT_CAUSE handoff",
     # These findings describe explicit structural contradictions, not stylistic wording preferences.
     "SETUP_PAYOFF_MAP plant in scene",
     "SETUP_PAYOFF_MAP payoff in scene",
     "SETUP_PAYOFF_MAP payoff scene",
     "changes its physical location without an explicit transition",
-    "object state change is not anchored to the named object and a physical action",
     "scene 10 EVENT does not enact a distinctive option from CLIMAX_CHOICE",
 )
 # Prose findings that may stop a run: invented people/organisations/relationships and the dead acting.
@@ -526,14 +514,14 @@ def parse_scene_state(beat: str) -> dict[str, str]:
     """
     result: dict[str, str] = {}
     text = str(beat or "")
-    pattern = re.compile(
-        r"(?:^|;\s*)(PURPOSE|ENTRY_LOCATION|ENTRY_PRESENT|ON_SCREEN_PRESENT|"
-        r"EVENT|EXIT_LOCATION|EXIT_PRESENT|NEXT_CAUSE)\s*=\s*", re.I
-    )
+    pattern = re.compile(r"(?:^|;\s*)(" + _SCENE_KEY_ALT + r")\s*=\s*", re.I)
     matches = list(pattern.finditer(text))
     for i, match in enumerate(matches):
+        key = match.group(1).upper()
+        if key in _LEGACY_SCENE_KEYS:
+            continue
         end = matches[i + 1].start() if i + 1 < len(matches) else len(text)
-        result[match.group(1).upper()] = text[match.end():end].strip(" ;|")
+        result[key] = text[match.end():end].strip(" ;|")
     return result
 
 
@@ -652,7 +640,7 @@ def reconcile_cast_scenes(blueprint: str, expected_scenes: int = 12) -> str:
         state["ON_SCREEN_PRESENT"] = revised_on_screen
         beat_text = beats[number]
         beat_text, count = re.subn(
-            r"(\bON_SCREEN_PRESENT\s*=\s*)(.*?)(?=\s*;\s*(?:PURPOSE|ENTRY_KNOWS|ENTRY_OBJECTS|EVENT|EXIT_LOCATION|EXIT_PRESENT|EXIT_KNOWS|EXIT_OBJECTS|NEXT_CAUSE)\s*=|$)",
+            r"(\bON_SCREEN_PRESENT\s*=\s*)(.*?)(?=\s*;\s*(?:" + _SCENE_KEY_ALT + r")\s*=|$)",
             lambda match: match.group(1) + revised_on_screen,
             beat_text,
             count=1,
@@ -839,7 +827,7 @@ _PLOT_PHYSICAL_EVIDENCE_ACTION_RE = re.compile(
     r"calibrat\w*|weigh\w*|analy[sz]\w*)\b", re.I,
 )
 # Ordinary physical custody/state verbs a writer uses for a prop ("grabs the drive", "pockets the keycard",
-# "smashes the scanner"). Architect-side object and plant anchors only; the prose audit keeps OBJECT_CHANGE_RE.
+# "smashes the scanner"). Architect-side object and plant anchors.
 _OBJECT_CUSTODY_RE = re.compile(
     r"\b(?:grab\w*|snatch\w*|grasp\w*|clutch\w*|clench\w*|pocket\w*|collect\w*|gather\w*|pick\w*|pull\w*|"
     r"extract\w*|secur\w*|obtain\w*|acqui\w*|receiv\w*|throw\w*|threw|thrown|toss\w*|hurl\w*|fling\w*|"
@@ -847,15 +835,6 @@ _OBJECT_CUSTODY_RE = re.compile(
     r"attach\w*|swap\w*|download\w*|cop(?:y|ies|ied)|wrest\w*|rip\w*|tear\w*|tore|torn|sabotag\w*|disabl\w*|"
     r"disarm\w*|detonat\w*|slip\w*|stash\w*|conceal\w*|trad(?:e|es|ed|ing)|swallow\w*|"
     r"explod\w*|explo(?:sion|sions)|implod\w*|collaps\w*|burn\w*|melt\w*|overload\w*|incinerat\w*|vaporiz\w*|flood\w*|submerg\w*)\b", re.I,
-)
-_OBJECT_ACQUISITION_RE = re.compile(
-    r"\b(?:find\w*|discover\w*|retriev\w*|recover\w*|grab\w*|snatch\w*|grasp\w*|"
-    r"collect\w*|gather\w*|pick\w*\s+up|take\w*|obtain\w*|acqui\w*|seize\w*|"
-    r"pull\w*\s+(?:out|free))\b", re.I,
-)
-_OBJECT_DISPOSITION_RE = re.compile(
-    r"\b(?:destroy\w*|smash\w*|shatter\w*|incinerat\w*|vaporis\w*|burn\w*|"
-    r"discard\w*|abandon\w*|hand\w*\s+over|give\w*\s+away|drop\w*\s+into)\b", re.I,
 )
 
 
@@ -1087,151 +1066,24 @@ def _named_actor_plot_action_is_grounded(
     return False
 
 
-_OBJECT_STATE_WORDS = {
-    "held", "holds", "holding", "owned", "owner", "control", "controlled", "carried",
-    "carry", "carrying", "found", "finds", "discovered", "discover", "retrieved", "recovered",
-    "activated", "deactivated", "opened", "closed", "sealed", "unsealed", "broken", "damaged",
-    "destroyed", "intact", "stabilized", "consumed", "dispersed", "released", "transferred",
-    "hidden", "exposed", "inside", "outside", "under", "near", "remains", "remained", "still",
-    "elena", "voss", "kael", "hale", "marcus", "dr", "by", "the", "with", "from",
-}
-_OBJECT_ENVIRONMENT_WORDS = {"storm", "weather", "wind", "snow", "ice", "darkness", "lightning", "thunder", "outside", "inside"}
-# Place nouns are not distinctive object identity: "finds the station entrance" must not be
-# mistaken for acquiring a separately declared "station's emergency override panel".
-_OBJECT_GENERIC_LOCATION_WORDS = {
-    "station", "facility", "building", "room", "bay", "corridor", "level", "floor",
-    "entrance", "doorway", "hatch", "passage", "tunnel", "vault", "access",
-}
-
-
-def _inventory_items(value: str) -> list[str]:
-    """Split the comma-delimited state ledger into individual physical-object entries."""
-    text = str(value or "").strip()
-    if text.casefold() in {"", "none", "n/a", "-", "no objects", "nobody"}:
-        return []
-    result = []
-    for raw in re.split(r",\s*", text):
-        item = raw.strip(" ;.")
-        if not item or item.casefold() in {"none", "n/a", "-", "no objects"}:
-            continue
-        # Weather and broad environmental conditions are not physical inventory items.
-        if content_tokens(item) and content_tokens(item).issubset(_OBJECT_ENVIRONMENT_WORDS):
-            continue
-        result.append(item)
-    return result
-
-
-def _object_identity_tokens(item: str) -> set[str]:
-    return {
-        token for token in _stemmed_content_tokens(item)
-        if token not in _OBJECT_STATE_WORDS
-        and token not in _OBJECT_ENVIRONMENT_WORDS
-        and token not in _OBJECT_GENERIC_LOCATION_WORDS
-        and len(token) >= 3
-    }
-
-
-def _same_inventory_object(left: str, right: str) -> bool:
-    a, b = _object_identity_tokens(left), _object_identity_tokens(right)
-    if not a or not b:
-        return False
-    shared = a & b
-    return bool(shared) and (len(shared) >= 2 or any(len(token) >= 5 for token in shared))
 
 
 
 
 
 
-_NONPORTABLE_KEY_OBJECTS = {
-    "sealed underground vault", "sealed vault", "vault", "station", "research station",
-    "lab", "laboratory", "archive", "station archives", "control room", "reactor chamber",
-    # Fixed installed equipment is scene infrastructure, not a portable prop to acquire,
-    # carry between scenes or account for in the character's object inventory.
-    "terminal", "access terminal", "vault access terminal", "computer terminal",
-    "mainframe", "station mainframe", "control console", "control panel",
-    "biometric scanner", "wall scanner", "security scanner",
-}
 
 
-def _event_acquires_key_object(label: str, event: str) -> bool:
-    """Require a completed acquisition of the declared prop in the same sentence.
-
-    A three-sentence window can accidentally combine "finds Dr. Varen" with a later
-    mention of a "biometric key requirement", or treat "discovers the emergency seal
-    is failing" as physically acquiring the seal. Neither is an inventory acquisition.
-    """
-    anchors = _object_identity_tokens(label)
-    if not anchors:
-        return False
-    required_overlap = 1 if len(anchors) == 1 else 2
-    status_predicate = re.compile(
-        r"\b(?:is|are|was|were|has|have|had|remains?|appears?|seems?)\s+"
-        r"(?:failing|damaged|broken|sealed|unsealed|missing|active|inactive|offline|"
-        r"leaking|overheating|unstable|destroyed|locked|unlocked)\b",
-        re.I,
-    )
-    for sentence in _event_sentences(str(event or "")):
-        tokens = _stemmed_content_tokens(sentence)
-        overlap = anchors & tokens
-        acquisition = _OBJECT_ACQUISITION_RE.search(sentence)
-        if len(overlap) < required_overlap or not acquisition or _OBJECT_DISPOSITION_RE.search(sentence):
-            continue
-        # If the alleged object is followed by a state predicate, the character has
-        # discovered its condition, not taken custody of the physical object.
-        anchor_positions = [
-            match.start() for match in re.finditer(r"\b[A-Za-z][A-Za-z'-]*\b", sentence)
-            if _stemmed_content_tokens(match.group(0)) & anchors
-        ]
-        if anchor_positions:
-            last_anchor_end = max(
-                match.end() for match in re.finditer(r"\b[A-Za-z][A-Za-z'-]*\b", sentence)
-                if _stemmed_content_tokens(match.group(0)) & anchors
-            )
-            tail = sentence[last_anchor_end:last_anchor_end + 48]
-            if status_predicate.match(tail.strip()):
-                continue
-        return True
-    return False
 
 
-def _is_cast_identity_inventory_item(item: str, cast: list[dict[str, Any]] | None = None) -> bool:
-    """Return true only when an inventory entry is a person's exact name/alias, not their prop."""
-    raw_item = TITLE_RE.sub("", str(item or "").strip())
-    item_norm = re.sub(r"[^a-z0-9]+", " ", raw_item.casefold()).strip()
-    if not item_norm:
-        return False
-    for member in cast or []:
-        if not isinstance(member, dict):
-            continue
-        for surface in _name_surfaces(str(member.get("name", "")), member.get("aliases", [])):
-            surface = TITLE_RE.sub("", str(surface).strip())
-            surface_norm = re.sub(r"[^a-z0-9]+", " ", surface.casefold()).strip()
-            if item_norm == surface_norm:
-                return True
-    return False
 
 
-def _tracked_key_object_items(
-    inventory: str, key_objects: str, cast: list[dict[str, Any]] | None = None,
-) -> list[str]:
-    """Track declared portable props, never a cast member mistaken for their namesake prop.
 
-    Scene ledgers may also mention weather, voices, debris, bodies, doors, fixed set pieces,
-    or people. Those are not portable plot props and must not satisfy a key-object ledger.
-    """
-    declared = _inventory_items(key_objects)
-    portable = [
-        item for item in declared
-        if re.sub(r"\s+", " ", item.casefold()).strip() not in _NONPORTABLE_KEY_OBJECTS
-        and not _object_identity_tokens(item).issubset({"vault", "station", "lab", "laboratory", "archive", "room", "chamber"})
-    ]
-    return [
-        item for item in _inventory_items(inventory)
-        if not _is_cast_identity_inventory_item(item, cast)
-        and bool(_object_identity_tokens(item))
-        and any(_same_inventory_object(item, key_item) for key_item in portable)
-    ]
+
+
+
+
+
 
 
 def validate_blueprint_state_contract(blueprint: str, expected_scenes: int = 12) -> list[str]:
@@ -1786,22 +1638,6 @@ def audit_story_against_blueprint(
             # list missed ordinary prose such as "Kael disappeared down the corridor".
             if departed and not TRAVEL_RE.search(prior_paragraph):
                 errors.append(f"scene {number - 1:02d} removes a planned person without an exit/fate cue")
-
-            prior_knowledge = content_tokens(prior.get("EXIT_KNOWS", ""))
-            entry_knowledge = content_tokens(state.get("ENTRY_KNOWS", ""))
-            if len(entry_knowledge - prior_knowledge) >= 3 and not KNOWLEDGE_RE.search(paragraph):
-                errors.append(f"scene {number:02d} prose does not show the planned knowledge transition")
-            if len(prior_knowledge - entry_knowledge) >= 3 and not re.search(r"\b(forget\w*|misremember\w*|doubt\w*|retract\w*|disprove\w*|correct\w*|mislead\w*)\b", paragraph, re.I):
-                errors.append(f"scene {number:02d} prose does not explain the changed knowledge state")
-
-            prior_objects = content_tokens(prior.get("EXIT_OBJECTS", ""))
-            entry_objects = content_tokens(state.get("ENTRY_OBJECTS", ""))
-            object_delta = prior_objects ^ entry_objects
-            if len(object_delta) >= 3:
-                if not OBJECT_CHANGE_RE.search(paragraph):
-                    errors.append(f"scene {number:02d} prose does not show the planned object custody/state change")
-                if not (object_delta & content_tokens(paragraph)):
-                    errors.append(f"scene {number:02d} prose does not name the object involved in its state change")
 
     # A person may act, speak or be physically described only in the scenes their CAST entry lists, and never
     # after their planned death. Possessive forms ("Ines's fingers close...") count as physical activity.
