@@ -78,6 +78,11 @@ from planner.story_blueprint_schema import (
     PLOT_FIELD_LABELS,
     blueprint_response_format,
     parse_blueprint_json,
+    STORY_PLAN_SCHEMA_VERSION,
+)
+from planner.story_semantic_audit import (
+    story_audit_schema, story_audit_system_prompt,
+    validate_story_audit_result, format_story_audit_feedback,
 )
 
 from planner.qwen_director_runtime import (
@@ -148,6 +153,8 @@ class QwenDirector(
         self._last_story_contract_warnings: list[str] = []
         self._last_story_quality_warnings: list[str] = []
         self._last_story_quality_errors: list[str] = []
+        self._last_story_semantic_audit: dict = {"status": "not_run", "findings": [], "rejected_findings": []}
+        self._canonical_story_plan_snapshot: dict = {}
         self._last_story_cleanup_events: list[str] = []
         self._last_story_word_counts: dict[str, int] = {}
 
@@ -274,13 +281,35 @@ class QwenDirector(
         from planner.qwen_director_runtime import DIRECTOR_VLLM_SEED
 
         override = str(os.environ.get("H3_DIRECTOR_RUN_SEED", "")).strip()
-        self._run_seed = (
-            int(DIRECTOR_VLLM_SEED) if mode == EXPAND_USER_STORY_MODE
-            else int(override) if override.isdigit() and 0 < int(override) < 2**31
-            else random.randint(1, 2**31 - 1)
+        resume_director_plan = (resume_state or {}).get("director_plan", {}) or {}
+        try:
+            saved_run_seed = int(resume_director_plan.get("_director_run_seed", 0) or 0)
+        except (TypeError, ValueError):
+            saved_run_seed = 0
+        if 0 < saved_run_seed < 2**31:
+            self._run_seed = saved_run_seed
+        elif mode == EXPAND_USER_STORY_MODE:
+            self._run_seed = int(DIRECTOR_VLLM_SEED)
+        elif override.isdigit() and 0 < int(override) < 2**31:
+            self._run_seed = int(override)
+        else:
+            self._run_seed = random.randint(1, 2**31 - 1)
+        saved_stage_seeds = resume_director_plan.get("_director_stage_seeds", {})
+        self._stage_seeds = dict(saved_stage_seeds) if isinstance(saved_stage_seeds, dict) else {}
+        self._plan_fingerprint = str(resume_director_plan.get("_director_plan_fingerprint", "") or "")
+        self._canonical_story_plan_snapshot = deepcopy(resume_director_plan.get("_canonical_story_plan", {}) or {})
+        if self._canonical_story_plan_snapshot:
+            snapshot_fingerprint = hashlib.sha256(
+                json.dumps(self._canonical_story_plan_snapshot, ensure_ascii=False, sort_keys=True, separators=(",", ":")).encode("utf-8")
+            ).hexdigest()
+            if self._plan_fingerprint and snapshot_fingerprint != self._plan_fingerprint:
+                raise RuntimeError(
+                    "Canonical StoryPlan checkpoint fingerprint mismatch; refusing to resume a modified or incompatible narrative plan."
+                )
+        self._last_story_semantic_audit = deepcopy(
+            resume_director_plan.get("_story_semantic_audit", {}) or
+            {"status": "not_run", "findings": [], "rejected_findings": []}
         )
-        self._stage_seeds = {}
-        self._plan_fingerprint = ""
         print(f"[DIRECTOR] run_seed={self._run_seed}")
         source_run_id = str(checkpoint_session_id or "production").strip()
         safe_mode = re.sub(r"[^a-z0-9_-]+", "_", str(mode).casefold()).strip("_") or "story"
@@ -373,6 +402,24 @@ class QwenDirector(
                 "director_complete",
             }
         )
+        if (
+            resuming
+            and mode in (AI_STORY_MODE, EXPAND_USER_STORY_MODE)
+            and prior_director_plan.get("story")
+            and (
+                not isinstance(prior_director_plan.get("_canonical_story_plan"), dict)
+                or not prior_director_plan.get("_director_run_seed")
+                or not prior_director_plan.get("_director_plan_fingerprint")
+            )
+        ):
+            raise RuntimeError(
+                "This AI/Expand checkpoint predates canonical StoryPlan/seed persistence. "
+                "Restart from the narrative stage so the story is audited against a verifiable canonical plan."
+            )
+
+        if not resuming:
+            self._last_story_semantic_audit = {"status": "not_run", "findings": [], "rejected_findings": []}
+            self._canonical_story_plan_snapshot = {}
 
         # Each top-level plan gets an isolated telemetry session. On resume,
         # carry forward the semantic-call budget recorded in the checkpoint
@@ -424,6 +471,7 @@ class QwenDirector(
         # ----------------------------------------------------
 
         generated_story = False
+        story_blueprint = None
         story_scene_purposes: dict[int, str] = {}
         # Only Expand Story has source-canon character anchors. AI Story must not
         # inherit a cast from a deterministic/template base plan: Qwen authors it.
@@ -440,6 +488,15 @@ class QwenDirector(
         if resuming and prior_director_plan.get(
             "story"
         ):
+            saved_plan_snapshot = prior_director_plan.get("_canonical_story_plan")
+            if isinstance(saved_plan_snapshot, dict) and saved_plan_snapshot:
+                story_blueprint = StoryPlan.from_dict(saved_plan_snapshot)
+                self._canonical_story_plan_snapshot = story_blueprint.to_dict()
+                self._plan_fingerprint = story_blueprint.fingerprint
+                story_scene_purposes = {
+                    int(number): str(record.state.get("PURPOSE", "") or "")
+                    for number, record in story_blueprint.scenes.items()
+                }
 
             story = self._normalize_story(
                 prior_director_plan.get(
@@ -482,6 +539,7 @@ class QwenDirector(
                     story_blueprint = restored_blueprint
             if story_blueprint is not None:
                 self._plan_fingerprint = story_blueprint.fingerprint
+                self._canonical_story_plan_snapshot = story_blueprint.to_dict()
                 print(f"[DIRECTOR] plan_fingerprint={self._plan_fingerprint[:16]}", flush=True)
             story_scene_purposes = {
                 number: parse_scene_state(beat).get("PURPOSE", "").strip()
@@ -720,6 +778,12 @@ class QwenDirector(
             "_canonical_character_roster_verified": True,
             "_character_semantic_calls_used": int(self._character_semantic_calls),
             "_semantic_spoken_dialogue": deepcopy(self._semantic_spoken_dialogue),
+            "_director_run_seed": int(getattr(self, "_run_seed", 0) or 0),
+            "_director_stage_seeds": dict(getattr(self, "_stage_seeds", {}) or {}),
+            "_director_plan_fingerprint": str(getattr(self, "_plan_fingerprint", "") or ""),
+            "_director_schema_version": STORY_PLAN_SCHEMA_VERSION,
+            "_canonical_story_plan": deepcopy(getattr(self, "_canonical_story_plan_snapshot", {}) or {}),
+            "_story_semantic_audit": deepcopy(getattr(self, "_last_story_semantic_audit", {}) or {}),
             "scenes": deepcopy(scenes),
             "shots": prior_shots,
         }
@@ -1720,6 +1784,7 @@ class QwenDirector(
             architect_calls = [c for c in calls if str(c.get("call_name", "")).endswith(("architecture_pass", "architecture_patch"))]
             author_calls = [c for c in calls if str(c.get("call_name", "")).endswith("story_text_pass")]
             character_calls = [c for c in calls if "character_entity_extraction" in str(c.get("call_name", ""))]
+            semantic_audit_calls = [c for c in calls if "story_semantic_audit" in str(c.get("call_name", ""))]
             shot_calls = [c for c in calls if "shot_batch" in str(c.get("call_name", ""))]
             def seconds(items):
                 return round(sum(float(x.get("elapsed_seconds", 0.0) or 0.0) for x in items), 2)
@@ -1727,6 +1792,7 @@ class QwenDirector(
                 "architect_seconds": seconds(architect_calls),
                 "author_seconds": seconds(author_calls),
                 "character_extraction_seconds": seconds(character_calls),
+                "semantic_audit_seconds": seconds(semantic_audit_calls),
                 "shot_planning_seconds": seconds(shot_calls),
             }
             accounted_stage_time = sum(stage_timings.values())
@@ -1768,6 +1834,13 @@ class QwenDirector(
                     "deterministic_recoveries": accounting["deterministic_recoveries"],
                 },
                 "stage_timings": stage_timings,
+                "stage_call_counts": {
+                    "architect": len(architect_calls),
+                    "author": len(author_calls),
+                    "character_extraction": len(character_calls),
+                    "semantic_audit": len(semantic_audit_calls),
+                    "shot_planning": len(shot_calls),
+                },
                 "generation_policy": {
                     **accounting,
                     "architect_max_tokens": DIRECTOR_STORY_PLAN_MAX_TOKENS,
@@ -1789,6 +1862,7 @@ class QwenDirector(
                 "prose_audit_warnings": list(getattr(self, "_last_story_contract_warnings", []) or []),
                 "quality_warnings": list(getattr(self, "_last_story_quality_warnings", []) or []),
                 "quality_errors": list(getattr(self, "_last_story_quality_errors", []) or []),
+                "semantic_audit": deepcopy(getattr(self, "_last_story_semantic_audit", {}) or {}),
                 "cleanup_events": list(getattr(self, "_last_story_cleanup_events", []) or []),
                 "call_trace": calls,
                 "failed_draft_file": (
@@ -1834,6 +1908,7 @@ class QwenDirector(
                 "", "[PROSE AUDIT WARNINGS]", *[f"- {x}" for x in report["prose_audit_warnings"]],
                 "", "[QUALITY WARNINGS]", *[f"- {x}" for x in report["quality_warnings"]],
                 "", "[QUALITY ERRORS]", *[f"- {x}" for x in report["quality_errors"]],
+                "", "[SEMANTIC AUDIT]", json.dumps(report.get("semantic_audit", {}), ensure_ascii=False, sort_keys=True),
                 "", "[DETERMINISTIC CLEANUP]", *[f"- {x}" for x in report["cleanup_events"]],
             ]
             text_payload = "\n".join(lines) + "\n"
@@ -3978,15 +4053,12 @@ class QwenDirector(
         return blueprint
 
     def _stage_seed(self, mode: str, stage: str) -> int:
-        """Deterministic per-stage sampling seed derived from the run seed (Expand keeps the fixed runtime seed)."""
+        """Deterministic per-stage sampling seed derived from the run root (Expand uses a fixed root)."""
         from planner.qwen_director_runtime import DIRECTOR_VLLM_SEED
 
-        if mode == EXPAND_USER_STORY_MODE:
-            seed = int(DIRECTOR_VLLM_SEED)
-            self._stage_seeds = {**getattr(self, "_stage_seeds", {}), stage: seed}
-            return seed
+        # Expand uses a fixed root seed, but every stage derives a distinct seed from it.
         run_seed = int(getattr(self, "_run_seed", None) or DIRECTOR_VLLM_SEED)
-        digest = hashlib.sha256(f"{run_seed}:{stage}".encode()).digest()
+        digest = hashlib.sha256(f"{run_seed}:{mode}:{stage}".encode()).digest()
         seed = (int.from_bytes(digest[:4], "big") & 0x7FFFFFFF) or 1
         self._stage_seeds = {**getattr(self, "_stage_seeds", {}), stage: seed}
         return seed
@@ -4174,16 +4246,22 @@ class QwenDirector(
     # Hard because they are production limits (scene topology, spoken-line length for the 141-frame shots).
     _STRUCTURAL_STORY_FINDINGS = (
         "scene paragraphs", "near-duplicate scene blocks", "spoken quote pairs", "spoken line longer than",
-        "unrostered", "title-contaminated", "out-of-range", "unseeded named person",
+        "unrostered", "out-of-range",
     )
     _SEMANTIC_STORY_FINDINGS = (
         "CAST continuity", "Author plant in scene", "Author payoff in scene", "climax choice", "does not enact",
         "substantial dialogue is repeated", "unseeded relationship", "unseeded/altered relationship",
-        "unseeded named project", "dead character", "does not show",
+        "SEMANTIC_AUDIT [",
+        "unseeded named project", "unseeded named person", "title-contaminated identity",
+        "dead character", "does not show",
     )
 
     def _is_structural_story_finding(self, finding) -> bool:
         text = str(finding)
+        # A verified critical/error semantic finding has already consumed the one permitted
+        # Author revision. If it remains, do not silently hand a known contradiction to H3.
+        if "SEMANTIC_AUDIT [" in text:
+            return True
         if any(marker in text for marker in self._STRUCTURAL_STORY_FINDINGS):
             return True
         return not any(marker in text for marker in self._SEMANTIC_STORY_FINDINGS)
@@ -4202,6 +4280,7 @@ class QwenDirector(
             or "scene 10 does not enact" in str(problem).casefold()
             or "dead character" in str(problem)
             or "unseeded relationship" in str(problem)
+            or "SEMANTIC_AUDIT [" in str(problem)
             for problem in problems
         )
 
@@ -4359,6 +4438,20 @@ class QwenDirector(
         for problem in problems:
             text = str(problem)
             found = False
+            semantic = re.search(r"SEMANTIC_AUDIT \[[A-Z_]+\] scene\s+0*(\d+)", text)
+            if semantic:
+                scope_match = re.search(r"Repair scope:\s*(scene|adjacent_scenes|whole_story)", text, re.I)
+                scope = scope_match.group(1).casefold() if scope_match else "whole_story"
+                if scope == "whole_story":
+                    return None
+                scene_number = int(semantic.group(1))
+                if scope == "adjacent_scenes":
+                    targets.update({scene_number - 1, scene_number, scene_number + 1})
+                else:
+                    targets.add(scene_number)
+                found = True
+            if found:
+                continue
             for pattern in (
                 r"Author (?:payoff|plant) in scene\s+0*(\d+)",
                 r"^Scene\s+0*(\d+)\s+does not (?:show|enact)",
@@ -4623,6 +4716,69 @@ class QwenDirector(
             raise StoryTruncated(reason, partial=original) from exc
         return str(raw or ""), str(raw or "")
 
+    def _audit_story_semantics(self, story: str, story_blueprint: StoryPlan, source_story: str = "") -> list[str]:
+        """One batched Qwen semantic audit, grounded against the canonical plan and exact evidence."""
+        if not isinstance(story_blueprint, StoryPlan):
+            self._last_story_semantic_audit = {
+                "status": "skipped", "findings": [], "rejected_findings": ["no canonical StoryPlan supplied"],
+            }
+            return []
+        # Unit-level contract tests may exercise the local validator without loading vLLM.
+        # Production generate() checks the model session before reaching this stage.
+        if getattr(self, "_vllm_session", None) is None:
+            self._last_story_semantic_audit = {
+                "status": "skipped", "findings": [], "rejected_findings": ["Qwen runtime is not loaded in this test context"],
+                "plan_fingerprint": story_blueprint.fingerprint,
+            }
+            return []
+        plan_data = story_blueprint.to_dict()
+        payload = {
+            "source_premise": self._compact_story_context(str(source_story or ""), max_chars=3000),
+            "canonical_story_plan": plan_data,
+            "completed_story": str(story or ""),
+        }
+        user_payload = json.dumps(payload, ensure_ascii=False, separators=(",", ":"))
+        result = self._chat_json(
+            story_audit_system_prompt(),
+            user_payload,
+            minimum_completion=512,
+            temperature=0.10,
+            top_p=0.70,
+            call_name="story_semantic_audit",
+            max_completion=1100,
+            json_mode=True,
+            disable_thinking=True,
+            response_schema=story_audit_schema(DIRECTOR_STORY_SCENES),
+            seed=self._stage_seed(
+                self._story_mode,
+                "story_semantic_audit_revision" if getattr(self, "_author_revision_spent", False)
+                else "story_semantic_audit",
+            ),
+        )
+        findings, rejected = validate_story_audit_result(
+            result, story, plan_data, DIRECTOR_STORY_SCENES,
+        )
+        feedback = format_story_audit_feedback(findings)
+        raw_verdict = str(result.get("verdict", "review") if isinstance(result, dict) else "review")
+        audit_status = "review" if findings else (
+            "pass" if raw_verdict == "pass" and not rejected else "unverified_findings"
+        )
+        self._last_story_semantic_audit = {
+            "status": audit_status,
+            "verdict": raw_verdict,
+            "findings": findings,
+            "rejected_findings": rejected,
+            "verified_finding_count": len(findings),
+            "blocking_finding_count": len(feedback),
+            "plan_fingerprint": story_blueprint.fingerprint,
+        }
+        print(
+            f"[QWEN] story_semantic_audit status={self._last_story_semantic_audit['status']} "
+            f"verified_findings={len(findings)} blocking={len(feedback)} rejected_unverified={len(rejected)}",
+            flush=True,
+        )
+        return feedback
+
     def _generate_story_once_impl(
         self,
         mode: str,
@@ -4813,6 +4969,24 @@ class QwenDirector(
         # It is local validation only; no repair request is ever sent.
         self._validate_story_completion_contract(mode, candidate)
         blocking = self._story_hard_quality_errors(candidate, story_blueprint, user_input)
+        if not blocking and story_blueprint is not None and mode in (AI_STORY_MODE, EXPAND_USER_STORY_MODE):
+            try:
+                blocking.extend(self._audit_story_semantics(candidate, story_blueprint, user_input))
+            except Exception as audit_exc:
+                self._last_story_semantic_audit = {
+                    "status": "unavailable",
+                    "findings": [],
+                    "rejected_findings": [f"{type(audit_exc).__name__}: {audit_exc}"],
+                    "plan_fingerprint": story_blueprint.fingerprint,
+                }
+                if str(os.environ.get("H3_DIRECTOR_STORY_AUDIT_REQUIRED", "1")).strip().casefold() not in {"0", "false", "no", "off"}:
+                    raise RuntimeError(
+                        "Required Qwen semantic story audit could not complete; refusing to hand an unaudited "
+                        f"AI/Expand story to production: {type(audit_exc).__name__}: {audit_exc}"
+                    ) from audit_exc
+                self._last_story_quality_warnings.append(
+                    "Qwen semantic story audit unavailable; story was not semantically verified."
+                )
         self._last_story_quality_errors = list(blocking)
         if blocking and not any(self._is_structural_story_finding(b) for b in blocking) and (
             getattr(self, "_author_revision_spent", False)
@@ -5050,10 +5224,10 @@ class QwenDirector(
                     context, re.I,
                 ))
                 if not (named_context and departure and return_or_explanation):
-                    errors.append(
-                        f"CAST continuity: {name!r} disappears from planned scenes "
-                        f"{gap[0]:02d}-{gap[-1]:02d} and reappears in scene {right_scene:02d} "
-                        "without a clear on-screen departure, explanation and return"
+                    advisories.append(
+                        f"CAST continuity wording heuristic: {name!r} appears to disappear from planned scenes "
+                        f"{gap[0]:02d}-{gap[-1]:02d} and reappear in scene {right_scene:02d}; "
+                        "Qwen semantic audit determines whether the transition is actually inconsistent"
                     )
                     hard_gap_found = True
                     break
@@ -5063,88 +5237,11 @@ class QwenDirector(
                     for scene_number in missing
                 )
 
-        # The Author must dramatize mapped evidence/payoffs, not merely echo the blueprint's topic.
-        if story_blueprint is not None:
-            fields, _beats, _cast_line = _fields_and_beats(story_blueprint)
-            payoff_map = str(fields.get("SETUP_PAYOFF_MAP", "") or "")
-            payoff_pairs = re.findall(
-                r"PLANT\s+Scene\s+(\d{1,2})\s*:\s*(.+?)\s*;\s*"
-                r"PAYOFF\s+Scene\s+(\d{1,2})\s*:\s*(.+?)"
-                r"(?=\s*\|\s*PLANT\s+Scene\s+|$)",
-                payoff_map, flags=re.I,
-            )
-            def actor_grounded_sentence(detail: str, paragraph: str) -> bool:
-                from planner.story_contracts import _event_sentence_windows
-                for window in _event_sentence_windows(paragraph, 3):
-                    if _plot_event_anchor_is_grounded(detail, window, cast) and any(
-                        re.search(r"(?<!\w)" + re.escape(surface) + r"(?!\w)", window, re.I)
-                        for member in cast
-                        for surface in (self._name_surfaces(str(member.get("name", ""))) + list(member.get("aliases", []) or []))
-                        if str(surface).strip()
-                    ):
-                        return True
-                return False
-            for plant_raw, plant_detail, payoff_raw, payoff_detail in payoff_pairs:
-                plant_scene, payoff_scene = int(plant_raw), int(payoff_raw)
-                if not (1 <= plant_scene <= len(paragraphs) and 1 <= payoff_scene <= len(paragraphs)):
-                    continue
-                if not actor_grounded_sentence(plant_detail, paragraphs[plant_scene - 1]):
-                    errors.append(
-                        f"Author plant in scene {plant_scene:02d} does not show a named character physically discovering, "
-                        "reading, inspecting, retrieving or testing the distinctive evidence"
-                    )
-                payoff_paragraph = paragraphs[payoff_scene - 1]
-                # A plant may establish information, not only a portable object. At payoff, validate
-                # the mapped consequential action; do not require re-handling the original document.
-                payoff_grounded = actor_grounded_sentence(payoff_detail, payoff_paragraph)
-                # Specific knowledge-to-action equivalence: journal notes establish a genetic/biometric
-                # requirement; using the identified person's blood/DNA sample to activate the device pays it off.
-                knowledge_to_action = bool(
-                    re.search(r"\\b(?:journal|notes?|research|record|deduc|reveal|discover)\\w*\\b", plant_detail + " " + payoff_detail, re.I)
-                    and re.search(r"\\b(?:genetic|biometric|DNA|blood sample|blood)\\b", plant_detail + " " + payoff_detail, re.I)
-                    and re.search(r"\\b(?:blood sample|blood|DNA|genetic|biometric)\\b", payoff_paragraph, re.I)
-                    and re.search(r"\\b(?:activat\\w*|trigger\\w*|engag\\w*|start\\w*)\\b", payoff_paragraph, re.I)
-                    and re.search(r"\\b(?:device|prototype|vault|system|Echelon)\\b", payoff_paragraph, re.I)
-                    and any(
-                        re.search(r"(?<!\\w)" + re.escape(surface) + r"(?!\\w)", payoff_paragraph, re.I)
-                        for member in cast
-                        for surface in (self._name_surfaces(str(member.get("name", ""))) + list(member.get("aliases", []) or []))
-                        if str(surface).strip()
-                    )
-                )
-                if not payoff_grounded and not knowledge_to_action:
-                    errors.append(
-                        f"Author payoff in scene {payoff_scene:02d} does not show a named character taking a consequential "
-                        f"action on the evidence or information planted in scene {plant_scene:02d}"
-                    )
+        # Setup/payoff and climax execution are judged semantically by the batched Qwen auditor.
+        # The canonical plan keeps typed setup_payoff_map records; Python has already checked their
+        # scene references/order. Do not reconstruct them from rendered blueprint text or reject
+        # natural-language realizations with sentence-window regexes.
 
-            climax_choice = str(fields.get("CLIMAX_CHOICE", "") or "")
-            if len(paragraphs) >= 10 and climax_choice:
-                climax_scene = paragraphs[9]
-                scene_sentences = re.split(r"(?<=[.!?])\\s+", climax_scene)
-                named_actor_in_scene = any(
-                    re.search(r"(?<!\\w)" + re.escape(surface) + r"(?!\\w)", climax_scene, re.I)
-                    for member in cast
-                    for surface in (self._name_surfaces(str(member.get("name", ""))) + list(member.get("aliases", []) or []))
-                    if str(surface).strip()
-                )
-                scene10_enacted_by_named_character = any(
-                    _scene10_enacts_climax_choice(climax_choice, sentence, cast)
-                    for sentence in scene_sentences
-                )
-                # A character may be named in the scene and continue as "she/he" in the action sentence.
-                # Require an observable action on the named device; intentions and later claims do not pass.
-                if not scene10_enacted_by_named_character and named_actor_in_scene:
-                    scene10_enacted_by_named_character = any(
-                        re.search(r"\\b(?:activat\\w*|trigger\\w*|engag\\w*|switch(?:ed)? on|release[sd]?|override[sd]?|commit(?:ted)?)\\b", sentence, re.I)
-                        and re.search(r"\\b(?:device|prototype|system|vault|Echelon|climate)\\b", sentence, re.I)
-                        for sentence in scene_sentences
-                    )
-                if not scene10_enacted_by_named_character:
-                    errors.append(
-                        "Scene 10 does not show a named character carrying out the selected decisive climax action; "
-                        "an intention or later claim that it happened is insufficient"
-                    )
         if advisories:
             self._last_story_contract_warnings = list(dict.fromkeys(advisories))
         if advisories:
@@ -8159,6 +8256,7 @@ class QwenDirector(
                 json_mode=True,
                 disable_thinking=True,
                 response_schema=schema,
+                seed=self._stage_seed(mode, "production_critique"),
             )
             result = self._reconcile_critique(result, plan)
             return result
