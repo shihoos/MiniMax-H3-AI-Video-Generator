@@ -1,10 +1,9 @@
 """Schema-constrained Architect output.
 
-The Architect used to emit a free-text blueprint that regexes had to re-parse, so every formatting
-variation by the model (``wants:`` vs ``wants [..]`` ...) became a hard failure. The model now returns
-JSON that vLLM enforces with a JSON schema (the same mechanism the character and shot passes already use),
-and :func:`render_blueprint_text` serialises it back to the existing text blueprint so every downstream
-contract, validator and Author prompt keeps consuming exactly the format it always did.
+The Architect returns JSON that vLLM enforces with a JSON schema. That JSON is the only source of the plan:
+``planner.story_contracts.build_plan`` turns it into an immutable ``StoryPlan`` and every validator, the repair, the
+audit and the Author prompt read that structure directly. :func:`format_blueprint` is a one-way output adapter that
+renders a plan as text for the Author prompt and diagnostics; no code reads that text back.
 
 Nothing here judges story quality. Presence lists drive a cast member's on-screen scenes mechanically.
 """
@@ -17,7 +16,6 @@ PLOT_TEXT_FIELDS = (
     "logline", "protagonist_goal", "opposition", "pressure", "story_engine", "reversal",
     "climax_choice", "resolution", "relationships", "named_entities", "key_objects",
 )
-SCENE_TEXT_FIELDS = ("purpose", "entry_location", "event", "exit_location", "next_cause")
 SCENE_LIST_FIELDS = ("entry_present", "on_screen_present", "exit_present")
 SCENE_ORDER = (
     "purpose", "entry_location", "entry_present", "on_screen_present",
@@ -90,7 +88,8 @@ def blueprint_json_schema(scene_count: int) -> dict:
         "required": ["plant_scene", "plant", "payoff_scene", "payoff"],
         "additionalProperties": False,
     }
-    properties = {"cast": {"type": "array", "minItems": 1, "items": cast_item}}
+    # The protagonist is named explicitly so the continuity summary never guesses it from who is listed first.
+    properties = {"cast": {"type": "array", "minItems": 1, "items": cast_item}, "protagonist": text(80)}
     plot_text_limits = {
         "logline": 320, "protagonist_goal": 240, "opposition": 420, "pressure": 360,
         "story_engine": 420, "reversal": 360, "climax_choice": 480, "resolution": 360,
@@ -211,6 +210,14 @@ def derive_continuity_ledger(data: dict, scenes: list[dict] | None = None) -> st
 
     opening_present = _as_list(opening.get("present")) or _as_list(first.get("on_screen_present"))
     lead_name = opening_present[0] if opening_present else ""
+    # An explicit protagonist wins when it names a cast member (by name or alias); otherwise the old rule applies.
+    declared = _clean(data.get("protagonist"))
+    for member in data.get("cast") or []:
+        if isinstance(member, dict) and declared and declared.casefold() in {
+            _clean(member.get("name")).casefold(), *(_clean(a).casefold() for a in _as_list(member.get("aliases")))
+        }:
+            lead_name = _clean(member.get("name"))
+            break
     lead = clip_words(lead_name or "The protagonist", 2, "The protagonist")
     start_location = clip_words(opening.get("location") or first.get("entry_location"), 4, "the opening location")
     end_location = clip_words(last.get("exit_location"), 4, "the final location")
@@ -231,19 +238,15 @@ def derive_continuity_ledger(data: dict, scenes: list[dict] | None = None) -> st
     return re.sub(r"\s+", " ", summary).strip()
 
 
-def render_blueprint_text(data: dict, scene_count: int, dropped: list[str] | None = None) -> str:
-    """Serialise the validated JSON plan into the text blueprint the rest of the pipeline consumes.
+def cast_records(data: dict, scenes: list[dict], scene_count: int) -> tuple[list[dict], list[str]]:
+    """One record per cast member that some scene's on_screen_present names, plus the names that no scene shows.
 
-    Cast means beings that are physically on screen. A listed "cast member" that no scene's
-    on_screen_present names (a storm, an institution, a person only mentioned) is not cast; it is left out
-    and its name appended to ``dropped`` so the caller can report it. Opposition already carries such forces.
+    Cast means beings that are physically on screen. A listed "cast member" that no scene names (a storm, an
+    institution, a person only mentioned) is not cast; its name is returned in ``gone`` so the caller can report it.
+    A declared death is also a physical appearance: nobody is on screen after their death scene, and the death
+    scene itself counts.
     """
-    scenes = resolve_scenes(data)
-    if len(scenes) != scene_count:
-        raise RuntimeError(
-            f"Story Architect returned {len(scenes)} scenes; exactly {scene_count} are required."
-        )
-    entries: list[str] = []
+    records: list[dict] = []
     gone: list[str] = []
     cast = [m for m in (data.get("cast") or []) if isinstance(m, dict)]
     part_owners: dict[str, int] = {}
@@ -257,54 +260,96 @@ def render_blueprint_text(data: dict, scene_count: int, dropped: list[str] | Non
         scene_numbers = derive_on_screen_scenes(name, aliases, scenes, shared)
         if not scene_numbers:
             gone.append(name)
-            if dropped is not None:
-                dropped.append(name)
             continue
-        fate = "survives"
+        fate, death = "survives", 0
         if str(member.get("fate", "")).casefold() == "dies":
             try:
                 death = int(member.get("death_scene") or 0)
             except (TypeError, ValueError):
                 death = 0
-            death = death if 1 <= death <= scene_count else (max(scene_numbers) if scene_numbers else scene_count)
+            death = death if 1 <= death <= scene_count else max(scene_numbers)
             fate = f"dies in scene {death:02d}"
-        kind = _clean(member.get("kind")).casefold()
-        entries.append(
-            f"{name} (kind: {kind}; role: {_clean(member.get('role'))}; wants: {_clean(member.get('wants'))}; "
-            f"pressure: {_clean(member.get('pressure'))}; voice: {_clean(member.get('voice'))}; "
-            f"aliases: {', '.join(aliases) if aliases else 'none'}; "
-            f"on-screen scenes: {', '.join(f'{v:02d}' for v in scene_numbers)}; fate: {fate})"
+            scene_numbers = sorted({v for v in scene_numbers if v <= death} | {death})
+        records.append({
+            "name": name, "aliases": aliases, "scenes": scene_numbers, "fate": fate, "death": death,
+            "kind": _clean(member.get("kind")).casefold(), "role": _clean(member.get("role")),
+            "wants": _clean(member.get("wants")), "pressure": _clean(member.get("pressure")),
+            "voice": _clean(member.get("voice")),
+        })
+    return records, gone
+
+
+def cast_metadata(record: dict) -> str:
+    """The parenthesised CAST metadata for one record, in the one canonical spelling every contract parses."""
+    return (
+        f"kind: {record['kind']}; role: {record['role']}; wants: {record['wants']}; "
+        f"pressure: {record['pressure']}; voice: {record['voice']}; "
+        f"aliases: {', '.join(record['aliases']) if record['aliases'] else 'none'}; "
+        f"on-screen scenes: {', '.join(f'{v:02d}' for v in record['scenes'])}; fate: {record['fate']}"
+    )
+
+
+def setup_payoff_text(data: dict) -> str:
+    return " | ".join(
+        f"PLANT Scene {int(item.get('plant_scene', 0)):02d}: {_clean(item.get('plant'))}; "
+        f"PAYOFF Scene {int(item.get('payoff_scene', 0)):02d}: {_clean(item.get('payoff'))}"
+        for item in data.get("setup_payoff_map") or []
+    )
+
+
+PLOT_FIELD_LABELS = (
+    ("LOGLINE", "logline"), ("PROTAGONIST_GOAL", "protagonist_goal"), ("OPPOSITION", "opposition"),
+    ("PRESSURE", "pressure"), ("STORY_ENGINE", "story_engine"), ("REVERSAL", "reversal"),
+    ("CLIMAX_CHOICE", "climax_choice"), ("RESOLUTION", "resolution"),
+    ("RELATIONSHIPS", "relationships"), ("NAMED_ENTITIES", "named_entities"), ("KEY_OBJECTS", "key_objects"),
+)
+
+
+def scene_state(scene: dict) -> dict[str, str]:
+    """One scene's authored-plus-inherited state with the same string values the text blueprint carries."""
+    return {
+        key.upper(): (_join(scene.get(key)) if key in SCENE_LIST_FIELDS else (_clean(scene.get(key)) or "none"))
+        for key in SCENE_ORDER
+    }
+
+
+def format_blueprint(cast: list[dict], fields: dict[str, str], states: dict[int, dict[str, str]]) -> str:
+    """The text the Author prompt and diagnostics read. One-way: rendered from the structured plan, never re-parsed.
+
+    Only what the plan holds is written, so a deliberately incomplete plan (a regression fixture) renders as such.
+    """
+    lines = ["CAST: " + " | ".join(f"{r['name']} ({r['metadata']})" for r in cast)]
+    for label, _key in PLOT_FIELD_LABELS:
+        if label in fields:
+            lines.append(f"{label}: {fields[label]}")
+    for label in ("SETUP_PAYOFF_MAP", "CONTINUITY_LEDGER"):
+        if label in fields:
+            lines.append(f"{label}: {fields[label]}")
+    for number in sorted(states):
+        lines.append(
+            f"SCENE {number:02d}: " + "; ".join(f"{key.upper()}={states[number][key.upper()]}" for key in SCENE_ORDER if key.upper() in states[number])
         )
-    lines = ["CAST: " + " | ".join(entries)]
+    return "\n".join(lines)
+
+
+def render_blueprint_text(data: dict, scene_count: int, dropped: list[str] | None = None) -> str:
+    """Serialise a validated JSON plan to the text blueprint (kept for tests and traces; production uses build_plan)."""
+    scenes = resolve_scenes(data)
+    if len(scenes) != scene_count:
+        raise RuntimeError(
+            f"Story Architect returned {len(scenes)} scenes; exactly {scene_count} are required."
+        )
+    records, gone = cast_records(data, scenes, scene_count)
+    if dropped is not None:
+        dropped.extend(gone)
     if gone:
-        # The Architect named these people, so the story may refer to them even though no scene shows them.
         relationships = _clean(data.get("relationships"))
         prefix = "" if not relationships or relationships.casefold() == "none" else relationships + ". "
         data = dict(data, relationships=prefix + "Named but never on screen: " + ", ".join(gone))
-
-    def field(label: str, key: str) -> str:
-        return f"{label}: {_clean(data.get(key)) or 'none'}"
-
-    for label, key in (
-        ("LOGLINE", "logline"), ("PROTAGONIST_GOAL", "protagonist_goal"), ("OPPOSITION", "opposition"),
-        ("PRESSURE", "pressure"), ("STORY_ENGINE", "story_engine"), ("REVERSAL", "reversal"),
-        ("CLIMAX_CHOICE", "climax_choice"), ("RESOLUTION", "resolution"),
-        ("RELATIONSHIPS", "relationships"), ("NAMED_ENTITIES", "named_entities"), ("KEY_OBJECTS", "key_objects"),
-    ):
-        lines.append(field(label, key))
-    pairs = []
-    for item in data.get("setup_payoff_map") or []:
-        pairs.append(
-            f"PLANT Scene {int(item.get('plant_scene', 0)):02d}: {_clean(item.get('plant'))}; "
-            f"PAYOFF Scene {int(item.get('payoff_scene', 0)):02d}: {_clean(item.get('payoff'))}"
-        )
-    lines.append("SETUP_PAYOFF_MAP: " + " | ".join(pairs))
-    ledger = derive_continuity_ledger(data, scenes)
-    lines.append("CONTINUITY_LEDGER: " + ledger)
-    for number, scene in enumerate(scenes, 1):
-        parts = []
-        for key in SCENE_ORDER:
-            value = _join(scene.get(key)) if key in SCENE_LIST_FIELDS else (_clean(scene.get(key)) or "none")
-            parts.append(f"{key.upper()}={value}")
-        lines.append(f"SCENE {number:02d}: " + "; ".join(parts))
-    return "\n".join(lines)
+    for record in records:
+        record["metadata"] = cast_metadata(record)
+    fields = {label: _clean(data.get(key)) or "none" for label, key in PLOT_FIELD_LABELS}
+    fields["SETUP_PAYOFF_MAP"] = setup_payoff_text(data)
+    fields["CONTINUITY_LEDGER"] = derive_continuity_ledger(data, scenes)
+    states = {number: scene_state(scene) for number, scene in enumerate(scenes, 1)}
+    return format_blueprint(records, fields, states)
