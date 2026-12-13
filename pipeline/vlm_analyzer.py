@@ -46,7 +46,7 @@ class VLMAnalyzer:
         if self.enabled and (not self.endpoint or not self.model):
             self.configuration_warning = (
                 "VLM is enabled but H3_VLM_ENDPOINT/H3_VLM_MODEL are not configured; "
-                "reference analysis and semantic QA will remain inactive."
+                "VLM reference analysis and VLM media semantic QA will remain inactive; the separate Qwen story-semantic audit is unaffected."
             )
             LOGGER.warning(
                 "[VLM] %s",
