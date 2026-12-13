@@ -35,7 +35,7 @@ from planner.config import (
 )
 from planner.entity_resolver import EntityResolver
 from planner.story_contracts import (
-    blueprint_beat_floor, blueprint_field_floor, is_non_person_cast_entry, reconcile_cast_scenes,
+    StoryPlan, _fields_and_beats, parse_scene_state,
 )
 
 
@@ -229,40 +229,8 @@ Return JSON only.
 
 
 
-_CAST_LABEL_ALIASES = {
-    "wants": "wants", "want": "wants", "goal": "wants", "goals": "wants",
-    "objective": "wants", "desire": "wants", "desires": "wants",
-    "pressure": "pressure", "voice": "voice",
-}
-_CAST_LABEL_RE = re.compile(
-    r"^(?P<label>wants?|goals?|objective|desires?|pressure|voice)\b\s*(?:[:=\u2013\u2014-]\s*|\s+)?(?P<value>.*)$",
-    re.IGNORECASE | re.DOTALL,
-)
 
 
-def canonicalize_cast_metadata(metadata: str) -> str:
-    """Rewrite the free-form CAST fields the model actually emits into one ``label: value`` form.
-
-    Models write ``wants: X``, ``wants X``, ``wants to X``, ``wants [X]`` and ``goal: X`` for the same field.
-    Only fields that *start* with wants/goal/objective/pressure/voice are touched; kind, role, aliases,
-    on-screen scenes and fate are left exactly as written.  Brackets and trailing periods are stripped.
-    """
-    fields: list[str] = []
-    for position, part in enumerate(str(metadata or "").split(";")):
-        part = part.strip()
-        match = _CAST_LABEL_RE.match(part)
-        # The first field is the kind/role ("voice actor"); only wants-style labels may open it.
-        if match and position == 0 and _CAST_LABEL_ALIASES[match.group("label").casefold()] != "wants":
-            match = None
-        if match and match.group("value").strip():
-            value = match.group("value").strip()
-            value = re.sub(r"^[\[\(<]\s*|\s*[\]\)>]$", "", value).strip().rstrip(".").strip()
-            if value:
-                label = _CAST_LABEL_ALIASES[match.group("label").casefold()]
-                part = f"{label}: {value}"
-        if part:
-            fields.append(part)
-    return "; ".join(fields)
 
 
 class QwenDirectorPromptMixin:
@@ -616,6 +584,7 @@ class QwenDirectorPromptMixin:
               warning, shared topic words, hazard repetition or a claim that the plan worked is not enough. Keep scene
               numbers unless an alternate EVENT proves the same evidence was physically handled there; never relocate
               from loose word overlap.
+            - `protagonist`: the exact CAST name of the one person the story follows (the climax choice is theirs).
             - `opening`: location and present (array).
             - `scenes`: exactly {n} objects in order. Each has purpose, on_screen_present (array), event,
               exit_location, exit_present (array) and next_cause. `purpose` must state the
@@ -664,250 +633,6 @@ class QwenDirectorPromptMixin:
         return result
 
     @staticmethod
-    def _normalize_story_blueprint(raw: str, expected_scenes: int | None = None) -> str:
-        """Normalize Architect output and require the complete plot schema before Author generation."""
-        count = int(expected_scenes or DIRECTOR_STORY_SCENES)
-        field_names = (
-            "LOGLINE", "PROTAGONIST_GOAL", "OPPOSITION", "PRESSURE",
-            "STORY_ENGINE", "REVERSAL", "CLIMAX_CHOICE", "RESOLUTION",
-            "RELATIONSHIPS", "NAMED_ENTITIES", "KEY_OBJECTS", "SETUP_PAYOFF_MAP", "CONTINUITY_LEDGER",
-        )
-        fields: dict[str, str] = {}
-        cast_line = ""
-        cast_parts: list[str] = []
-        in_cast = False
-        marker = r"[\s>#*\-\u2022]*"
-        cast_header = re.compile(
-            marker + r"CAST\b(?:[^:\n]{0,40}?\**\s*:\s*\**\s*(.*?)|\s*\**\s*(?:\([^)\n]{0,60}\))?\s*\**)\s*$",
-            re.IGNORECASE,
-        )
-        field_header = re.compile(
-            marker + r"(LOGLINE|PROTAGONIST_GOAL|OPPOSITION|PRESSURE|STORY_ENGINE|REVERSAL|CLIMAX_CHOICE|RESOLUTION|RELATIONSHIPS|NAMED_ENTITIES|KEY_OBJECTS|SETUP_PAYOFF_MAP|CONTINUITY_LEDGER)\s*\**\s*:\s*(.+?)\s*$",
-            re.IGNORECASE,
-        )
-        header = re.compile(r"^\s*(?:SCENE\s*)?0*(\d{1,2})\s*[:.)\-–—]\s*(.*?)\s*$", re.IGNORECASE)
-        beats: dict[int, list[str]] = {}
-        current: int | None = None
-        for raw_line in str(raw or "").splitlines():
-            line = raw_line.strip().strip("`")
-            if not line:
-                continue
-            cast_match = cast_header.fullmatch(line)
-            if cast_match:
-                if cast_parts:
-                    raise RuntimeError("Story Architect returned more than one CAST line.")
-                in_cast = True
-                current = None
-                if (cast_match.group(1) or "").strip():
-                    cast_parts.append(cast_match.group(1).strip())
-                continue
-            field_match = field_header.fullmatch(line)
-            if field_match:
-                key = field_match.group(1).upper()
-                if key in fields:
-                    raise RuntimeError(f"Story Architect repeated required field {key}.")
-                fields[key] = field_match.group(2).strip()
-                current = None
-                in_cast = False
-                continue
-            if in_cast and not re.match(r"^\s*SCENE\b", line, re.IGNORECASE) and "ENTRY_LOCATION" not in line:
-                # The CAST line may be wrapped or listed one person per line; keep collecting entries.
-                part = re.sub(r"^[\s>*\-\u2022]+|^\d{1,2}[.)]\s+", "", line).strip().strip("*").strip()
-                if part:
-                    cast_parts.append(part)
-                continue
-            match = header.match(line)
-            if match:
-                in_cast = False
-                number = int(match.group(1))
-                if 1 <= number <= count:
-                    if number in beats:
-                        raise RuntimeError(
-                            f"Story Architect repeated scene label {number}; blueprint must contain exactly one beat per scene."
-                        )
-                    current = number
-                    beats[number] = [match.group(2).strip()]
-                else:
-                    current = None
-                continue
-            if current is not None:
-                beats[current].append(line)
-
-        missing = [name for name in field_names if not fields.get(name)]
-        if missing:
-            raise RuntimeError("Story Architect omitted required plot fields: " + ", ".join(missing))
-        if cast_parts:
-            merged: list[str] = []
-            for part in cast_parts:
-                part = part.strip().strip("|").strip()
-                if not part:
-                    continue
-                if merged and merged[-1].count("(") > merged[-1].count(")"):
-                    merged[-1] = merged[-1] + " " + part  # an entry wrapped inside its parentheses
-                else:
-                    merged.append(part)
-            cast_line = "CAST: " + " | ".join(merged)
-        if not cast_line:
-            preview = " / ".join(str(raw or "").strip().splitlines()[:3])[:360]
-            raise RuntimeError(
-                "Story Architect omitted the required CAST line. "
-                f"Output started with: {preview!r}"
-            )
-        if set(beats) != set(range(1, count + 1)):
-            missing_scenes = sorted(set(range(1, count + 1)) - set(beats))
-            raise RuntimeError(f"Story Architect did not return all {count} numbered scene beats (missing {missing_scenes}).")
-
-        entries = [item.strip() for item in cast_line.split(":", 1)[1].split("|") if item.strip()]
-        non_person_role = re.compile(
-            r"\b(?:non[- ]human|environmental force|weather system|weather phenomenon|location|place|building|object|device|machine|artifact|organization|organisation|company|corporation|abstract concept)\b",
-            re.IGNORECASE,
-        )
-        title_prefix = re.compile(r"^(?:dr|doctor|mr|mrs|ms|prof|professor|captain|capt|colonel|col|sir|lady|sergeant|sgt)\.?\s+", re.IGNORECASE)
-        names: list[str] = []
-        person_entries: list[str] = []
-        for item in entries:
-            parsed = re.match(r"^([^()]+?)\s*\((.*)\)\s*$", item)
-            if not parsed:
-                raise RuntimeError(f"Malformed CAST entry: {item[:100]}")
-            name, metadata = parsed.group(1).strip(), parsed.group(2).strip()
-            title_match = title_prefix.match(name)
-            if title_match:
-                # Deterministic repair of a formatting slip: the honorific moves from the name into the role.
-                honorific = title_match.group(0).strip()
-                name = name[title_match.end():].strip()
-                if not name:
-                    raise RuntimeError(f"CAST name {item[:60]!r} is only a title; give a name.")
-                head, sep, tail = metadata.partition(";")
-                head = head.strip()
-                if honorific.casefold().rstrip(".") not in head.casefold():
-                    if re.match(r"^kind\s*:", head, re.IGNORECASE) and sep:
-                        # Keep the closed type token intact; honorific belongs to the role field.
-                        role, role_sep, remainder = tail.partition(";")
-                        role = role.strip()
-                        role = f"{role}, addressed as {honorific}" if role else f"addressed as {honorific}"
-                        tail = role + (";" + remainder if role_sep else "")
-                    else:
-                        head = f"{head}, addressed as {honorific}" if head else f"addressed as {honorific}"
-                metadata = head + (";" + tail if sep else "")
-                item = f"{name} ({metadata})"
-            # One canonical "wants: / pressure: / voice:" spelling, whatever bracket/colon style the model used.
-            metadata = canonicalize_cast_metadata(metadata)
-            item = f"{name} ({metadata})"
-            if not re.search(r"\baliases\s*:", metadata, re.IGNORECASE):
-                # Only the explicit declaration is missing; no aliases is the safe reading.
-                metadata = metadata.rstrip("; ") + "; aliases: none"
-                item = f"{name} ({metadata})"
-            wants_re = r"\bwants\s*:?\s*.{3,}"
-            if not re.search(wants_re, metadata, re.IGNORECASE):
-                # "needs / seeks / hopes to / aims to / tries to ..." state the same goal.
-                metadata = re.sub(r"\b(?:needs|seeks|hopes to|aims to|tries to|is determined to|must)\s+(?=\S)", "wants ", metadata, count=1, flags=re.IGNORECASE)
-                metadata = canonicalize_cast_metadata(metadata)
-                item = f"{name} ({metadata})"
-            if not re.search(wants_re, metadata, re.IGNORECASE):
-                raise RuntimeError(
-                    f"CAST entry {name!r} is missing a specific 'wants' goal. Entry as returned: {item[:240]!r}"
-                )
-            if not re.search(r"\baliases\s*:", metadata, re.IGNORECASE):
-                raise RuntimeError(f"CAST entry {name!r} must explicitly declare aliases or none.")
-            scene_match = re.search(r"on[- ]screen scenes?\s*:\s*([^;)]*)", metadata, re.IGNORECASE)
-            if not scene_match:
-                raise RuntimeError(f"CAST entry {name!r} is missing its physical on-screen scene list.")
-            raw_scenes = scene_match.group(1)
-            if re.search(r"\ball\b", raw_scenes, re.IGNORECASE):
-                scene_numbers = list(range(1, count + 1))
-            else:
-                range_re = re.compile(r"(\d+)\s*(?:-|–|—|to|through)\s*(\d+)", re.IGNORECASE)
-                scene_numbers = []
-                for first_scene, last_scene in range_re.findall(raw_scenes):
-                    scene_numbers.extend(range(int(first_scene), int(last_scene) + 1))
-                scene_numbers.extend(int(v) for v in re.findall(r"\d+", range_re.sub(" ", raw_scenes)))
-            scene_numbers = sorted(set(scene_numbers))
-            if not scene_numbers or any(v < 1 or v > count for v in scene_numbers):
-                raise RuntimeError(f"CAST entry {name!r} has an invalid on-screen scene list.")
-            fate_match = re.search(r"\bfate\s*:\s*([^;]+)", metadata, re.IGNORECASE)
-            if not fate_match:
-                raise RuntimeError(f"CAST entry {name!r} must explicitly declare fate: survives or dies in scene NN.")
-            fate = fate_match.group(1).strip().casefold()
-            fate = re.sub(r"[\s*_`.\[\]()]+$|^[\s*_`\[\]()]+", "", fate)
-            # The fate is rewritten into the one canonical form every later contract parses:
-            # "survives", or "dies in scene N". Models write "survives in 12", "remains active", "dead in 7"...
-            if re.match(r"(?:dies|die|dead|death|killed|murdered|slain|executed|perishes|perished)\b", fate):
-                _num = re.search(r"\b(?:scene\s*)?0*(\d{1,2})\b", fate)
-                # A death with no scene number can only be the last scene the person is physically present in.
-                death_number = int(_num.group(1)) if _num else max(scene_numbers)
-                fate = f"dies in scene {death_number}"
-            else:
-                fate = "survives"
-            metadata = re.sub(r"(\bfate\s*:\s*)[^;]+", lambda m: m.group(1) + fate, metadata, count=1, flags=re.IGNORECASE)
-            item = f"{name} ({metadata})"
-            if fate.startswith("dies"):
-                death_scene = int(re.search(r"\d+", fate).group(0))
-                if not 1 <= death_scene <= count:
-                    raise RuntimeError(f"CAST entry {name!r} has a death scene outside the {count} scenes.")
-                # Nobody is physically present after their death, and the death scene itself is on screen.
-                scene_numbers = sorted({v for v in scene_numbers if v <= death_scene} | {death_scene})
-            metadata = re.sub(
-                r"on[- ]screen scenes?\s*:\s*[^;)]*",
-                "on-screen scenes: " + ", ".join(f"{v:02d}" for v in scene_numbers),
-                metadata, count=1, flags=re.IGNORECASE,
-            )
-            item = f"{name} ({metadata})"
-            role = metadata.split(";", 1)[0].strip()
-            if non_person_role.search(role) or is_non_person_cast_entry(name, metadata, fields):
-                continue
-            if re.match(r"^(?:the|a|an)\s+\w", name, re.IGNORECASE):
-                continue  # "The Vault": an article-led label is a place or thing, not a named person
-            key = re.sub(r"\s+", " ", name).casefold()
-            if key in {n.casefold() for n in names}:
-                raise RuntimeError(f"Story Architect CAST line contains duplicate name {name!r}.")
-            names.append(name)
-            person_entries.append(item)
-        if not names:
-            raise RuntimeError("Story Architect CAST line must contain at least one named person.")
-        cast_line = "CAST: " + " | ".join(person_entries)
-
-        normalized_fields: list[str] = []
-        for name in field_names:
-            value = re.sub(r"\s+", " ", fields[name]).strip()
-            if name in {"RELATIONSHIPS", "NAMED_ENTITIES", "KEY_OBJECTS"} and re.match(
-                r"^[\s*_`\"'(\[]*(?:none|n/?a|nil|not applicable|"
-                r"no (?:material |significant |relevant |personal |family |named |key |physical |specific )*"
-                r"(?:relationships?|entities|entity|objects?|props?|evidence))\b",
-                value, re.IGNORECASE,
-            ):
-                value = "none"  # "None.", "None (no relatives)", "N/A", "No named entities" all mean none
-            words = len(re.findall(r"\b[\w'’-]+\b", value))
-            if name in {"RELATIONSHIPS", "NAMED_ENTITIES", "KEY_OBJECTS"} and value.casefold() in {"none", "n/a", "-"}:
-                words = 0
-            minimum = blueprint_field_floor(name)
-            if words < minimum and not (name in {"RELATIONSHIPS", "NAMED_ENTITIES", "KEY_OBJECTS"} and value.casefold() == "none"):
-                raise RuntimeError(f"Story Architect field {name} is underdeveloped ({words} words; minimum {minimum}).")
-            normalized_fields.append(f"{name}: {value}")
-
-        normalized_beats: list[str] = []
-        for number in range(1, count + 1):
-            text = " ".join(part for part in beats[number] if part).strip()
-            text = re.sub(r"(?<!\w)(\*{1,2}|_{1,2})(?=\S)(.+?)(?<=\S)\1(?!\w)", r"\2", text)
-            text = re.sub(r"\s+", " ", text).strip()
-            words = len(re.findall(r"\b[\w'’-]+\b", text))
-            # Beat length is guidance, not a hard upper bound. Full continuity snapshots can
-            # legitimately make a scene record longer than the drafting target. Reject only an
-            # underdeveloped beat; never spend Architect repair calls merely to trim extra words.
-            beat_floor = blueprint_beat_floor(STORY_PLAN_BEAT_MIN_WORDS)
-            if words < beat_floor:
-                raise RuntimeError(
-                    f"Story Architect scene {number:02d} beat has {words} words; expected at least {beat_floor}."
-                )
-            if number == count:
-                # The last scene has no next scene: whatever the model wrote there, its cause is none.
-                if re.search(r"\bNEXT_CAUSE\s*=", text):
-                    text = re.sub(r"(\bNEXT_CAUSE\s*=)\s*[^;]*", r"\1none", text, count=1)
-                else:
-                    text = text.rstrip("; ") + "; NEXT_CAUSE=none"
-            normalized_beats.append(f"SCENE {number:02d}: {text}")
-        return reconcile_cast_scenes("\n".join([cast_line] + normalized_fields + normalized_beats), count)
-
-    @staticmethod
     def _scrub_unsourced_years(text: str, source: str) -> str:
         """Years the Architect invented (not in the user's source) become plain words; no model call."""
         known = set(re.findall(r"\b(?:1[5-9]\d\d|20\d\d)\b", str(source or "")))
@@ -925,21 +650,20 @@ class QwenDirectorPromptMixin:
         return re.sub(r"[ \t]+(?=[.,;:!?\u201d\"])", "", text)
 
     @staticmethod
-    def _presence_change_directive(blueprint_text: str) -> str:
+    def _presence_change_directive(plan: StoryPlan) -> str:
         """List, per scene, who enters or leaves according to the plan so the Author names each movement in prose.
 
         Derived only from the plan's own ENTRY_PRESENT/EXIT_PRESENT fields; no story text is written here. An unshown
         departure is what later fails the Author's cast-continuity gate ('disappears ... without a clear departure').
         """
         lines: list[str] = []
-        for match in re.finditer(r"SCENE\s+(\d{2}):(.*?)(?=\nSCENE\s+\d{2}:|\Z)", blueprint_text, re.S):
-            body = match.group(2)
-            entry = re.search(r"ENTRY_PRESENT=([^;]*);", body)
-            exit_ = re.search(r"EXIT_PRESENT=([^;]*);", body)
-            if not entry or not exit_:
+        _, beats, _ = _fields_and_beats(plan)
+        split = lambda text: [n.strip() for n in text.split(",") if n.strip() and n.strip().lower() != "none"]
+        for number in sorted(beats):
+            state = parse_scene_state(beats[number])
+            if "ENTRY_PRESENT" not in state or "EXIT_PRESENT" not in state:
                 continue
-            split = lambda text: [n.strip() for n in text.split(",") if n.strip() and n.strip().lower() != "none"]
-            before, after = split(entry.group(1)), split(exit_.group(1))
+            before, after = split(state["ENTRY_PRESENT"]), split(state["EXIT_PRESENT"])
             left = [n for n in before if n.casefold() not in {a.casefold() for a in after}]
             joined = [n for n in after if n.casefold() not in {b.casefold() for b in before}]
             parts = []
@@ -948,7 +672,7 @@ class QwenDirectorPromptMixin:
             if joined:
                 parts.append(", ".join(joined) + " arrives during the scene")
             if parts:
-                lines.append(f"Scene {match.group(1)}: " + "; ".join(parts))
+                lines.append(f"Scene {number:02d}: " + "; ".join(parts))
         if not lines:
             return ""
         return (
@@ -961,7 +685,7 @@ class QwenDirectorPromptMixin:
         mode: str,
         story: str,
         source_character_names: list[str] | None = None,
-        story_blueprint: str | None = None,
+        story_blueprint: StoryPlan | None = None,
     ) -> str:
         """Provide the source and validated Architect plan without adding a second template."""
         source_text = self._compact_story_context(story, DIRECTOR_STORY_CONTEXT_CHARS)
@@ -977,10 +701,10 @@ class QwenDirectorPromptMixin:
                 "relationship, twist, and stated outcome. Expand causes and consequences around those facts; do not "
                 "replace the original story with a different plot or add an unrelated subplot."
             )
-        if story_blueprint:
+        if story_blueprint is not None:
             result += (
                 "\n\nVALIDATED PLOT ARCHITECTURE (binding for identities, relationships, named entities, per-scene continuity states, causal events, stakes, reversal, climax, and resolution):\n"
-                + str(story_blueprint).strip()
+                + story_blueprint.render().strip()
                 + "\n\nTurn each beat into dramatized action. The prose may add specific sensory and behavioral detail, "
                 "but it must not change the plan's causal events, invent an unlisted person or relationship, add an unseeded named "
                 "project/facility, or introduce a new rule that solves the climax. Keep every scene's declared location and "
@@ -988,7 +712,7 @@ class QwenDirectorPromptMixin:
                 "acquisition, transfer, use, damage or loss through an explicit action; never invent an acquisition or "
                 "transfer. Follow the declared on-screen scene map and cast fate rules."
             )
-            presence_changes = self._presence_change_directive(str(story_blueprint))
+            presence_changes = self._presence_change_directive(story_blueprint)
             if presence_changes:
                 result += "\n\n" + presence_changes
             result += (
