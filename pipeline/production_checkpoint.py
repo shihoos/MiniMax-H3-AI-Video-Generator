@@ -124,6 +124,7 @@ class ProductionCheckpoint:
         "planner/qwen_director_sanitize.py",
         "planner/story_contracts.py",
         "planner/story_blueprint_schema.py",
+        "planner/story_semantic_audit.py",
         "planner/cinematic_compiler.py",
         "planner/production_planner.py",
         "planner/entity_resolver.py",
