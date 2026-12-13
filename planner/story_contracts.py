@@ -6,9 +6,26 @@ without pretending that lexical checks can replace human judgement of dramatic q
 """
 from __future__ import annotations
 
+import hashlib
+import json
 import re
+from dataclasses import dataclass
 from difflib import SequenceMatcher
-from typing import Any
+from types import MappingProxyType
+from typing import Any, Mapping
+
+from planner.story_blueprint_schema import (
+    PLOT_FIELD_LABELS,
+    SCENE_ORDER,
+    cast_metadata,
+    cast_records,
+    derive_continuity_ledger,
+    format_blueprint,
+    resolve_scenes,
+    scene_state,
+    setup_payoff_text,
+    _clean,
+)
 
 TITLE_RE = re.compile(
     r"^(?:dr|doctor|mr|mrs|ms|miss|prof|professor|captain|capt|colonel|col|"
@@ -94,8 +111,6 @@ SCENE_STATE_KEYS = (
 
 # Pre-ledger-lite plans carried per-scene knowledge/object snapshots. They are never validated, but they must
 # still delimit the neighbouring fields so old plan text is not absorbed into ON_SCREEN_PRESENT and friends.
-_LEGACY_SCENE_KEYS = ("ENTRY_KNOWS", "ENTRY_OBJECTS", "EXIT_KNOWS", "EXIT_OBJECTS")
-_SCENE_KEY_ALT = "|".join(SCENE_STATE_KEYS + _LEGACY_SCENE_KEYS)
 
 TRAVEL_RE = re.compile(
     r"\b(arriv\w*|enter\w*|reach\w*|travel\w*|walk\w*|drive\w*|cross\w*|climb\w*|"
@@ -485,44 +500,89 @@ def _scene_local_transition_is_explained(
     return False
 
 
-def _fields_and_beats(blueprint: str) -> tuple[dict[str, str], dict[int, str], str]:
-    fields: dict[str, str] = {}
-    beats: dict[int, str] = {}
-    cast_line = ""
-    for line in str(blueprint or "").splitlines():
-        if line.startswith("CAST:"):
-            cast_line = line
-            continue
-        m = re.match(r"^([A-Z_]+):\s*(.*)$", line)
-        if m and m.group(1) != "SCENE":
-            fields[m.group(1)] = m.group(2).strip()
-            continue
-        scene = re.match(r"^SCENE\s+(\d{2}):\s*(.+)$", line)
-        if scene:
-            beats[int(scene.group(1))] = scene.group(2).strip()
-    return fields, beats, cast_line
+@dataclass(frozen=True, slots=True, eq=False)
+class SceneRecord:
+    """One scene's canonical state: the boundary state, full-scene presence, the event and the causal hand-off.
 
-
-def parse_scene_state(beat: str) -> dict[str, str]:
-    """Parse boundary state plus full-scene physical visibility and causal hand-off.
-
-    Mid-scene transitions are derived from presence deltas between ON_SCREEN_PRESENT
-    and the ENTRY/EXIT boundary fields (entry = ON_SCREEN_PRESENT - ENTRY_PRESENT;
-    exit = ON_SCREEN_PRESENT - EXIT_PRESENT). The Architect is not asked to emit a
-    redundant second list, so a stale duplicate cannot drift out of sync with the
-    ledger.
+    ``state`` is read-only and keyed by the uppercase scene-state names (PURPOSE, ENTRY_LOCATION, ...). Presence
+    lists are comma-joined strings, exactly as the validators have always read them.
     """
-    result: dict[str, str] = {}
-    text = str(beat or "")
-    pattern = re.compile(r"(?:^|;\s*)(" + _SCENE_KEY_ALT + r")\s*=\s*", re.I)
-    matches = list(pattern.finditer(text))
-    for i, match in enumerate(matches):
-        key = match.group(1).upper()
-        if key in _LEGACY_SCENE_KEYS:
-            continue
-        end = matches[i + 1].start() if i + 1 < len(matches) else len(text)
-        result[key] = text[match.end():end].strip(" ;|")
-    return result
+    number: int
+    state: Mapping[str, str]
+
+    @property
+    def text(self) -> str:
+        """The one-line rendering of this scene (word counts and the audit's plan vocabulary read it)."""
+        return "; ".join(f"{key.upper()}={self.state[key.upper()]}" for key in SCENE_ORDER if key.upper() in self.state)
+
+
+@dataclass(frozen=True, slots=True, eq=False)
+class StoryPlan:
+    """The canonical, immutable story plan. The Architect's JSON is its only source; nothing parses text into it.
+
+    Validators, repair, the audit and the Author prompt read these fields directly. ``render()`` is a one-way output
+    adapter (the Author prompt and diagnostics); no code reads that text back.
+    """
+    plot_fields: Mapping[str, str]
+    cast: tuple[Mapping[str, Any], ...]
+    scenes: Mapping[int, SceneRecord]
+
+    @property
+    def cast_line(self) -> str:
+        return "CAST: " + " | ".join(f"{entry['name']} ({entry['metadata']})" for entry in self.cast)
+
+    def render(self) -> str:
+        return format_blueprint(
+            [dict(entry) for entry in self.cast], dict(self.plot_fields),
+            {number: dict(record.state) for number, record in self.scenes.items()},
+        )
+
+    def __str__(self) -> str:
+        return self.render()
+
+    @property
+    def fingerprint(self) -> str:
+        """Deterministic SHA-256 of the plan's content, for diagnostics and reproducibility."""
+        payload = json.dumps(
+            {"fields": dict(self.plot_fields),
+             "cast": [{k: (list(v) if isinstance(v, tuple) else v) for k, v in entry.items()} for entry in self.cast],
+             "scenes": {str(n): dict(r.state) for n, r in sorted(self.scenes.items())}},
+            sort_keys=True, ensure_ascii=False, separators=(",", ":"),
+        )
+        return hashlib.sha256(payload.encode("utf-8")).hexdigest()
+
+    def with_scene_state(self, number: int, state: Mapping[str, str]) -> "StoryPlan":
+        """A new plan whose scene ``number`` carries ``state``; this plan is never modified."""
+        states = {n: dict(record.state) for n, record in self.scenes.items()}
+        states[number] = dict(state)
+        return _assemble_plan(
+            [{"name": e["name"], "metadata": e["metadata"], "aliases": e["aliases"], "scenes": e["scenes"], "fate": e["fate"]}
+             for e in self.cast],
+            dict(self.plot_fields), states,
+        )
+
+
+def _require_plan(plan: Any) -> StoryPlan:
+    if not isinstance(plan, StoryPlan):
+        raise TypeError(f"a canonical StoryPlan is required, not {type(plan).__name__}")
+    return plan
+
+
+def _fields_and_beats(plan: StoryPlan) -> tuple[dict[str, str], dict[int, SceneRecord], str]:
+    plan = _require_plan(plan)
+    return dict(plan.plot_fields), dict(plan.scenes), plan.cast_line
+
+
+def parse_scene_state(record: SceneRecord) -> dict[str, str]:
+    """A scene's canonical state as a plain dict.
+
+    Mid-scene transitions are derived from presence deltas between ON_SCREEN_PRESENT and the ENTRY/EXIT boundary
+    fields (entry = ON_SCREEN_PRESENT - ENTRY_PRESENT; exit = ON_SCREEN_PRESENT - EXIT_PRESENT), so a stale
+    duplicate list can never drift out of sync with the ledger.
+    """
+    if not isinstance(record, SceneRecord):
+        raise TypeError(f"a canonical SceneRecord is required, not {type(record).__name__}")
+    return dict(record.state)
 
 
 def is_non_person_cast_entry(name: str, metadata: str, fields: dict[str, str] | None = None) -> bool:
@@ -565,118 +625,162 @@ def is_non_person_cast_entry(name: str, metadata: str, fields: dict[str, str] | 
     return generic_opposition_role and voice_is_none and name_is_grounded_as_opposition
 
 
-def parse_cast(blueprint: str) -> list[dict[str, Any]]:
-    """Parse physical character entries; exclude non-person opposition forces/systems."""
-    fields, _, cast_line = _fields_and_beats(blueprint)
-    result: list[dict[str, Any]] = []
-    if not cast_line:
-        return result
-    for raw in cast_line.partition(":")[2].split("|"):
-        item = raw.strip()
-        m = re.match(r"^([^()]+?)\s*\((.*)\)\s*$", item)
-        if not m:
+def parse_cast(plan: StoryPlan) -> list[dict[str, Any]]:
+    """The physical cast of the plan (non-person opposition forces were already excluded when it was built)."""
+    return [dict(item, aliases=list(item["aliases"]), scenes=list(item["scenes"])) for item in _require_plan(plan).cast]
+
+
+_TITLE_PREFIX_RE = re.compile(
+    r"^(?:dr|doctor|mr|mrs|ms|prof|professor|captain|capt|colonel|col|sir|lady|sergeant|sgt)\.?\s+", re.IGNORECASE
+)
+_NON_PERSON_KIND_RE = re.compile(
+    r"\b(?:non[- ]human|environmental force|weather system|weather phenomenon|location|place|building|object|device|machine|"
+    r"artifact|organization|organisation|company|corporation|abstract concept)\b",
+    re.IGNORECASE,
+)
+_NONE_LIKE_RE = re.compile(
+    r"^[\s*_`\"'(\[]*(?:none|n/?a|nil|not applicable|"
+    r"no (?:material |significant |relevant |personal |family |named |key |physical |specific )*"
+    r"(?:relationships?|entities|entity|objects?|props?|evidence))\b",
+    re.IGNORECASE,
+)
+
+
+def cast_from_plan_data(data: dict, scene_count: int) -> list[dict[str, Any]]:
+    """The physical cast straight from the plan JSON, in the shape ``parse_cast`` returns; no text is built."""
+    scenes = resolve_scenes(data)
+    records, _gone = cast_records(data, scenes, scene_count)
+    fields = {"OPPOSITION": _clean(data.get("opposition"))}
+    cast: list[dict[str, Any]] = []
+    for record in records:
+        name = _TITLE_PREFIX_RE.sub("", record["name"]).strip() or record["name"]
+        record["name"] = name
+        metadata = cast_metadata(record)
+        if _NON_PERSON_KIND_RE.search(f"kind: {record['kind']}") or is_non_person_cast_entry(name, metadata, fields):
             continue
-        name = re.sub(r"\s+", " ", m.group(1)).strip()
-        if TITLE_RE.match(name):
-            name = TITLE_RE.sub("", name).strip()
-        metadata = m.group(2)
-        if is_non_person_cast_entry(name, metadata, fields):
+        if re.match(r"^(?:the|a|an)\s+\w", name, re.IGNORECASE):
             continue
-        alias_match = re.search(r"aliases\s*:\s*([^;]+)", metadata, re.I)
-        aliases: list[str] = []
-        if alias_match and alias_match.group(1).strip().casefold() not in {"none", "n/a", "-"}:
-            aliases = [v.strip() for v in re.split(r",|/", alias_match.group(1)) if v.strip()]
-        scene_match = re.search(r"on-screen scenes\s*:\s*([0-9, ]+)", metadata, re.I)
-        scenes = [int(v) for v in re.findall(r"\d+", scene_match.group(1))] if scene_match else []
-        fate_match = re.search(r"fate\s*:\s*([^;]+)", metadata, re.I)
-        fate = fate_match.group(1).strip() if fate_match else "unspecified"
-        result.append({"name": name, "aliases": aliases, "scenes": scenes, "fate": fate, "metadata": metadata})
-    return result
+        cast.append({"name": name, "aliases": list(record["aliases"]), "scenes": list(record["scenes"]),
+                     "fate": record["fate"], "metadata": metadata})
+    return cast
 
 
-def reconcile_cast_scenes(blueprint: str, expected_scenes: int = 12) -> str:
-    """Normalize non-person opponents and reconcile physical presence with boundaries.
+def build_plan(data: dict, scene_count: int, beat_min_words: int, dropped: list[str] | None = None) -> StoryPlan:
+    """Normalise the Architect's JSON into the canonical plan; nothing is serialised and re-parsed.
 
-    ENTRY_PRESENT and EXIT_PRESENT are boundary snapshots. Every listed physical person
-    must therefore occur in ON_SCREEN_PRESENT. A declared death is also a physical scene
-    appearance and must be represented there. The model should author the complete ledger;
-    this deterministic normalization repairs only these logically implied inclusions.
+    This is the single place that enforces the plan's hard shape: the scene count, a named person in the cast with a
+    specific goal and no duplicates, developed plot fields and scene records, and a last scene with no next cause. It
+    also applies the two deterministic implications the old text normaliser carried: a declared death is a physical
+    appearance in its scene, and nobody is on screen after it. Everything the Author and the audit read is rendered
+    from the result once, and the parsers read the structure directly.
     """
-    fields, beats, cast_line = _fields_and_beats(blueprint)
-    if not cast_line or set(beats) != set(range(1, expected_scenes + 1)):
-        return blueprint
+    scenes = resolve_scenes(data)
+    if len(scenes) != scene_count:
+        raise RuntimeError(f"Story Architect returned {len(scenes)} scenes; exactly {scene_count} are required.")
+    scenes[-1]["next_cause"] = "none"  # the last scene has no next scene, whatever the model wrote
+    records, gone = cast_records(data, scenes, scene_count)
+    if dropped is not None:
+        dropped.extend(gone)
+    relationships_value = _clean(data.get("relationships"))
+    if gone:
+        prefix = "" if not relationships_value or relationships_value.casefold() == "none" else relationships_value + ". "
+        relationships_value = prefix + "Named but never on screen: " + ", ".join(gone)
 
-    cast_entries: list[tuple[str, dict[str, Any]]] = []
-    for raw in cast_line.partition(":")[2].split("|"):
-        raw = raw.strip()
-        parsed_match = re.match(r"^([^()]+?)\s*\((.*)\)\s*$", raw)
-        if parsed_match and is_non_person_cast_entry(parsed_match.group(1).strip(), parsed_match.group(2), fields):
+    fields: dict[str, str] = {}
+    for label, key in PLOT_FIELD_LABELS:
+        value = relationships_value if key == "relationships" else _clean(data.get(key))
+        value = re.sub(r"\s+", " ", value or "none").strip()
+        optional = label in {"RELATIONSHIPS", "NAMED_ENTITIES", "KEY_OBJECTS"}
+        if optional and _NONE_LIKE_RE.match(value):
+            value = "none"  # "None.", "N/A", "No named entities" all mean none
+        words = 0 if optional and value.casefold() in {"none", "n/a", "-"} else len(re.findall(r"\b[\w'’-]+\b", value))
+        minimum = blueprint_field_floor(label)
+        if words < minimum and not (optional and value.casefold() == "none"):
+            raise RuntimeError(f"Story Architect field {label} is underdeveloped ({words} words; minimum {minimum}).")
+        fields[label] = value
+    fields["SETUP_PAYOFF_MAP"] = setup_payoff_text(data)
+    for label in ("SETUP_PAYOFF_MAP", "CONTINUITY_LEDGER"):
+        if label == "CONTINUITY_LEDGER":
+            fields[label] = derive_continuity_ledger(data, scenes)
+        words = len(re.findall(r"\b[\w'’-]+\b", fields[label]))
+        if words < blueprint_field_floor(label):
+            raise RuntimeError(f"Story Architect field {label} is underdeveloped ({words} words; minimum {blueprint_field_floor(label)}).")
+
+    cast: list[dict[str, Any]] = []
+    names: list[str] = []
+    for record in records:
+        name = record["name"]
+        title = _TITLE_PREFIX_RE.match(name)
+        if title:
+            # Deterministic repair of a formatting slip: the honorific moves from the name into the role.
+            honorific = title.group(0).strip()
+            name = name[title.end():].strip()
+            if not name:
+                raise RuntimeError(f"CAST name {record['name']!r} is only a title; give a name.")
+            record["role"] = f"{record['role']}, addressed as {honorific}" if record["role"] else f"addressed as {honorific}"
+            record["name"] = name
+        if record["death"]:
+            record["fate"] = f"dies in scene {record['death']}"  # the canonical spelling every later contract parses
+        record["metadata"] = cast_metadata(record)
+        if _NON_PERSON_KIND_RE.search(f"kind: {record['kind']}") or is_non_person_cast_entry(name, record["metadata"], fields):
             continue
-        parsed = parse_cast("CAST: " + raw)
-        if len(parsed) == 1:
-            cast_entries.append((raw, parsed[0]))
+        if re.match(r"^(?:the|a|an)\s+\w", name, re.IGNORECASE):
+            continue  # "The Vault": an article-led label is a place or thing, not a named person
+        if len(record["wants"]) < 3:
+            raise RuntimeError(f"CAST entry {name!r} is missing a specific 'wants' goal.")
+        key = re.sub(r"\s+", " ", name).casefold()
+        if key in {n.casefold() for n in names}:
+            raise RuntimeError(f"Story Architect CAST line contains duplicate name {name!r}.")
+        names.append(name)
+        cast.append(record)
+    if not cast:
+        raise RuntimeError("Story Architect CAST line must contain at least one named person.")
 
-    updated_beats = dict(beats)
-    states = {number: parse_scene_state(beats[number]) for number in beats}
+    # A declared death is a physical appearance in its scene.
+    for record in cast:
+        if record["death"]:
+            scene = scenes[record["death"] - 1]
+            if not _name_is_present(", ".join(scene["on_screen_present"]), record):
+                scene["on_screen_present"] = list(scene["on_screen_present"]) + [record["name"]]
+    for record in cast:
+        shown = [n for n, scene in enumerate(scenes, 1) if _name_is_present(", ".join(scene["on_screen_present"]), record)]
+        if record["death"]:
+            shown = sorted({n for n in shown if n <= record["death"]} | {record["death"]})
+        if shown:
+            record["scenes"] = shown
+        record["metadata"] = cast_metadata(record)
+
+    states = {number: scene_state(scene) for number, scene in enumerate(scenes, 1)}
+    floor = blueprint_beat_floor(beat_min_words)
     for number, state in states.items():
-        original_on_screen = state.get("ON_SCREEN_PRESENT", "").strip()
-        additions: list[str] = []
-        for _raw, item in cast_entries:
-            must_be_visible = (
-                _name_is_present(state.get("ENTRY_PRESENT", ""), item)
-                or _name_is_present(state.get("EXIT_PRESENT", ""), item)
-            )
-            fate_match = re.fullmatch(r"dies in scene\s+(\d+)", str(item.get("fate", "")).casefold())
-            death_scene = int(fate_match.group(1)) if fate_match else None
-            if death_scene == number:
-                must_be_visible = True
-            if must_be_visible and not _name_is_present(original_on_screen, item):
-                additions.append(item["name"])
-        if not additions:
-            continue
-        base = "" if original_on_screen.casefold() in {"none", "nobody", "no one", "empty", "-"} else original_on_screen
-        additions = [name for name in dict.fromkeys(additions) if not _name_is_present(base, {"name": name, "aliases": []})]
-        revised_on_screen = ", ".join(part for part in (base, ", ".join(additions)) if part)
-        state["ON_SCREEN_PRESENT"] = revised_on_screen
-        beat_text = beats[number]
-        beat_text, count = re.subn(
-            r"(\bON_SCREEN_PRESENT\s*=\s*)(.*?)(?=\s*;\s*(?:" + _SCENE_KEY_ALT + r")\s*=|$)",
-            lambda match: match.group(1) + revised_on_screen,
-            beat_text,
-            count=1,
-            flags=re.IGNORECASE,
-        )
-        if count:
-            updated_beats[number] = beat_text
+        text = "; ".join(f"{key.upper()}={state[key.upper()]}" for key in SCENE_ORDER)
+        words = len(re.findall(r"\b[\w'’-]+\b", text))
+        if words < floor:
+            raise RuntimeError(f"Story Architect scene {number:02d} beat has {words} words; expected at least {floor}.")
 
-    rebuilt: list[str] = []
-    for raw, item in cast_entries:
-        present = [
-            number for number in sorted(states)
-            if _name_is_present(states[number].get("ON_SCREEN_PRESENT", ""), item)
-        ]
-        fate_match = re.fullmatch(r"dies in scene\s+(\d+)", str(item.get("fate", "")).casefold())
-        if fate_match:
-            death_scene = int(fate_match.group(1))
-            present = sorted({value for value in present if value <= death_scene} | {death_scene})
-        # Preserve the original CAST scene list when the full-scene ledger has no
-        # evidence; the validator will expose the unresolved mismatch rather than erase it.
-        if present and present != item["scenes"]:
-            raw = re.sub(
-                r"on-screen scenes\s*:\s*[0-9, ]+",
-                "on-screen scenes: " + ", ".join(f"{value:02d}" for value in present),
-                raw,
-                count=1,
-                flags=re.IGNORECASE,
-            )
-        rebuilt.append(raw)
+    return _assemble_plan(
+        [{"name": r["name"], "aliases": list(r["aliases"]), "scenes": list(r["scenes"]), "fate": r["fate"], "metadata": r["metadata"]}
+         for r in cast],
+        fields, states,
+    )
 
-    revised = blueprint.replace(cast_line, "CAST: " + " | ".join(rebuilt), 1)
-    for number, old_beat in beats.items():
-        new_beat = updated_beats[number]
-        if new_beat != old_beat:
-            revised = revised.replace(old_beat, new_beat, 1)
-    return revised
+
+def _freeze(value: Any) -> Any:
+    """Read-only deep copy: mappings become MappingProxyType, lists become tuples."""
+    if isinstance(value, dict):
+        return MappingProxyType({k: _freeze(v) for k, v in value.items()})
+    if isinstance(value, (list, tuple)):
+        return tuple(_freeze(v) for v in value)
+    return value
+
+
+def _assemble_plan(cast: list[dict[str, Any]], fields: dict[str, str], states: dict[int, dict[str, str]]) -> StoryPlan:
+    """Freeze the normalised plan: a read-only deep copy, so nothing can change it after validation."""
+    return StoryPlan(
+        plot_fields=_freeze(dict(fields)),
+        cast=_freeze(list(cast)),
+        scenes=MappingProxyType({number: SceneRecord(number, _freeze(dict(state))) for number, state in sorted(states.items())}),
+    )
 
 
 def _name_surfaces(name: str, aliases: list[str] | None = None) -> list[str]:
@@ -1086,7 +1190,7 @@ def _named_actor_plot_action_is_grounded(
 
 
 
-def validate_blueprint_state_contract(blueprint: str, expected_scenes: int = 12) -> list[str]:
+def validate_blueprint_state_contract(blueprint: StoryPlan, expected_scenes: int = 12) -> list[str]:
     """Hard-check scene-state continuity using presence deltas, without lexical transition vocabularies.
 
     Returns a single ordered list of findings. Structural continuity defects and
@@ -1410,7 +1514,7 @@ def _person_acts_in(paragraph: str, surfaces: list[str]) -> bool:
 
 def audit_story_against_blueprint(
     story: str,
-    blueprint: str,
+    blueprint: StoryPlan,
     source_story: str = "",
     expected_scenes: int = 12,
 ) -> list[str]:
@@ -1445,7 +1549,7 @@ def audit_story_against_blueprint(
     # Named programs, facilities and institutions must originate in the source or the Architect plan. "The plan"
     # is the whole plan: a prop the Architect declared in KEY_OBJECTS, or named in a beat or the setup/payoff
     # map, is seeded even though it is not listed under NAMED_ENTITIES.
-    plan_text = " ".join([allowed_text, *(str(v) for v in fields.values()), *(str(v) for v in beats.values())]).casefold()
+    plan_text = " ".join([allowed_text, *(str(v) for v in fields.values()), *(record.text for record in beats.values())]).casefold()
     for regex in (PROJECT_ENTITY_RE, NAMED_FACILITY_RE):
         for match in regex.finditer(str(story or "")):
             entity = re.sub(r"\s+", " ", match.group(0)).strip()
@@ -1605,7 +1709,7 @@ def audit_story_against_blueprint(
 
     # Compare story paragraphs with planned events and hand-offs using content words, not field labels.
     for number in range(1, expected_scenes + 1):
-        state = parse_scene_state(beats.get(number, ""))
+        state = parse_scene_state(beats[number]) if number in beats else {}
         paragraph = paragraphs[number - 1]
         event_tokens = content_tokens(state.get("EVENT", ""))
         story_tokens = content_tokens(paragraph)
