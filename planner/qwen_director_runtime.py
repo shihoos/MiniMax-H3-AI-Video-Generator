@@ -2108,6 +2108,7 @@ class QwenDirectorRuntimeMixin:
         json_mode: bool = True,
         disable_thinking: bool = True,
         response_schema: dict | None = None,
+        seed: int | None = None,
     ) -> dict:
         if self._vllm_session is None:
             raise RuntimeError(
@@ -2228,6 +2229,7 @@ class QwenDirectorRuntimeMixin:
                 max_tokens=max_tokens,
                 response_format=kwargs.get("response_format"),
                 enable_thinking=not disable_thinking,
+                seed=seed,
             )
         except Exception as exc:
             error_text = (
