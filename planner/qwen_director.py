@@ -279,6 +279,8 @@ class QwenDirector(
             else int(override) if override.isdigit() and 0 < int(override) < 2**31
             else random.randint(1, 2**31 - 1)
         )
+        self._stage_seeds = {}
+        self._plan_fingerprint = ""
         print(f"[DIRECTOR] run_seed={self._run_seed}")
         source_run_id = str(checkpoint_session_id or "production").strip()
         safe_mode = re.sub(r"[^a-z0-9_-]+", "_", str(mode).casefold()).strip("_") or "story"
@@ -478,6 +480,9 @@ class QwenDirector(
                     print(f"[DIRECTOR] source place restoration skipped: it would add {len(added)} continuity finding(s)")
                 else:
                     story_blueprint = restored_blueprint
+            if story_blueprint is not None:
+                self._plan_fingerprint = story_blueprint.fingerprint
+                print(f"[DIRECTOR] plan_fingerprint={self._plan_fingerprint[:16]}", flush=True)
             story_scene_purposes = {
                 number: parse_scene_state(beat).get("PURPOSE", "").strip()
                 for number, beat in self._blueprint_scene_beats(story_blueprint).items()
@@ -1735,6 +1740,8 @@ class QwenDirector(
                 "run_id": run_id,
                 "mode": mode,
                 "run_seed": int(getattr(self, "_run_seed", 0) or 0),
+                "stage_seeds": dict(getattr(self, "_stage_seeds", {}) or {}),
+                "plan_fingerprint": str(getattr(self, "_plan_fingerprint", "") or ""),
                 "timestamp_utc": datetime.now(timezone.utc).isoformat(),
                 "status": str(status),
                 "stage": str(stage),
@@ -3942,6 +3949,11 @@ class QwenDirector(
                 blueprint = self._plan_from_raw(raw)  # raises the clear "no JSON plan" error
             else:
                 blueprint = self._build_plan(plan_data)
+                declared = str(plan_data.get("protagonist") or "").strip()
+                if declared and not blueprint.protagonist:
+                    note = f"PROTAGONIST {declared!r} is not a CAST member; the continuity summary uses the first person present"
+                    print(f"[DIRECTOR] needs_review {note}", flush=True)
+                    self._architect_needs_review = list(dict.fromkeys([*getattr(self, "_architect_needs_review", []), note]))
             self._validate_story_blueprint_contract(
                 mode,
                 blueprint,
@@ -3970,10 +3982,14 @@ class QwenDirector(
         from planner.qwen_director_runtime import DIRECTOR_VLLM_SEED
 
         if mode == EXPAND_USER_STORY_MODE:
-            return int(DIRECTOR_VLLM_SEED)
+            seed = int(DIRECTOR_VLLM_SEED)
+            self._stage_seeds = {**getattr(self, "_stage_seeds", {}), stage: seed}
+            return seed
         run_seed = int(getattr(self, "_run_seed", None) or DIRECTOR_VLLM_SEED)
         digest = hashlib.sha256(f"{run_seed}:{stage}".encode()).digest()
-        return (int.from_bytes(digest[:4], "big") & 0x7FFFFFFF) or 1
+        seed = (int.from_bytes(digest[:4], "big") & 0x7FFFFFFF) or 1
+        self._stage_seeds = {**getattr(self, "_stage_seeds", {}), stage: seed}
+        return seed
 
     def _validate_story_blueprint_contract(
         self,
@@ -4585,7 +4601,7 @@ class QwenDirector(
                 call_name=call_name,
                 max_completion=budget,
                 disable_thinking=True,
-                seed=self._stage_seed(mode, "author"),
+                seed=self._stage_seed(mode, "author_revision" if getattr(self, "_author_revision_spent", False) else "author"),
                 creative=True,
             )
         except StoryTruncated as exc:
