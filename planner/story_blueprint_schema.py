@@ -12,6 +12,8 @@ from __future__ import annotations
 import json
 import re
 
+STORY_PLAN_SCHEMA_VERSION = "3.0"
+
 PLOT_TEXT_FIELDS = (
     "logline", "protagonist_goal", "opposition", "pressure", "story_engine", "reversal",
     "climax_choice", "resolution", "relationships", "named_entities", "key_objects",
@@ -63,8 +65,8 @@ def blueprint_json_schema(scene_count: int) -> dict:
         key: (names if key in SCENE_LIST_FIELDS else text(scene_text_limits.get(key, 320)))
         for key in AUTHORED_SCENE_FIELDS
     }
-    # A purpose under 7 words is rejected by the contracts; ~56 characters keeps the model above that line.
-    scene_props["purpose"]["minLength"] = 56
+    # PURPOSE is required and bounded, but has no arbitrary minimum word count.
+    # Specificity is judged semantically by the Author/semantic audit, not by character length.
     scene_item = {
         "type": "object",
         "properties": scene_props,
@@ -97,7 +99,27 @@ def blueprint_json_schema(scene_count: int) -> dict:
     }
     for key in PLOT_TEXT_FIELDS:
         properties[key] = text(plot_text_limits.get(key, 420))
-    properties["setup_payoff_map"] = {"type": "array", "minItems": 1, "items": payoff_item}
+    properties["setup_payoff_map"] = {"type": "array", "minItems": 1, "maxItems": 8, "items": payoff_item}
+    # Sparse ConWriter-inspired state ledger. Only plot-critical transitions belong here;
+    # ordinary props and routine movement stay in natural prose.
+    state_event = {
+        "type": "object",
+        "properties": {
+            "scene": {"type": "integer", "minimum": 1, "maximum": scene_count},
+            "kind": {"type": "string", "enum": [
+                "object_custody", "object_condition", "knowledge_acquisition",
+                "character_location", "character_fate",
+            ]},
+            "entity": text(100),
+            "actor": {"type": "string", "maxLength": 80},
+            "from_state": {"type": "string", "maxLength": 120},
+            "to_state": text(120),
+            "cause": text(180),
+        },
+        "required": ["scene", "kind", "entity", "actor", "from_state", "to_state", "cause"],
+        "additionalProperties": False,
+    }
+    properties["state_events"] = {"type": "array", "maxItems": 48, "items": state_event}
     properties["opening"] = opening
     properties["scenes"] = {"type": "array", "minItems": scene_count, "maxItems": scene_count, "items": scene_item}
     return {
@@ -313,12 +335,17 @@ def scene_state(scene: dict) -> dict[str, str]:
     }
 
 
-def format_blueprint(cast: list[dict], fields: dict[str, str], states: dict[int, dict[str, str]]) -> str:
+def format_blueprint(
+    cast: list[dict], fields: dict[str, str], states: dict[int, dict[str, str]],
+    protagonist: str = "", state_events: list[dict] | tuple[dict, ...] = (),
+) -> str:
     """The text the Author prompt and diagnostics read. One-way: rendered from the structured plan, never re-parsed.
 
     Only what the plan holds is written, so a deliberately incomplete plan (a regression fixture) renders as such.
     """
     lines = ["CAST: " + " | ".join(f"{r['name']} ({r['metadata']})" for r in cast)]
+    if protagonist:
+        lines.append(f"PROTAGONIST: {protagonist}")
     for label, _key in PLOT_FIELD_LABELS:
         if label in fields:
             lines.append(f"{label}: {fields[label]}")
@@ -329,6 +356,17 @@ def format_blueprint(cast: list[dict], fields: dict[str, str], states: dict[int,
         lines.append(
             f"SCENE {number:02d}: " + "; ".join(f"{key.upper()}={states[number][key.upper()]}" for key in SCENE_ORDER if key.upper() in states[number])
         )
+    if state_events:
+        lines.append("CRITICAL STATE EVENTS (authoritative continuity memory):")
+        for event in state_events:
+            lines.append(
+                "- Scene {scene:02d} | {kind} | {entity} | actor={actor} | "
+                "from={from_state} | to={to_state} | cause={cause}".format(
+                    scene=int(event["scene"]), kind=event["kind"], entity=event["entity"],
+                    actor=event.get("actor") or "unspecified", from_state=event.get("from_state") or "unknown",
+                    to_state=event["to_state"], cause=event["cause"],
+                )
+            )
     return "\n".join(lines)
 
 
@@ -352,4 +390,35 @@ def render_blueprint_text(data: dict, scene_count: int, dropped: list[str] | Non
     fields["SETUP_PAYOFF_MAP"] = setup_payoff_text(data)
     fields["CONTINUITY_LEDGER"] = derive_continuity_ledger(data, scenes)
     states = {number: scene_state(scene) for number, scene in enumerate(scenes, 1)}
-    return format_blueprint(records, fields, states)
+    declared = _clean(data.get("protagonist")).casefold()
+    protagonist = next(
+        (record["name"] for record in records
+         if declared in {record["name"].casefold(), *(_clean(a).casefold() for a in record["aliases"])}),
+        "",
+    )
+    canonical_names = {
+        surface.casefold(): record["name"]
+        for record in records
+        for surface in [record["name"], *record["aliases"]]
+    }
+    normalized_events = []
+    for raw in data.get("state_events") or []:
+        if not isinstance(raw, dict):
+            continue
+        kind = _clean(raw.get("kind")).casefold()
+        entity = _clean(raw.get("entity"))
+        if kind in {"object_custody", "object_condition", "knowledge_acquisition"}:
+            entity = re.sub(r"[^a-z0-9]+", "_", entity.casefold()).strip("_")[:100]
+        elif kind in {"character_location", "character_fate"}:
+            entity = canonical_names.get(entity.casefold(), entity)
+        actor = canonical_names.get(_clean(raw.get("actor")).casefold(), _clean(raw.get("actor")))
+        from_state = _clean(raw.get("from_state"))
+        to_state = _clean(raw.get("to_state"))
+        from_state = canonical_names.get(from_state.casefold(), from_state)
+        to_state = canonical_names.get(to_state.casefold(), to_state)
+        normalized_events.append({
+            "scene": int(raw.get("scene", 0) or 0), "kind": kind, "entity": entity,
+            "actor": actor, "from_state": from_state, "to_state": to_state,
+            "cause": _clean(raw.get("cause")),
+        })
+    return format_blueprint(records, fields, states, protagonist, normalized_events)
