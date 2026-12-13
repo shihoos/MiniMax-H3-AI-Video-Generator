@@ -526,16 +526,21 @@ class StoryPlan:
     plot_fields: Mapping[str, str]
     cast: tuple[Mapping[str, Any], ...]
     scenes: Mapping[int, SceneRecord]
+    protagonist: str = ""  # the exact CAST name the Architect declared; empty when it named nobody resolvable
 
     @property
     def cast_line(self) -> str:
         return "CAST: " + " | ".join(f"{entry['name']} ({entry['metadata']})" for entry in self.cast)
 
     def render(self) -> str:
-        return format_blueprint(
+        text = format_blueprint(
             [dict(entry) for entry in self.cast], dict(self.plot_fields),
             {number: dict(record.state) for number, record in self.scenes.items()},
         )
+        if not self.protagonist:
+            return text
+        first, _, rest = text.partition("\n")
+        return f"{first}\nPROTAGONIST: {self.protagonist}" + (f"\n{rest}" if rest else "")
 
     def __str__(self) -> str:
         return self.render()
@@ -544,7 +549,7 @@ class StoryPlan:
     def fingerprint(self) -> str:
         """Deterministic SHA-256 of the plan's content, for diagnostics and reproducibility."""
         payload = json.dumps(
-            {"fields": dict(self.plot_fields),
+            {"protagonist": self.protagonist, "fields": dict(self.plot_fields),
              "cast": [{k: (list(v) if isinstance(v, tuple) else v) for k, v in entry.items()} for entry in self.cast],
              "scenes": {str(n): dict(r.state) for n, r in sorted(self.scenes.items())}},
             sort_keys=True, ensure_ascii=False, separators=(",", ":"),
@@ -558,7 +563,7 @@ class StoryPlan:
         return _assemble_plan(
             [{"name": e["name"], "metadata": e["metadata"], "aliases": e["aliases"], "scenes": e["scenes"], "fate": e["fate"]}
              for e in self.cast],
-            dict(self.plot_fields), states,
+            dict(self.plot_fields), states, self.protagonist,
         )
 
 
@@ -758,10 +763,14 @@ def build_plan(data: dict, scene_count: int, beat_min_words: int, dropped: list[
         if words < floor:
             raise RuntimeError(f"Story Architect scene {number:02d} beat has {words} words; expected at least {floor}.")
 
+    declared = re.sub(r"\s+", " ", str(data.get("protagonist") or "")).strip().casefold()
+    protagonist = next(
+        (r["name"] for r in cast if declared and declared in {r["name"].casefold(), *(a.casefold() for a in r["aliases"])}), "",
+    )
     return _assemble_plan(
         [{"name": r["name"], "aliases": list(r["aliases"]), "scenes": list(r["scenes"]), "fate": r["fate"], "metadata": r["metadata"]}
          for r in cast],
-        fields, states,
+        fields, states, protagonist,
     )
 
 
@@ -774,12 +783,15 @@ def _freeze(value: Any) -> Any:
     return value
 
 
-def _assemble_plan(cast: list[dict[str, Any]], fields: dict[str, str], states: dict[int, dict[str, str]]) -> StoryPlan:
+def _assemble_plan(
+    cast: list[dict[str, Any]], fields: dict[str, str], states: dict[int, dict[str, str]], protagonist: str = "",
+) -> StoryPlan:
     """Freeze the normalised plan: a read-only deep copy, so nothing can change it after validation."""
     return StoryPlan(
         plot_fields=_freeze(dict(fields)),
         cast=_freeze(list(cast)),
         scenes=MappingProxyType({number: SceneRecord(number, _freeze(dict(state))) for number, state in sorted(states.items())}),
+        protagonist=protagonist,
     )
 
 
