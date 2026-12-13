@@ -2,9 +2,10 @@ from __future__ import annotations
 
 from copy import deepcopy
 from contextlib import redirect_stdout
+import hashlib
 import io
+import os
 from pathlib import Path
-import copy
 import json
 import random
 from datetime import datetime, timezone
@@ -27,15 +28,17 @@ from planner.story_contracts import (
     parse_scene_state,
     ensure_cinematic_coverage,
     validate_blueprint_state_contract,
-    _scene_local_transition_is_explained,
     _distinctive_plot_tokens,
+    _fields_and_beats,
     _name_is_present,
     _named_actor_plot_action_is_grounded,
     _plot_event_anchor_is_grounded,
     _scene10_enacts_climax_choice,
     word_tokens,
-    reconcile_cast_scenes,
-    _fields_and_beats,
+    SceneRecord,
+    StoryPlan,
+    build_plan,
+    cast_from_plan_data,
     validate_cinematic_coverage,
 )
 from pipeline.production_checkpoint import ProductionCheckpoint
@@ -52,7 +55,6 @@ from planner.config import (
     STORY_ACCEPT_MIN_WORDS,
     STORY_ARCHITECT_REVISION_RETRIES,
     STORY_SCENE_HARD_FLOOR_WORDS,
-    STORY_ARCHITECT_STRUCTURED_OUTPUT,
     STORY_AUTHOR_REVISION_RETRIES,
     STORY_PLAN_BEAT_MIN_WORDS,
     DIRECTOR_N_CTX,
@@ -73,9 +75,9 @@ from planner.config import (
 )
 
 from planner.story_blueprint_schema import (
+    PLOT_FIELD_LABELS,
     blueprint_response_format,
     parse_blueprint_json,
-    render_blueprint_text,
 )
 
 from planner.qwen_director_runtime import (
@@ -159,6 +161,7 @@ class QwenDirector(
         self._story_run_id = ""
         self._story_mode = ""
         self._story_run_started_at = None
+        self._run_seed = 0
         self._last_story_run_report: dict = {}
         self._last_patch_result: dict = {}
         self._architect_patch_calls = 0
@@ -266,6 +269,17 @@ class QwenDirector(
 
         self._story_mode = str(mode)
         self._story_run_started_at = time.perf_counter()
+        # One seed per story run. AI Story draws it once (or takes H3_DIRECTOR_RUN_SEED to replay a run) and every
+        # stage derives its own seed from it, so a logged run can be reproduced. Expand keeps the fixed runtime seed.
+        from planner.qwen_director_runtime import DIRECTOR_VLLM_SEED
+
+        override = str(os.environ.get("H3_DIRECTOR_RUN_SEED", "")).strip()
+        self._run_seed = (
+            int(DIRECTOR_VLLM_SEED) if mode == EXPAND_USER_STORY_MODE
+            else int(override) if override.isdigit() and 0 < int(override) < 2**31
+            else random.randint(1, 2**31 - 1)
+        )
+        print(f"[DIRECTOR] run_seed={self._run_seed}")
         source_run_id = str(checkpoint_session_id or "production").strip()
         safe_mode = re.sub(r"[^a-z0-9_-]+", "_", str(mode).casefold()).strip("_") or "story"
         safe_run_id = re.sub(r"[^a-zA-Z0-9_-]+", "_", source_run_id).strip("_") or "production"
@@ -452,7 +466,18 @@ class QwenDirector(
                 user_input,
                 source_character_names=source_character_names,
             )
-            story_blueprint = self._restore_source_places(mode, user_input, story_blueprint)
+            restored_blueprint = self._restore_source_places(mode, user_input, story_blueprint)
+            if restored_blueprint is not story_blueprint:
+                # A change made after validation is never assumed safe: re-run the state contract and keep the
+                # validated plan if restoring the source place would add a continuity finding.
+                added = [
+                    finding for finding in validate_blueprint_state_contract(restored_blueprint, DIRECTOR_STORY_SCENES)
+                    if finding not in validate_blueprint_state_contract(story_blueprint, DIRECTOR_STORY_SCENES)
+                ]
+                if added:
+                    print(f"[DIRECTOR] source place restoration skipped: it would add {len(added)} continuity finding(s)")
+                else:
+                    story_blueprint = restored_blueprint
             story_scene_purposes = {
                 number: parse_scene_state(beat).get("PURPOSE", "").strip()
                 for number, beat in self._blueprint_scene_beats(story_blueprint).items()
@@ -1709,6 +1734,7 @@ class QwenDirector(
                 "contracts_revision": CONTRACTS_REVISION,
                 "run_id": run_id,
                 "mode": mode,
+                "run_seed": int(getattr(self, "_run_seed", 0) or 0),
                 "timestamp_utc": datetime.now(timezone.utc).isoformat(),
                 "status": str(status),
                 "stage": str(stage),
@@ -2230,9 +2256,9 @@ class QwenDirector(
     class _BlueprintRejected(RuntimeError):
         """A returned Architect plan failed a hard contract; retain the candidate for a targeted revision."""
 
-        def __init__(self, message: str, blueprint: str = "") -> None:
+        def __init__(self, message: str, blueprint: "StoryPlan | None" = None) -> None:
             super().__init__(message)
-            self.blueprint = str(blueprint or "")
+            self.blueprint = blueprint
 
     @staticmethod
     def _demote_non_embodied_systems(data: dict) -> tuple[dict, list[str]]:
@@ -2331,16 +2357,21 @@ class QwenDirector(
         return data
 
     @staticmethod
-    def _blueprint_json_to_text(raw: str) -> str:
-        """Schema-constrained JSON plan -> deterministic physical-cast text blueprint."""
-        data = QwenDirector._prepare_blueprint_json_data(raw)
-        if data is None:
-            return str(raw or "")
+    def _build_plan(data: dict, total: int | None = None) -> StoryPlan:
+        """The canonical plan from validated Architect JSON: hard shape checks plus one render, no re-parsing."""
         dropped: list[str] = []
-        text = render_blueprint_text(data, DIRECTOR_STORY_SCENES, dropped)
+        plan = build_plan(data, int(total or DIRECTOR_STORY_SCENES), STORY_PLAN_BEAT_MIN_WORDS, dropped)
         if dropped:
             print(f"[QWEN] story_architecture cast_not_on_screen_removed={dropped}", flush=True)
-        return text
+        return plan
+
+    @staticmethod
+    def _plan_from_raw(raw: str) -> StoryPlan:
+        data = QwenDirector._prepare_blueprint_json_data(raw)
+        if data is None:
+            preview = " / ".join(str(raw or "").strip().splitlines()[:3])[:360]
+            raise RuntimeError(f"Story Architect did not return the required JSON plan. Output started with: {preview!r}")
+        return QwenDirector._build_plan(data)
 
     @staticmethod
     def _revision_feedback(
@@ -2751,7 +2782,7 @@ class QwenDirector(
                 return ", ".join(str(v) for v in value)
             return str(value or "")
 
-        patch_cast = parse_cast(render_blueprint_text(data, total, []))
+        patch_cast = cast_from_plan_data(data, total)
 
         def anchor_words(detail: str) -> list[str]:
             """Literal words of a plant/payoff text that the contract accepts as its distinctive anchors."""
@@ -3265,7 +3296,7 @@ class QwenDirector(
             call_name=call_name,
             max_completion=min(int(DIRECTOR_STORY_PLAN_MAX_TOKENS), int(DIRECTOR_STORY_MAX_TOKENS)),
             disable_thinking=not patch_thinking,
-            seed=(DIRECTOR_VLLM_SEED if mode == EXPAND_USER_STORY_MODE else random.randint(1, 2**31 - 1)),
+            seed=self._stage_seed(mode, "architect_patch_scene"),
             creative=False,
             thinking_token_budget=int(DIRECTOR_STORY_PLAN_THINKING_BUDGET),
             response_format=self._patch_response_format(
@@ -3358,10 +3389,10 @@ class QwenDirector(
         if not validate:
             self._last_patch_result["applied_scenes"] = sorted(patched)
             return data
-        blueprint = ""
+        blueprint: StoryPlan | None = None
         try:
             self._last_blueprint_data = data
-            blueprint = self._normalize_story_blueprint(render_blueprint_text(data, total, []), total)
+            blueprint = self._build_plan(data, total)
             self._validate_story_blueprint_contract(
                 mode, blueprint, user_input, source_character_names=source_character_names,
             )
@@ -3369,7 +3400,7 @@ class QwenDirector(
             if self._accept_bookkeeping_remainder(blueprint):
                 return blueprint
             # Nothing is invented or silently adjusted to satisfy a validator: a plan that still fails is rejected.
-            if not getattr(self, "_last_story_quality_errors", None) or not blueprint:
+            if not getattr(self, "_last_story_quality_errors", None) or blueprint is None:
                 self._last_story_quality_errors = [str(rejection)]
             self._save_story_run_diagnostics(status="failed", stage="ai_story_architect_validation", reason=str(rejection))
             raise self._BlueprintRejected(str(rejection), blueprint=blueprint) from rejection
@@ -3480,8 +3511,8 @@ class QwenDirector(
         errors = list(getattr(self, "_last_story_quality_errors", None) or [])
         return bool(errors) and not any(self._is_structural_finding(e) for e in errors)
 
-    def _accept_bookkeeping_remainder(self, blueprint: str) -> bool:
-        if not blueprint or not self._only_bookkeeping_left():
+    def _accept_bookkeeping_remainder(self, blueprint: StoryPlan | None) -> bool:
+        if blueprint is None or not self._only_bookkeeping_left():
             return False
         remaining = [str(e) for e in self._last_story_quality_errors]
         print(
@@ -3599,11 +3630,10 @@ class QwenDirector(
 
     def _blueprint_findings(self, mode: str, user_input: str, data: dict, source_character_names) -> list[str]:
         """Deterministic validation of the current plan (no model call). Empty when the plan passes."""
-        from planner.story_blueprint_schema import render_blueprint_text
         total = int(DIRECTOR_STORY_SCENES)
         try:
             self._last_blueprint_data = data
-            blueprint = self._normalize_story_blueprint(render_blueprint_text(data, total, []), total)
+            blueprint = self._build_plan(data, total)
             self._validate_story_blueprint_contract(mode, blueprint, user_input, source_character_names=source_character_names)
         except RuntimeError as problem:
             return list(getattr(self, "_last_story_quality_errors", None) or [str(problem)])
@@ -3626,7 +3656,6 @@ class QwenDirector(
         a response is never treated as complete merely because it contained valid JSON.
         """
         import copy
-        from planner.story_blueprint_schema import render_blueprint_text
 
         total = int(DIRECTOR_STORY_SCENES)
         data = copy.deepcopy(base_data)
@@ -3743,17 +3772,17 @@ class QwenDirector(
                     flush=True,
                 )
 
-        blueprint = ""
+        blueprint: StoryPlan | None = None
         try:
             self._last_blueprint_data = data
-            blueprint = self._normalize_story_blueprint(render_blueprint_text(data, total, []), total)
+            blueprint = self._build_plan(data, total)
             self._validate_story_blueprint_contract(
                 mode, blueprint, user_input, source_character_names=source_character_names,
             )
         except RuntimeError as rejection:
             if self._accept_bookkeeping_remainder(blueprint):
                 return blueprint
-            if not getattr(self, "_last_story_quality_errors", None) or not blueprint:
+            if not getattr(self, "_last_story_quality_errors", None) or blueprint is None:
                 self._last_story_quality_errors = list(current or [str(rejection)])
             self._last_patch_result = {
                 **dict(getattr(self, "_last_patch_result", {}) or {}),
@@ -3845,7 +3874,7 @@ class QwenDirector(
             (Path(getattr(self, "project_root", None) or Path.cwd()) / "story_architect_last_failure.txt").unlink(missing_ok=True)
         except OSError:
             pass
-        structured = bool(STORY_ARCHITECT_STRUCTURED_OUTPUT)
+        structured = True  # the plan is canonical JSON; there is no free-text fallback
         system_prompt = self._story_blueprint_system(mode, structured=structured)
         user_prompt = self._story_blueprint_user(
             mode,
@@ -3872,11 +3901,7 @@ class QwenDirector(
                     int(DIRECTOR_STORY_PLAN_MAX_TOKENS),
                     int(DIRECTOR_STORY_MAX_TOKENS),
                 ),
-                seed=(
-                    DIRECTOR_VLLM_SEED
-                    if mode == EXPAND_USER_STORY_MODE
-                    else random.randint(1, 2**31 - 1)
-                ),
+                seed=self._stage_seed(mode, "architect"),
                 creative=False,
                 thinking_token_budget=int(DIRECTOR_STORY_PLAN_THINKING_BUDGET),
                 response_format=blueprint_response_format(DIRECTOR_STORY_SCENES) if structured else None,
@@ -3886,7 +3911,7 @@ class QwenDirector(
             # make another planning request. Incomplete plans fail explicitly.
             raw = str(exc.partial or "")
             try:
-                blueprint = self._normalize_story_blueprint(self._blueprint_json_to_text(raw), DIRECTOR_STORY_SCENES)
+                blueprint = self._plan_from_raw(raw)
                 self._validate_story_blueprint_contract(
                     mode,
                     blueprint,
@@ -3909,10 +3934,14 @@ class QwenDirector(
                     pass
                 self._save_story_run_diagnostics(status="failed", stage="ai_story_architect_validation", reason=reason)
                 raise RuntimeError(reason) from plan_error
-        blueprint = ""
-        self._last_blueprint_data = self._prepare_blueprint_json_data(raw) if structured else None
+        blueprint: StoryPlan | None = None
+        plan_data = self._prepare_blueprint_json_data(raw)
+        self._last_blueprint_data = plan_data if structured else None
         try:
-            blueprint = self._normalize_story_blueprint(self._blueprint_json_to_text(raw), DIRECTOR_STORY_SCENES)
+            if plan_data is None:
+                blueprint = self._plan_from_raw(raw)  # raises the clear "no JSON plan" error
+            else:
+                blueprint = self._build_plan(plan_data)
             self._validate_story_blueprint_contract(
                 mode,
                 blueprint,
@@ -3936,10 +3965,20 @@ class QwenDirector(
             raise self._BlueprintRejected(str(rejection), blueprint=blueprint) from rejection
         return blueprint
 
+    def _stage_seed(self, mode: str, stage: str) -> int:
+        """Deterministic per-stage sampling seed derived from the run seed (Expand keeps the fixed runtime seed)."""
+        from planner.qwen_director_runtime import DIRECTOR_VLLM_SEED
+
+        if mode == EXPAND_USER_STORY_MODE:
+            return int(DIRECTOR_VLLM_SEED)
+        run_seed = int(getattr(self, "_run_seed", None) or DIRECTOR_VLLM_SEED)
+        digest = hashlib.sha256(f"{run_seed}:{stage}".encode()).digest()
+        return (int.from_bytes(digest[:4], "big") & 0x7FFFFFFF) or 1
+
     def _validate_story_blueprint_contract(
         self,
         mode: str,
-        blueprint: str,
+        blueprint: StoryPlan,
         source_story: str,
         *,
         source_character_names: list[str] | None = None,
@@ -3968,23 +4007,8 @@ class QwenDirector(
             (project_root / "story_architect_last_failure.txt").unlink(missing_ok=True)
         except OSError:
             pass
-        fields: dict[str, str] = {}
-        beats: dict[int, str] = {}
-        cast_line = ""
-        for line in str(blueprint or "").splitlines():
-            if line.startswith("CAST:"):
-                cast_line = line
-                continue
-            field_match = re.match(
-                r"^(LOGLINE|PROTAGONIST_GOAL|OPPOSITION|PRESSURE|STORY_ENGINE|REVERSAL|CLIMAX_CHOICE|RESOLUTION|RELATIONSHIPS|NAMED_ENTITIES|KEY_OBJECTS|SETUP_PAYOFF_MAP|CONTINUITY_LEDGER):\s*(.+)$",
-                line,
-            )
-            if field_match:
-                fields[field_match.group(1)] = field_match.group(2).strip()
-                continue
-            scene_match = re.match(r"^SCENE\s+(\d{2}):\s*(.+)$", line)
-            if scene_match:
-                beats[int(scene_match.group(1))] = scene_match.group(2).strip()
+        fields, beats, cast_line = _fields_and_beats(blueprint)
+        fields = {name: value for name, value in fields.items() if name in {label for label, _key in PLOT_FIELD_LABELS}}
 
         required = (
             "LOGLINE", "PROTAGONIST_GOAL", "OPPOSITION", "PRESSURE",
@@ -4006,12 +4030,12 @@ class QwenDirector(
             errors.append(f"expected exactly {DIRECTOR_STORY_SCENES} unique scene beats")
         else:
             for number, beat in beats.items():
-                count = len(re.findall(r"\b[\w'’-]+\b", beat))
+                count = len(re.findall(r"\b[\w'’-]+\b", beat.text))
                 if count < blueprint_beat_floor(STORY_PLAN_BEAT_MIN_WORDS):
                     errors.append(f"scene {number:02d} blueprint beat is too short ({count} words)")
                 # No upper word-count rejection: AI Story and Expand share this validator.
                 # Fuller events and cumulative continuity snapshots are valid when story needs them.
-            normalized = [re.sub(r"[^a-z0-9]+", " ", beats[i].casefold()).strip() for i in range(1, DIRECTOR_STORY_SCENES + 1)]
+            normalized = [re.sub(r"[^a-z0-9]+", " ", beats[i].text.casefold()).strip() for i in range(1, DIRECTOR_STORY_SCENES + 1)]
             for index in range(1, len(normalized)):
                 a, b = normalized[index - 1], normalized[index]
                 if a and b and a == b:
@@ -4073,7 +4097,7 @@ class QwenDirector(
         temperature: float,
         top_p: float,
         source_character_names: list[str],
-        story_blueprint: str | None = None,
+        story_blueprint: StoryPlan | None = None,
     ) -> tuple[str, bool]:
         """Run one primary Author pass, with one conditional hard-gate revision and draft preservation."""
         self._last_story_raw_output = ""
@@ -4561,7 +4585,7 @@ class QwenDirector(
                 call_name=call_name,
                 max_completion=budget,
                 disable_thinking=True,
-                seed=(DIRECTOR_VLLM_SEED if mode == EXPAND_USER_STORY_MODE else random.randint(1, 2**31 - 1)),
+                seed=self._stage_seed(mode, "author"),
                 creative=True,
             )
         except StoryTruncated as exc:
@@ -4593,7 +4617,7 @@ class QwenDirector(
         temperature: float,
         top_p: float,
         source_character_names: list[str],
-        story_blueprint: str | None = None,
+        story_blueprint: StoryPlan | None = None,
         locked_prefix: str = "",
         scene_patch: dict | None = None,
     ) -> tuple[str, bool]:
@@ -4812,7 +4836,7 @@ class QwenDirector(
     def _story_hard_quality_errors(
         self,
         story: str,
-        story_blueprint: str | None,
+        story_blueprint: StoryPlan | None,
         source_story: str = "",
     ) -> list[str]:
         """Deterministic hard gates for duplication, dialogue fit and grounding.
@@ -4938,7 +4962,7 @@ class QwenDirector(
                 errors.append(f"scene {scene_index:02d} contains a spoken line longer than 9 words")
 
         # Entity, relationship, scene-event, and state-transition grounding are hard contracts.
-        if story_blueprint:
+        if story_blueprint is not None:
             prose_findings = audit_story_against_blueprint(
                 story, story_blueprint, source_story, DIRECTOR_STORY_SCENES
             )
@@ -4948,7 +4972,7 @@ class QwenDirector(
 
         # Only embodied characters returned by the canonical parser are checked here.
         # Remote speakers are excluded by parse_cast and are never required to appear on screen.
-        cast = parse_cast(str(story_blueprint or ""))
+        cast = parse_cast(story_blueprint) if story_blueprint is not None else []
         for item in cast:
             name = str(item.get("name", "") or "").strip()
             planned = sorted({int(v) for v in (item.get("scenes", []) or []) if str(v).isdigit()})
@@ -5024,9 +5048,8 @@ class QwenDirector(
                 )
 
         # The Author must dramatize mapped evidence/payoffs, not merely echo the blueprint's topic.
-        if story_blueprint:
-            from planner.story_contracts import _fields_and_beats
-            fields, _beats, _cast_line = _fields_and_beats(str(story_blueprint))
+        if story_blueprint is not None:
+            fields, _beats, _cast_line = _fields_and_beats(story_blueprint)
             payoff_map = str(fields.get("SETUP_PAYOFF_MAP", "") or "")
             payoff_pairs = re.findall(
                 r"PLANT\s+Scene\s+(\d{1,2})\s*:\s*(.+?)\s*;\s*"
@@ -5115,24 +5138,27 @@ class QwenDirector(
         return list(dict.fromkeys(errors))
 
     @staticmethod
-    def _restore_source_places(mode: str, source: str, blueprint: str) -> str:
-        """Expand mode: if the Architect renamed a source place (abandoned station -> rusted train station), restore it in scene 01."""
+    def _restore_source_places(mode: str, source: str, blueprint: "StoryPlan | None") -> "StoryPlan | None":
+        """Expand mode: if the Architect renamed a source place (abandoned station -> rusted train station), restore it in scene 01.
+
+        The plan is immutable: a restoration returns a new plan built through ``with_scene_state``.
+        """
         try:
-            if mode != EXPAND_USER_STORY_MODE or not blueprint:
+            if mode != EXPAND_USER_STORY_MODE or blueprint is None or 1 not in blueprint.scenes:
                 return blueprint
             skip = {"the", "a", "an", "his", "her", "their", "its", "into", "in", "of", "at", "to", "through", "and",
                     "from", "inside", "entered", "reached", "stood", "by", "near", "outside", "enters", "entering"}
-            lines = str(blueprint).split("\n")
+            state = dict(blueprint.scenes[1].state)
+            keys, lines = list(state), list(state.values())
+            early = [v for n in (1, 2) if n in blueprint.scenes for v in blueprint.scenes[n].state.values()]
             for adj, noun in re.findall(r"\b(abandoned|ruined|derelict|forgotten|collapsed|frozen)\s+([A-Za-z]{4,})\b", str(source or ""), re.IGNORECASE):
                 phrase = f"{adj} {noun}".lower()
-                if any(phrase in l.lower() for l in lines if re.match(r"\s*SCENE 0[12]\b", l)):
+                if any(phrase in l.lower() for l in early):
                     continue
                 for i, line in enumerate(lines):
-                    if not re.match(r"\s*SCENE 01\b", line):
-                        continue
                     m = re.search(r"\b" + re.escape(noun) + r"\b", line, re.IGNORECASE)
                     if not m:
-                        break
+                        continue
                     pre = line[:m.start()]
                     for _ in range(2):
                         mm = re.search(r"([A-Za-z-]+)\s+$", pre)
@@ -5141,7 +5167,8 @@ class QwenDirector(
                         pre = pre[:mm.start()]
                     lines[i] = pre + adj.lower() + " " + line[m.start():]
                     break
-            return "\n".join(lines)
+            restored = dict(zip(keys, lines))
+            return blueprint if restored == state else blueprint.with_scene_state(1, restored)
         except Exception:
             return blueprint
 
@@ -5168,19 +5195,14 @@ class QwenDirector(
             return str(story or "")
 
     @staticmethod
-    def _blueprint_scene_beats(story_blueprint: str | None) -> dict[int, str]:
-        """Return numbered Architect beat bodies without altering the authored text."""
-        result: dict[int, str] = {}
-        for line in str(story_blueprint or "").splitlines():
-            match = re.match(r"^SCENE\s+(\d{2}):\s*(.+)$", line)
-            if match:
-                result[int(match.group(1))] = match.group(2).strip()
-        return result
+    def _blueprint_scene_beats(story_blueprint: StoryPlan | None) -> dict[int, SceneRecord]:
+        """The plan's numbered scene records."""
+        return dict(story_blueprint.scenes) if story_blueprint is not None else {}
 
     @staticmethod
-    def _blueprint_cast_names(story_blueprint: str | None) -> list[str]:
-        """Read only embodied story characters from the canonical CAST parser."""
-        return [item["name"] for item in parse_cast(str(story_blueprint or ""))]
+    def _blueprint_cast_names(story_blueprint: StoryPlan | None) -> list[str]:
+        """The embodied story characters of the plan."""
+        return [item["name"] for item in parse_cast(story_blueprint)] if story_blueprint is not None else []
 
     @staticmethod
     def _name_surfaces(name: str) -> list[str]:
@@ -5200,7 +5222,7 @@ class QwenDirector(
         # Do not accept the bare surname of a titled/canonical full name as an alias.
         return list(dict.fromkeys(x for x in surfaces if x))
 
-    def _story_cast_contract_issues(self, story: str, story_blueprint: str | None) -> list[str]:
+    def _story_cast_contract_issues(self, story: str, story_blueprint: StoryPlan | None) -> list[str]:
         """Log-only cast diagnostics with title/first-name awareness; no numeric cast quota."""
         paragraphs = [p for p in re.split(r"\n\s*\n+", str(story or "")) if p.strip()]
         names = self._blueprint_cast_names(story_blueprint)
