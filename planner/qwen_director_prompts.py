@@ -312,8 +312,8 @@ class QwenDirectorPromptMixin:
         if mode == AI_STORY_MODE:
             author_cast_rule = (
                 "CAST EXECUTION: realize every physically present, plot-active human character in the approved Architect "
-                "ensemble (normally at least three physically present humans, 3-5) as a distinct person, and never invent "
-                "anyone to reach a number: if the approved plan lists fewer, write exactly those. Never count a "
+                "ensemble as distinct people, and never invent anyone to reach a numerical quota. Use exactly the "
+                "approved plan's cast. Never count a "
                 "remote/system voice, AI, deceased person or object. Each must make a distinct consequential choice, not "
                 "merely appear or deliver exposition."
             )
@@ -499,10 +499,9 @@ class QwenDirectorPromptMixin:
               feel important. Avoid unearned simulation/dream/memory, protagonist-was-dead, secret mentor/partner,
               one-last-job, chosen-one, symbolic monster or rogue sentient AI reveals; demonstrate every mechanism
               physically and earn it through evidence.
-            - CAST DESIGN (original AI Story): normally include at least three physically present, plot-active humans;
-              aim for a 3-5-person ensemble and add more only when each changes the plot. Do not default to a one-person story. This is a
-              creative plan requirement, not a hard-coded count validator. Fewer require a premise-specific reason that a third human is physically
-              impossible or essential isolation would be broken; an abandoned station does NOT imply an empty cast.
+            - CAST DESIGN (original AI Story): choose cast size from the premise. A small or single-person cast is valid
+              when it creates the strongest story. Do not add people to satisfy a quota; every included character must
+              materially affect events, opposition, choices, information or consequences.
               Test plausible survivors, a trapped specialist, field partner, operator, arrival or opposing person—never
               stock templates. Each person needs a distinct want, pressure, tactic, relationship and consequential choice;
               no interchangeable/filler roles. Remote/AI voices, dead people, recordings, institutions and devices do not
@@ -525,6 +524,10 @@ class QwenDirectorPromptMixin:
               CLIMAX_CHOICE and RESOLUTION, and resolve the fate of every person or group whose safety drives the mission.
 
             CAUSAL DESIGN AND DRAMATIC QUALITY:
+            - Before assigning scene numbers, internally outline 3-4 flexible story movements. Each movement must
+              change the protagonist's objective, available options, opposition or cost, and end with a consequence
+              that makes the next movement necessary. Then allocate the 12 scenes to those movements. Do not output
+              extra act fields, force equal scene counts, or follow a fixed three-act template.
             - Build one clear dramatic question and a causal chain of exactly {n} scenes. Each scene must change the
               protagonist's options, knowledge, leverage, relationship, resources, danger or cost through a specific
               action or decision. Do not repeat a completed action as if it were pending; a retry is valid only if the
@@ -558,9 +561,10 @@ class QwenDirectorPromptMixin:
               person, screen image or off-screen communicator is not physically present. If an embodied agent is listed,
               EVENT must describe its visible physical manifestation.
             - If exit_location differs from the inherited starting location, EVENT must name the character who moves,
-              show actual physical passage, and name the destination in the same movement clause. Finding, locating,
-              approaching, opening or unlocking a door is not entering the destination. If no physical move occurs,
-              keep exit_location unchanged. A storm or object moving does not move the protagonist.
+              make any plot-relevant movement understandable from the event and state transition. Do not force a
+              particular movement verb or sentence pattern. Finding, locating, approaching, opening or unlocking a door
+              alone does not prove entry. If no physical move occurs, keep exit_location unchanged. A storm or object
+              moving does not move a character.
             - Fate is authoritative. A death must occur visibly in its declared scene; the dead character cannot remain
               in exit_present or appear later. A survivor who causes or witnesses a death is not thereby dead. Injuries,
               damage, access restrictions, depleted resources and irreversible actions persist unless EVENT shows a
@@ -580,17 +584,20 @@ class QwenDirectorPromptMixin:
               from opening, CAST, KEY_OBJECTS and the scene snapshots. Do not spend output tokens on
               a duplicate ledger and do not add a schema property for it.
             - `setup_payoff_map`: map each major reversal/climax clue, rule, object or behavior to plant_scene, plant,
-              payoff_scene and payoff (plant before payoff). The plant EVENT must show a named character physically
-              discovering, reading, inspecting, measuring, retrieving or testing the distinctive evidence. The payoff
-              EVENT must show a named character taking a consequential action because of that exact evidence. Mention,
-              warning, shared topic words, hazard repetition or a claim that the plan worked is not enough. Keep scene
-              numbers unless an alternate EVENT proves the same evidence was physically handled there; never relocate
-              from loose word overlap.
-            - `protagonist`: the exact CAST name of the one person the story follows (the climax choice is theirs).
+              payoff_scene and payoff (plant before payoff). The plant EVENT must establish the distinctive evidence
+              through a concrete, observable encounter. The payoff EVENT must show a consequential action caused by
+              that same evidence. A mere mention, warning or repeated topic is not a payoff. Preserve scene numbers
+              unless the actual event sequence proves another placement. Natural wording is allowed; do not force a
+              fixed verb list or sentence template.
+            - `protagonist`: the exact canonical CAST name of the one person the story follows (the climax choice is theirs).
+            - `state_events`: a sparse ledger of plot-critical transitions only. Each record has scene, kind, entity, actor,
+              from_state, to_state and cause. Kinds are object_custody, object_condition, knowledge_acquisition,
+              character_location and character_fate. Use canonical CAST names for character entities/actors. Record only
+              changes that later scenes must respect; do not inventory routine props or routine movement. Return [] if none.
             - `opening`: location and present (array).
             - `scenes`: exactly {n} objects in order. Each has purpose, on_screen_present (array), event,
-              exit_location, exit_present (array) and next_cause. `purpose` must state the
-              specific change this scene causes in 10-14 words (anything under 7 is rejected; count them), not a generic label such as 'introduce the vault'.
+              exit_location, exit_present (array) and next_cause. `purpose` must clearly state the specific dramatic
+              change this scene causes; use natural concise wording without a fixed word-count target.
             - Use {beat_min}-{beat_max} words only as a drafting guide for PURPOSE + EVENT + NEXT_CAUSE. This is not a maximum for the complete structured scene record. Keep presence and location snapshots complete. Make EVENT concise but specific:
               protagonist action, concrete resistance/discovery, then decision/result. Avoid narration, camera language, mood-only events and dialogue filler.
             - No semicolons or pipe characters inside string values. Do not add properties, omit scenes, or add prose.
@@ -601,10 +608,11 @@ class QwenDirectorPromptMixin:
             3. next_cause is a concrete result for scenes 1-11 (only scene 12 may say 'none'); the next EVENT acts on it.
             4. Exact mapped evidence is physically handled at plant and acted on at payoff, and climax outcomes are
                shown as completed actions, not announcements.
-            5. If exit_location differs from where the scene starts, the EVENT has a sentence "<Name> walks into <exit_location>"
-               with that name. A person who enters, leaves or dies mid-scene is named doing so in the EVENT.
-               A location is a place, not its condition: keep the same name when a room floods or is damaged; show that in the EVENT.
-            6. No adjacent events repeat the same completed action; Scenes 10, 11 and 12 are distinct.
+            5. Plot-relevant location and presence transitions are understandable from the event and snapshots; do not force
+               a stock movement sentence. A location is a place, not its condition: keep the same name when a room floods
+               or is damaged; show that change in the EVENT.
+            6. State events are sparse, chronological, use canonical identities and describe genuine persistent changes.
+            7. No adjacent events repeat the same completed action; Scenes 10, 11 and 12 are distinct.
             Return one valid JSON object and stop.
         """).strip()
 
@@ -1196,6 +1204,10 @@ class QwenDirectorPromptMixin:
             json_mode=True,
             disable_thinking=True,
             response_schema=extraction_schema,
+            seed=(
+                self._stage_seed(getattr(self, "_story_mode", AI_STORY_MODE), "character_extraction")
+                if callable(getattr(self, "_stage_seed", None)) else None
+            ),
         )
         if not isinstance(result, dict):
             result = {"candidates": [], "spoken_dialogue": []}
