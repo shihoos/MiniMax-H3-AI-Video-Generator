@@ -146,9 +146,7 @@ _story_contract = RUNTIME["director"]["story_contract"]
 DIRECTOR_STORY_MAX_TOKENS = int(RUNTIME["director"]["story_max_tokens"])
 DIRECTOR_STORY_PLAN_MAX_TOKENS = int(_story_architecture["max_tokens"])
 DIRECTOR_STORY_PLAN_THINKING_BUDGET = int(_story_architecture["thinking_token_budget"])
-# Architect output is JSON enforced by a vLLM schema (see planner/story_blueprint_schema.py); set
-# story_architecture.structured_output: false to fall back to the legacy free-text blueprint.
-STORY_ARCHITECT_STRUCTURED_OUTPUT = bool(_story_architecture.get("structured_output", True))
+# Architect output is always JSON enforced by a vLLM schema (see planner/story_blueprint_schema.py).
 # At most this many revision attempts, used only after a hard-gate rejection (0 disables).
 STORY_ARCHITECT_REVISION_RETRIES = int(_story_architecture["revision_retries"])
 STORY_AUTHOR_REVISION_RETRIES = int(_story_contract["author_revision_retries"])
