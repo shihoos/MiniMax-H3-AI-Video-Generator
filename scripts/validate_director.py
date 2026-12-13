@@ -12,6 +12,189 @@ def _assert(condition, message):
         raise AssertionError(message)
 
 
+# --- Legacy text fixtures -------------------------------------------------------------------------------------
+# Production reads only the canonical StoryPlan. Many regression fixtures were written as text blueprints, so this
+# test-only loader turns such a fixture into a plan WITHOUT normalising it (a fixture may be deliberately broken),
+# and the shim below converts a text blueprint at the boundary of each function under test. Nothing here is used by
+# the pipeline.
+_LEGACY_SCENE_KEYS = ("ENTRY_KNOWS", "ENTRY_OBJECTS", "EXIT_KNOWS", "EXIT_OBJECTS")
+
+
+def _legacy_fields_and_beats(text):
+    fields, beats, cast_line = {}, {}, ""
+    for line in str(text or "").splitlines():
+        if line.startswith("CAST:"):
+            cast_line = line
+            continue
+        m = re.match(r"^([A-Z_]+):\s*(.*)$", line)
+        if m and m.group(1) != "SCENE":
+            fields[m.group(1)] = m.group(2).strip()
+            continue
+        scene = re.match(r"^SCENE\s+(\d{2}):\s*(.+)$", line)
+        if scene:
+            beats[int(scene.group(1))] = scene.group(2).strip()
+    return fields, beats, cast_line
+
+
+def _legacy_scene_state(text):
+    from planner.story_contracts import SCENE_STATE_KEYS
+    result = {}
+    text = str(text or "")
+    pattern = re.compile(r"(?:^|;\s*)(" + "|".join(SCENE_STATE_KEYS + _LEGACY_SCENE_KEYS) + r")\s*=\s*", re.I)
+    matches = list(pattern.finditer(text))
+    for i, match in enumerate(matches):
+        key = match.group(1).upper()
+        if key in _LEGACY_SCENE_KEYS:
+            continue
+        end = matches[i + 1].start() if i + 1 < len(matches) else len(text)
+        result[key] = text[match.end():end].strip(" ;|")
+    return result
+
+
+def _legacy_cast(cast_line, fields):
+    from planner.story_contracts import TITLE_RE, is_non_person_cast_entry
+    result = []
+    if not cast_line:
+        return result
+    for raw in cast_line.partition(":")[2].split("|"):
+        m = re.match(r"^([^()]+?)\s*\((.*)\)\s*$", raw.strip())
+        if not m:
+            continue
+        name = re.sub(r"\s+", " ", m.group(1)).strip()
+        if TITLE_RE.match(name):
+            name = TITLE_RE.sub("", name).strip()
+        metadata = m.group(2)
+        if is_non_person_cast_entry(name, metadata, fields):
+            continue
+        alias_match = re.search(r"aliases\s*:\s*([^;]+)", metadata, re.I)
+        aliases = []
+        if alias_match and alias_match.group(1).strip().casefold() not in {"none", "n/a", "-"}:
+            aliases = [v.strip() for v in re.split(r",|/", alias_match.group(1)) if v.strip()]
+        scene_match = re.search(r"on-screen scenes\s*:\s*([0-9, ]+)", metadata, re.I)
+        scenes = [int(v) for v in re.findall(r"\d+", scene_match.group(1))] if scene_match else []
+        fate_match = re.search(r"fate\s*:\s*([^;]+)", metadata, re.I)
+        result.append({"name": name, "aliases": aliases, "scenes": scenes,
+                       "fate": fate_match.group(1).strip() if fate_match else "unspecified", "metadata": metadata})
+    return result
+
+
+def _legacy_plan_from_text(text):
+    from types import MappingProxyType
+    from planner.story_contracts import SceneRecord, StoryPlan, _freeze
+    fields, beats, cast_line = _legacy_fields_and_beats(text)
+    return StoryPlan(
+        plot_fields=_freeze(fields), cast=_freeze(_legacy_cast(cast_line, fields)),
+        scenes=MappingProxyType({n: SceneRecord(n, _freeze(_legacy_scene_state(b))) for n, b in sorted(beats.items())}),
+    )
+
+
+def _as_plan(value):
+    from planner.story_contracts import StoryPlan
+    return value if value is None or isinstance(value, StoryPlan) else _legacy_plan_from_text(value)
+
+
+def _install_legacy_text_shim():
+    """Let the text fixtures below drive the typed functions under test by converting them at the call boundary."""
+    import inspect
+    import planner.story_contracts as sc
+    from planner.qwen_director import QwenDirector
+
+    def coerce(owner, name, positions=(), keywords=()):
+        raw = inspect.getattr_static(owner, name)
+        static = isinstance(raw, staticmethod)
+        fn = raw.__func__ if static else raw
+
+        def wrapper(*args, **kwargs):
+            args = list(args)
+            for index in positions:
+                if index < len(args):
+                    args[index] = _as_plan(args[index])
+            for key in keywords:
+                if key in kwargs:
+                    kwargs[key] = _as_plan(kwargs[key])
+            return fn(*args, **kwargs)
+
+        wrapper.__name__ = name
+        wrapper.__wrapped__ = fn
+        setattr(owner, name, staticmethod(wrapper) if static else wrapper)
+
+    if getattr(sc, "_legacy_text_shim", False):
+        return
+    sc._legacy_text_shim = True
+    coerce(sc, "validate_blueprint_state_contract", (0,), ("blueprint",))
+    coerce(sc, "audit_story_against_blueprint", (1,), ("blueprint",))
+    coerce(sc, "parse_cast", (0,))
+    coerce(sc, "_fields_and_beats", (0,))
+    typed_parse_scene_state = sc.parse_scene_state
+
+    def parse_scene_state(value):
+        if isinstance(value, str):
+            from planner.story_contracts import SceneRecord, _freeze
+            value = SceneRecord(0, _freeze(_legacy_scene_state(value)))
+        return typed_parse_scene_state(value)
+
+    parse_scene_state.__wrapped__ = typed_parse_scene_state
+    sc.parse_scene_state = parse_scene_state
+    coerce(QwenDirector, "_story_hard_quality_errors", (2,), ("story_blueprint",))
+    coerce(QwenDirector, "_story_cast_contract_issues", (2,), ("story_blueprint",))
+    coerce(QwenDirector, "_story_text_user", (4,), ("story_blueprint",))
+    coerce(QwenDirector, "_presence_change_directive", (0,))
+    coerce(QwenDirector, "_validate_story_blueprint_contract", (2,), ("blueprint",))
+    coerce(QwenDirector, "_blueprint_scene_beats", (0,))
+    coerce(QwenDirector, "_blueprint_cast_names", (0,))
+    coerce(QwenDirector, "_restore_source_places", (2,))
+
+
+def _plan_from_text(text, count=None):
+    """Test helper: a text blueprint fixture -> the canonical plan, through the JSON the Architect would have returned."""
+    from planner.config import DIRECTOR_STORY_SCENES, STORY_PLAN_BEAT_MIN_WORDS
+    from planner.story_contracts import build_plan
+    count = int(count or DIRECTOR_STORY_SCENES)
+    fields, beats, cast_line = _legacy_fields_and_beats(str(text))
+
+    def pick(meta, key):
+        found = re.search(r"\b" + key + r"\s*:?\s*([^;]+)", meta, re.I)
+        return found.group(1).strip() if found else ""
+
+    cast = []
+    for raw in cast_line.partition(":")[2].split("|"):
+        parsed = re.match(r"^([^()]+?)\s*\((.*)\)\s*$", raw.strip())
+        if not parsed:
+            continue
+        name, meta = parsed.group(1).strip(), parsed.group(2)
+        fate = pick(meta, "fate").casefold()
+        death = re.search(r"\d+", fate)
+        aliases = pick(meta, "aliases")
+        cast.append({
+            "name": name, "kind": pick(meta, "kind") or "person",
+            "role": pick(meta, "role") or meta.split(";", 1)[0].strip(),
+            "wants": pick(meta, "wants"), "pressure": pick(meta, "pressure"), "voice": pick(meta, "voice"),
+            "aliases": [] if aliases.casefold() in {"", "none"} else [a.strip() for a in aliases.split(",") if a.strip()],
+            "fate": "dies" if fate.startswith("dies") else "survives", "death_scene": int(death.group(0)) if death else 0,
+        })
+    scenes = []
+    for number in sorted(beats):
+        state = {k.lower(): v for k, v in _legacy_scene_state(beats[number]).items()}
+        for key in ("entry_present", "on_screen_present", "exit_present"):
+            state[key] = [v.strip() for v in state.get(key, "").split(",") if v.strip() and v.strip().casefold() != "none"]
+        scenes.append({k: state.get(k, "") for k in (
+            "purpose", "entry_location", "entry_present", "on_screen_present", "event", "exit_location", "exit_present", "next_cause")})
+    pairs = []
+    for item in re.finditer(r"PLANT Scene (\d+):\s*(.*?);\s*PAYOFF Scene (\d+):\s*(.*?)(?=\s*\|\s*PLANT Scene|$)", fields.get("SETUP_PAYOFF_MAP", "")):
+        pairs.append({"plant_scene": int(item.group(1)), "plant": item.group(2), "payoff_scene": int(item.group(3)), "payoff": item.group(4)})
+    data = {"cast": cast, "scenes": scenes, "setup_payoff_map": pairs,
+            "opening": {"location": scenes[0]["entry_location"] if scenes else "", "present": scenes[0]["entry_present"] if scenes else []}}
+    for key in ("logline", "protagonist_goal", "opposition", "pressure", "story_engine", "reversal", "climax_choice",
+                "resolution", "relationships", "named_entities", "key_objects"):
+        data[key] = fields.get(key.upper(), "")
+    return build_plan(data, count, STORY_PLAN_BEAT_MIN_WORDS)
+
+
+def _rendered(text, count=None):
+    """The normalised plan's one-way text rendering, for tests that assert on how the plan reads."""
+    return _plan_from_text(text, count).render()
+
+
 def _story_blueprint_fixture(scene_count=12):
     """Structurally complete plan without MID_SCENE_* fields (current Architect contract)."""
     scenes = ", ".join(f"{i:02d}" for i in range(1, scene_count + 1))
@@ -1236,110 +1419,6 @@ def test_generated_story_cast_contract_is_plot_driven_without_a_numeric_quota():
         raise AssertionError("an empty cast must fail because production cannot plan with no characters")
 
 
-def test_story_blueprint_accepts_wrapped_cast_formats():
-    from planner.qwen_director import QwenDirector
-    from planner.config import DIRECTOR_STORY_SCENES
-    director = QwenDirector.__new__(QwenDirector)
-    lines = _story_blueprint_fixture(DIRECTOR_STORY_SCENES).splitlines()
-    entry = lines[0].split(":", 1)[1].strip()
-    rest = lines[1:]
-    split_at = entry.index("; pressure")
-    variants = {
-        "header alone, entry on next line": ["CAST:", entry] + rest,
-        "bold header with bullet entry": ["**CAST**:", "- " + entry] + rest,
-        "entry wrapped inside parentheses": ["CAST: " + entry[:split_at] + ";", entry[split_at + 2:]] + rest,
-        "heading marker and qualifier": ["## CAST (core people): " + entry] + rest,
-        "bare CAST header, entry per line with trailing pipe": ["CAST", entry + " |"] + rest,
-        "honorific in the name": ["CAST", entry.replace("Ines Vale (", "Dr. Ines Vale (", 1) + " |"] + rest,
-        "non-death fate wording (remains active)": ["CAST", re.sub(r"fate:\s*survives", "fate: remains active", entry) + " |"] + rest,
-        "generic dead fate infers the last on-screen scene": ["CAST", re.sub(r"fate:\s*survives", "fate: dead", entry) + " |"] + rest,
-        "bare bold CAST header": ["**CAST**", "- " + entry] + rest,
-        "fate worded as survives in NN": ["CAST", re.sub(r"fate:\s*survives", "fate: survives in 12", entry) + " |"] + rest,
-        "fate worded as survives to the end": ["CAST", re.sub(r"fate:\s*survives", "fate: survives to the end", entry) + " |"] + rest,
-        "fate worded as survives in scene NN": ["CAST", re.sub(r"fate:\s*survives", "fate: survives in scene 12", entry) + " |"] + rest,
-    }
-    for label, text in variants.items():
-        normalized = director._normalize_story_blueprint("\n".join(text), DIRECTOR_STORY_SCENES).splitlines()
-        _assert(normalized[0].startswith("CAST: Ines Vale (") and normalized[0].count("(") == normalized[0].count(")"),
-                f"CAST variant not recovered: {label}: {normalized[0][:120]!r}")
-        _assert(len(normalized) == DIRECTOR_STORY_SCENES + 14, f"variant changed blueprint shape: {label}")
-    try:
-        director._normalize_story_blueprint("\n".join(rest), DIRECTOR_STORY_SCENES)
-    except RuntimeError as exc:
-        _assert("omitted the required cast line" in str(exc).lower() and "output started with" in str(exc).lower(),
-                f"a missing CAST must still fail closed and show the output head: {exc}")
-    else:
-        raise AssertionError("a blueprint with no CAST must fail closed")
-
-
-def test_story_blueprint_normalization_requires_ordered_scene_beats():
-    from planner.qwen_director import QwenDirector
-    from planner.config import DIRECTOR_STORY_SCENES
-    director = QwenDirector.__new__(QwenDirector)
-    source = _story_blueprint_fixture(DIRECTOR_STORY_SCENES)
-    normalized = director._normalize_story_blueprint(source, DIRECTOR_STORY_SCENES)
-    lines = normalized.splitlines()
-    _assert(len(lines) == DIRECTOR_STORY_SCENES + 14,
-            "blueprint must have CAST, thirteen plot fields, and twelve scene beats")
-    _assert(lines[0].startswith("CAST:") and lines[1].startswith("LOGLINE:")
-            and "SETUP_PAYOFF_MAP:" in lines[12] and lines[14].startswith("SCENE 01:")
-            and lines[-1].startswith(f"SCENE {DIRECTOR_STORY_SCENES:02d}:"),
-            "required plan fields and scene numbering must be normalized and ordered")
-    try:
-        director._normalize_story_blueprint("CAST: Ines Vale (protagonist; wants evidence; pressure fear; voice clipped; on-screen scenes: 01)\nSCENE 01: short", DIRECTOR_STORY_SCENES)
-    except RuntimeError as exc:
-        _assert("required plot fields" in str(exc).lower() or "missing" in str(exc).lower(),
-                f"unexpected invalid-blueprint error: {exc}")
-    else:
-        raise AssertionError("incomplete blueprint must fail closed without a retry")
-    duplicate = source + "\nSCENE 12: duplicate final beat that must not be silently merged."
-    try:
-        director._normalize_story_blueprint(duplicate, DIRECTOR_STORY_SCENES)
-    except RuntimeError as exc:
-        _assert("repeated scene label" in str(exc).lower(), f"unexpected duplicate-beat error: {exc}")
-    else:
-        raise AssertionError("duplicate scene labels must fail closed without a retry")
-
-
-def test_cast_wants_label_spellings_match_the_prompt_example_and_reach_downstream_parsers():
-    """Regression: the prompt example says 'wants: X' (colon) but the gate only accepted 'wants X'."""
-    from planner.config import DIRECTOR_STORY_SCENES
-    from planner.qwen_director import QwenDirector
-    from planner.qwen_director_prompts import canonicalize_cast_metadata
-    base = _story_blueprint_fixture()
-    scenes = ", ".join(f"{i:02d}" for i in range(1, DIRECTOR_STORY_SCENES + 1))
-    tail = f"aliases: none; on-screen scenes: {scenes}; fate: survives"
-    variants = {
-        "colon": "wants: recover the original shipping ledger before the flood",
-        "colon_caps": "Wants: recover the original shipping ledger before the flood",
-        "plain": "wants to recover the original shipping ledger before the flood",
-        "bracket": "wants [recover the original shipping ledger before the flood]",
-        "goal": "goal: recover the original shipping ledger before the flood",
-        "needs": "needs to recover the original shipping ledger before the flood",
-    }
-    for label, wants in variants.items():
-        cast = (f"CAST: Elara Voss (kind: person; role: lead engineer; {wants}; pressure [her signature is on the forgery]; "
-                f"voice [clipped, exact]; {tail})")
-        raw = base.replace(base.splitlines()[0], cast, 1)
-        out = QwenDirector._normalize_story_blueprint(raw, DIRECTOR_STORY_SCENES)
-        entry = out.splitlines()[0]
-        _assert("wants:" in entry or "wants " in entry, f"[{label}] wants lost: {entry}")
-        _assert("pressure: her signature" in entry and "voice: clipped" in entry,
-                f"[{label}] pressure/voice must be canonical 'label: value': {entry}")
-        _assert("[" not in entry, f"[{label}] brackets must be stripped: {entry}")
-    # A genuinely missing goal still fails, and the error shows the offending entry.
-    bad = base.replace(base.splitlines()[0],
-                       f"CAST: Elara Voss (kind: person; role: lead engineer; pressure: dread; voice: dry; {tail})", 1)
-    try:
-        QwenDirector._normalize_story_blueprint(bad, DIRECTOR_STORY_SCENES)
-    except RuntimeError as exc:
-        _assert("Elara Voss" in str(exc) and "Entry as returned" in str(exc), f"unhelpful error: {exc}")
-    else:
-        raise AssertionError("a CAST entry with no goal must still be rejected")
-    _assert(canonicalize_cast_metadata("voice actor; wants: x y z") == "voice actor; wants: x y z",
-            "a leading role that merely starts with 'voice' must not be rewritten")
-
-
 def test_scene_purpose_survives_scene_sanitizer_and_scene_floor_is_enforced():
     from planner.qwen_director import QwenDirector
     from planner.config import AI_STORY_MODE
@@ -1443,12 +1522,13 @@ def test_successful_architect_plan_uses_one_native_bounded_thinking_call():
                                 DIRECTOR_STORY_THINKING_TEMPERATURE, DIRECTOR_STORY_THINKING_TOP_P, DIRECTOR_STORY_SCENES)
     director = QwenDirector.__new__(QwenDirector)
     calls = []
-    raw = _story_blueprint_fixture(DIRECTOR_STORY_SCENES)
+    import json
+    raw = json.dumps(_blueprint_json_from_fixture())
     def fake_chat(*args, **kwargs):
         calls.append(kwargs.copy())
         return raw
     director._chat_text = fake_chat
-    blueprint = director._generate_story_blueprint(AI_STORY_MODE, "A harbor-surveyor premise.")
+    blueprint = str(director._generate_story_blueprint(AI_STORY_MODE, "A harbor-surveyor premise."))
     _assert(len(calls) == 1, "a valid first Architect plan must cost exactly one bounded reasoning call")
     _assert(not calls[0].get("disable_thinking"), "Architect must use thinking mode")
     _assert(calls[0].get("thinking_token_budget") == DIRECTOR_STORY_PLAN_THINKING_BUDGET == 1280,
@@ -1509,11 +1589,11 @@ def test_structured_architect_json_round_trips_through_every_contract():
     _assert("on-screen scenes: 01, 02, 03, 04, 05, 06, 07, 08, 09, 10, 11, 12" in text.splitlines()[0],
             f"on-screen scenes must be derived from on_screen_present: {text.splitlines()[0]}")
     director = QwenDirector.__new__(QwenDirector)
-    normalized = QwenDirector._normalize_story_blueprint(text, DIRECTOR_STORY_SCENES)
+    normalized = _rendered(text, DIRECTOR_STORY_SCENES)
     director._validate_story_blueprint_contract(AI_STORY_MODE, normalized, "A premise.")
     # The same payload through the real Architect entry point, including a fenced reply.
-    json_blueprint = director._blueprint_json_to_text("```json\n" + json.dumps(data) + "\n```")
-    _assert(json_blueprint == text, "JSON conversion must be deterministic")
+    json_blueprint = director._plan_from_raw("```json\n" + json.dumps(data) + "\n```")
+    _assert(json_blueprint.render() == text, "JSON conversion must be deterministic")
     schema = blueprint_json_schema(DIRECTOR_STORY_SCENES)
     _assert(schema["properties"]["scenes"]["minItems"] == schema["properties"]["scenes"]["maxItems"] == DIRECTOR_STORY_SCENES,
             "the schema must force exactly one object per scene")
@@ -1569,7 +1649,7 @@ def test_structured_architect_json_round_trips_through_every_contract():
     dropped = []
     storm_text = render_blueprint_text(storm, DIRECTOR_STORY_SCENES, dropped)
     _assert(dropped == ["The Storm"] and "The Storm" not in storm_text.splitlines()[0], "a never-on-screen cast entry must be removed")
-    QwenDirector._normalize_story_blueprint(storm_text, DIRECTOR_STORY_SCENES)
+    _plan_from_text(storm_text, DIRECTOR_STORY_SCENES)
     # Two cast members sharing a surname are not conflated by name-part matching.
     twin = json.loads(json.dumps(data))
     twin["cast"].append(dict(twin["cast"][0], name="Tomas Vale"))
@@ -1622,7 +1702,8 @@ def test_architect_and_author_get_only_informed_hard_gate_revisions():
                     return exc, users
 
         blueprint, users = architect([good])
-        _assert(isinstance(blueprint, str) and len(users) == 1,
+        from planner.story_contracts import StoryPlan
+        _assert(isinstance(blueprint, StoryPlan) and len(users) == 1,
                 "a valid first plan must cost exactly one Architect call")
         _assert(users[0][1] and users[0][1]["json_schema"]["name"] == "story_blueprint",
                 "the Architect request must carry the JSON schema")
@@ -1639,7 +1720,7 @@ def test_architect_and_author_get_only_informed_hard_gate_revisions():
             "setup_payoff_map": [],
         })
         rejected_then_fixed, users = architect([json.dumps(broken), patch_reply])
-        _assert(isinstance(rejected_then_fixed, str) and len(users) == 2,
+        _assert(isinstance(rejected_then_fixed, StoryPlan) and len(users) == 2,
                 "a returned plan rejected by a hard gate must receive exactly one Architect revision")
         _assert("VALIDATION FINDINGS TO FIX" in users[1][0] and "NEXT_CAUSE" in users[1][0],
                 "the Architect revision must be informed by the exact failed handoff contract")
@@ -1668,7 +1749,7 @@ def test_architect_and_author_get_only_informed_hard_gate_revisions():
         still_rejected, users = architect([json.dumps(broken), *([json.dumps(broken)] * 6)])
         _assert(len(users) == 2,
                 "the Architect repair is ONE request: initial call + one patch call, never a requeue of unchanged scenes")
-        _assert(isinstance(still_rejected, str),
+        _assert(isinstance(still_rejected, StoryPlan),
                 "an unresolved NON-structural finding after the one repair must not abort the run")
 
         # An Author draft rejected by a content contract may receive one informed revision.
@@ -1737,7 +1818,7 @@ def test_scene_boundaries_are_derived_and_wording_only_findings_are_advisory():
         for entry, exit_ in (("ENTRY_LOCATION", "EXIT_LOCATION"), ("ENTRY_PRESENT", "EXIT_PRESENT")):
             _assert(beats[number][entry].casefold() == beats[number - 1][exit_].casefold(),
                     f"scene {number:02d} {entry} must equal scene {number - 1:02d} {exit_}")
-    normalized = QwenDirector._normalize_story_blueprint(text, N)
+    normalized = _rendered(text, N)
     fatal, soft = split_contract_findings(validate_blueprint_state_contract(normalized, N))
     _assert(not any(t in item for item in fatal for t in ("location", "NEXT_CAUSE")),
             f"paraphrase must never be a fatal location/handoff finding: {fatal!r}")
@@ -2650,7 +2731,7 @@ def test_environmental_opposition_is_not_cast_and_boundary_presence_is_reconcile
             )
             lines[index] = line
 
-    normalized = director._normalize_story_blueprint("\n".join(lines), 12)
+    normalized = _rendered("\n".join(lines), 12)
     cast = {item["name"]: item for item in parse_cast(normalized)}
     _assert(set(cast) == {"Ines Vale", "Kael"}, f"environmental opposition must not be a physical cast member: {sorted(cast)!r}")
     _assert("Arctic Storm" not in next(line for line in normalized.splitlines() if line.startswith("CAST:")),
@@ -2863,14 +2944,14 @@ def test_continuity_ledger_is_derived_from_authoritative_json_state():
             f"derived ledger must include protagonist and declared plot-critical objects: {ledger!r}")
     import json
     from planner.qwen_director import QwenDirector
-    text = QwenDirector._blueprint_json_to_text(json.dumps(data))
+    text = QwenDirector._plan_from_raw(json.dumps(data)).render()
     rendered = next(line for line in text.splitlines() if line.startswith("CONTINUITY_LEDGER:"))
     _assert(rendered.split(":", 1)[1].strip() == ledger,
             "renderer must ignore the model's empty/duplicate ledger and derive one from authoritative states")
     schema = blueprint_json_schema(DIRECTOR_STORY_SCENES)
     _assert("continuity_ledger" not in schema["properties"] and "continuity_ledger" not in schema["required"],
             "the model must not be asked to emit a redundant global ledger")
-    normalized = QwenDirector._normalize_story_blueprint(text, DIRECTOR_STORY_SCENES)
+    normalized = _rendered(text, DIRECTOR_STORY_SCENES)
     _assert("CONTINUITY_LEDGER:" in normalized and len(normalized.split("CONTINUITY_LEDGER:", 1)[1].splitlines()[0].split()) >= 35,
             "normalization must receive the derived ledger and avoid spending an Architect revision")
 
@@ -3001,11 +3082,11 @@ def test_legacy_none_ledger_is_replaced_before_normalization_and_does_not_trigge
     schema = blueprint_json_schema(DIRECTOR_STORY_SCENES)
     _assert("continuity_ledger" not in schema["properties"] and "continuity_ledger" not in schema["required"],
             "Qwen schema must not require or accept a model-authored redundant ledger")
-    blueprint = QwenDirector._blueprint_json_to_text(json.dumps(data))
-    ledger = next(line.split(":", 1)[1].strip() for line in blueprint.splitlines() if line.startswith("CONTINUITY_LEDGER:"))
+    blueprint = QwenDirector._plan_from_raw(json.dumps(data))
+    ledger = next(line.split(":", 1)[1].strip() for line in str(blueprint).splitlines() if line.startswith("CONTINUITY_LEDGER:"))
     _assert(len(re.findall(r"\b[\w'’-]+\b", ledger)) >= 35 and ledger.casefold() != "none",
             f"renderer must derive a meaningful ledger even when an old/raw response says none: {ledger!r}")
-    normalized = QwenDirector._normalize_story_blueprint(blueprint, DIRECTOR_STORY_SCENES)
+    normalized = _rendered(blueprint, DIRECTOR_STORY_SCENES)
     _assert("CONTINUITY_LEDGER: none" not in normalized,
             "the exact traced one-word ledger must be replaced before the normalization floor runs")
     fields = QwenDirector._patch_affected_plot_fields([
@@ -3211,7 +3292,7 @@ def test_author_revision_rewrites_only_flagged_scenes_and_keeps_the_rest_verbati
         pass
     text = ("SCENE 01: PURPOSE=x; ENTRY_PRESENT=Elena Voss, Marcus Hale; EXIT_PRESENT=Elena Voss; EXIT_KNOWS=a\n"
             "SCENE 02: PURPOSE=y; ENTRY_PRESENT=Elena Voss; EXIT_PRESENT=Elena Voss, Priya Rana; EXIT_OBJECTS=z")
-    directive = QwenDirectorPromptMixin._presence_change_directive(text)
+    directive = QwenDirectorPromptMixin._presence_change_directive(_as_plan(text))
     _assert("Scene 01: Marcus Hale leaves or dies" in directive and "Scene 02: Priya Rana arrives" in directive,
             "the Author prompt must list each planned arrival and departure")
 
@@ -3427,9 +3508,9 @@ def test_global_field_only_revision_does_not_require_a_scene_number():
             data,
             ["Story Architect field STORY_ENGINE is underdeveloped (2 words; minimum 6)."],
         )
-        _assert("STORY_ENGINE: The harbor tide clock and paper cargo chain" in result,
+        _assert("STORY_ENGINE: The harbor tide clock and paper cargo chain" in str(result),
                 "a global-field-only rejection must be repaired without requiring a scene identifier")
-        _assert("CONTINUITY_LEDGER: none" not in result,
+        _assert("CONTINUITY_LEDGER: none" not in str(result),
                 "global-field patching must continue to derive the application-owned continuity ledger")
 
 # ── Runner ────────────────────────────────────────────────────────────────
@@ -3485,28 +3566,10 @@ def test_critic_cannot_break_cinematic_coverage():
     _assert(("S01_03", "camera_shot") not in applied and ("S02_03", "camera_shot") in applied, "applied-patch ledger must match what was kept")
 
 
-def test_legacy_entry_fields_delimit_on_screen_present_during_cast_reconcile():
-    from planner.story_contracts import parse_cast, reconcile_cast_scenes
-    bp = _story_blueprint_fixture().replace(
-        "ON_SCREEN_PRESENT=Ines Vale;",
-        "ON_SCREEN_PRESENT=Ines Vale; ENTRY_KNOWS=ledger duplicated; ENTRY_OBJECTS=ledger;", 1)
-    # Mara is present at the entry boundary but missing from ON_SCREEN_PRESENT, so reconcile must add her there.
-    bp = bp.replace("ENTRY_PRESENT=Ines Vale;", "ENTRY_PRESENT=Ines Vale, Mara Quill;", 1)
-    lines = bp.splitlines()
-    lines[0] += (" | Mara Quill (harbor clerk; wants to preserve the duplicate ledger; pressure fears the audit; "
-                 "voice curt; aliases: none; on-screen scenes: 01; fate: survives)")
-    out = reconcile_cast_scenes("\n".join(lines))
-    scene_one = next(l for l in out.splitlines() if l.startswith("SCENE 01:"))
-    _assert("ENTRY_KNOWS=ledger duplicated;" in scene_one and "ENTRY_OBJECTS=ledger;" in scene_one,
-            "legacy ENTRY_KNOWS / ENTRY_OBJECTS text must stay unchanged")
-    _assert(re.search(r"ON_SCREEN_PRESENT=[^;]*Mara Quill[^;]*;", scene_one),
-            f"Mara must be added to ON_SCREEN_PRESENT, not to a legacy field: {scene_one[:300]!r}")
-
-
 def test_story_contract_regressions_found_by_audit():
     from planner.story_contracts import (
         ACTION_VERBS, audit_story_against_blueprint, validate_blueprint_state_contract,
-        parse_cast, reconcile_cast_scenes, split_contract_findings,
+        parse_cast, split_contract_findings,
     )
 
     ranked = _story_blueprint_fixture().replace(
@@ -3515,8 +3578,7 @@ def test_story_contract_regressions_found_by_audit():
     _assert(parse_cast(ranked)[0]["name"] == "Ines Vale",
             "military ranks must normalize out of canonical character names")
 
-    # An empty visibility ledger must NOT silently zero out the CAST scene list;
-    # the CAST/ledger mismatch surfaces per scene in validate_blueprint_state_contract.
+    # An empty visibility ledger with declared CAST scenes surfaces per scene in validate_blueprint_state_contract.
     no_presence = _story_blueprint_fixture().replace(
         "ON_SCREEN_PRESENT=Ines Vale", "ON_SCREEN_PRESENT=none"
     ).replace(
@@ -3524,9 +3586,6 @@ def test_story_contract_regressions_found_by_audit():
     ).replace(
         "EXIT_PRESENT=Ines Vale", "EXIT_PRESENT=none"
     )
-    reconciled_cast = parse_cast(reconcile_cast_scenes(no_presence))[0]
-    _assert(reconciled_cast["scenes"] == list(range(1, 13)),
-            "CAST reconciliation must preserve declared scenes when the ledger has no appearances")
     issues = validate_blueprint_state_contract(no_presence)
     _assert(any("CAST appearance for 'Ines Vale' is absent from ON_SCREEN_PRESENT" in i for i in issues),
             f"an empty ledger with declared CAST scenes must fail the state contract: {issues!r}")
@@ -3626,6 +3685,151 @@ def test_story_contract_regressions_found_by_audit():
                 f"{word!r} must be an action verb")
 
 
+def test_canonical_plan_has_the_fixed_shape_and_fails_closed_on_bad_cast_or_scene_count():
+    import copy
+    from planner.config import DIRECTOR_STORY_SCENES as N, STORY_PLAN_BEAT_MIN_WORDS
+    from planner.story_contracts import SceneRecord, StoryPlan, build_plan
+    data = _blueprint_json_from_fixture()
+    plan = build_plan(copy.deepcopy(data), N, STORY_PLAN_BEAT_MIN_WORDS)
+    _assert(isinstance(plan, StoryPlan) and not isinstance(plan, str), "the canonical plan is a typed record, not text")
+    _assert(sorted(plan.scenes) == list(range(1, N + 1)) and all(isinstance(r, SceneRecord) for r in plan.scenes.values()),
+            "a plan holds exactly the configured scene records")
+    _assert(plan.scenes[N].state["NEXT_CAUSE"].casefold() == "none", "the final scene must hand off to nothing")
+    _assert(len(plan.fingerprint) == 64 and plan.fingerprint == build_plan(copy.deepcopy(data), N, STORY_PLAN_BEAT_MIN_WORDS).fingerprint,
+            "the plan fingerprint must be a deterministic SHA-256 of its content")
+    short = copy.deepcopy(data)
+    short["scenes"] = short["scenes"][:-1]
+    for bad, label in ((short, "a missing scene"),):
+        try:
+            build_plan(bad, N, STORY_PLAN_BEAT_MIN_WORDS)
+        except RuntimeError:
+            continue
+        raise AssertionError(f"{label} must fail closed")
+    nobody = copy.deepcopy(data)
+    nobody["cast"] = []
+    try:
+        build_plan(nobody, N, STORY_PLAN_BEAT_MIN_WORDS)
+    except RuntimeError:
+        pass
+    else:
+        raise AssertionError("a plan with no cast must fail closed")
+
+
+def test_plan_render_is_a_faithful_one_way_output():
+    from planner.config import DIRECTOR_STORY_SCENES as N, STORY_PLAN_BEAT_MIN_WORDS
+    from planner.story_contracts import build_plan
+    plan = build_plan(_blueprint_json_from_fixture(), N, STORY_PLAN_BEAT_MIN_WORDS)
+    again = _legacy_plan_from_text(plan.render())
+    _assert(dict(again.plot_fields) == dict(plan.plot_fields), "rendered plot fields must read back identically")
+    _assert({n: dict(r.state) for n, r in again.scenes.items()} == {n: dict(r.state) for n, r in plan.scenes.items()},
+            "rendered scene states must read back identically")
+    _assert([dict(e)["name"] for e in again.cast] == [dict(e)["name"] for e in plan.cast], "the rendered cast must read back identically")
+    _assert(str(plan) == plan.render(), "str(plan) is the one-way rendering")
+
+
+def test_expand_place_restoration_keeps_the_plan_typed_and_leaves_the_original_untouched():
+    from planner.config import DIRECTOR_STORY_SCENES as N, EXPAND_USER_STORY_MODE, STORY_PLAN_BEAT_MIN_WORDS
+    from planner.qwen_director import QwenDirector
+    from planner.story_contracts import StoryPlan, build_plan
+    data = _blueprint_json_from_fixture()
+    data["scenes"][0]["event"] = "Ines enters the rusted train station and begins to search the ledgers for the missing page."
+    plan = build_plan(data, N, STORY_PLAN_BEAT_MIN_WORDS)
+    restored = QwenDirector._restore_source_places(EXPAND_USER_STORY_MODE, "Ines walks into an abandoned station at night.", plan)
+    _assert(isinstance(restored, StoryPlan) and restored is not plan, "a restoration returns a new typed plan")
+    _assert("abandoned" in restored.scenes[1].state["EVENT"].lower(), "the source place must be restored in scene 01")
+    _assert("abandoned" not in plan.scenes[1].state["EVENT"].lower(), "the validated plan must be left untouched")
+    same = QwenDirector._restore_source_places(EXPAND_USER_STORY_MODE, "Nothing relevant here.", plan)
+    _assert(same is plan, "no restoration must return the identical plan")
+    _assert(QwenDirector._restore_source_places("ai_story", "an abandoned station", plan) is plan, "only Expand restores places")
+
+
+def test_explicit_protagonist_drives_the_continuity_ledger_and_falls_back_safely():
+    from planner.config import DIRECTOR_STORY_SCENES as N, STORY_PLAN_BEAT_MIN_WORDS
+    from planner.story_contracts import build_plan
+    data = _blueprint_json_from_fixture()
+    lead = data["cast"][0]
+    guard = dict(lead, name="Tomas Reed", aliases=[], fate="survives", death_scene=0)
+    data["cast"].append(guard)
+    data["opening"]["present"] = ["Tomas Reed", lead["name"]]
+    data["scenes"][0]["on_screen_present"] = ["Tomas Reed", *data["scenes"][0]["on_screen_present"]]
+    first, second = "Tomas Reed", lead["name"]
+    base = build_plan(data, N, STORY_PLAN_BEAT_MIN_WORDS).plot_fields["CONTINUITY_LEDGER"]
+    _assert(first.split()[0] in base, "without a declared protagonist the first present person is the lead")
+    data["protagonist"] = second
+    named = build_plan(data, N, STORY_PLAN_BEAT_MIN_WORDS).plot_fields["CONTINUITY_LEDGER"]
+    _assert(second.split()[0] in named, "a declared protagonist must be the lead of the continuity summary")
+    data["protagonist"] = "Nobody Atall"
+    fallback = build_plan(data, N, STORY_PLAN_BEAT_MIN_WORDS).plot_fields["CONTINUITY_LEDGER"]
+    _assert(fallback == base, "an unresolved protagonist must fall back to the old rule, not fail the plan")
+
+
+def test_stage_seeds_are_derived_from_one_run_seed_and_expand_keeps_the_fixed_seed():
+    from planner.config import AI_STORY_MODE, EXPAND_USER_STORY_MODE
+    from planner.qwen_director import QwenDirector
+    from planner.qwen_director_runtime import DIRECTOR_VLLM_SEED
+    director = QwenDirector.__new__(QwenDirector)
+    director._run_seed = 123456
+    first = {stage: director._stage_seed(AI_STORY_MODE, stage) for stage in ("architect", "architect_patch_scene", "author", "author_revision")}
+    again = {stage: director._stage_seed(AI_STORY_MODE, stage) for stage in first}
+    _assert(first == again, "the same run seed must give the same stage seeds")
+    _assert(len(set(first.values())) == len(first), "each stage must get its own seed")
+    _assert(all(0 < value < 2**31 for value in first.values()), "stage seeds must be valid vLLM seeds")
+    director._run_seed = 654321
+    _assert(director._stage_seed(AI_STORY_MODE, "architect") != first["architect"], "a new run seed must change the stage seeds")
+    _assert(director._stage_seed(EXPAND_USER_STORY_MODE, "architect") == int(DIRECTOR_VLLM_SEED),
+            "Expand must keep the fixed runtime seed")
+
+
+def test_production_plan_functions_take_only_the_typed_plan_and_never_parse_text():
+    import planner.story_contracts as sc
+    plan = _legacy_plan_from_text(_story_blueprint_fixture())
+    names = ("_fields_and_beats", "parse_cast", "parse_scene_state", "validate_blueprint_state_contract", "audit_story_against_blueprint")
+    shimmed = {name: getattr(sc, name) for name in names}
+    for name in names:  # run the real, unshimmed functions: the shim would otherwise convert text for them
+        setattr(sc, name, shimmed[name].__wrapped__)
+    try:
+        for call, argument in ((sc._fields_and_beats, "CAST: A (x)"), (sc.parse_cast, "CAST: A (x)"),
+                               (sc.parse_scene_state, "PURPOSE=x"), (sc.validate_blueprint_state_contract, "CAST: A (x)"),
+                               (lambda value: sc.audit_story_against_blueprint("story", value), "CAST: A (x)")):
+            try:
+                call(argument)
+            except TypeError:
+                continue
+            raise AssertionError("production plan functions must refuse text instead of parsing it")
+        _assert(sc.parse_cast(plan) and sc._fields_and_beats(plan)[1], "a typed plan must be accepted")
+    finally:
+        for name in names:
+            setattr(sc, name, shimmed[name])
+    _assert(not any(hasattr(sc, name) for name in ("plan_from_text", "parse_blueprint_text", "reconcile_cast_scenes", "BlueprintPlan")),
+            "no text-to-plan path may remain in production")
+
+
+def test_canonical_plan_and_its_structure_are_immutable():
+    from planner.config import DIRECTOR_STORY_SCENES as N, STORY_PLAN_BEAT_MIN_WORDS
+    from planner.story_contracts import build_plan
+    plan = build_plan(_blueprint_json_from_fixture(), N, STORY_PLAN_BEAT_MIN_WORDS)
+    before = str(plan)
+
+    def refuses(action) -> bool:
+        try:
+            action()
+        except (AttributeError, TypeError):
+            return True
+        return False
+
+    _assert(refuses(lambda: plan.plot_fields.__setitem__("LOGLINE", "x")), "plot fields must be read-only")
+    _assert(refuses(lambda: plan.scenes[1].state.__setitem__("EVENT", "x")), "scene state must be read-only")
+    _assert(refuses(lambda: plan.scenes.__setitem__(1, "x")), "the scene map must be read-only")
+    _assert(refuses(lambda: setattr(plan, "plot_fields", {})), "the frozen plan must refuse attribute changes")
+    _assert(refuses(lambda: setattr(plan.scenes[1], "state", {})), "the frozen scene record must refuse attribute changes")
+    state = dict(plan.scenes[1].state)
+    state["EVENT"] = "A different event happens here."
+    changed = plan.with_scene_state(1, state)
+    _assert(str(plan) == before and "A different event happens here." not in str(plan),
+            "with_scene_state must return a new plan and leave the original untouched")
+    _assert("A different event happens here." in changed.scenes[1].state["EVENT"], "the new plan must carry the change")
+
+
 def test_architect_beat_length_gate_is_tolerant_but_not_empty():
     from planner.qwen_director import QwenDirector
     from planner.config import DIRECTOR_STORY_SCENES as N, STORY_PLAN_BEAT_MIN_WORDS
@@ -3638,10 +3842,10 @@ def test_architect_beat_length_gate_is_tolerant_but_not_empty():
     words = len(re.findall(r"\b[\w'’-]+\b", short))
     _assert(words < STORY_PLAN_BEAT_MIN_WORDS, "fixture beat must be below the prompted minimum to test tolerance")
     lines = [short if l.startswith("SCENE 01:") else l for l in lines]
-    director._normalize_story_blueprint("\n".join(lines), N)
+    _plan_from_text("\n".join(lines), N)
     tiny = [("SCENE 01: ENTRY_LOCATION=archive; EVENT=Ines looks." if l.startswith("SCENE 01:") else l) for l in lines]
     try:
-        director._normalize_story_blueprint("\n".join(tiny), N)
+        _plan_from_text("\n".join(tiny), N)
     except RuntimeError as exc:
         _assert("scene 01 beat has" in str(exc), f"unexpected error {exc!r}")
     else:
@@ -3688,7 +3892,7 @@ def test_architect_long_beats_are_accepted_in_both_modes():
         (AI_STORY_MODE, []),
         (EXPAND_USER_STORY_MODE, ["Ines Vale"]),
     ):
-        normalized = director._normalize_story_blueprint(blueprint, N)
+        normalized = _rendered(blueprint, N)
         director._last_story_quality_errors = []
         director._validate_story_blueprint_contract(
             mode, normalized, "", source_character_names=source_names,
@@ -3713,7 +3917,7 @@ def test_blueprint_size_floors_are_shared_and_tolerant():
     text = "\n".join(lines)
     words = len(re.findall(r"\b[\w'’-]+\b", text.split("CONTINUITY_LEDGER:")[1].splitlines()[0]))
     _assert(24 <= words < 35, f"test ledger must sit between the floor and the prompted minimum, has {words}")
-    normalized = director._normalize_story_blueprint(text, N)
+    normalized = _rendered(text, N)
     director._validate_story_blueprint_contract("ai_story", normalized, "a harbor story", source_character_names=[])
 
 
@@ -3724,47 +3928,16 @@ def test_optional_plot_fields_accept_every_way_of_saying_none():
     base = _story_blueprint_fixture(N)
     for wording in ("None.", "none", "N/A", "None (no material relationships)", "No named entities.", "**None**", "Nil", "No relationships"):
         lines = [("RELATIONSHIPS: " + wording) if l.startswith("RELATIONSHIPS:") else l for l in base.splitlines()]
-        normalized = director._normalize_story_blueprint("\n".join(lines), N)
+        normalized = _rendered("\n".join(lines), N)
         _assert("\nRELATIONSHIPS: none\n" in normalized, f"{wording!r} must normalize to 'none'")
         director._validate_story_blueprint_contract("ai_story", normalized, "a harbor story", source_character_names=[])
     lines = [("RELATIONSHIPS: Ines trusts nobody") if l.startswith("RELATIONSHIPS:") else l for l in base.splitlines()]
     try:
-        director._normalize_story_blueprint("\n".join(lines), N)
+        _plan_from_text("\n".join(lines), N)
     except RuntimeError as exc:
         _assert("RELATIONSHIPS" in str(exc), f"unexpected error {exc!r}")
     else:
         raise AssertionError("a thin but real relationships value must still be rejected")
-
-
-def test_cast_entry_variants_are_repaired_not_rejected():
-    from planner.config import DIRECTOR_STORY_SCENES as N
-    from planner.qwen_director import QwenDirector
-    from planner.story_contracts import parse_cast, validate_blueprint_state_contract
-    director = QwenDirector.__new__(QwenDirector)
-    base = _story_blueprint_fixture(N)
-    entry = base.splitlines()[0].split(":", 1)[1].strip()
-    scenes_12 = ", ".join(f"{i:02d}" for i in range(1, N + 1))
-    variants = {
-        "titled one-word name": entry.replace("Ines Vale (", "Captain Renn (", 1),
-        "scene range": entry.replace(f"on-screen scenes: {scenes_12}", "on-screen scenes: 01-12", 1),
-        "scene range with en dash": entry.replace(f"on-screen scenes: {scenes_12}", "on-screen scenes: 1–12", 1),
-        "all scenes": entry.replace(f"on-screen scenes: {scenes_12}", "on-screen scenes: all", 1),
-        "duplicate scene numbers": entry.replace(f"on-screen scenes: {scenes_12}", f"on-screen scenes: {scenes_12}, 12", 1),
-        "needs instead of wants": entry.replace("wants to recover", "needs to recover", 1),
-    }
-    for label, changed in variants.items():
-        text = "\n".join(["CAST: " + changed] + base.splitlines()[1:])
-        if label == "titled one-word name":
-            text = text.replace("Ines Vale", "Renn").replace("Ines", "Renn")
-        normalized = director._normalize_story_blueprint(text, N)
-        cast = parse_cast(normalized)
-        _assert(len(cast) == 1 and cast[0]["scenes"] == list(range(1, N + 1)),
-                f"{label}: scenes must resolve to 1..{N}, got {cast[0]['scenes'] if cast else cast!r}")
-        issues = validate_blueprint_state_contract(normalized, N)
-        _assert(not issues, f"{label}: normalized blueprint must pass the state contract: {issues!r}")
-    _assert("addressed as Captain" in director._normalize_story_blueprint(
-        "\n".join(["CAST: " + variants["titled one-word name"]] + base.splitlines()[1:]).replace("Ines", "Renn"), N),
-        "the honorific must move into the role")
 
 
 def test_cast_and_state_ledger_are_reconciled_like_the_real_failure():
@@ -3797,7 +3970,7 @@ def test_cast_and_state_ledger_are_reconciled_like_the_real_failure():
         else:
             line = line.replace("Ines Vale", "Dr. Elara Voss").replace("Ines", "Elara") if not line.startswith("CAST:") else line
         out.append(line)
-    normalized = director._normalize_story_blueprint("\n".join(out), N)
+    normalized = _rendered("\n".join(out), N)
     cast = {c["name"]: c for c in parse_cast(normalized)}
     _assert(set(cast) == {"Elara Voss", "Renn Tolk"}, f"a place led by an article must not be a cast member: {sorted(cast)!r}")
     _assert(cast["Elara Voss"]["scenes"] == list(range(1, N + 1)), f"CAST scenes must follow the ledger: {cast['Elara Voss']['scenes']!r}")
@@ -3815,7 +3988,7 @@ def test_second_real_failure_surnames_call_signs_final_cause_and_connectors():
     lines[0] = (
         "CAST: Elara Voss (lead engineer; wants to recover the original shipping ledger before the flood; pressure fears exposing her own "
         "signature; voice precise; aliases: none; on-screen scenes: 01, 03, 12; fate: survives)"
-        " | K-9 Unit \"Rook\" (search robot; wants to follow the scent of the ledger; pressure low battery; voice synthetic; aliases: none; "
+        " | K-9 Unit \"Rook\" (search robot; wants to follow the scent of the ledger; pressure low battery; voice synthetic; aliases: Rook; "
         "on-screen scenes: 02, 05, 08; fate: survives)"
         " | Sergei Petrov (harbor clerk; wants to keep the duplicate accepted; pressure fears the audit; voice curt; aliases: none; "
         "on-screen scenes: 04, 07, 10; fate: survives)"
@@ -3844,7 +4017,7 @@ def test_second_real_failure_surnames_call_signs_final_cause_and_connectors():
         else:
             line = line.replace("Ines Vale", "Elara Voss").replace("Ines", "Voss") if not line.startswith("CAST:") else line
         out.append(line)
-    normalized = director._normalize_story_blueprint("\n".join(out), N)
+    normalized = _rendered("\n".join(out), N)
     cast = {c["name"]: c["scenes"] for c in parse_cast(normalized)}
     _assert(cast["Elara Voss"] == list(range(1, N + 1)), f"surname presence must match the ledger: {cast!r}")
     _assert(cast['K-9 Unit "Rook"'] == list(range(3, N + 1)) and cast["Sergei Petrov"] == list(range(3, N + 1)),
@@ -3871,12 +4044,12 @@ def test_third_real_failure_semantic_handoffs_block_and_death_scene_is_kept():
         if line.startswith("SCENE "):
             number = int(line[6:8])
             if number in (2, 3):
-                line = line.replace("ENTRY_PRESENT=Ines;", "ENTRY_PRESENT=Ines, Rian;")
-                line = line.replace("ON_SCREEN_PRESENT=Ines;", "ON_SCREEN_PRESENT=Ines, Rian;")
-                line = line.replace("EXIT_PRESENT=Ines;", "EXIT_PRESENT=Ines, Rian;")
+                line = line.replace("ENTRY_PRESENT=Ines Vale;", "ENTRY_PRESENT=Ines Vale, Rian Kael;")
+                line = line.replace("ON_SCREEN_PRESENT=Ines Vale;", "ON_SCREEN_PRESENT=Ines Vale, Rian Kael;")
+                line = line.replace("EXIT_PRESENT=Ines Vale;", "EXIT_PRESENT=Ines Vale, Rian Kael;")
             line = re.sub(r"NEXT_CAUSE=[^;]*?(?=;|$)", "NEXT_CAUSE=Ines hides the key", line) if number < N else line
         out.append(line)
-    normalized = director._normalize_story_blueprint("\n".join(out), N)
+    normalized = _rendered("\n".join(out), N)
     cast = {c["name"]: c for c in parse_cast(normalized)}
     _assert(6 in cast["Rian Kael"]["scenes"] and max(cast["Rian Kael"]["scenes"]) == 6,
             f"death scene must stay on screen and nothing follows it: {cast['Rian Kael']!r}")
@@ -3923,11 +4096,11 @@ def test_legacy_none_ledger_is_replaced_before_normalization_and_does_not_trigge
     schema = blueprint_json_schema(DIRECTOR_STORY_SCENES)
     _assert("continuity_ledger" not in schema["properties"] and "continuity_ledger" not in schema["required"],
             "Qwen schema must not require or accept a model-authored redundant ledger")
-    blueprint = QwenDirector._blueprint_json_to_text(json.dumps(data))
-    ledger = next(line.split(":", 1)[1].strip() for line in blueprint.splitlines() if line.startswith("CONTINUITY_LEDGER:"))
+    blueprint = QwenDirector._plan_from_raw(json.dumps(data))
+    ledger = next(line.split(":", 1)[1].strip() for line in str(blueprint).splitlines() if line.startswith("CONTINUITY_LEDGER:"))
     _assert(len(re.findall(r"\b[\w'’-]+\b", ledger)) >= 35 and ledger.casefold() != "none",
             f"renderer must derive a meaningful ledger even when an old/raw response says none: {ledger!r}")
-    normalized = QwenDirector._normalize_story_blueprint(blueprint, DIRECTOR_STORY_SCENES)
+    normalized = _rendered(blueprint, DIRECTOR_STORY_SCENES)
     _assert("CONTINUITY_LEDGER: none" not in normalized,
             "the exact traced one-word ledger must be replaced before the normalization floor runs")
     fields = QwenDirector._patch_affected_plot_fields([
@@ -3969,9 +4142,9 @@ def test_global_field_only_revision_does_not_require_a_scene_number():
             data,
             ["Story Architect field STORY_ENGINE is underdeveloped (2 words; minimum 6)."],
         )
-        _assert("STORY_ENGINE: The harbor tide clock and paper cargo chain" in result,
+        _assert("STORY_ENGINE: The harbor tide clock and paper cargo chain" in str(result),
                 "a global-field-only rejection must be repaired without requiring a scene identifier")
-        _assert("CONTINUITY_LEDGER: none" not in result,
+        _assert("CONTINUITY_LEDGER: none" not in str(result),
                 "global-field patching must continue to derive the application-owned continuity ledger")
 
 # ── Runner ────────────────────────────────────────────────────────────────
@@ -4029,18 +4202,20 @@ def main():
         test_story_prompt_values_and_dialogue_exchange_contract_are_consistent,
         test_story_prompts_encode_escalation_opposition_setup_payoff_and_scene_purpose,
         test_generated_story_cast_contract_is_plot_driven_without_a_numeric_quota,
-        test_story_blueprint_normalization_requires_ordered_scene_beats,
-        test_story_blueprint_accepts_wrapped_cast_formats,
+        test_canonical_plan_has_the_fixed_shape_and_fails_closed_on_bad_cast_or_scene_count,
+        test_plan_render_is_a_faithful_one_way_output,
+        test_expand_place_restoration_keeps_the_plan_typed_and_leaves_the_original_untouched,
+        test_explicit_protagonist_drives_the_continuity_ledger_and_falls_back_safely,
+        test_canonical_plan_and_its_structure_are_immutable,
+        test_production_plan_functions_take_only_the_typed_plan_and_never_parse_text,
+        test_stage_seeds_are_derived_from_one_run_seed_and_expand_keeps_the_fixed_seed,
         test_director_checkpoint_is_accepted_by_orchestrator_resume,
         test_critic_cannot_break_cinematic_coverage,
         test_story_contract_regressions_found_by_audit,
-        test_legacy_entry_fields_delimit_on_screen_present_during_cast_reconcile,
         test_architect_beat_length_gate_is_tolerant_but_not_empty,
         test_architect_long_beats_are_accepted_in_both_modes,
         test_blueprint_size_floors_are_shared_and_tolerant,
         test_optional_plot_fields_accept_every_way_of_saying_none,
-        test_cast_entry_variants_are_repaired_not_rejected,
-        test_cast_wants_label_spellings_match_the_prompt_example_and_reach_downstream_parsers,
         test_scene_purpose_survives_scene_sanitizer_and_scene_floor_is_enforced,
         test_cast_and_state_ledger_are_reconciled_like_the_real_failure,
         test_second_real_failure_surnames_call_signs_final_cause_and_connectors,
@@ -4116,6 +4291,9 @@ def main():
             print(f"FAIL {test.__name__}")
             raise
     print(f"Director validation PASSED ({len(tests)} checks).")
+
+
+_install_legacy_text_shim()
 
 
 if __name__ == "__main__":
