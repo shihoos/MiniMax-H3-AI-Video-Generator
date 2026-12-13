@@ -3804,6 +3804,43 @@ def test_production_plan_functions_take_only_the_typed_plan_and_never_parse_text
             "no text-to-plan path may remain in production")
 
 
+def test_author_revision_and_repair_get_their_own_seeds_and_the_run_records_them():
+    from planner.config import AI_STORY_MODE
+    from planner.qwen_director import QwenDirector
+    director = QwenDirector.__new__(QwenDirector)
+    director._run_seed = 987654
+    seeds = {stage: director._stage_seed(AI_STORY_MODE, stage)
+             for stage in ("architect", "architect_patch_scene", "author", "author_revision")}
+    _assert(len(set(seeds.values())) == 4, "the Architect, its repair, the Author and the revision need four different seeds")
+    _assert(director._stage_seeds == seeds, "every stage seed drawn must be recorded for the diagnostics")
+    import inspect
+    source = inspect.getsource(QwenDirector._author_write_part)
+    _assert('"author_revision" if getattr(self, "_author_revision_spent", False) else "author"' in source,
+            "the Author's revision call must really use the author_revision stage seed")
+
+
+def test_story_plan_keeps_the_resolved_protagonist_and_the_author_cast_rule_has_no_fixed_floor():
+    import copy
+    from planner.config import DIRECTOR_STORY_SCENES as N, AI_STORY_MODE, STORY_PLAN_BEAT_MIN_WORDS
+    from planner.qwen_director import QwenDirector
+    from planner.story_contracts import build_plan
+    data = _blueprint_json_from_fixture()
+    lead = data["cast"][0]
+    data["protagonist"] = lead["name"].upper()
+    plan = build_plan(copy.deepcopy(data), N, STORY_PLAN_BEAT_MIN_WORDS)
+    _assert(plan.protagonist == lead["name"], "the plan must keep the canonical CAST name of the declared protagonist")
+    _assert(f"PROTAGONIST: {lead['name']}" in plan.render().splitlines()[1], "the Author must be told who the protagonist is")
+    _assert(build_plan(copy.deepcopy(data), N, STORY_PLAN_BEAT_MIN_WORDS).fingerprint == plan.fingerprint, "the fingerprint is deterministic")
+    data["protagonist"] = "Nobody Atall"
+    unresolved = build_plan(copy.deepcopy(data), N, STORY_PLAN_BEAT_MIN_WORDS)
+    _assert(unresolved.protagonist == "" and "PROTAGONIST:" not in unresolved.render(), "an unresolved protagonist is not asserted as one")
+    _assert(unresolved.fingerprint != plan.fingerprint, "the protagonist is part of the plan's identity")
+    director = QwenDirector.__new__(QwenDirector)
+    low = " ".join(director._story_text_system(AI_STORY_MODE).lower().split())
+    _assert("never invent anyone to reach a number" in low and "lists fewer, write exactly those" in low,
+            "the Author must not invent people to satisfy a fixed minimum cast")
+
+
 def test_canonical_plan_and_its_structure_are_immutable():
     from planner.config import DIRECTOR_STORY_SCENES as N, STORY_PLAN_BEAT_MIN_WORDS
     from planner.story_contracts import build_plan
@@ -4207,6 +4244,8 @@ def main():
         test_expand_place_restoration_keeps_the_plan_typed_and_leaves_the_original_untouched,
         test_explicit_protagonist_drives_the_continuity_ledger_and_falls_back_safely,
         test_canonical_plan_and_its_structure_are_immutable,
+        test_author_revision_and_repair_get_their_own_seeds_and_the_run_records_them,
+        test_story_plan_keeps_the_resolved_protagonist_and_the_author_cast_rule_has_no_fixed_floor,
         test_production_plan_functions_take_only_the_typed_plan_and_never_parse_text,
         test_stage_seeds_are_derived_from_one_run_seed_and_expand_keeps_the_fixed_seed,
         test_director_checkpoint_is_accepted_by_orchestrator_resume,
