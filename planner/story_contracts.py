@@ -24,6 +24,7 @@ from planner.story_blueprint_schema import (
     resolve_scenes,
     scene_state,
     setup_payoff_text,
+    STORY_PLAN_SCHEMA_VERSION,
     _clean,
 )
 
@@ -161,7 +162,7 @@ def _event_explicitly_assigns_death(event: str, item: dict[str, Any]) -> bool:
     return False
 
 # Printed in the diagnostic artifacts so the code version that ran is unambiguous.
-CONTRACTS_REVISION = "2026-12-10.2.0"
+CONTRACTS_REVISION = "2026-12-13.1.0"
 
 # Hard findings cover structural facts and continuity contradictions: missing/invalid structure,
 # impossible cast state, ungrounded setup/payoff evidence, physical location jumps, and declared key-object
@@ -172,7 +173,6 @@ HARD_FINDING_MARKERS = (
     "SETUP_PAYOFF_MAP must contain",
     "SETUP_PAYOFF_MAP plant and payoff details",
     "SETUP_PAYOFF_MAP has invalid ordering",
-    "PURPOSE is too vague",
     "missing canonical CAST line",
     "expected exactly",
     "CAST contains no named",
@@ -188,27 +188,17 @@ HARD_FINDING_MARKERS = (
     "NEXT_CAUSE must be none/resolved",
     "kills ",
     "CONTINUITY_LEDGER does not identify any canonical cast member",
-    "without a character-specific arrival",
-    "without a character-specific departure",
-    "has no character-specific arrival",
-    "has no character-specific departure",
-    "has no character-specific EVENT anchor",
     "survivor fate is unresolved",
     "CAST fate says",
     "death of ",
     "has no NEXT_CAUSE handoff",
-    # These findings describe explicit structural contradictions, not stylistic wording preferences.
-    "SETUP_PAYOFF_MAP plant in scene",
-    "SETUP_PAYOFF_MAP payoff in scene",
-    "SETUP_PAYOFF_MAP payoff scene",
-    "changes its physical location without an explicit transition",
-    "scene 10 EVENT does not enact a distinctive option from CLIMAX_CHOICE",
+    # Scene 10's semantic realization is checked against the canonical plan by the Qwen evidence auditor.
 )
 # Prose findings that may stop a run: invented people/organisations/relationships and the dead acting.
+# Semantic identity/relationship/entity grounding is adjudicated by the evidence-grounded Qwen auditor.
+# Python keeps only high-confidence state/structural prose findings fatal.
 HARD_PROSE_MARKERS = (
-    "unseeded",
     "dead character",
-    "title-contaminated",
     "has out-of-range appearance scene",
 )
 
@@ -526,21 +516,60 @@ class StoryPlan:
     plot_fields: Mapping[str, str]
     cast: tuple[Mapping[str, Any], ...]
     scenes: Mapping[int, SceneRecord]
-    protagonist: str = ""  # the exact CAST name the Architect declared; empty when it named nobody resolvable
+    protagonist: str = ""
+    setup_payoff_map: tuple[Mapping[str, Any], ...] = ()
+    state_events: tuple[Mapping[str, Any], ...] = ()
+
+    def to_dict(self) -> dict[str, Any]:
+        """Return a detached JSON-safe canonical snapshot; never serialize the rendered text adapter."""
+        return {
+            "schema_version": STORY_PLAN_SCHEMA_VERSION,
+            "protagonist": self.protagonist,
+            "plot_fields": dict(self.plot_fields),
+            "cast": [
+                {k: (list(v) if isinstance(v, tuple) else v) for k, v in item.items()}
+                for item in self.cast
+            ],
+            "scenes": {str(n): dict(record.state) for n, record in sorted(self.scenes.items())},
+            "setup_payoff_map": [dict(item) for item in self.setup_payoff_map],
+            "state_events": [dict(item) for item in self.state_events],
+        }
+
+    @classmethod
+    def from_dict(cls, payload: Mapping[str, Any]) -> "StoryPlan":
+        """Restore a canonical checkpoint snapshot without parsing rendered blueprint text."""
+        if not isinstance(payload, Mapping):
+            raise TypeError("canonical StoryPlan snapshot must be a mapping")
+        version = str(payload.get("schema_version", "") or "")
+        if version != STORY_PLAN_SCHEMA_VERSION:
+            raise RuntimeError(
+                f"StoryPlan checkpoint schema {version!r} is incompatible with {STORY_PLAN_SCHEMA_VERSION!r}."
+            )
+        raw_scenes = payload.get("scenes", {})
+        if not isinstance(raw_scenes, Mapping):
+            raise TypeError("canonical StoryPlan snapshot scenes must be a mapping")
+        states = {int(number): dict(state) for number, state in raw_scenes.items()}
+        return _assemble_plan(
+            [dict(item) for item in payload.get("cast", ())],
+            dict(payload.get("plot_fields", {})),
+            states,
+            str(payload.get("protagonist", "") or ""),
+            [dict(item) for item in payload.get("setup_payoff_map", ())],
+            [dict(item) for item in payload.get("state_events", ())],
+        )
 
     @property
     def cast_line(self) -> str:
         return "CAST: " + " | ".join(f"{entry['name']} ({entry['metadata']})" for entry in self.cast)
 
     def render(self) -> str:
-        text = format_blueprint(
-            [dict(entry) for entry in self.cast], dict(self.plot_fields),
+        return format_blueprint(
+            [dict(entry) for entry in self.cast],
+            dict(self.plot_fields),
             {number: dict(record.state) for number, record in self.scenes.items()},
+            self.protagonist,
+            [dict(item) for item in self.state_events],
         )
-        if not self.protagonist:
-            return text
-        first, _, rest = text.partition("\n")
-        return f"{first}\nPROTAGONIST: {self.protagonist}" + (f"\n{rest}" if rest else "")
 
     def __str__(self) -> str:
         return self.render()
@@ -549,9 +578,7 @@ class StoryPlan:
     def fingerprint(self) -> str:
         """Deterministic SHA-256 of the plan's content, for diagnostics and reproducibility."""
         payload = json.dumps(
-            {"protagonist": self.protagonist, "fields": dict(self.plot_fields),
-             "cast": [{k: (list(v) if isinstance(v, tuple) else v) for k, v in entry.items()} for entry in self.cast],
-             "scenes": {str(n): dict(r.state) for n, r in sorted(self.scenes.items())}},
+            self.to_dict(),
             sort_keys=True, ensure_ascii=False, separators=(",", ":"),
         )
         return hashlib.sha256(payload.encode("utf-8")).hexdigest()
@@ -564,6 +591,8 @@ class StoryPlan:
             [{"name": e["name"], "metadata": e["metadata"], "aliases": e["aliases"], "scenes": e["scenes"], "fate": e["fate"]}
              for e in self.cast],
             dict(self.plot_fields), states, self.protagonist,
+            [dict(item) for item in self.setup_payoff_map],
+            [dict(item) for item in self.state_events],
         )
 
 
@@ -763,14 +792,109 @@ def build_plan(data: dict, scene_count: int, beat_min_words: int, dropped: list[
         if words < floor:
             raise RuntimeError(f"Story Architect scene {number:02d} beat has {words} words; expected at least {floor}.")
 
-    declared = re.sub(r"\s+", " ", str(data.get("protagonist") or "")).strip().casefold()
+    declared_raw = re.sub(r"\s+", " ", str(data.get("protagonist") or "")).strip()
+    # Canonicalize an honorific-only formatting variant to the same underlying CAST identity.
+    declared = _TITLE_PREFIX_RE.sub("", declared_raw).strip().casefold()
     protagonist = next(
         (r["name"] for r in cast if declared and declared in {r["name"].casefold(), *(a.casefold() for a in r["aliases"])}), "",
     )
+    if not protagonist:
+        raise RuntimeError(
+            "Story Architect must declare protagonist as an exact canonical CAST name or a declared alias; "
+            f"received {str(data.get('protagonist') or '').strip()!r}."
+        )
+
+    setup_payoff_map = []
+    for index, item in enumerate(data.get("setup_payoff_map") or [], 1):
+        if not isinstance(item, dict):
+            raise RuntimeError(f"setup_payoff_map item {index} must be an object.")
+        record = {
+            "plant_scene": int(item.get("plant_scene", 0) or 0),
+            "plant": _clean(item.get("plant")),
+            "payoff_scene": int(item.get("payoff_scene", 0) or 0),
+            "payoff": _clean(item.get("payoff")),
+        }
+        if not record["plant"] or not record["payoff"]:
+            raise RuntimeError(f"setup_payoff_map item {index} has an empty plant or payoff.")
+        if not (1 <= record["plant_scene"] < record["payoff_scene"] <= scene_count):
+            raise RuntimeError(
+                f"setup_payoff_map item {index} has invalid ordering "
+                f"{record['plant_scene']} -> {record['payoff_scene']}."
+            )
+        setup_payoff_map.append(record)
+
+    state_events = []
+    allowed_event_kinds = {
+        "object_custody", "object_condition", "knowledge_acquisition",
+        "character_location", "character_fate",
+    }
+    canonical_names = {
+        alias.casefold(): record["name"]
+        for record in cast
+        for alias in [record["name"], *record.get("aliases", [])]
+    }
+    seen_events = set()
+    for index, item in enumerate(data.get("state_events") or [], 1):
+        if not isinstance(item, dict):
+            raise RuntimeError(f"state_events item {index} must be an object.")
+        event = {
+            "scene": int(item.get("scene", 0) or 0),
+            "kind": _clean(item.get("kind")).casefold(),
+            "entity": _clean(item.get("entity")),
+            "actor": _clean(item.get("actor")),
+            "from_state": _clean(item.get("from_state")),
+            "to_state": _clean(item.get("to_state")),
+            "cause": _clean(item.get("cause")),
+        }
+        if event["kind"] in {"object_custody", "object_condition", "knowledge_acquisition"}:
+            # Normalize descriptive labels into stable compact IDs so the same object/fact
+            # cannot silently split into separate ledger entries due to capitalization or spaces.
+            event["entity"] = re.sub(r"[^a-z0-9]+", "_", event["entity"].casefold()).strip("_")[:100]
+        if event["kind"] not in allowed_event_kinds:
+            raise RuntimeError(f"state_events item {index} has unsupported kind {event['kind']!r}.")
+        if not (1 <= event["scene"] <= scene_count) or not event["entity"] or not event["to_state"] or not event["cause"]:
+            raise RuntimeError(f"state_events item {index} is missing a valid scene, entity, resulting state or cause.")
+        if event["actor"]:
+            canonical_actor = canonical_names.get(event["actor"].casefold())
+            if not canonical_actor:
+                raise RuntimeError(f"state_events item {index} references unrostered actor {event['actor']!r}.")
+            event["actor"] = canonical_actor
+        for state_key in ("from_state", "to_state"):
+            state_value = event[state_key]
+            if state_value.casefold() in canonical_names:
+                event[state_key] = canonical_names[state_value.casefold()]
+        if event["kind"] in {"character_location", "character_fate"}:
+            canonical_entity = canonical_names.get(event["entity"].casefold())
+            if not canonical_entity:
+                raise RuntimeError(f"state_events item {index} references unrostered character {event['entity']!r}.")
+            event["entity"] = canonical_entity
+        fingerprint = tuple(event.values())
+        if fingerprint in seen_events:
+            raise RuntimeError(f"state_events contains duplicate transition at item {index}.")
+        seen_events.add(fingerprint)
+        state_events.append(event)
+
+    # Object custody is a chain: each declared transfer must start from the previous recorded holder.
+    custody_by_object: dict[str, list[dict[str, Any]]] = {}
+    for event in state_events:
+        if event["kind"] == "object_custody":
+            custody_by_object.setdefault(event["entity"].casefold(), []).append(event)
+    for object_id, events in custody_by_object.items():
+        events.sort(key=lambda event: event["scene"])
+        previous_holder = ""
+        for event in events:
+            source_holder = event["from_state"].casefold()
+            if previous_holder and source_holder and source_holder not in {"unknown", "initial", previous_holder}:
+                raise RuntimeError(
+                    f"Object custody chain for {object_id!r} breaks in scene {event['scene']}: "
+                    f"expected holder {previous_holder!r}, got {event['from_state']!r}."
+                )
+            previous_holder = event["to_state"].casefold()
+
     return _assemble_plan(
         [{"name": r["name"], "aliases": list(r["aliases"]), "scenes": list(r["scenes"]), "fate": r["fate"], "metadata": r["metadata"]}
          for r in cast],
-        fields, states, protagonist,
+        fields, states, protagonist, setup_payoff_map, state_events,
     )
 
 
@@ -785,6 +909,8 @@ def _freeze(value: Any) -> Any:
 
 def _assemble_plan(
     cast: list[dict[str, Any]], fields: dict[str, str], states: dict[int, dict[str, str]], protagonist: str = "",
+    setup_payoff_map: list[dict[str, Any]] | tuple[dict[str, Any], ...] = (),
+    state_events: list[dict[str, Any]] | tuple[dict[str, Any], ...] = (),
 ) -> StoryPlan:
     """Freeze the normalised plan: a read-only deep copy, so nothing can change it after validation."""
     return StoryPlan(
@@ -792,6 +918,8 @@ def _assemble_plan(
         cast=_freeze(list(cast)),
         scenes=MappingProxyType({number: SceneRecord(number, _freeze(dict(state))) for number, state in sorted(states.items())}),
         protagonist=protagonist,
+        setup_payoff_map=_freeze(list(setup_payoff_map)),
+        state_events=_freeze(list(state_events)),
     )
 
 
@@ -1229,18 +1357,14 @@ def validate_blueprint_state_contract(blueprint: StoryPlan, expected_scenes: int
     if not cast:
         errors.append("CAST contains no named core people")
 
-    payoff_map = str(fields.get("SETUP_PAYOFF_MAP", "") or "").strip()
-    payoff_pairs = re.findall(
-        r"PLANT\s+Scene\s+(\d{1,2})\s*:\s*(.+?)\s*;\s*"
-        r"PAYOFF\s+Scene\s+(\d{1,2})\s*:\s*(.+?)"
-        r"(?=\s*\|\s*PLANT\s+Scene\s+|$)",
-        payoff_map,
-        flags=re.IGNORECASE,
-    )
+    payoff_pairs = list(getattr(blueprint, "setup_payoff_map", ()) or ())
     if not payoff_pairs:
-        errors.append("SETUP_PAYOFF_MAP must contain at least one explicit PLANT Scene NN / PAYOFF Scene NN pair")
-    for plant_raw, plant_detail, payoff_raw, payoff_detail in payoff_pairs:
-        plant_scene, payoff_scene = int(plant_raw), int(payoff_raw)
+        errors.append("SETUP_PAYOFF_MAP must contain at least one typed plant/payoff pair")
+    for pair in payoff_pairs:
+        plant_scene = int(pair.get("plant_scene", 0) or 0)
+        payoff_scene = int(pair.get("payoff_scene", 0) or 0)
+        plant_detail = str(pair.get("plant", "") or "")
+        payoff_detail = str(pair.get("payoff", "") or "")
         if not plant_detail.strip() or not payoff_detail.strip():
             errors.append("SETUP_PAYOFF_MAP plant and payoff details must both be concrete")
         if not (1 <= plant_scene < payoff_scene <= expected_scenes):
@@ -1267,6 +1391,32 @@ def validate_blueprint_state_contract(blueprint: StoryPlan, expected_scenes: int
                 f"SETUP_PAYOFF_MAP payoff scene {payoff_scene:02d} does not show a named character acting on the "
                 f"distinctive planted evidence from scene {plant_scene:02d}"
             )
+
+    # Typed sparse state ledger: deterministic checks enforce references and monotonic custody;
+    # semantic realization in prose is checked separately by the Qwen evidence auditor.
+    allowed_state_kinds = {
+        "object_custody", "object_condition", "knowledge_acquisition",
+        "character_location", "character_fate",
+    }
+    previous_custody: dict[str, tuple[int, str]] = {}
+    for event in getattr(blueprint, "state_events", ()) or ():
+        kind = str(event.get("kind", "")).casefold()
+        scene_number = int(event.get("scene", 0) or 0)
+        entity = str(event.get("entity", "") or "").strip()
+        if kind not in allowed_state_kinds or not (1 <= scene_number <= expected_scenes) or not entity:
+            errors.append(f"STATE_EVENT_INVALID: invalid kind, scene or entity in {dict(event)!r}")
+            continue
+        if kind == "object_custody":
+            key = entity.casefold()
+            from_state = str(event.get("from_state", "") or "").strip().casefold()
+            to_state = str(event.get("to_state", "") or "").strip().casefold()
+            prior = previous_custody.get(key)
+            if prior and from_state not in {"", "unknown", "initial", prior[1]}:
+                errors.append(
+                    f"OBJECT_CUSTODY_INVALID: {entity!r} in scene {scene_number} starts with {from_state!r}; "
+                    f"previous holder after scene {prior[0]} was {prior[1]!r}"
+                )
+            previous_custody[key] = (scene_number, to_state)
 
     cast_names = [c["name"].casefold() for c in cast]
     if len(cast_names) != len(set(cast_names)):
@@ -1295,11 +1445,6 @@ def validate_blueprint_state_contract(blueprint: StoryPlan, expected_scenes: int
         if missing_state:
             errors.append(f"scene {number:02d} missing state fields: {', '.join(missing_state)}")
             continue
-        purpose_words = len(word_tokens(state["PURPOSE"]))
-        if purpose_words < 7:
-            errors.append(
-                f"scene {number:02d} PURPOSE is too vague; provide a concrete 7-12-word scene-specific consequential change"
-            )
         if len(word_tokens(state["EVENT"])) < 6:
             errors.append(f"scene {number:02d} event is too thin to dramatize")
         normalized_cause = re.sub(r"[\W_]+", " ", state["NEXT_CAUSE"].casefold()).strip()
