@@ -311,9 +311,11 @@ class QwenDirectorPromptMixin:
 
         if mode == AI_STORY_MODE:
             author_cast_rule = (
-                "CAST EXECUTION: realize at least three physically present, plot-active human characters from the approved "
-                "Architect ensemble, normally 3-5; never count a remote/system voice, AI, deceased person or object. "
-                "Each must make a distinct consequential choice, not merely appear or deliver exposition."
+                "CAST EXECUTION: realize every physically present, plot-active human character in the approved Architect "
+                "ensemble (normally at least three physically present humans, 3-5) as a distinct person, and never invent "
+                "anyone to reach a number: if the approved plan lists fewer, write exactly those. Never count a "
+                "remote/system voice, AI, deceased person or object. Each must make a distinct consequential choice, not "
+                "merely appear or deliver exposition."
             )
         else:
             author_cast_rule = "Preserve the Architect-approved physical cast and source characters exactly."
