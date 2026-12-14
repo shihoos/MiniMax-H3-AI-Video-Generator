@@ -31,6 +31,9 @@ _ENTRY_FROM_EXIT = {"entry_location": "exit_location", "entry_present": "exit_pr
 KINDS = ("person", "animal", "embodied agent")
 
 
+# Cap on the Architect's critical-state ledger; diagnostics report whether a run reached it.
+STATE_EVENT_LIMIT = 10
+
 def blueprint_json_schema(scene_count: int) -> dict:
     def text(max_length: int | None = None) -> dict:
         value = {"type": "string", "minLength": 1}
@@ -119,7 +122,7 @@ def blueprint_json_schema(scene_count: int) -> dict:
         "required": ["scene", "kind", "entity", "actor", "from_state", "to_state", "cause"],
         "additionalProperties": False,
     }
-    properties["state_events"] = {"type": "array", "maxItems": 48, "items": state_event}
+    properties["state_events"] = {"type": "array", "maxItems": STATE_EVENT_LIMIT, "items": state_event}
     properties["opening"] = opening
     properties["scenes"] = {"type": "array", "minItems": scene_count, "maxItems": scene_count, "items": scene_item}
     return {
