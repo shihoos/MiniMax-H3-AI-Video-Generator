@@ -3078,6 +3078,18 @@ def test_semantic_findings_are_recorded_after_the_single_repair_but_structure_st
     _assert(not director._is_structural_story_finding("dead character 'Raj' physically acts/speaks after scene 06")
             and director._author_revision_eligible(["dead character 'Raj' physically acts/speaks after scene 06"]),
             "a dead-character finding gets the one revision and is then recorded, not fatal")
+    import os
+    finding = "SEMANTIC_AUDIT [SETUP_NOT_REALIZED] scene 07 entity='x': it is missing. Evidence: 'q'. Plan: 'p'. Repair scope: scene."
+    previous = os.environ.pop("H3_DIRECTOR_STORY_AUDIT_REQUIRED", None)
+    try:
+        _assert(director._author_revision_eligible([finding]) and not director._is_structural_story_finding(finding),
+                "a verified audit finding gets the one revision and, if it survives, is recorded for review")
+        os.environ["H3_DIRECTOR_STORY_AUDIT_REQUIRED"] = "1"
+        _assert(director._is_structural_story_finding(finding), "strict mode keeps a surviving audit finding fatal")
+    finally:
+        os.environ.pop("H3_DIRECTOR_STORY_AUDIT_REQUIRED", None)
+        if previous is not None:
+            os.environ["H3_DIRECTOR_STORY_AUDIT_REQUIRED"] = previous
     for hard in ("expected 12 scene paragraphs, got 9", "scene 04 contains a spoken line longer than 9 words",
                  "scenes 02 and 05 are near-duplicate scene blocks (93% similarity)"):
         _assert(director._is_structural_story_finding(hard), f"production limit must stay hard: {hard}")
@@ -3837,6 +3849,8 @@ def test_semantic_audit_quote_must_come_from_the_scene_it_names():
     accepted, rejected = validate_story_audit_result(finding(other, "whole_story"), story, plan, 12)
     _assert(not accepted and "not in the scene the finding names" in rejected[0],
             "a whole-story scope must not excuse a quote from an unrelated scene")
+    accepted, _ = validate_story_audit_result(finding(neighbour, "whole_story"), story, plan, 12)
+    _assert(not accepted, "only an adjacent-scenes finding may quote the neighbouring scene")
     accepted, _ = validate_story_audit_result(finding(own, "whole_story"), story, plan, 12)
     _assert(len(accepted) == 1, "a whole-story finding that quotes its own scene is still valid")
 
