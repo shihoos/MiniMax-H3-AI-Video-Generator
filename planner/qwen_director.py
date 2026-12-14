@@ -3645,10 +3645,11 @@ class QwenDirector(
 
     def _is_structural_story_finding(self, finding) -> bool:
         text = str(finding)
-        # A verified critical/error semantic finding has already consumed the one permitted
-        # Author revision. If it remains, do not silently hand a known contradiction to H3.
+        # An evidence-verified audit finding that survives the one Author revision is recorded for review
+        # (the judge is the same 14B model, so a single judgement must not discard a finished story).
+        # With H3_DIRECTOR_STORY_AUDIT_REQUIRED=1 it stays fatal instead, so a known contradiction never reaches H3.
         if "SEMANTIC_AUDIT [" in text:
-            return True
+            return str(os.environ.get("H3_DIRECTOR_STORY_AUDIT_REQUIRED", "0")).strip().casefold() not in {"0", "false", "no", "off"}
         if any(marker in text for marker in self._STRUCTURAL_STORY_FINDINGS):
             return True
         return not any(marker in text for marker in self._SEMANTIC_STORY_FINDINGS)
