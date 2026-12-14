@@ -24,6 +24,9 @@ AUDIT_CODES = {
     "CLIMAX_NOT_ENACTED",
     "RESOLUTION_CONTRADICTION",
     "UNSEEDED_ENTITY",
+    # Story-vs-story (ConStory-style): a later scene contradicts a fact the story itself established earlier
+    # (time, duration, appearance, name, quantity, ability). Needs two exact quotes; no plan evidence.
+    "STORY_CONTRADICTION",
 }
 BLOCKING_CODES = set(AUDIT_CODES)
 SEVERITIES = {"critical", "error", "warning"}
@@ -39,13 +42,14 @@ def story_audit_schema(scene_count: int = 12) -> dict[str, Any]:
             "entity_id": {"type": "string", "maxLength": 100},
             "story_quote": {"type": "string", "minLength": 8, "maxLength": 320},
             "plan_pointer": {"type": "string", "maxLength": 180},
-            "plan_evidence": {"type": "string", "minLength": 3, "maxLength": 240},
+            "plan_evidence": {"type": "string", "maxLength": 240},
+            "earlier_quote": {"type": "string", "maxLength": 160},
             "explanation": {"type": "string", "minLength": 8, "maxLength": 240},
             "repair_scope": {"type": "string", "enum": ["scene", "adjacent_scenes", "whole_story"]},
         },
         "required": [
             "code", "severity", "scene_number", "entity_id", "story_quote",
-            "plan_pointer", "plan_evidence", "explanation", "repair_scope",
+            "plan_pointer", "plan_evidence", "earlier_quote", "explanation", "repair_scope",
         ],
         "additionalProperties": False,
     }
@@ -53,7 +57,7 @@ def story_audit_schema(scene_count: int = 12) -> dict[str, Any]:
         "type": "object",
         "properties": {
             "verdict": {"type": "string", "enum": ["pass", "review"]},
-            "findings": {"type": "array", "maxItems": 6, "items": finding},
+            "findings": {"type": "array", "maxItems": 4, "items": finding},
         },
         "required": ["verdict", "findings"],
         "additionalProperties": False,
@@ -85,19 +89,27 @@ CHECK:
 7. Causality and drama: a scene materially contradicts its planned event/next cause; Scene 10 does not
    enact the protagonist's planned irreversible choice; Scene 11 does not show its consequence; Scene 12
    contradicts rather than resolves the established conflict.
-8. Unseeded entities: a newly invented named person, organization, facility or protocol materially enters
+8. Story contradictions (STORY_CONTRADICTION): a later scene contradicts a concrete fact the story itself
+   established in an earlier scene: time of day or duration, a person's appearance or name, a quantity, a
+   skill or knowledge. These usually appear in the middle scenes against facts set in scenes 2-4, so compare
+   those scenes first. Put the later sentence in story_quote and the earlier sentence it contradicts in
+   earlier_quote (both exact; the earlier one must come from an earlier scene). Leave plan_pointer and
+   plan_evidence empty for this code. An intentional reveal, lie or change that the story explains is NOT a
+   contradiction.
+9. Unseeded entities: a newly invented named person, organization, facility or protocol materially enters
    the story without source/plan support. Do not flag ordinary nouns, generic roles or incidental mentions.
 
 EVIDENCE REQUIREMENTS:
 - Report only a defect you can prove by comparing exact source text with the canonical plan.
 - Every finding must include an exact verbatim story_quote of 8-320 characters that demonstrates the issue.
-- plan_pointer must be a valid, case-sensitive JSON Pointer into the supplied plan object (scene state keys are uppercase); plan_evidence must be an exact
+- earlier_quote is required for STORY_CONTRADICTION and must be "" for every other code.
+- For every other code, plan_pointer must be a valid, case-sensitive JSON Pointer into the supplied plan object (scene state keys are uppercase); plan_evidence must be an exact
   substring of the value at that pointer.
 - If you cannot provide both pieces of exact evidence, omit the finding.
 - Use warning for ambiguity or a transition that is merely unclear. Use error/critical only for a
   consequential contradiction that should be corrected before production.
 - Prefer the smallest repair_scope. Never invent a fix or new event.
-- Return no more than six distinct findings. Merge duplicates.
+- Return no more than four distinct findings, most consequential first. Merge duplicates.
 - If no provable defect exists, return {"verdict":"pass","findings":[]}.
 Return only the JSON object required by the response schema."""
 
@@ -129,7 +141,8 @@ def validate_story_audit_result(
     if not isinstance(result, dict) or not isinstance(result.get("findings"), list):
         return [], ["semantic auditor returned an invalid result shape"]
     story_text = str(story or "")
-    for index, raw in enumerate(result.get("findings", [])[:6], 1):
+    paragraphs = [part.strip() for part in re.split(r"\n\s*\n+", story_text) if part.strip()]
+    for index, raw in enumerate(result.get("findings", [])[:4], 1):
         if not isinstance(raw, dict):
             rejected.append(f"finding {index}: not an object")
             continue
@@ -154,9 +167,36 @@ def validate_story_audit_result(
         if len(story_quote) < 8 or story_quote not in story_text:
             rejected.append(f"finding {index}: story evidence is not an exact substring")
             continue
+        # The quote must come from the scene the finding blames (or its neighbours for an adjacent-scene finding):
+        # a real sentence from elsewhere in the story proves nothing about this scene.
+        if len(paragraphs) == scene_count and raw.get("repair_scope") != "whole_story":
+            reach = 1 if raw.get("repair_scope") == "adjacent_scenes" else 0
+            window = paragraphs[max(0, scene_number - 1 - reach):scene_number + reach]
+            if not any(story_quote in part for part in window):
+                rejected.append(f"finding {index}: story evidence is not in the scene the finding names")
+                continue
         if repair_scope not in {"scene", "adjacent_scenes", "whole_story"}:
             rejected.append(f"finding {index}: invalid repair scope")
             continue
+        earlier_quote = str(raw.get("earlier_quote", "") or "").strip()
+        if code == "STORY_CONTRADICTION":
+            # Pairwise evidence: two exact, distinct quotes; the earlier one must come from an earlier scene.
+            if len(earlier_quote) < 8 or earlier_quote not in story_text or earlier_quote == story_quote:
+                rejected.append(f"finding {index}: earlier evidence is not an exact, distinct substring")
+                continue
+            if len(paragraphs) == scene_count and not any(
+                earlier_quote in part for part in paragraphs[:scene_number - 1]
+            ):
+                rejected.append(f"finding {index}: earlier evidence is not from an earlier scene")
+                continue
+            accepted.append({
+                "code": code, "severity": severity, "scene_number": scene_number, "entity_id": entity_id,
+                "story_quote": story_quote, "earlier_quote": earlier_quote, "plan_pointer": "", "plan_evidence": "",
+                "explanation": explanation, "repair_scope": repair_scope,
+                "blocks_revision": severity in {"critical", "error"},
+            })
+            continue
+        earlier_quote = ""
         try:
             plan_value = _pointer_value(plan_data, pointer)
         except (KeyError, IndexError, ValueError, TypeError):
@@ -201,12 +241,17 @@ def validate_story_audit_result(
 
 
 def format_story_audit_feedback(findings: list[dict[str, Any]]) -> list[str]:
-    return [
-        (
+    lines = []
+    for item in findings:
+        if not item.get("blocks_revision"):
+            continue
+        proof = (
+            f"Contradicts earlier: {item['earlier_quote']!r}."
+            if item.get("earlier_quote") else f"Plan: {item['plan_evidence']!r}."
+        )
+        lines.append(
             f"SEMANTIC_AUDIT [{item['code']}] scene {item['scene_number']:02d} "
             f"entity={item['entity_id']!r}: {item['explanation']} "
-            f"Evidence: {item['story_quote']!r}. Plan: {item['plan_evidence']!r}. "
-            f"Repair scope: {item['repair_scope']}."
+            f"Evidence: {item['story_quote']!r}. {proof} Repair scope: {item['repair_scope']}."
         )
-        for item in findings if item.get("blocks_revision")
-    ]
+    return lines
