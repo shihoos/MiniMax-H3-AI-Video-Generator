@@ -169,8 +169,9 @@ def validate_story_audit_result(
             continue
         # The quote must come from the scene the finding blames (or its neighbours for an adjacent-scene finding):
         # a real sentence from elsewhere in the story proves nothing about this scene.
-        if len(paragraphs) == scene_count and raw.get("repair_scope") != "whole_story":
-            reach = 1 if raw.get("repair_scope") == "adjacent_scenes" else 0
+        # The scope says how much the Author may rewrite; it never excuses evidence from the wrong scene.
+        if len(paragraphs) == scene_count:
+            reach = 1 if raw.get("repair_scope") in {"adjacent_scenes", "whole_story"} else 0
             window = paragraphs[max(0, scene_number - 1 - reach):scene_number + reach]
             if not any(story_quote in part for part in window):
                 rejected.append(f"finding {index}: story evidence is not in the scene the finding names")
