@@ -3834,6 +3834,11 @@ def test_semantic_audit_quote_must_come_from_the_scene_it_names():
     _assert(not accepted, "a neighbouring scene's quote needs an adjacent-scene finding")
     accepted, _ = validate_story_audit_result(finding(neighbour, "adjacent_scenes"), story, plan, 12)
     _assert(len(accepted) == 1, "an adjacent-scene finding may quote the neighbouring scene")
+    accepted, rejected = validate_story_audit_result(finding(other, "whole_story"), story, plan, 12)
+    _assert(not accepted and "not in the scene the finding names" in rejected[0],
+            "a whole-story scope must not excuse a quote from an unrelated scene")
+    accepted, _ = validate_story_audit_result(finding(own, "whole_story"), story, plan, 12)
+    _assert(len(accepted) == 1, "a whole-story finding that quotes its own scene is still valid")
 
 
 def test_story_vs_story_contradiction_needs_two_exact_quotes_the_earlier_from_an_earlier_scene():
