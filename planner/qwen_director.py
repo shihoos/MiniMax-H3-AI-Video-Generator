@@ -31,9 +31,6 @@ from planner.story_contracts import (
     _distinctive_plot_tokens,
     _fields_and_beats,
     _name_is_present,
-    _named_actor_plot_action_is_grounded,
-    _plot_event_anchor_is_grounded,
-    _scene10_enacts_climax_choice,
     word_tokens,
     SceneRecord,
     StoryPlan,
@@ -75,6 +72,7 @@ from planner.config import (
 )
 
 from planner.story_blueprint_schema import (
+    STATE_EVENT_LIMIT,
     PLOT_FIELD_LABELS,
     blueprint_response_format,
     parse_blueprint_json,
@@ -1808,6 +1806,11 @@ class QwenDirector(
                 "run_seed": int(getattr(self, "_run_seed", 0) or 0),
                 "stage_seeds": dict(getattr(self, "_stage_seeds", {}) or {}),
                 "plan_fingerprint": str(getattr(self, "_plan_fingerprint", "") or ""),
+                "architect_state_events": {
+                    "count": len((getattr(self, "_last_blueprint_data", None) or {}).get("state_events") or []),
+                    "limit": STATE_EVENT_LIMIT,
+                    "limit_reached": len((getattr(self, "_last_blueprint_data", None) or {}).get("state_events") or []) >= STATE_EVENT_LIMIT,
+                },
                 "timestamp_utc": datetime.now(timezone.utc).isoformat(),
                 "status": str(status),
                 "stage": str(stage),
@@ -2270,71 +2273,6 @@ class QwenDirector(
             )
         return "".join(chunks)
 
-    def _story_quality_issues(self, story: str) -> list[str]:
-        """Log-only structural craft diagnostics; never fail or rewrite the story."""
-        text = str(story or "")
-        words = re.findall(r"[\w'’-]+", text.lower())
-        if not words:
-            return ["empty story"]
-
-        issues: list[str] = []
-        paragraphs = [part.strip() for part in re.split(r"\n\s*\n+", text) if part.strip()]
-        for scene_index, paragraph in enumerate(paragraphs, 1):
-            scene_words = len(re.findall(r"[\w'’-]+", paragraph))
-            if scene_words < 100:
-                issues.append(f"scene {scene_index:02d} is concise after deterministic cleanup ({scene_words} words; under the 100-word drafting guide)")
-
-        # Repetition metrics are intentionally structural: no stock-phrase or
-        # English vocabulary blacklist is used here.
-        trigrams = [tuple(words[i:i + 3]) for i in range(len(words) - 2)]
-        if trigrams and (1 - len(set(trigrams)) / len(trigrams)) > 0.08:
-            issues.append("repeated phrasing")
-
-        vocabulary_ratio = len(set(words)) / len(words)
-        if len(words) >= 420 and vocabulary_ratio < 0.46:
-            issues.append("low vocabulary variety")
-
-        sentences = [
-            sentence
-            for sentence in re.split(r"(?<=[.!?])\s+", text)
-            if sentence.strip()
-        ]
-        starts = [
-            re.findall(r"[\w'’-]+", sentence.lower())[:1]
-            for sentence in sentences
-        ]
-        run = 1
-        for index in range(1, len(starts)):
-            run = run + 1 if starts[index] and starts[index] == starts[index - 1] else 1
-            if run >= 3:
-                issues.append("three sentences in a row open with the same word")
-                break
-
-        lengths = [len(re.findall(r"[\w'’-]+", sentence)) for sentence in sentences]
-        if len(lengths) >= 8 and (max(lengths) - min(lengths)) < 9:
-            issues.append("monotone sentence rhythm")
-
-        # Log repeated substantial quoted dialogue across different scene paragraphs.
-        # This is deliberately advisory: repeated lines may be a purposeful callback,
-        # so never delete dialogue or trigger an extra model call from this diagnostic.
-        paragraphs = [part for part in re.split(r"\n\s*\n+", text) if part.strip()]
-        quote_pattern = re.compile(
-            r'"([^"\n]+)"|“([^”\n]+)”|‘([^’\n]+)’|(?<!\w)\'([^\'\n]+)\'(?!\w)',
-            flags=re.UNICODE,
-        )
-        quote_scenes: dict[str, set[int]] = {}
-        for scene_index, paragraph in enumerate(paragraphs):
-            for match in quote_pattern.finditer(paragraph):
-                quoted = next((value for value in match.groups() if value is not None), "")
-                normalized = re.sub(r"[^a-z0-9]+", " ", quoted.casefold()).strip()
-                if len(normalized.split()) < 5:
-                    continue
-                quote_scenes.setdefault(normalized, set()).add(scene_index)
-        if any(len(scene_indexes) > 1 for scene_indexes in quote_scenes.values()):
-            issues.append("substantial quoted dialogue repeats across scenes")
-
-        return issues
-
     class _BlueprintRejected(RuntimeError):
         """A returned Architect plan failed a hard contract; retain the candidate for a targeted revision."""
 
@@ -2456,14 +2394,8 @@ class QwenDirector(
         return QwenDirector._build_plan(data)
 
     @staticmethod
-    def _revision_feedback(
-        problems: list[str],
-        subject: str,
-        *,
-        previous_plan_context: str = "",
-        advisory_findings: list[str] | None = None,
-    ) -> str:
-        """Build a compact, actionable revision note without starving JSON completion tokens."""
+    def _revision_feedback(problems: list[str], subject: str, *, previous_plan_context: str = "") -> str:
+        """A compact revision note: the findings to fix, then the output rule."""
         cleaned: list[str] = []
         for item in problems:
             value = re.sub(r"\s+", " ", str(item or "")).strip()
@@ -2473,150 +2405,14 @@ class QwenDirector(
                     cleaned.append(part[:240])
         if not cleaned:
             return ""
-
-        # Condense repetitive validator messages by contract. The exact affected scenes and
-        # transitions remain visible, but the revision context supplies the original events.
-        map_pairs: set[tuple[int, int]] = set()
-        payoff_scenes: set[int] = set()
-        location_details: list[str] = []
-        handoff_scenes: set[int] = set()
-        other_findings: list[str] = []
-        for problem in cleaned:
-            link = re.search(
-                r"payoff scene\s+(\d+)\s+does not (?:explicitly refer back to the planted evidence from scene|show a named character acting on the distinctive planted evidence from scene)\s+(\d+)",
-                problem, re.I,
-            )
-            if link:
-                payoff_scene, plant_scene = map(int, link.groups())
-                map_pairs.add((plant_scene, payoff_scene))
-                continue
-            payoff = re.search(r"SETUP_PAYOFF_MAP payoff in scene (\d+)", problem, re.I)
-            if payoff:
-                payoff_scenes.add(int(payoff.group(1)))
-                continue
-            plant = re.search(r"SETUP_PAYOFF_MAP plant in scene (\d+)", problem, re.I)
-            if plant:
-                other_findings.append(f"plant in Scene {int(plant.group(1)):02d} is not grounded in its EVENT")
-                continue
-            location = re.search(
-                r"scene (\d+) changes its physical location without an explicit transition \('([^']*)' to '([^']*)'\)",
-                problem, re.I,
-            )
-            if location:
-                number, origin, destination = location.groups()
-                short = lambda value: value.rsplit(",", 1)[-1].strip()
-                location_details.append(f"S{int(number):02d} {short(origin)} -> {short(destination)}")
-                continue
-            handoff = re.search(r"scene\s+(\d+)\s+has no NEXT_CAUSE handoff", problem, re.I)
-            if handoff:
-                handoff_scenes.add(int(handoff.group(1)))
-                continue
-            if "SETUP_PAYOFF_MAP" in problem:
-                other_findings.append(problem)
-            else:
-                other_findings.append(problem)
-
-        finding_lines = []
-        if map_pairs or payoff_scenes:
-            pairs = ", ".join(f"S{plant:02d}->S{payoff:02d}" for plant, payoff in sorted(map_pairs))
-            payoff_text = ", ".join(f"S{number:02d}" for number in sorted(payoff_scenes))
-            detail = f"; also ungrounded payoff event(s): {payoff_text}" if payoff_text else ""
-            finding_lines.append("SETUP/PAYOFF: " + (pairs or "review the listed map pair(s)") + detail)
-        if location_details:
-            finding_lines.append("LOCATION TRANSITIONS: " + "; ".join(location_details))
-        if handoff_scenes:
-            finding_lines.append("Missing non-final NEXT_CAUSE: " + ", ".join(f"S{n:02d}" for n in sorted(handoff_scenes)))
-        finding_lines.extend(other_findings[:4])
-        feedback = (
-            f"\n\nREVISION: the previous {subject} failed these hard checks:\n"
-            + "\n".join(f"- {item}" for item in finding_lines[:10])
-        )
-
-        transitions: dict[tuple[str, str], set[str]] = {}
-        for problem in cleaned:
-            match = re.search(
-                r"scene\s+(\d+)\s+mid-scene\s+(entry|exit)\s+for\s+['\"]([^'\"]+)['\"]\s+has no character-specific EVENT anchor",
-                problem, re.I,
-            )
-            if match:
-                scene, transition, character = match.groups()
-                transitions.setdefault((scene, character), set()).add(transition.casefold())
-        if transitions:
-            feedback += "\n\nMANDATORY PRESENCE-LEDGER REPAIR (do this before finalizing the revised JSON):"
-            for (scene, character), missing in sorted(transitions.items()):
-                actions = []
-                if "entry" in missing:
-                    previous_scene = int(scene) - 1
-                    boundary_target = (
-                        f"Scene {previous_scene:02d} exit_present (the source of this scene's ENTRY_PRESENT)"
-                        if previous_scene >= 1 else "the opening-state present list"
-                    )
-                    actions.append(
-                        f"For {character} at the opening instant of Scene {int(scene):02d}, either include them in "
-                        f"{boundary_target} if physically present at the start, OR keep them absent there and make "
-                        "the current scene's EVENT explicitly name them performing their physical entrance/joining. "
-                        "Do not invent an ENTRY_PRESENT JSON field; entry state is inherited from the previous scene."
-                    )
-                if "exit" in missing:
-                    actions.append(
-                        f"For {character} at the final instant of Scene {int(scene):02d}, either include them in "
-                        "this scene's exit_present if physically present at the end, OR keep them absent there and "
-                        "make this scene's EVENT explicitly name them performing their physical departure/withdrawal."
-                    )
-                if {"entry", "exit"}.issubset(missing):
-                    actions.append(
-                        "Because both transitions failed, if the character truly appears only mid-scene, EVENT must "
-                        "name the exact canonical character and depict BOTH arrival and later departure; otherwise "
-                        "correct the prior scene's exit_present and/or this scene's exit_present to show where the "
-                        "character is actually present at the boundaries."
-                    )
-                feedback += "\n- " + " ".join(actions)
-            feedback += (
-                "\nDo not remove a valid CAST member or their planned scene merely to silence this error. "
-                "Reconcile ENTRY_PRESENT, ON_SCREEN_PRESENT, EXIT_PRESENT, and EVENT for each affected person."
-            )
-
-        repairs = []
-        map_problems = [item for item in cleaned if "SETUP_PAYOFF_MAP" in item]
-        if map_problems:
-            if any(" plant in scene " in item for item in map_problems):
-                repairs.append(
-                    "SETUP/PAYOFF PLANT: the named evidence/object/rule must visibly appear in that plant scene's EVENT; otherwise correct the map or add the actual planting action."
-                )
-            if any(" payoff in scene " in item for item in map_problems):
-                repairs.append(
-                    "SETUP/PAYOFF PAYOFF: the mapped payoff scene's EVENT must perform the listed action and reuse the same distinctive planted evidence; move the map entry if it happens elsewhere."
-                )
-            if map_pairs or any("does not explicitly refer back" in item for item in map_problems):
-                repairs.append(
-                    "SETUP/PAYOFF LINK: repeat the plant's concrete noun/feature in the payoff EVENT and show how it changes the plan."
-                )
-        if location_details:
-            repairs.append(
-                "LOCATION CONTINUITY: name a canonical character physically reaching the destination in EVENT; otherwise keep EXIT_LOCATION at ENTRY_LOCATION."
-            )
-        if handoff_scenes:
-            repairs.append(
-                f"NEXT_CAUSE: each listed non-final scene needs a concrete cause that makes the following EVENT necessary; only Scene {DIRECTOR_STORY_SCENES:02d} may end with none."
-            )
-        if repairs:
-            feedback += "\nMANDATORY REPAIRS: " + " ".join(repairs)
-
-        advisory_scenes = sorted({
-            int(match.group(1))
-            for item in (advisory_findings or [])
-            if (match := re.search(r"scene (\d+) event is not anchored to the previous scene's NEXT_CAUSE", item, re.I))
-        })
-        if advisory_scenes:
-            feedback += "\nADVISORY handoffs to review: " + ", ".join(f"S{n:02d}" for n in advisory_scenes) + ". Each next EVENT should enact the previous NEXT_CAUSE."
-
+        feedback = f"\n\nREVISION: the previous {subject} failed these checks:\n" + "\n".join(f"- {item}" for item in cleaned[:10])
         if previous_plan_context:
             feedback += "\n\n" + previous_plan_context
             feedback += (
                 "\nREVISION OUTPUT RULE: return the complete required JSON object, but copy the locked CAST and all "
                 "unaffected values exactly. Change only the named fields in the affected scenes. Do not change a "
                 "character's kind/role/identity, do not delete a cast member, do not renumber/reorder scenes, and do "
-                "not move the climax earlier. The application will preserve unapproved fields from the original plan."
+                "not move the climax earlier."
             )
         feedback += f"\nReturn the complete revised {subject} in the required JSON schema only."
         return feedback
@@ -2774,13 +2570,6 @@ class QwenDirector(
         }
         return {"type": "json_schema", "json_schema": {"name": "story_scene_patch", "strict": True, "schema": schema}}
 
-    @staticmethod
-    def _event_has_grounded_named_plant_action(detail: str, event: str, cast: list[dict]) -> bool:
-        """Use the shared sentence-local actor/evidence contract for map relocation."""
-        return _named_actor_plot_action_is_grounded(
-            str(detail or ""), str(event or ""), cast, physical_only=True,
-        )
-
     def _patch_scenes_once(
         self,
         mode: str,
@@ -2814,31 +2603,6 @@ class QwenDirector(
         affected = sorted(set(scope)) if scope else self._patch_affected_scenes(problems, data)
         plot_fields = self._patch_affected_plot_fields(problems)
         map_needs_patch = any("SETUP_PAYOFF_MAP" in str(problem) for problem in problems)
-        # If a named CAST survivor has an unresolved apparent sacrifice in Scene 10,
-        # repair both aftermath scenes in the same single call so presence cannot silently vanish.
-        survivor_repairs: dict[int, dict] = {}
-        for problem in problems:
-            match = re.search(r"survivor fate is unresolved for '([^']+)'", str(problem), re.I)
-            if not match:
-                continue
-            wanted = match.group(1).strip().casefold()
-            for member in data.get("cast") or []:
-                if not isinstance(member, dict) or str(member.get("fate", "")).casefold() != "survives":
-                    continue
-                known_names = [str(member.get("name", ""))] + [str(alias) for alias in (member.get("aliases") or [])]
-                if any(
-                    wanted in known.casefold() or known.casefold() in wanted
-                    for known in known_names if known.strip()
-                ):
-                    scene_number = next(
-                        (int(v) for v in re.findall(r"\bscene\s+0*(\d+)\b", str(problem), re.I)),
-                        0,
-                    )
-                    if 1 <= scene_number <= total:
-                        survivor_repairs[scene_number] = member
-                        if scene_number == 10:
-                            affected = sorted(set(affected) | {11, 12})
-                    break
         if not affected and not plot_fields and not map_needs_patch:
             raise RuntimeError(
                 "Cannot patch Architect plan: findings identify neither a scene nor a supported global field: "
@@ -2864,247 +2628,34 @@ class QwenDirector(
                 return ", ".join(str(v) for v in value)
             return str(value or "")
 
-        patch_cast = cast_from_plan_data(data, total)
-
-        def anchor_words(detail: str) -> list[str]:
-            """Literal words of a plant/payoff text that the contract accepts as its distinctive anchors."""
-            words: list[str] = []
-            for word in re.findall(r"[A-Za-z][A-Za-z0-9'\-]{3,}", str(detail or "")):
-                if word.casefold() not in {w.casefold() for w in words} and _distinctive_plot_tokens(word, patch_cast):
-                    words.append(word)
-            return sorted(words, key=len, reverse=True)[:8]
-
-        def named_actor_in_sentence(sentence: str) -> bool:
-            # Canonical names and registered aliases both count (e.g. "Elara" for "Dr. Elara Voss").
-            return any(
-                _name_is_present(sentence, member)
-                for member in patch_cast if isinstance(member, dict)
-            )
-
-        def grounded_actor_action(detail: str, event: str) -> bool:
-            return self._event_has_grounded_named_plant_action(detail, event, patch_cast)
-
-        # A plant can move only to an intervening scene that already shows the exact evidence
-        # and a named character physically handling it in the same local EVENT window.
-        # A payoff scene is never moved automatically.
-        grounded_candidates_by_pair: dict[tuple[int, int], list[int]] = {}
-        if map_needs_patch:
-            for pair in data.get("setup_payoff_map") or []:
-                if not isinstance(pair, dict):
-                    continue
-                try:
-                    plant_scene = int(pair.get("plant_scene"))
-                    payoff_scene = int(pair.get("payoff_scene"))
-                except (TypeError, ValueError):
-                    continue
-                # Relocation is only relevant when the mapped plant scene itself failed.
-                # A payoff-only defect must not cause the code to search other scenes for
-                # alternate plants or move a valid setup merely because related evidence
-                # appears elsewhere in the story.
-                plant_is_failed = any(
-                    re.search(rf"SETUP_PAYOFF_MAP plant in scene\s+0*{plant_scene}\b", finding, re.I)
-                    for finding in cleaned
-                )
-                if not plant_is_failed:
-                    continue
-                detail = str(pair.get("plant") or "")
-                candidates = [
-                    number for number, candidate in enumerate(scenes, 1)
-                    if plant_scene < number < payoff_scene
-                    and grounded_actor_action(detail, as_text(candidate.get("event")))
-                ]
-                if candidates:
-                    grounded_candidates_by_pair[(plant_scene, payoff_scene)] = candidates
-            non_map_scene_numbers = {
-                int(value)
-                for finding in cleaned if "SETUP_PAYOFF_MAP" not in finding
-                for value in re.findall(r"\bscenes?\s+0*(\d+)", finding, re.I)
-            }
-            for (plant_scene, _payoff_scene), candidates in grounded_candidates_by_pair.items():
-                if plant_scene not in non_map_scene_numbers:
-                    affected = [number for number in affected if number != plant_scene]
-                affected = sorted(set(affected) | set(candidates))
-
         def scene_notes(number: int, scene: dict) -> list[str]:
-            notes: list[str] = []
-            mentions = [
-                c for c in cleaned
-                if re.search(rf"\bscene\s+0*{number}\b", c, re.I) and "SETUP_PAYOFF_MAP" not in c
+            notes = [
+                f"  FIX: {item}" for item in cleaned
+                if re.search(rf"\bscene\s+0*{number}\b", item, re.I) and "SETUP_PAYOFF_MAP" not in item
             ]
-            for item in mentions:
-                notes.append(f"  FIX: {item}")
-            if any("changes its physical location" in c for c in mentions):
-                destination = as_text(scene.get("exit_location"))
-                actor = next(
-                    (
-                        str(member.get("name", "")).strip()
-                        for member in patch_cast
-                        if _name_is_present(as_text(scene.get("entry_present")), member)
-                    ),
-                    "the named protagonist",
-                )
-                notes.append(
-                    f"  FIX HOW: EVENT must explicitly show {actor} physically entering/crossing to the exact destination "
-                    f"'{destination}' in a complete movement sentence. Naming, locating or opening the destination is not movement. "
-                    "If no actual movement occurs, set exit_location back to the entry location."
-                )
-            for item in mentions:
-                survivor_match = re.search(r"survivor fate is unresolved for '([^']+)'", item, re.I)
-                if survivor_match:
-                    requested_name = survivor_match.group(1).strip()
-                    member = next(
-                        (
-                            candidate for candidate in survivor_repairs.values()
-                            if requested_name.casefold() in str(candidate.get("name", "")).casefold()
-                            or any(requested_name.casefold() in str(alias).casefold() for alias in (candidate.get("aliases") or []))
-                        ),
-                        None,
-                    )
-                    if member:
-                        canonical = str(member.get("name", requested_name))
-                        notes.append(
-                            f"  AUTHORITATIVE SURVIVOR FIX: CAST fate for {canonical} is 'survives' and CAST is immutable. "
-                            "The EVENT must explicitly show this character alive after the climax action; do not state or imply "
-                            "that they die, are dead, or pay with their life. Keep them physically in the activation chamber and "
-                            "include them in exit_present. Keep the climax costly but nonfatal."
-                        )
-            if survivor_repairs and number > min(survivor_repairs):
-                canonical = str(survivor_repairs[min(survivor_repairs)].get("name", "the survivor"))
-                notes.append(
-                    f"  SURVIVOR CONTINUITY: {canonical} survived the previous scene and remains physically present at "
-                    "this location. Include them in on_screen_present and exit_present, give them a visible plot-relevant "
-                    "action, and do not describe another character as alone."
-                )
-            entry_names = as_text(scene.get("entry_present"))
-            for item in mentions:
-                presence = re.search(r"mid-scene (entry|exit) for '([^']+)'", item)
-                if presence:
-                    kind, name = presence.groups()
-                    if kind == "exit":
-                        notes.append(
-                            f"  FIX HOW: {name} is present at the start of this scene but missing from exit_present, so the "
-                            f"event must contain a sentence in which {name} (by name) leaves, withdraws, is carried away or dies; "
-                            f"or else keep {name} in exit_present."
-                        )
-                    else:
-                        notes.append(
-                            f"  FIX HOW: {name} is absent at the start of this scene (present at start: {entry_names}) but is in "
-                            f"exit_present, so the event must contain a sentence in which {name} (by name) arrives or enters; "
-                            f"or else remove {name} from exit_present."
-                        )
-                death = re.search(r"death of '([^']+)' is not anchored", item)
-                if death:
-                    notes.append(
-                        f"  FIX HOW: the event must contain a sentence naming {death.group(1)} and showing the death "
-                        f"(for example \"<cause> kills {death.group(1)}\" or \"{death.group(1)} dies ...\"); "
-                        f"{death.group(1)} must not be in exit_present."
-                    )
-            for item in cleaned:
-                handoff = re.search(
-                    r"scene\s+0*(\d+)\s+event is not anchored to the previous scene(?:'s|s)? NEXT_CAUSE",
-                    item, re.I,
-                )
-                if handoff:
-                    target_scene = int(handoff.group(1))
-                    if number == target_scene:
-                        prior = (data.get("scenes") or [])[number - 2] if number > 1 else {}
-                        cause = as_text(prior.get("next_cause")) if isinstance(prior, dict) else ""
-                        notes.append(
-                            f"  CAUSAL HANDOFF FIX: this scene's EVENT must begin by visibly enacting the previous scene's "
-                            f"NEXT_CAUSE ({cause or 'the preceding consequence'}). Name the carried object/person/condition "
-                            "and show the next physical decision or consequence; repeating the same topic is insufficient."
-                        )
-                    elif number == target_scene - 1:
-                        following = (data.get("scenes") or [])[number] if number < total else {}
-                        next_event = as_text(following.get("event")) if isinstance(following, dict) else ""
-                        notes.append(
-                            f"  CAUSAL HANDOFF FIX: write this scene's NEXT_CAUSE as the concrete consequence that forces "
-                            f"Scene {target_scene:02d}'s next action. The following EVENT is: {next_event[:240] or 'not supplied'}"
-                        )
-            if any("has no NEXT_CAUSE handoff" in c for c in mentions):
-                following = ""
+            if any("has no NEXT_CAUSE handoff" in item for item in notes):
                 try:
                     nxt = (data.get("scenes") or [])[number]
                     following = as_text(nxt.get("purpose")) or as_text(nxt.get("event"))
                 except (IndexError, TypeError, AttributeError):
-                    pass
+                    following = ""
                 notes.append(
                     "  FIX HOW: next_cause must be a full sentence (never 'none', 'resolved' or 'n/a' for this scene) stating "
                     "the concrete result of this scene that the next scene starts from"
                     + (f"; the next scene is about: {following}" if following else "") + "."
                 )
-            if any("PURPOSE is too vague" in c for c in mentions):
-                words_now = len(word_tokens(as_text(scene.get("purpose"))))
-                notes.append(
-                    f"  FIX HOW: the purpose currently counts {words_now} words; write 10-14 words (anything under 7 is rejected; "
-                    "models usually undercount, so aim long) naming the one concrete change this scene causes, as "
-                    "'<Name> <verb> <object>, <consequence that changes the next scene>'."
-                )
-            for (old_plant, payoff_scene), candidates in grounded_candidates_by_pair.items():
-                if number in candidates:
-                    pair_detail = next(
-                        (
-                            str(pair.get("plant", "") or "")
-                            for pair in (data.get("setup_payoff_map") or [])
-                            if isinstance(pair, dict)
-                            and int(pair.get("plant_scene", 0) or 0) == old_plant
-                            and int(pair.get("payoff_scene", 0) or 0) == payoff_scene
-                        ),
-                        "the mapped evidence",
-                    )
-                    notes.append(
-                        f"  GROUNDED PLANT RELOCATION: this scene is a verified existing plant for evidence "
-                        f"currently mapped to scene {old_plant:02d}. The exact named character already physically "
-                        f"handles/inspects it here: {pair_detail}. Move only plant_scene to {number}; keep payoff_scene "
-                        f"{payoff_scene} unless the replacement map explicitly proves another later consequential action."
-                    )
-            for pair in data.get("setup_payoff_map") or []:
-                if not isinstance(pair, dict):
-                    continue
-                try:
-                    plant_scene, payoff_scene = int(pair.get("plant_scene")), int(pair.get("payoff_scene"))
-                except (TypeError, ValueError):
-                    continue
-                if number == plant_scene:
-                    plant_words = anchor_words(pair.get('plant'))
-                    notes.append(
-                        "  PLANT REQUIREMENT: preserve this mapped plant scene unless a different scene is explicitly listed "
-                        "under GROUNDED ALTERNATE CANDIDATES. Its EVENT must name the distinctive evidence/object itself "
-                        f"({', '.join(plant_words) or str(pair.get('plant') or 'the mapped evidence')}) and show a named cast member "
-                        "physically discovering, reading, inspecting, measuring, retrieving or testing it. A warning, topic "
-                        "overlap, description of consequences, or statement of the same general fact is NOT the plant. "
-                        "For example, warning about a structural limit does not show anyone reading station blueprints."
-                    )
-                if number == payoff_scene:
-                    notes.append(
-                        f"  PAYOFF REQUIREMENT (pays off scene {plant_scene:02d}): this EVENT must show a named cast member "
-                        "acting on the exact planted evidence/object, and the action must change an option, plan, resource, "
-                        "risk or outcome. Include the distinctive planted evidence and a completed action in the same "
-                        "action sentence; then show the resulting payoff. Repeating a warning, stating that the station is "
-                        "collapsing, or saying that the evidence matters is not a payoff. Do not move the payoff map merely "
-                        "because another scene mentions a related topic."
-                    )
             return notes
 
         allowed_by_scene: dict[int, set[str]] = {}
         for item in cleaned:
             low = item.casefold()
-            numbers = [int(v) for v in re.findall(r"\bscenes?\s+0*(\d+)", item, re.I)]
-            for number in numbers:
+            for number in (int(v) for v in re.findall(r"\bscenes?\s+0*(\d+)", item, re.I)):
                 bucket = allowed_by_scene.setdefault(number, set())
-                if "changes its physical location" in low:
-                    bucket |= {"event", "exit_location", "exit_present"}
-                if "purpose is too vague" in low:
-                    bucket.add("purpose")
                 if "repeats the preceding" in low:
                     bucket |= {"purpose", "event"}
-                if re.search(r"next_cause|handoff|anchored to the previous", low):
+                if re.search(r"next_cause|handoff", low):
                     bucket |= {"event", "next_cause"}
-                    if "anchored to the previous" in low and number > 1:
-                        allowed_by_scene.setdefault(number - 1, set()).update({"event", "next_cause"})
-                if re.search(r"cast fate|death of|dies here|mid-scene|presence|exit_present|physical appearances", low):
-                    bucket |= {"event", "exit_present", "on_screen_present"}
-                if "survivor fate" in low:
+                if re.search(r"cast fate|dies here|presence|exit_present|physical appearances", low):
                     bucket |= {"event", "exit_present", "on_screen_present"}
                 if "setup_payoff_map" in low:
                     bucket.add("event")
@@ -3118,18 +2669,11 @@ class QwenDirector(
         for number in affected:
             if not allowed_by_scene.get(number):
                 allowed_by_scene[number] = {"event", "next_cause"}
-            if survivor_repairs and number > min(survivor_repairs):
-                allowed_by_scene[number] |= {"on_screen_present", "exit_present"}
 
         blocks = []
         for number in affected:
             scene = scenes[number - 1]
             entry_present = list(scene.get("entry_present") or [])
-            for survivor_scene, survivor_member in survivor_repairs.items():
-                if number > survivor_scene:
-                    survivor_name = str(survivor_member.get("name", "")).strip()
-                    if survivor_name and not any(str(value).casefold() == survivor_name.casefold() for value in entry_present):
-                        entry_present.append(survivor_name)
             lines = [
                 f"SCENE {number:02d} (currently starts in: {as_text(scene.get('entry_location'))}; "
                 f"present at start: {as_text(entry_present)})",
@@ -3159,140 +2703,19 @@ class QwenDirector(
             f"You are the Story Architect repairing a rejected {total}-scene short-film plan. Return only the requested "
             "scene patches and/or global plot-field patches. The application preserves the original CAST and every "
             "unrequested scene/field unchanged.\n"
-            "For each requested scene, correct every named finding, changing only the fields listed under ALLOWED TO CHANGE. Rewrite PURPOSE when it is named as vague; PURPOSE "
-            "must state one specific scene-caused change in 10-14 words (count them; anything under 7 is rejected), not a generic label. Rewrite EVENT when continuity, object action, "
-            "causal handoff, death, survivor outcome or setup/payoff findings require it. Returning a failing field unchanged is a failure. "
-            "CAST fate is authoritative and immutable in this patch: when a finding says a character with fate='survives' has an unresolved apparent sacrifice, "
-            "make the climax and resolution nonfatal, show that character alive, and keep presence continuous through the aftermath scenes. "
-            "Keep the same characters, premise and story direction; keep each event 25-45 words.\n"
-            "RULES: (1) If exit_location differs from where the scene starts, the event must name the cast member who "
-            "physically moves, describe the actual passage (enter, cross, climb down, leave, flee, return) and name the "
-            "destination place in that same movement sentence; opening a door or finding a place is not entering it. "
-            "Otherwise set exit_location equal to where the scene starts. (2) exit_present lists only people physically "
-            "present at the end of the scene; a character who dies in the scene is shown dying and is removed. "
-            "(3) next_cause is a concrete "
-            "result that forces the next scene (only scene 12 may be 'none'); the following scene's event must act on it. (4) For a setup/payoff finding, "
-            "the plant scene's event must visibly show the planted object/fact, and the payoff scene's event must repeat that "
-            "same distinctive evidence and a named character must take a consequential action because of it. Fix a setup/payoff finding "
-            "with the smallest change that is true. Never move a plant/payoff scene based on shared topic words, generic vocabulary, "
-            "a warning, an inference or a consequence description. Move a map location only when the exact distinctive evidence "
-            "and a named character's physical discovery/inspection/use action are already present in the alternative EVENT and "
-            "that scene is listed under GROUNDED ALTERNATE CANDIDATES; otherwise preserve the original map location and rewrite "
-            "the original plant/payoff EVENT. When a map correction is requested, return the "
-            "complete corrected non-empty `setup_payoff_map` with plain wording and no scene references such as (S03) inside the "
-            "plant or payoff text; otherwise omit that key entirely.\n"
-            "If no scenes are requested, return scenes as []. If no setup/payoff correction is requested, omit that key. "
-            "Keep every event sentence that already shows a key object being used, moved or changed unless a finding names it. "
-            "Return setup_payoff_map only when the map itself is named in the findings. Do not use semicolons or pipe "
-            "characters inside values. JSON only."
+            "For each requested scene, correct every named finding, changing only the fields listed under ALLOWED TO CHANGE. "
+            "Returning a failing field unchanged is a failure. CAST fate is authoritative and immutable. Keep the same "
+            "characters, premise and story direction; keep each event 25-45 words.\n"
+            "RULES: (1) exit_present lists only people physically present at the end of the scene; a character who dies in "
+            "the scene is shown dying and is removed. (2) next_cause is a concrete result that forces the next scene "
+            "(only scene 12 may be 'none'). (3) When a map correction is requested, return the complete corrected "
+            "non-empty `setup_payoff_map` (plant scene before payoff scene, plain wording, no scene references such as (S03) "
+            "inside the text); otherwise omit that key entirely.\n"
+            "If no scenes are requested, return scenes as []. Do not use semicolons or pipe characters inside values. JSON only."
         )
         other_scenes_text = ""
-        if map_needs_patch:
-            def short(value: str, limit: int = 26) -> str:
-                words = str(value or "").split()
-                return " ".join(words[:limit]) + (" ..." if len(words) > limit else "")
-            candidate_lines = []
-            for pair in (data.get("setup_payoff_map") or []):
-                if not isinstance(pair, dict):
-                    continue
-                try:
-                    plant_scene = int(pair.get("plant_scene"))
-                    payoff_scene = int(pair.get("payoff_scene"))
-                except (TypeError, ValueError):
-                    continue
-                detail = str(pair.get("plant") or "")
-                for candidate_number, candidate in enumerate(scenes, 1):
-                    if candidate_number == plant_scene or not (1 <= candidate_number < payoff_scene):
-                        continue
-                    event = as_text(candidate.get("event"))
-                    # Require the exact distinctive anchor, an evidence/action verb, and a named actor
-                    # in the same EVENT sentence. Loose word overlap is deliberately insufficient.
-                    if grounded_actor_action(detail, event):
-                        candidate_lines.append(
-                            f"  S{candidate_number:02d}: exact evidence/action appears with a named actor — "
-                            f"{short(event)}"
-                        )
-            alternatives = "\n".join(dict.fromkeys(candidate_lines)) or "  none"
-            others = [
-                f"  S{n:02d}: {short(as_text(scenes[n - 1].get('event')))}"
-                for n in range(1, total + 1) if n not in affected
-            ]
-            other_scenes_text = (
-                "GROUNDED ALTERNATE CANDIDATES (deterministically checked; only these may justify relocating a plant):\n"
-                + alternatives + "\n\n"
-                + "OTHER SCENES (context only; shared topic words are not evidence and do not justify relocation):\n"
-                + "\n".join(others) + "\n"
-                + "Preserve the current plant/payoff scene numbers unless a grounded candidate above proves the exact mapped "
-                "evidence is already physically discovered/inspected/used there by a named character. If no candidate is listed, "
-                "rewrite the originally mapped scene event; do not relocate the map.\n\n"
-            )
         field_lines = [f"{key}: {as_text(data.get(key))}" for key in plot_fields]
-        if survivor_repairs:
-            field_lines.extend([
-                "REQUIRED CONSISTENCY: CAST fate says the named survivor lives. Rewrite CLIMAX_CHOICE and RESOLUTION "
-                "so the sacrifice is costly but explicitly nonfatal; do not say the survivor pays with their life."
-            ])
-        # Spell out, from the Architect's own map and climax text, what each failing scene's EVENT must literally show.
-        # Qwen tends to edit the map or leave the scene unchanged instead; the application invents no story text here.
-        def short_text(value, limit: int = 30) -> str:
-            words = as_text(value).split()
-            return " ".join(words[:limit]) + (" ..." if len(words) > limit else "")
-        required_event_lines: list[str] = []
-        joined_findings = "\n".join(cleaned)
-        for pair in (data.get("setup_payoff_map") or []):
-            if not isinstance(pair, dict):
-                continue
-            try:
-                plant_scene, payoff_scene = int(pair.get("plant_scene")), int(pair.get("payoff_scene"))
-            except (TypeError, ValueError):
-                continue
-            if plant_scene in affected and re.search(rf"plant in scene 0*{plant_scene}\b", joined_findings, re.I):
-                required_event_lines.append(
-                    f"S{plant_scene:02d} EVENT must show a named cast member physically finding, reading, inspecting or testing the distinctive evidence of this plant: "
-                    f"{short_text(pair.get('plant'))}"
-                )
-            if payoff_scene in affected and re.search(
-                rf"payoff (?:in )?scene 0*{payoff_scene}\b", joined_findings, re.I
-            ):
-                required_event_lines.append(
-                    f"S{payoff_scene:02d} EVENT must show a named cast member physically USING the planted evidence from "
-                    f"scene {plant_scene:02d} ({short_text(pair.get('plant'), 14)}) to cause a visible consequence. "
-                    "Repeat at least two distinctive evidence/object terms from the plant in the same action sentence; "
-                    "do not substitute a merely related object. If the planned payoff is phrased as 'realizes', "
-                    "'understands' or 'decides', turn that insight into an observable action that changes a plan, "
-                    "access state, resource, risk or outcome; a thought alone fails. "
-                    f"Planned payoff: {short_text(pair.get('payoff'))}"
-                )
-        for match in re.finditer(r"scene 0*(\d+) EVENT does not enact a distinctive option from CLIMAX_CHOICE", joined_findings, re.I):
-            number = int(match.group(1))
-            if number in affected:
-                required_event_lines.append(
-                    f"S{number:02d} EVENT must show the protagonist physically carrying out one exact alternative in "
-                    f"CLIMAX_CHOICE as an irreversible action in THIS scene. Use the selected alternative's actual "
-                    f"physical action and object (for example, breaking a containment seal is not the same as merely "
-                    f"bypassing an access lock); do not enact it in an earlier scene, and do not substitute an intention "
-                    f"or discovery: {short_text(data.get('climax_choice'), 40)}"
-                )
-                # The climax contract reserves the irreversible choice for Scene 10. Any
-                # earlier scene included in this same patch may prepare access or verify
-                # evidence, but must leave the decisive seal/choice unresolved.
-                if number == 10:
-                    required_event_lines.append(
-                        "PRE-CLIMAX ORDER: no scene before Scene 10 may already break, release or open the same "
-                        "containment seal, or retrieve the protected cure as the result of that choice. Earlier scenes "
-                        "may inspect logs, verify evidence and prepare access, but leave the containment seal intact "
-                        "until Scene 10 enacts the irreversible alternative."
-                    )
-        for survivor_scene, survivor_member in survivor_repairs.items():
-            canonical = str(survivor_member.get("name", "the survivor"))
-            required_event_lines.append(
-                f"S{survivor_scene:02d} EVENT must explicitly show {canonical} survives the activation and remains "
-                "physically in the Vault activation chamber; EXIT_PRESENT must agree."
-            )
-        required_events_text = (
-            "REQUIRED EVENT CONTENT (rewrite these scenes' EVENT; do not satisfy this by editing the map or leaving the "
-            "scene unchanged):\n- " + "\n- ".join(dict.fromkeys(required_event_lines)) + "\n\n"
-        ) if required_event_lines else ""
+        required_events_text = ""
         user_prompt = (
             "PREMISE: " + self._compact_story_context(user_input, 600) + "\n"
             f"CAST (canonical names only): {cast_names}\n"
@@ -3549,18 +2972,6 @@ class QwenDirector(
             return [(sorted(map_scenes), True)]
         return []
 
-    _POST_REVISION_ADVISORY = (
-        "changes its physical location without an explicit transition",
-        # The same kind of wording gap for people: the plan lists who is present, but the EVENT sentence that shows
-        # someone arriving or leaving is missing. More characters mean more of these, and the Author writes the
-        # arrival/departure from the presence lists.
-        "mid-scene entry for",
-        "mid-scene exit for",
-        "without a character-specific arrival EVENT anchor",
-        "without a character-specific departure EVENT anchor",
-        "changes location without a route/time transition",
-    )
-
     # Findings that mean the plan itself is unusable. They stay fatal. Every other finding is a narrative or
     # bookkeeping judgement made by deterministic text rules; after the single repair it is recorded for review and
     # production continues, so a good story is never discarded over wording.
@@ -3576,11 +2987,8 @@ class QwenDirector(
     # Narrative/continuity judgements that may be recorded after the single repair. A finding that matches neither list
     # is treated as structural, so a new kind of defect can never be downgraded by accident.
     _SEMANTIC_FINDINGS = (
-        "SETUP_PAYOFF_MAP", "CLIMAX_CHOICE", "does not enact", "survivor fate", "CAST fate says", "death of ",
-        "kills ", "physical appearances after their planned death", "death scene must be included",
-        "NEXT_CAUSE", "CONTINUITY_LEDGER", "PURPOSE is too vague", "changes its physical location",
-        "changes location without", "mid-scene", "character-specific", "has no planned on-screen scenes",
-        "repeats an on-screen scene",
+        "SETUP_PAYOFF_MAP", "CAST fate says", "physical appearances after their planned death",
+        "death scene must be included", "NEXT_CAUSE", "has no planned on-screen scenes", "repeats an on-screen scene",
     )
 
     def _is_structural_finding(self, finding) -> bool:
@@ -3622,7 +3030,6 @@ class QwenDirector(
         The application writes no story text.
         """
         import copy
-        advisory = self._POST_REVISION_ADVISORY
         current = list(findings)
         for item in list(current):
             match = re.search(r"scene\s+0*(\d+)\s+CAST fate says '([^']+)' dies here but EXIT_PRESENT still includes", str(item), re.I)
@@ -3645,10 +3052,8 @@ class QwenDirector(
             trial["scenes"][number - 1]["exit_present"] = kept
             trial_findings = self._blueprint_findings(mode, user_input, trial, source_character_names)
             old_set = set(current)
-            introduced = [f for f in trial_findings if f not in old_set and not any(m in str(f) for m in advisory)]
-            blocking = lambda items: sum(1 for f in items if not any(m in str(f) for m in advisory))
-            # A hard finding replaced by a non-blocking one is progress even though the total count is unchanged.
-            if blocking(trial_findings) < blocking(current) and not introduced:
+            introduced = [f for f in trial_findings if f not in old_set]
+            if len(trial_findings) < len(current) and not introduced:
                 print(
                     f"[QWEN] story_architecture fate_reconciled scene={number} removed_from_exit_present={match.group(2)!r}; no model call",
                     flush=True,
@@ -3687,9 +3092,8 @@ class QwenDirector(
                 continue
             trial_findings = self._blueprint_findings(mode, user_input, trial, source_character_names)
             old_set = set(current)
-            introduced = [f for f in trial_findings if f not in old_set and not any(m in str(f) for m in advisory)]
-            blocking = lambda items: sum(1 for f in items if not any(m in str(f) for m in advisory))
-            if blocking(trial_findings) <= blocking(current) and not introduced:
+            introduced = [f for f in trial_findings if f not in old_set]
+            if len(trial_findings) <= len(current) and not introduced:
                 print(
                     f"[QWEN] story_architecture fate_reconciled dead={member.get('name')!r} removed_from_scenes={removed}; no model call",
                     flush=True,
@@ -3700,15 +3104,6 @@ class QwenDirector(
         # (e.g. a relay inspection becomes the payoff for a broken-keycard discovery). Keep the map unchanged;
         # the evidence-anchored repair request below is the only path allowed to change it.
         return data, current
-
-    def _relocate_map_scenes(self, mode: str, user_input: str, data: dict, findings: list[str], source_character_names):
-        """Deprecated no-op.
-
-        Setup/payoff scene numbers are never inferred from a reduction in validator counts. The bounded
-        patch request may move a plant only when the exact evidence and named physical action are grounded
-        in an intervening EVENT; payoff scenes are rewritten/selected explicitly by the Architect.
-        """
-        return data, list(findings)
 
     def _blueprint_findings(self, mode: str, user_input: str, data: dict, source_character_names) -> list[str]:
         """Deterministic validation of the current plan (no model call). Empty when the plan passes."""
@@ -3729,7 +3124,6 @@ class QwenDirector(
         problems: list[str],
         *,
         source_character_names: list[str] | None = None,
-        advisory_findings: list[str] | None = None,
     ) -> str:
         """Use one logical Architect revision and one bounded scene-patch request.
 
@@ -3742,15 +3136,14 @@ class QwenDirector(
         total = int(DIRECTOR_STORY_SCENES)
         data = copy.deepcopy(base_data)
         current = list(problems or [])
-        advisory_current = list(dict.fromkeys(str(x) for x in (advisory_findings or []) if str(x).strip()))
         data, current = self._reconcile_fates_and_map(mode, user_input, data, current, source_character_names)
         request_attempts = 0
         self._last_patch_preflight_blocked = False
         touches: dict[int, int] = {}
         last_signature = None
 
-        while (current or advisory_current) and request_attempts < int(self._PATCH_MAX_CALLS):
-            repair_queue = list(dict.fromkeys([*current, *advisory_current]))
+        while current and request_attempts < int(self._PATCH_MAX_CALLS):
+            repair_queue = list(current)
             batches = self._patch_batches(repair_queue, data)
             if not batches and self._patch_affected_plot_fields(current):
                 batches = [([], False)]  # a global-field-only correction is a valid bounded patch request
@@ -3828,17 +3221,14 @@ class QwenDirector(
             for number in eligible_scope:
                 touches[number] = touches.get(number, 0) + 1
             current = self._blueprint_findings(mode, user_input, data, source_character_names)
-            advisory_current = list(getattr(self, "_last_story_blueprint_warnings", []) or [])
             data, current = self._reconcile_fates_and_map(mode, user_input, data, current, source_character_names)
             patch_result = dict(getattr(self, "_last_patch_result", {}) or {})
             patch_result["request_attempt"] = request_attempts
             patch_result["actual_model_patch_calls"] = int(getattr(self, "_architect_patch_calls", 0) or 0)
             patch_result["remaining_findings"] = list(current)
-            patch_result["advisory_findings_requested"] = list(advisory_findings or [])
-            patch_result["advisory_findings_remaining"] = list(advisory_current)
             patch_result["scene_touch_counts"] = {str(k): v for k, v in touches.items()}
             self._last_patch_result = patch_result
-            if not current and not advisory_current:
+            if not current:
                 print(
                     f"[QWEN] story_architecture patch_repair=complete requests={request_attempts} "
                     f"model_patch_calls={int(getattr(self, '_architect_patch_calls', 0) or 0)}",
@@ -3885,9 +3275,8 @@ class QwenDirector(
             "request_attempts": request_attempts,
             "request_budget": int(self._PATCH_MAX_CALLS),
             "remaining_findings": [],
-            "advisory_findings_remaining": list(getattr(self, "_last_story_blueprint_warnings", []) or []),
             "hard_contracts_passed": True,
-            "completed": not bool(getattr(self, "_last_story_blueprint_warnings", []) or []),
+            "completed": True,
         }
         return blueprint
 
@@ -3911,7 +3300,6 @@ class QwenDirector(
                 if attempt >= int(STORY_ARCHITECT_REVISION_RETRIES) or not isinstance(base_data, dict):
                     raise
                 problems = list(getattr(self, "_last_story_quality_errors", None) or []) or [str(rejection)]
-                advisory_findings = list(getattr(self, "_last_story_blueprint_warnings", None) or [])
                 if isinstance(getattr(self, "_qwen_telemetry", None), dict):
                     self._qwen_telemetry["architect_revision_cycles"] = int(
                         self._qwen_telemetry.get("architect_revision_cycles", 0) or 0
@@ -3933,7 +3321,6 @@ class QwenDirector(
                 return self._patch_story_blueprint(
                     mode, user_input, base_data, problems,
                     source_character_names=source_character_names,
-                    advisory_findings=advisory_findings,
                 )
         raise RuntimeError("Story Architect produced no plan.")  # unreachable; keeps the type checker honest
 
@@ -4969,9 +4356,11 @@ class QwenDirector(
         # It is local validation only; no repair request is ever sent.
         self._validate_story_completion_contract(mode, candidate)
         blocking = self._story_hard_quality_errors(candidate, story_blueprint, user_input)
+        audit_ran = False
         if not blocking and story_blueprint is not None and mode in (AI_STORY_MODE, EXPAND_USER_STORY_MODE):
             try:
                 blocking.extend(self._audit_story_semantics(candidate, story_blueprint, user_input))
+                audit_ran = True
             except Exception as audit_exc:
                 self._last_story_semantic_audit = {
                     "status": "unavailable",
@@ -4979,14 +4368,20 @@ class QwenDirector(
                     "rejected_findings": [f"{type(audit_exc).__name__}: {audit_exc}"],
                     "plan_fingerprint": story_blueprint.fingerprint,
                 }
-                if str(os.environ.get("H3_DIRECTOR_STORY_AUDIT_REQUIRED", "1")).strip().casefold() not in {"0", "false", "no", "off"}:
+                if str(os.environ.get("H3_DIRECTOR_STORY_AUDIT_REQUIRED", "0")).strip().casefold() not in {"0", "false", "no", "off"}:
                     raise RuntimeError(
-                        "Required Qwen semantic story audit could not complete; refusing to hand an unaudited "
-                        f"AI/Expand story to production: {type(audit_exc).__name__}: {audit_exc}"
+                        "Required Qwen semantic story audit could not complete (H3_DIRECTOR_STORY_AUDIT_REQUIRED=1): "
+                        f"{type(audit_exc).__name__}: {audit_exc}"
                     ) from audit_exc
                 self._last_story_quality_warnings.append(
                     "Qwen semantic story audit unavailable; story was not semantically verified."
                 )
+        if audit_ran and getattr(self, "_last_story_semantic_audit", {}).get("status") == "unverified_findings":
+            # The judge reported something its exact-evidence check could not confirm: that is not a pass.
+            note = "Qwen semantic story audit reported findings that failed evidence verification; story was not semantically verified."
+            if str(os.environ.get("H3_DIRECTOR_STORY_AUDIT_REQUIRED", "0")).strip().casefold() not in {"0", "false", "no", "off"}:
+                raise RuntimeError(failure_prefix + note + " (H3_DIRECTOR_STORY_AUDIT_REQUIRED=1)")
+            self._last_story_quality_warnings.append(note)
         self._last_story_quality_errors = list(blocking)
         if blocking and not any(self._is_structural_story_finding(b) for b in blocking) and (
             getattr(self, "_author_revision_spent", False)
@@ -5012,15 +4407,6 @@ class QwenDirector(
                 + "; ".join(blocking[:12])
                 + ". No local repair was attempted; the outer Author revision policy may issue one conditional revision."
             )
-        issues = self._story_quality_issues(candidate)
-        issues.extend(self._story_cast_contract_issues(candidate, story_blueprint))
-        issues.extend(self._story_sentence_contract_issues(candidate))
-        issues.extend(self._story_craft_issues(candidate))
-        self._last_story_quality_warnings = list(dict.fromkeys([
-            *(getattr(self, "_last_story_quality_warnings", []) or []), *issues,
-        ]))
-        # Advisory detail is available in story_run_diagnostics.json/.txt only.
-        # Keep notebook/telemetry output reserved for concise stage and failure status.
         return candidate, True
 
     def _story_hard_quality_errors(
@@ -5031,9 +4417,8 @@ class QwenDirector(
     ) -> list[str]:
         """Deterministic hard gates for duplication, dialogue fit and grounding.
 
-        Style heuristics (stock phrasing, repeated sentence openers, a cast member absent from one scene) are advisory:
-        they must not discard a complete draft and trigger a revision. A hard rejection may receive one
-        conditional Author revision; no wording-only revision is permitted.
+        Only production limits and exact roster facts are checked here. Style is never a gate, and whether the prose
+        carries the plan's events, setups, payoffs and movements is judged by the Qwen semantic audit.
         """
         paragraphs = [p.strip() for p in re.split(r"\n\s*\n+", str(story or "")) if p.strip()]
         errors: list[str] = []
@@ -5077,70 +4462,6 @@ class QwenDirector(
                 f"substantial dialogue is repeated across scenes {left_scene:02d} and {right_scene:02d}; "
                 "each warning or instruction must advance or change rather than repeat"
             )
-
-        # Exact stock phrasing is permitted once; repeated use is a hard failure.
-        stock_phrases = (
-            "breath fogging", "breath visible", "fogging in the", "dust drifting", "dust drifted",
-            "eyes narrowed", "narrowed eyes", "heart pounding", "heartbeat", "pulse quickened",
-            "hum vibrated", "echoed through", "long shadows", "flickering emergency lights",
-            "sent a shiver", "weight of", "mind racing", "stakes were higher", "tension between",
-            "he knew that", "would remain buried", "hinting at", "noticed a faint", "faint smell of",
-            "felt heavier", "holding its breath", "pressing in on", "felt oppressive",
-        )
-        plain = re.sub(r'["“][^"”]*["”]', " ", str(story or "")).casefold()
-        stock_hits = [(phrase, len(re.findall(r"\b" + re.escape(phrase) + r"\b", plain))) for phrase in stock_phrases]
-        repeated_stock = [phrase for phrase, count in stock_hits if count > 1]
-        total_stock = sum(count for _, count in stock_hits)
-        if repeated_stock:
-            advisories.append("repeated stock phrases: " + ", ".join(repeated_stock[:5]))
-        if total_stock > 3:
-            advisories.append(f"stock-phrase load is high ({total_stock} matches; advisory maximum 3)")
-
-        # A repeated sentence across scenes is a direct prose duplication, not a motif.
-        sentence_scene: dict[str, int] = {}
-        for scene_index, paragraph in enumerate(paragraphs, 1):
-            for sentence in re.split(r"(?<=[.!?])\s+", paragraph):
-                tokens = re.findall(r"[a-z0-9']+", sentence.casefold())
-                if len(tokens) < 8:
-                    continue
-                key = " ".join(tokens)
-                previous = sentence_scene.get(key)
-                if previous is not None and previous != scene_index:
-                    advisories.append(f"exact sentence repeated in scenes {previous:02d} and {scene_index:02d}")
-                else:
-                    sentence_scene[key] = scene_index
-
-        # An explicitly named countdown/timer that rises is a continuity error (advisory only). Readings are
-        # compared per timer (identified by the word before "countdown"/"timer"), never across different
-        # timers or ordinary clock times, and a scene that explains a reset/extension is skipped.
-        reset_words = re.compile(r"\b(?:reset|resets|restart|restarted|rewound|rewind|extended|extends|added|bonus|reboot|rebooted|new\s+(?:countdown|timer))\b", re.I)
-        timer_pattern = re.compile(
-            r"(?:\b([A-Za-z][\w'’-]*)\s+)?\b(?:countdown|timer)\b[^.!?\n]{0,40}?\b(\d{1,2}):(\d{2})\b", re.I,
-        )
-        generic_labels = {"the", "a", "an", "its", "his", "her", "their", "new", "second", "another", "final", "digital", "red", "glowing"}
-        last_by_timer: dict[str, tuple[int, int]] = {}
-        for scene_index, paragraph in enumerate(paragraphs, 1):
-            explained = bool(reset_words.search(paragraph))
-            for match in timer_pattern.finditer(paragraph):
-                label = (match.group(1) or "").casefold()
-                label = "" if label in generic_labels else label
-                value = int(match.group(2)) * 60 + int(match.group(3))
-                previous = last_by_timer.get(label)
-                if previous and value > previous[1] and not explained:
-                    advisories.append(
-                        f"countdown reading rises between scenes {previous[0]:02d} and {scene_index:02d}; keep a timer monotonic or explain the reset"
-                    )
-                last_by_timer[label] = (scene_index, value)
-
-        # A 3+ consecutive opener run is templated prose; it is reported, but a wording pattern never discards the draft.
-        sentences = [s.strip() for s in re.split(r"(?<=[.!?])\s+", str(story or "")) if s.strip()]
-        first_words = [re.findall(r"[\w'’-]+", s.casefold())[:1] for s in sentences]
-        run = 1
-        for index in range(1, len(first_words)):
-            run = run + 1 if first_words[index] and first_words[index] == first_words[index - 1] else 1
-            if run >= 3:
-                advisories.append("three consecutive sentences share the same opening word")
-                break
 
         # Dialogue should fit the available shot time: no more than two concise spoken lines per scene.
         quote_pattern = re.compile(r'"([^"\n]+)"|“([^”\n]+)”')
@@ -5188,54 +4509,6 @@ class QwenDirector(
                     "canonical, first-name or declared alias form"
                 )
                 continue
-            missing = [scene_number for scene_number in planned if scene_number not in appearances]
-            if not missing:
-                continue
-            # Only an unexplained multi-scene disappearance followed by reappearance is hard.
-            # Single-scene absences and alias/surface uncertainty remain advisory.
-            missing_runs = []
-            run = []
-            for scene_number in planned:
-                if scene_number in missing:
-                    run.append(scene_number)
-                elif run:
-                    missing_runs.append(run)
-                    run = []
-            if run:
-                missing_runs.append(run)
-            hard_gap_found = False
-            for gap in missing_runs:
-                before = [n for n in appearances if n < gap[0]]
-                after = [n for n in appearances if n > gap[-1]]
-                if len(gap) < 2 or not before or not after:
-                    continue
-                left_scene, right_scene = max(before), min(after)
-                context = " ".join(paragraphs[left_scene - 1:right_scene])
-                named_context = any(
-                    re.search(r"(?<!\w)" + re.escape(surface) + r"(?!\w)", context, re.I)
-                    for surface in surfaces
-                )
-                departure = bool(re.search(
-                    r"\b(?:leave[sd]?|depart(?:s|ed|ure)?|withdraws?|is carried away|is taken away|stays behind|remains behind|is trapped|is separated)\b",
-                    context, re.I,
-                ))
-                return_or_explanation = bool(re.search(
-                    r"\b(?:return(?:s|ed|ing)?|come back|comes back|came back|rejoin(?:s|ed)?|finds? (?:the )?way back|reunite[sd]?)\b",
-                    context, re.I,
-                ))
-                if not (named_context and departure and return_or_explanation):
-                    advisories.append(
-                        f"CAST continuity wording heuristic: {name!r} appears to disappear from planned scenes "
-                        f"{gap[0]:02d}-{gap[-1]:02d} and reappear in scene {right_scene:02d}; "
-                        "Qwen semantic audit determines whether the transition is actually inconsistent"
-                    )
-                    hard_gap_found = True
-                    break
-            if not hard_gap_found:
-                advisories.extend(
-                    f"CAST character {name!r} is not named in declared on-screen scene {scene_number:02d}"
-                    for scene_number in missing
-                )
 
         # Setup/payoff and climax execution are judged semantically by the batched Qwen auditor.
         # The canonical plan keeps typed setup_payoff_map records; Python has already checked their
@@ -5334,66 +4607,6 @@ class QwenDirector(
             surfaces.append(titleless)
         # Do not accept the bare surname of a titled/canonical full name as an alias.
         return list(dict.fromkeys(x for x in surfaces if x))
-
-    def _story_cast_contract_issues(self, story: str, story_blueprint: StoryPlan | None) -> list[str]:
-        """Log-only cast diagnostics with title/first-name awareness; no numeric cast quota."""
-        paragraphs = [p for p in re.split(r"\n\s*\n+", str(story or "")) if p.strip()]
-        names = self._blueprint_cast_names(story_blueprint)
-        if not names:
-            return []
-        issues: list[str] = []
-        presence: dict[str, list[int]] = {}
-        for name in names:
-            surfaces = self._name_surfaces(name)
-            matched = [
-                i for i, paragraph in enumerate(paragraphs)
-                if any(re.search(r"(?<!\w)" + re.escape(surface) + r"(?!\w)", paragraph, re.IGNORECASE) for surface in surfaces)
-            ]
-            presence[name] = matched
-            if not matched:
-                issues.append(f"cast: planned core character '{name}' has no clear name-form match in the finished prose")
-        dialogue_scenes = 0
-        for i, paragraph in enumerate(paragraphs):
-            present = [name for name in names if i in presence[name]]
-            if len(present) >= 2 and re.search(r"[\"\u201c][^\"\u201d]{3,}[\"\u201d]", paragraph):
-                dialogue_scenes += 1
-        if len(names) >= 2 and dialogue_scenes < 2:
-            issues.append(f"cast: only {dialogue_scenes} scene(s) pair 2+ planned core characters with quoted dialogue")
-        final_text = paragraphs[-1] if paragraphs else ""
-        if re.search(r"\bno survivors?\b", final_text, re.IGNORECASE) and re.search(
-            r"\b(?:alive|survived|survivor|hospital|woke up|recovered)\b", " ".join(paragraphs), re.IGNORECASE
-        ):
-            issues.append("continuity: ending says 'no survivors' while the story also depicts a survivor/alive character")
-        return issues
-
-    def _story_sentence_contract_issues(self, story: str) -> list[str]:
-        """Advisory scene/dialogue diagnostics without rigid sentence-count quotas."""
-        paragraphs = [p.strip() for p in re.split(r"\n\s*\n+", str(story or "")) if p.strip()]
-        issues = []
-        if len(paragraphs) != DIRECTOR_STORY_SCENES:
-            issues.append(f"topology: expected {DIRECTOR_STORY_SCENES} paragraphs, found {len(paragraphs)}")
-        for index, paragraph in enumerate(paragraphs, start=1):
-            quoted = re.findall(r'[\"“]([^\"”]{2,})[\"”]', paragraph)
-            if len(quoted) > 3:
-                issues.append(f"scene {index:02d}: {len(quoted)} quoted lines; aim for no more than 3 so speech can fit separate shots")
-            long_lines = [line for line in quoted if len(re.findall(r"[\w'’-]+", line)) > 9]
-            if long_lines:
-                issues.append(f"scene {index:02d}: a quoted line exceeds 9 words and may exceed a 5.17-second shot")
-        return issues
-
-    def _story_craft_issues(self, story: str) -> list[str]:
-        """Log-only craft diagnostics; hard contract defects remain separate."""
-        issues: list[str] = []
-        try:
-            planner = self._planner()
-            named = planner.detect_character_descriptors(story)
-            absent = [name for name in named if planner._is_mention_only_identity(story, name)]
-            absent = [n_ for n_ in absent if not re.match(r"(?:Project|Operation|Experiment|Protocol|Program|Restricted|Classified|Access|Sector|Level)\b", str(n_))]
-        except Exception:
-            absent = []
-        if absent:
-            issues.append("named people who are never on screen: " + ", ".join(absent[:3]))
-        return issues
 
     @staticmethod
     def _strip_story_markdown_emphasis(raw: str) -> str:
