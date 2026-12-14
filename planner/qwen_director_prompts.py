@@ -593,7 +593,7 @@ class QwenDirectorPromptMixin:
             - `state_events`: a sparse ledger of plot-critical transitions only. Each record has scene, kind, entity, actor,
               from_state, to_state and cause. Kinds are object_custody, object_condition, knowledge_acquisition,
               character_location and character_fate. Use canonical CAST names for character entities/actors. Record only
-              changes that later scenes must respect; do not inventory routine props or routine movement. Return [] if none.
+              changes that later scenes must respect; do not inventory routine props or routine movement. At most 10 records; return [] if none.
             - `opening`: location and present (array).
             - `scenes`: exactly {n} objects in order. Each has purpose, on_screen_present (array), event,
               exit_location, exit_present (array) and next_cause. `purpose` must clearly state the specific dramatic
