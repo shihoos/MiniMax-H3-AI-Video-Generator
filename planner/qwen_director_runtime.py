@@ -20,6 +20,7 @@ from pathlib import Path
 import requests
 
 from planner.config import (
+    DIRECTOR_STORY_PLAN_THINKING_BUDGET,
     DIRECTOR_KAGGLE_INPUT_ROOT,
     DIRECTOR_MAX_TOKENS,
     DIRECTOR_MODEL_ENV,
@@ -1682,7 +1683,7 @@ class QwenDirectorRuntimeMixin:
                         "model": model_name,
                         "messages": [{"role": "user", "content": "Say OK."}],
                         "max_tokens": 5,
-                        "thinking_token_budget": 1280,
+                        "thinking_token_budget": int(DIRECTOR_STORY_PLAN_THINKING_BUDGET),
                         "temperature": DIRECTOR_STORY_THINKING_TEMPERATURE,
                         "top_p": DIRECTOR_STORY_THINKING_TOP_P,
                         "top_k": DIRECTOR_STORY_THINKING_TOP_K,
@@ -1764,32 +1765,6 @@ class QwenDirectorRuntimeMixin:
                     "Failed to initialize Qwen3-14B-AWQ vLLM director. "
                     f"Model: {self._model_path}\nError: {exc}"
                 ) from exc
-
-    def _shutdown_vllm(self) -> None:
-        global _SHARED_VLLM_PROCESS, _SHARED_VLLM_LOG_HANDLE
-        with _SHARED_VLLM_LOCK:
-            process = _SHARED_VLLM_PROCESS
-            _SHARED_VLLM_PROCESS = None
-
-            if process is not None:
-                try:
-                    if process.poll() is None:
-                        process.terminate()
-                        try:
-                            process.wait(timeout=15)
-                        except subprocess.TimeoutExpired:
-                            process.kill()
-                            process.wait(timeout=5)
-                except Exception:
-                    pass
-
-            log_handle = _SHARED_VLLM_LOG_HANDLE
-            _SHARED_VLLM_LOG_HANDLE = None
-            if log_handle is not None:
-                try:
-                    log_handle.close()
-                except Exception:
-                    pass
 
     def unload(
         self,
