@@ -1789,8 +1789,7 @@ def test_architect_and_author_get_only_informed_hard_gate_revisions():
 
 def test_scene_boundaries_are_derived_and_wording_differences_are_not_findings():
     import json
-    from planner.config import AI_STORY_MODE, DIRECTOR_STORY_SCENES as N
-    from planner.qwen_director import QwenDirector
+    from planner.config import DIRECTOR_STORY_SCENES as N
     from planner.story_blueprint_schema import blueprint_json_schema, render_blueprint_text, resolve_scenes
     from planner.story_contracts import parse_scene_state, split_contract_findings, validate_blueprint_state_contract
     data = _blueprint_json_from_fixture()
@@ -1820,7 +1819,6 @@ def test_scene_boundaries_are_derived_and_wording_differences_are_not_findings()
 
 def test_a_cut_off_draft_is_rewritten_with_pacing_not_expanded_as_if_complete():
     from planner.qwen_director import QwenDirector
-    from planner.config import DIRECTOR_STORY_SCENES
     # Three paragraphs per scene: four cut-off scenes look like twelve paragraphs, but they are not a short full story.
     cut = "\n\n".join(
         f"[[SCENE_{i:02d}]] " + "\n\n".join(" ".join(["word"] * 200) for _ in range(3)) for i in range(1, 5)
@@ -1858,7 +1856,6 @@ def test_story_minimum_is_a_hard_floor_with_one_conditional_revision():
             return result, generated, calls, None
         except RuntimeError as exc:
             return None, False, calls, str(exc)
-    floor_words = (STORY_MIN_WORDS + DIRECTOR_STORY_SCENES - 1) // DIRECTOR_STORY_SCENES
     accepted_result, accepted_generated, accepted_calls, accepted_error = run(120)
     _assert(STORY_MIN_WORDS == STORY_ACCEPT_MIN_WORDS == 1400,
             f"story floor and acceptance minimum must both be 1,400: {STORY_MIN_WORDS}, {STORY_ACCEPT_MIN_WORDS}")
@@ -2712,7 +2709,7 @@ def test_continuity_ledger_is_derived_from_authoritative_json_state():
     import json
     from planner.config import DIRECTOR_STORY_SCENES
     from planner.qwen_director import QwenDirector
-    from planner.story_blueprint_schema import blueprint_json_schema, derive_continuity_ledger, render_blueprint_text
+    from planner.story_blueprint_schema import blueprint_json_schema, derive_continuity_ledger
     data = _blueprint_json_from_fixture()
     data["continuity_ledger"] = "none"
     ledger = derive_continuity_ledger(data)
@@ -2720,8 +2717,6 @@ def test_continuity_ledger_is_derived_from_authoritative_json_state():
     _assert(35 <= len(words) <= 70, f"derived continuity ledger must satisfy the 35-70 word range: {len(words)} {ledger!r}")
     _assert("Ines Vale" in ledger and "original shipping ledger" in ledger.lower(),
             f"derived ledger must include protagonist and declared plot-critical objects: {ledger!r}")
-    import json
-    from planner.qwen_director import QwenDirector
     text = QwenDirector._plan_from_raw(json.dumps(data)).render()
     rendered = next(line for line in text.splitlines() if line.startswith("CONTINUITY_LEDGER:"))
     _assert(rendered.split(":", 1)[1].strip() == ledger,
@@ -2824,39 +2819,6 @@ def test_story_purpose_contract_does_not_enforce_arbitrary_word_count():
             f"PURPOSE must be meaningful but not rejected by an arbitrary word-count rule: {findings!r}")
 
 
-def test_legacy_none_ledger_is_replaced_before_normalization_and_does_not_trigger_revision():
-    import json
-    from planner.config import DIRECTOR_STORY_SCENES
-    from planner.qwen_director import QwenDirector
-    from planner.story_blueprint_schema import blueprint_json_schema, render_blueprint_text
-    data = _blueprint_json_from_fixture()
-    data["continuity_ledger"] = "none"  # exact failure mode from the 2026-11-15 trace
-    schema = blueprint_json_schema(DIRECTOR_STORY_SCENES)
-    _assert("continuity_ledger" not in schema["properties"] and "continuity_ledger" not in schema["required"],
-            "Qwen schema must not require or accept a model-authored redundant ledger")
-    blueprint = QwenDirector._plan_from_raw(json.dumps(data))
-    ledger = next(line.split(":", 1)[1].strip() for line in str(blueprint).splitlines() if line.startswith("CONTINUITY_LEDGER:"))
-    _assert(len(re.findall(r"\b[\w'’-]+\b", ledger)) >= 35 and ledger.casefold() != "none",
-            f"renderer must derive a meaningful ledger even when an old/raw response says none: {ledger!r}")
-    normalized = _rendered(blueprint, DIRECTOR_STORY_SCENES)
-    _assert("CONTINUITY_LEDGER: none" not in normalized,
-            "the exact traced one-word ledger must be replaced before the normalization floor runs")
-    fields = QwenDirector._patch_affected_plot_fields([
-        "Story Architect field CONTINUITY_LEDGER is underdeveloped (1 words; minimum 21)."
-    ])
-    _assert(fields == [], "a derived ledger failure must not be sent to a Qwen scene patch")
-
-
-def test_scene10_climax_reference_does_not_request_global_choice_rewrite():
-    from planner.qwen_director import QwenDirector
-    finding = "scene 10 EVENT does not enact a distinctive option from CLIMAX_CHOICE; show the protagonist's action."
-    _assert(QwenDirector._patch_affected_plot_fields([finding]) == [],
-            "a Scene 10 execution defect must patch Scene 10, not rewrite the global CLIMAX_CHOICE")
-    _assert(QwenDirector._patch_affected_scenes([finding], {}) == [10],
-            "the corresponding scene finding must route to Scene 10")
-
-
-
 def test_dead_character_is_removed_from_every_later_presence_list_without_a_model_call():
     from contextlib import redirect_stdout
     from io import StringIO
@@ -2895,7 +2857,6 @@ def test_dead_character_is_removed_from_every_later_presence_list_without_a_mode
 
 
 def test_architect_map_stays_put_without_grounded_repair_and_fate_reconciles_without_a_model_call():
-    import copy
     from contextlib import redirect_stdout
     from io import StringIO
     from tempfile import TemporaryDirectory
@@ -3154,35 +3115,6 @@ def test_architect_budget_preflight_failure_is_not_retried_six_times():
             f"a blocked preflight must be reported as zero model patch requests: {result!r}")
 
 
-def test_global_field_only_revision_does_not_require_a_scene_number():
-    import json
-    from tempfile import TemporaryDirectory
-    from planner.config import AI_STORY_MODE, DIRECTOR_N_CTX
-    from planner.qwen_director import QwenDirector
-
-    director = QwenDirector.__new__(QwenDirector)
-    with TemporaryDirectory() as tmp:
-        director.project_root = Path(tmp)
-        director._available_output_tokens = lambda *args, **kwargs: (300, 5000)
-        director._save_story_run_diagnostics = lambda **kwargs: None
-        director._chat_text = lambda *args, **kwargs: json.dumps({
-            "scenes": [],
-            "plot_fields": {
-                "story_engine": "The harbor tide clock and paper cargo chain reveal the altered rescue route."
-            },
-        })
-        data = _blueprint_json_from_fixture()
-        result = director._patch_story_blueprint(
-            AI_STORY_MODE,
-            "A harbor surveyor must recover the original shipping ledger before the flood.",
-            data,
-            ["Story Architect field STORY_ENGINE is underdeveloped (2 words; minimum 6)."],
-        )
-        _assert("STORY_ENGINE: The harbor tide clock and paper cargo chain" in str(result),
-                "a global-field-only rejection must be repaired without requiring a scene identifier")
-        _assert("CONTINUITY_LEDGER: none" not in str(result),
-                "global-field patching must continue to derive the application-owned continuity ledger")
-
 # ── Runner ────────────────────────────────────────────────────────────────
 
 def test_director_checkpoint_is_accepted_by_orchestrator_resume():
@@ -3237,10 +3169,7 @@ def test_critic_cannot_break_cinematic_coverage():
 
 
 def test_story_contract_regressions_found_by_audit():
-    from planner.story_contracts import (
-        audit_story_against_blueprint, validate_blueprint_state_contract,
-        parse_cast, split_contract_findings,
-    )
+    from planner.story_contracts import audit_story_against_blueprint, validate_blueprint_state_contract, parse_cast
 
     ranked = _story_blueprint_fixture().replace(
         "CAST: Ines Vale (", "CAST: Lieutenant Ines Vale (", 1
@@ -3466,9 +3395,7 @@ def test_canonical_plan_and_its_structure_are_immutable():
 
 
 def test_architect_beat_length_gate_is_tolerant_but_not_empty():
-    from planner.qwen_director import QwenDirector
     from planner.config import DIRECTOR_STORY_SCENES as N, STORY_PLAN_BEAT_MIN_WORDS
-    director = QwenDirector.__new__(QwenDirector)
     lines = _story_blueprint_fixture(N).splitlines()
     short = ("SCENE 01: ENTRY_LOCATION=archive; ENTRY_PRESENT=Ines; ON_SCREEN_PRESENT=Ines; ENTRY_KNOWS=ledger duplicated; "
              "ENTRY_OBJECTS=ledger; EVENT=Ines checks the pressure mark and records a discrepancy; EXIT_LOCATION=archive; "
@@ -3577,9 +3504,7 @@ def test_optional_plot_fields_accept_every_way_of_saying_none():
 
 def test_cast_and_state_ledger_are_reconciled_like_the_real_failure():
     from planner.config import DIRECTOR_STORY_SCENES as N
-    from planner.qwen_director import QwenDirector
     from planner.story_contracts import parse_cast, validate_blueprint_state_contract
-    director = QwenDirector.__new__(QwenDirector)
     lines = _story_blueprint_fixture(N).splitlines()
     lines[0] = (
         "CAST: Dr. Elara Voss (protagonist; wants to recover the original shipping ledger before the flood; pressure fears exposing "
@@ -3616,9 +3541,7 @@ def test_cast_and_state_ledger_are_reconciled_like_the_real_failure():
 
 def test_second_real_failure_surnames_call_signs_final_cause_and_connectors():
     from planner.config import DIRECTOR_STORY_SCENES as N
-    from planner.qwen_director import QwenDirector
     from planner.story_contracts import parse_cast, validate_blueprint_state_contract
-    director = QwenDirector.__new__(QwenDirector)
     lines = _story_blueprint_fixture(N).splitlines()
     lines[0] = (
         "CAST: Elara Voss (lead engineer; wants to recover the original shipping ledger before the flood; pressure fears exposing her own "
@@ -3664,9 +3587,7 @@ def test_second_real_failure_surnames_call_signs_final_cause_and_connectors():
 
 def test_third_real_failure_semantic_handoffs_block_and_death_scene_is_kept():
     from planner.config import DIRECTOR_STORY_SCENES as N
-    from planner.qwen_director import QwenDirector
     from planner.story_contracts import parse_cast, split_contract_findings, validate_blueprint_state_contract
-    director = QwenDirector.__new__(QwenDirector)
     lines = _story_blueprint_fixture(N).splitlines()
     lines[0] = (
         "CAST: Ines Vale (lead engineer; wants to recover the original shipping ledger before the flood; pressure fears exposing her own "
@@ -3701,7 +3622,7 @@ def test_legacy_none_ledger_is_replaced_before_normalization_and_does_not_trigge
     import json
     from planner.config import DIRECTOR_STORY_SCENES
     from planner.qwen_director import QwenDirector
-    from planner.story_blueprint_schema import blueprint_json_schema, render_blueprint_text
+    from planner.story_blueprint_schema import blueprint_json_schema
     data = _blueprint_json_from_fixture()
     data["continuity_ledger"] = "none"  # exact failure mode from the 2026-11-15 trace
     schema = blueprint_json_schema(DIRECTOR_STORY_SCENES)
@@ -3732,7 +3653,7 @@ def test_scene10_climax_reference_does_not_request_global_choice_rewrite():
 def test_global_field_only_revision_does_not_require_a_scene_number():
     import json
     from tempfile import TemporaryDirectory
-    from planner.config import AI_STORY_MODE, DIRECTOR_N_CTX
+    from planner.config import AI_STORY_MODE
     from planner.qwen_director import QwenDirector
 
     director = QwenDirector.__new__(QwenDirector)
@@ -3895,6 +3816,30 @@ def test_unverified_audit_is_recorded_not_passed_and_state_event_cap_is_reported
     _assert(f'"maxItems": {STATE_EVENT_LIMIT}' in schema, "the schema cap must come from the reported limit")
     _assert("architect_state_events" in inspect.getsource(QwenDirector._save_story_run_diagnostics),
             "diagnostics must report whether the Architect reached the state-event cap")
+
+
+def test_character_detection_regression_cases_hold():
+    """Capitalised places and sentence-initial words are not characters; real names are found."""
+    planner = _planner()
+    for story, expected in planner.character_detection_regression_cases():
+        found = set(planner.detect_character_descriptors(story))
+        _assert(found == expected, f"character detection for {story[:48]!r}: expected {sorted(expected)}, got {sorted(found)}")
+
+
+def test_story_audit_required_switch_treats_empty_as_off():
+    import os
+    from planner.qwen_director import _story_audit_required
+    previous = os.environ.pop("H3_DIRECTOR_STORY_AUDIT_REQUIRED", None)
+    try:
+        for value, expected in (("", False), ("0", False), ("false", False), ("OFF", False), ("1", True), ("true", True), ("yes", True)):
+            os.environ["H3_DIRECTOR_STORY_AUDIT_REQUIRED"] = value
+            _assert(_story_audit_required() is expected, f"audit-required switch value {value!r} must be {expected}")
+        del os.environ["H3_DIRECTOR_STORY_AUDIT_REQUIRED"]
+        _assert(_story_audit_required() is False, "an unset audit-required switch keeps the audit advisory")
+    finally:
+        os.environ.pop("H3_DIRECTOR_STORY_AUDIT_REQUIRED", None)
+        if previous is not None:
+            os.environ["H3_DIRECTOR_STORY_AUDIT_REQUIRED"] = previous
 
 
 def test_canonical_plan_keeps_typed_setup_payoff_and_sparse_state_events():
@@ -4090,6 +4035,10 @@ def main():
         test_semantic_story_audit_requires_exact_story_and_plan_evidence,
         test_wording_alone_never_rejects_a_valid_plan,
         test_semantic_audit_quote_must_come_from_the_scene_it_names,
+        test_a_cut_off_draft_is_rewritten_with_pacing_not_expanded_as_if_complete,
+        test_architect_scene_purpose_is_preserved_through_shot_director_metadata,
+        test_story_audit_required_switch_treats_empty_as_off,
+        test_character_detection_regression_cases_hold,
         test_unverified_audit_is_recorded_not_passed_and_state_event_cap_is_reported,
         test_story_vs_story_contradiction_needs_two_exact_quotes_the_earlier_from_an_earlier_scene,
         test_canonical_plan_keeps_typed_setup_payoff_and_sparse_state_events,
