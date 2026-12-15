@@ -1189,50 +1189,6 @@ class ProductionOrchestrator:
 
         return state
 
-    def resume_production_plan(
-        self,
-        session_id: str,
-    ) -> dict:
-        store = self._checkpoint_store()
-        state = store.load(
-            session_id
-        )
-
-        mode = str(
-            state.get("mode", "") or ""
-        ).strip()
-
-        original_user_input = str(
-            state.get(
-                "user_input",
-                "",
-            )
-            or ""
-        ).strip()
-
-        if not original_user_input:
-            raise RuntimeError(
-                "Checkpoint is missing the original user input."
-            )
-
-        return self.create_production_plan(
-            mode=mode,
-            user_input=original_user_input,
-            workflow_mode=str(
-                state.get(
-                    "workflow_mode",
-                    WORKFLOW_AUTO,
-                )
-            ),
-            profile=str(
-                state.get(
-                    "profile",
-                    "base",
-                )
-            ),
-            resume_session_id=session_id,
-        )
-
     # ========================================================
     # PLAN
     # ========================================================
@@ -1452,9 +1408,11 @@ class ProductionOrchestrator:
             characters,
         )
 
+        source_dialogue = DialogueTimeline.snapshot_source_dialogue(plan)
         DialogueTimeline(
             character_dicts
         ).apply_to_plan(plan)
+        DialogueTimeline.assert_source_dialogue_preserved(plan, source_dialogue)
 
         ledger = ContinuityLedger(
             self.project_root,
