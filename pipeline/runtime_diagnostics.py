@@ -134,12 +134,6 @@ class RuntimeDiagnostics:
                 "reserve_vram_gb": profile.reserve_vram_gb,
                 "gpu_id": gpu_id,
                 "reason": profile.reason,
-                "execution_policy": {
-                    "production": True,
-                    "preview": True,
-                    "retake": True,
-                    "diagnostic": True,
-                },
             },
             "platform": platform.platform(),
             "gradio": self._version("gradio"),
@@ -155,6 +149,11 @@ class RuntimeDiagnostics:
             "environment": self._safe_environment(),
             "nvidia_smi": self._command(["nvidia-smi", "--query-gpu=index,name,memory.total,driver_version", "--format=csv,noheader"]),
         }
+        try:
+            from execution.execution_policy import ExecutionPolicy
+            report["execution_policy"] = ExecutionPolicy.from_runtime(gpu_id=gpu_id).as_dict()
+        except Exception as exc:
+            report["execution_policy"] = f"unavailable: {exc}"
         try:
             import torch
             report["torch"] = str(torch.__version__)
