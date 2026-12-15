@@ -796,15 +796,6 @@ class H3ContextIRCompiler:
         return str(context_ir["context_ir_input"]).strip()
 
     @classmethod
-    def workflow_prompt(cls, context_ir: dict[str, Any]) -> str:
-        """Return the exact local semantic prompt consumed by H3.
-
-        Kept as a compatibility alias for callers that previously used the
-        workflow-boundary helper. No runtime marker or external service is used.
-        """
-        return cls.input_prompt(context_ir)
-
-    @classmethod
     def prompt(cls, context_ir: dict[str, Any]) -> str:
         return cls.input_prompt(context_ir)
 
