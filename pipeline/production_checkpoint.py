@@ -376,43 +376,6 @@ class ProductionCheckpoint:
             self._save_unlocked(session_id, return_state)
             return return_state
 
-    def mark_rendering(
-        self,
-        session_id: str,
-        current_scene_id: str = "",
-        completed_shot_ids: list[str] | None = None,
-    ) -> dict[str, Any]:
-        return self.update(
-            session_id,
-            {
-                "status": "rendering",
-                "stage": "rendering",
-                "current_scene_id": current_scene_id,
-                "completed_shot_ids": list(completed_shot_ids or []),
-                "error": "",
-            },
-        )
-
-    def mark_failed(
-        self,
-        session_id: str,
-        *,
-        error: str,
-        stage: str = "rendering",
-        current_scene_id: str = "",
-        completed_shot_ids: list[str] | None = None,
-    ) -> dict[str, Any]:
-        return self.update(
-            session_id,
-            {
-                "status": "failed",
-                "stage": stage,
-                "current_scene_id": current_scene_id,
-                "completed_shot_ids": list(completed_shot_ids or []),
-                "error": str(error or ""),
-            },
-        )
-
     def mark_completed(
         self,
         session_id: str,
@@ -433,36 +396,3 @@ class ProductionCheckpoint:
                 "error": "",
             },
         )
-
-    def list_sessions(self) -> list[str]:
-        if not self.root.exists():
-            return []
-        result = []
-        for path in self.root.iterdir():
-            if path.is_dir() and (path / self.FILENAME).is_file():
-                result.append(path.name)
-        result.sort(
-            key=lambda sid: (self.path(sid).stat().st_mtime, sid),
-            reverse=True,
-        )
-        return result
-
-    def latest_resumable(self, mode: str, user_input: str) -> dict[str, Any] | None:
-        wanted_hash = self.digest_text(user_input)
-        for sid in self.list_sessions():
-            try:
-                state = self.load(sid)
-            except (OSError, RuntimeError, ValueError, TypeError):
-                continue
-            if state.get("status") not in {"ready", "running", "rendering", "interrupted", "failed"}:
-                continue
-            if state.get("mode") != mode:
-                continue
-            if state.get("user_input_sha256") != wanted_hash:
-                continue
-            if not state.get("plan_sha256"):
-                # Never surface a legacy checkpoint as a safe resume candidate.
-                continue
-            state["session_id"] = sid
-            return state
-        return None
