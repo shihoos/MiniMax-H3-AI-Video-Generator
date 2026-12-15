@@ -191,7 +191,6 @@ def verify_runtime_config() -> None:
     config = yaml.safe_load(RUNTIME.read_text(encoding="utf-8")) or {}
     comfy = config.get("comfyui", {}) or {}
     director = config.get("director", {}) or {}
-    pytorch = config.get("pytorch", {}) or {}
 
     # Versions are owned by runtime_versions.yaml + requirements.txt; verify they agree with each
     # other and that no code re-pins them, instead of repeating literals here.
