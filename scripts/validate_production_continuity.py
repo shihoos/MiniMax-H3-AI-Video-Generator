@@ -145,7 +145,32 @@ def main() -> None:
         "characters": characters,
         "shots": [first, second],
     }
+    source_dialogue = DialogueTimeline.snapshot_source_dialogue(plan)
     DialogueTimeline(characters).apply_to_plan(plan)
+    DialogueTimeline.assert_source_dialogue_preserved(plan, source_dialogue)
+
+    # The guard must pass for odd-but-legal text (whitespace, newlines, curly quotes,
+    # several events) and must fail closed when dialogue is dropped or altered.
+    import copy
+    for variant in ('  "padded"  ', 'line one\nline two', "\u201cWe have to go now.\u201d", "ok"):
+        trial = {"production_id": "validation", "characters": characters,
+                 "shots": [copy.deepcopy(first), copy.deepcopy(second)]}
+        trial["shots"][0]["dialogue_events"][0]["text"] = variant
+        snap = DialogueTimeline.snapshot_source_dialogue(trial)
+        DialogueTimeline(characters).apply_to_plan(trial)
+        DialogueTimeline.assert_source_dialogue_preserved(trial, snap)
+    for tamper in ("drop", "alter"):
+        broken = copy.deepcopy(plan)
+        if tamper == "drop":
+            broken["shots"][0]["dialogue_events"] = []
+        else:
+            broken["shots"][0]["dialogue_events"][0]["text"] += " (edited)"
+        try:
+            DialogueTimeline.assert_source_dialogue_preserved(broken, source_dialogue)
+        except ValueError:
+            pass
+        else:
+            raise AssertionError(f"dialogue guard accepted a {tamper}ped dialogue event")
 
     with tempfile.TemporaryDirectory() as tmp:
         root = Path(tmp)
