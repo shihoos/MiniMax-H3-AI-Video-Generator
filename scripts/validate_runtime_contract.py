@@ -462,7 +462,6 @@ def _validate_runtime_configuration_contract(runtime: dict) -> None:
             "Runtime manifest contains retired, unconsumed configuration fields: "
             + ", ".join(active_retired)
         )
-    pytorch = dict(runtime.get("pytorch", {}) or {})
     if comfy.get("h3_vae_decoder_dtype_patch") is not True:
         raise RuntimeError("The H3 VAE dtype guard must remain enabled.")
     # Versions live ONLY in runtime_versions.yaml + requirements.txt. Check that those agree with each
