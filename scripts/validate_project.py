@@ -1756,7 +1756,6 @@ def validate_execution_runtime_contracts() -> None:
     import inspect
 
     metrics_path = ROOT / "execution" / "metrics.py"
-    shot_path = ROOT / "execution" / "shot_executor.py"
     runner_path = ROOT / "execution" / "production_runner.py"
 
     require(metrics_path.is_file(), "execution/metrics.py is missing.")
