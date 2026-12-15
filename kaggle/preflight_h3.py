@@ -316,7 +316,8 @@ def check_director() -> None:
     speculator = find_director_speculator()
     print("DIRECTOR MODEL:", model)
     print("DIRECTOR SPECULATOR:", speculator)
-    director = load_yaml(RUNTIME_MANIFEST).get("director", {}) or {}
+    runtime = load_yaml(RUNTIME_MANIFEST)
+    director = runtime.get("director", {}) or {}
     version = str(director.get("vllm_version", "") or "").strip()
     if not re.fullmatch(r"\d+\.\d+\.\d+", version):
         raise RuntimeError(f"runtime_versions.yaml director.vllm_version must be X.Y.Z, got {version!r}.")
