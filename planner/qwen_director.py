@@ -28,14 +28,11 @@ from planner.story_contracts import (
     parse_scene_state,
     ensure_cinematic_coverage,
     validate_blueprint_state_contract,
-    _distinctive_plot_tokens,
     _fields_and_beats,
     _name_is_present,
-    word_tokens,
     SceneRecord,
     StoryPlan,
     build_plan,
-    cast_from_plan_data,
     validate_cinematic_coverage,
 )
 from pipeline.production_checkpoint import ProductionCheckpoint
@@ -97,6 +94,11 @@ from planner.qwen_director_sanitize import QwenDirectorSanitizeMixin
 
 
 
+
+
+def _story_audit_required() -> bool:
+    """H3_DIRECTOR_STORY_AUDIT_REQUIRED: unset, empty, 0, false, no or off keep the audit advisory; anything else makes it strict."""
+    return str(os.environ.get("H3_DIRECTOR_STORY_AUDIT_REQUIRED", "") or "").strip().casefold() not in {"", "0", "false", "no", "off"}
 
 class QwenDirector(
     QwenDirectorRuntimeMixin,
@@ -276,9 +278,10 @@ class QwenDirector(
         self._story_run_started_at = time.perf_counter()
         # One seed per story run. AI Story draws it once (or takes H3_DIRECTOR_RUN_SEED to replay a run) and every
         # stage derives its own seed from it, so a logged run can be reproduced. Expand keeps the fixed runtime seed.
-        from planner.qwen_director_runtime import DIRECTOR_VLLM_SEED
 
         override = str(os.environ.get("H3_DIRECTOR_RUN_SEED", "")).strip()
+        from planner.qwen_director_runtime import DIRECTOR_VLLM_SEED
+
         resume_director_plan = (resume_state or {}).get("director_plan", {}) or {}
         try:
             saved_run_seed = int(resume_director_plan.get("_director_run_seed", 0) or 0)
@@ -2591,7 +2594,6 @@ class QwenDirector(
         never re-emitted, so they cannot drift, and entry state is re-derived from each previous exit.
         """
         import copy
-        from planner.qwen_director_runtime import DIRECTOR_VLLM_SEED
         from planner.story_blueprint_schema import resolve_scenes
 
         call_name = "ai_story_architecture_patch" if mode == AI_STORY_MODE else "expand_story_architecture_patch"
@@ -2926,20 +2928,17 @@ class QwenDirector(
         map_problems = [str(p) for p in problems if "SETUP_PAYOFF_MAP" in str(p)]
         other_problems = [p for p in problems if "SETUP_PAYOFF_MAP" not in str(p)]
         map_scenes: set[int] = set()
-        parsed_map_target = False
         for problem in map_problems:
             plant = re.search(r"SETUP_PAYOFF_MAP plant in scene\s+0*(\d+)", problem, re.I)
             if plant:
                 number = int(plant.group(1))
                 if 1 <= number <= total:
                     map_scenes.add(number)
-                parsed_map_target = True
             payoff = re.search(r"SETUP_PAYOFF_MAP payoff in scene\s+0*(\d+)", problem, re.I)
             if payoff:
                 number = int(payoff.group(1))
                 if 1 <= number <= total:
                     map_scenes.add(number)
-                parsed_map_target = True
             # A linked-evidence failure says the payoff EVENT is wrong. Keep the plant
             # scene untouched unless it also has its own explicit plant finding.
             linked = re.search(
@@ -2951,7 +2950,6 @@ class QwenDirector(
                 number = int(linked.group(1))
                 if 1 <= number <= total:
                     map_scenes.add(number)
-                parsed_map_target = True
             if not any((plant, payoff, linked)):
                 # Unknown map-level findings have no safe scene-local target. Fall back
                 # only to endpoints named in this individual finding, not every pair.
@@ -3332,7 +3330,7 @@ class QwenDirector(
         source_character_names: list[str] | None = None,
     ) -> str:
         """Create one compact 12-scene plan with a hard Qwen reasoning-token budget."""
-        from planner.qwen_director_runtime import DIRECTOR_VLLM_SEED, StoryTruncated
+        from planner.qwen_director_runtime import StoryTruncated
 
         call_name = (
             "ai_story_architecture_pass"
@@ -3442,6 +3440,7 @@ class QwenDirector(
     def _stage_seed(self, mode: str, stage: str) -> int:
         """Deterministic per-stage sampling seed derived from the run root (Expand uses a fixed root)."""
         from planner.qwen_director_runtime import DIRECTOR_VLLM_SEED
+
 
         # Expand uses a fixed root seed, but every stage derives a distinct seed from it.
         run_seed = int(getattr(self, "_run_seed", None) or DIRECTOR_VLLM_SEED)
@@ -3649,7 +3648,7 @@ class QwenDirector(
         # (the judge is the same 14B model, so a single judgement must not discard a finished story).
         # With H3_DIRECTOR_STORY_AUDIT_REQUIRED=1 it stays fatal instead, so a known contradiction never reaches H3.
         if "SEMANTIC_AUDIT [" in text:
-            return str(os.environ.get("H3_DIRECTOR_STORY_AUDIT_REQUIRED", "0")).strip().casefold() not in {"0", "false", "no", "off"}
+            return _story_audit_required()
         if any(marker in text for marker in self._STRUCTURAL_STORY_FINDINGS):
             return True
         return not any(marker in text for marker in self._SEMANTIC_STORY_FINDINGS)
@@ -4069,7 +4068,7 @@ class QwenDirector(
         min_tokens: int, temperature: float, top_p: float,
     ) -> tuple[str, str]:
         """One non-thinking Author request. Returns (usable text, text as generated)."""
-        from planner.qwen_director_runtime import DIRECTOR_VLLM_SEED, StoryTruncated
+        from planner.qwen_director_runtime import StoryTruncated
 
         try:
             raw = self._chat_text(
@@ -4369,7 +4368,7 @@ class QwenDirector(
                     "rejected_findings": [f"{type(audit_exc).__name__}: {audit_exc}"],
                     "plan_fingerprint": story_blueprint.fingerprint,
                 }
-                if str(os.environ.get("H3_DIRECTOR_STORY_AUDIT_REQUIRED", "0")).strip().casefold() not in {"0", "false", "no", "off"}:
+                if _story_audit_required():
                     raise RuntimeError(
                         "Required Qwen semantic story audit could not complete (H3_DIRECTOR_STORY_AUDIT_REQUIRED=1): "
                         f"{type(audit_exc).__name__}: {audit_exc}"
@@ -4380,7 +4379,7 @@ class QwenDirector(
         if audit_ran and getattr(self, "_last_story_semantic_audit", {}).get("status") == "unverified_findings":
             # The judge reported something its exact-evidence check could not confirm: that is not a pass.
             note = "Qwen semantic story audit reported findings that failed evidence verification; story was not semantically verified."
-            if str(os.environ.get("H3_DIRECTOR_STORY_AUDIT_REQUIRED", "0")).strip().casefold() not in {"0", "false", "no", "off"}:
+            if _story_audit_required():
                 raise RuntimeError(failure_prefix + note + " (H3_DIRECTOR_STORY_AUDIT_REQUIRED=1)")
             self._last_story_quality_warnings.append(note)
         self._last_story_quality_errors = list(blocking)
