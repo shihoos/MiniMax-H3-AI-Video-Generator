@@ -379,25 +379,6 @@ _NONE_LIKE_RE = re.compile(
 )
 
 
-def cast_from_plan_data(data: dict, scene_count: int) -> list[dict[str, Any]]:
-    """The physical cast straight from the plan JSON, in the shape ``parse_cast`` returns; no text is built."""
-    scenes = resolve_scenes(data)
-    records, _gone = cast_records(data, scenes, scene_count)
-    fields = {"OPPOSITION": _clean(data.get("opposition"))}
-    cast: list[dict[str, Any]] = []
-    for record in records:
-        name = _TITLE_PREFIX_RE.sub("", record["name"]).strip() or record["name"]
-        record["name"] = name
-        metadata = cast_metadata(record)
-        if _NON_PERSON_KIND_RE.search(f"kind: {record['kind']}") or is_non_person_cast_entry(name, metadata, fields):
-            continue
-        if re.match(r"^(?:the|a|an)\s+\w", name, re.IGNORECASE):
-            continue
-        cast.append({"name": name, "aliases": list(record["aliases"]), "scenes": list(record["scenes"]),
-                     "fate": record["fate"], "metadata": metadata})
-    return cast
-
-
 def build_plan(data: dict, scene_count: int, beat_min_words: int, dropped: list[str] | None = None) -> StoryPlan:
     """Normalise the Architect's JSON into the canonical plan; nothing is serialised and re-parsed.
 
@@ -718,37 +699,6 @@ _PLOT_GENERIC_ANCHORS = {
     "control", "archive", "archives", "laboratory", "laboratories", "lab", "arctic",
     "storm", "experiment", "instability", "unstable", "result", "results", "consequence",
 }
-
-
-def _distinctive_plot_tokens(value: str, cast: list[dict[str, Any]]) -> set[str]:
-    """Return evidence/object/rule anchors, excluding cast names and generic story verbs/nouns."""
-    stripped = _strip_cast_surfaces(str(value or ""), cast)
-    return {
-        token for token in _stemmed_content_tokens(stripped)
-        if token not in _PLOT_GENERIC_ANCHORS and len(token) >= 4
-    }
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
 
 
 def validate_blueprint_state_contract(blueprint: StoryPlan, expected_scenes: int = 12) -> list[str]:
