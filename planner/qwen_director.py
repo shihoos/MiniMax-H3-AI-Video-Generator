@@ -29,7 +29,6 @@ from planner.story_contracts import (
     ensure_cinematic_coverage,
     validate_blueprint_state_contract,
     _fields_and_beats,
-    _name_is_present,
     SceneRecord,
     StoryPlan,
     build_plan,
@@ -2383,7 +2382,22 @@ class QwenDirector(
     def _build_plan(data: dict, total: int | None = None) -> StoryPlan:
         """The canonical plan from validated Architect JSON: hard shape checks plus one render, no re-parsing."""
         dropped: list[str] = []
-        plan = build_plan(data, int(total or DIRECTOR_STORY_SCENES), STORY_PLAN_BEAT_MIN_WORDS, dropped)
+        event_diagnostics: list[str] = []
+        try:
+            plan = build_plan(
+                data,
+                int(total or DIRECTOR_STORY_SCENES),
+                STORY_PLAN_BEAT_MIN_WORDS,
+                dropped,
+                event_diagnostics,
+            )
+        finally:
+            if event_diagnostics:
+                print(
+                    "[QWEN] story_architecture state_event_reference_diagnostics="
+                    + json.dumps(event_diagnostics, ensure_ascii=False),
+                    flush=True,
+                )
         if dropped:
             print(f"[QWEN] story_architecture cast_not_on_screen_removed={dropped}", flush=True)
         return plan
@@ -2504,6 +2518,7 @@ class QwenDirector(
         plot_fields: list[str] | None = None,
         *,
         include_setup_payoff_map: bool = False,
+        include_character_state: bool = False,
         extra_scenes: int = 0,
     ) -> dict:
         """Build a strict schema for scene-only, field-only, or combined bounded repairs.
@@ -2567,6 +2582,43 @@ class QwenDirector(
             }
             properties["setup_payoff_map"] = {"type": "array", "minItems": 1, "items": pair}
             required.append("setup_payoff_map")
+        if include_character_state:
+            cast_item = {
+                "type": "object",
+                "properties": {
+                    "name": {"type": "string", "minLength": 1, "maxLength": 80},
+                    "kind": {"type": "string", "enum": ["person", "animal", "embodied agent"]},
+                    "role": {"type": "string", "minLength": 1, "maxLength": 100},
+                    "wants": {"type": "string", "minLength": 1, "maxLength": 200},
+                    "pressure": {"type": "string", "minLength": 1, "maxLength": 200},
+                    "voice": {"type": "string", "minLength": 1, "maxLength": 100},
+                    "aliases": {"type": "array", "items": {"type": "string", "minLength": 1, "maxLength": 80}},
+                    "fate": {"type": "string", "enum": ["survives", "dies"]},
+                    "death_scene": {"type": "integer", "minimum": 0, "maximum": int(DIRECTOR_STORY_SCENES)},
+                },
+                "required": ["name", "kind", "role", "wants", "pressure", "voice", "aliases", "fate", "death_scene"],
+                "additionalProperties": False,
+            }
+            state_event_item = {
+                "type": "object",
+                "properties": {
+                    "scene": {"type": "integer", "minimum": 1, "maximum": int(DIRECTOR_STORY_SCENES)},
+                    "kind": {"type": "string", "enum": [
+                        "object_custody", "object_condition", "knowledge_acquisition",
+                        "character_location", "character_fate",
+                    ]},
+                    "entity": {"type": "string", "minLength": 1, "maxLength": 100},
+                    "actor": {"type": "string", "maxLength": 80},
+                    "from_state": {"type": "string", "maxLength": 120},
+                    "to_state": {"type": "string", "minLength": 1, "maxLength": 120},
+                    "cause": {"type": "string", "minLength": 1, "maxLength": 180},
+                },
+                "required": ["scene", "kind", "entity", "actor", "from_state", "to_state", "cause"],
+                "additionalProperties": False,
+            }
+            properties["cast"] = {"type": "array", "minItems": 1, "items": cast_item}
+            properties["state_events"] = {"type": "array", "maxItems": 10, "items": state_event_item}
+            required.extend(["cast", "state_events"])
         schema = {
             "type": "object", "properties": properties, "required": required,
             "additionalProperties": False,
@@ -2604,7 +2656,16 @@ class QwenDirector(
             raise RuntimeError("Cannot patch Architect plan: it does not contain every scene.")
         affected = sorted(set(scope)) if scope else self._patch_affected_scenes(problems, data)
         plot_fields = self._patch_affected_plot_fields(problems)
-        map_needs_patch = any("SETUP_PAYOFF_MAP" in str(problem) for problem in problems)
+        fate_markers = (
+            "CAST appearance for", "CAST fate says", "ON_SCREEN_PRESENT includes",
+            "physical appearances after their planned death",
+            "death scene must be included", "CHARACTER_FATE_ALIGNMENT", "character_fate",
+        )
+        include_character_state = any(
+            marker.casefold() in str(problem).casefold()
+            for problem in problems for marker in fate_markers
+        )
+        map_needs_patch = any("SETUP_PAYOFF_MAP" in str(problem) for problem in problems) or include_character_state
         if not affected and not plot_fields and not map_needs_patch:
             raise RuntimeError(
                 "Cannot patch Architect plan: findings identify neither a scene nor a supported global field: "
@@ -2657,8 +2718,8 @@ class QwenDirector(
                     bucket |= {"purpose", "event"}
                 if re.search(r"next_cause|handoff", low):
                     bucket |= {"event", "next_cause"}
-                if re.search(r"cast fate|dies here|presence|exit_present|physical appearances", low):
-                    bucket |= {"event", "exit_present", "on_screen_present"}
+                if re.search(r"cast fate|dies here|presence|exit_present|on_screen_present|physical appearances|character_fate_alignment", low):
+                    bucket |= {"purpose", "event", "exit_present", "on_screen_present"}
                 if "setup_payoff_map" in low:
                     bucket.add("event")
         for pair in data.get("setup_payoff_map") or []:
@@ -2687,10 +2748,16 @@ class QwenDirector(
                 f"  next_cause: {as_text(scene.get('next_cause'))}",
             ]
             if dying.get(number):
-                lines.append(
-                    f"  DEATH SCENE: {', '.join(dying[number])} die(s) here. The event must show the death and "
-                    "exit_present must NOT list them."
-                )
+                if include_character_state:
+                    lines.append(
+                        f"  CURRENT CAST DECLARATION (may be wrong): {', '.join(dying[number])} are declared dead here. "
+                        "Reconcile this against the full scene timeline, CAST and character_fate ledger."
+                    )
+                else:
+                    lines.append(
+                        f"  DEATH SCENE: {', '.join(dying[number])} die(s) here. The event must show the death and "
+                        "exit_present must NOT list them."
+                    )
             lines.extend(scene_notes(number, scene))
             lines.append(
                 "  ALLOWED TO CHANGE: " + ", ".join(sorted(allowed_by_scene.get(number, {"event"})))
@@ -2701,36 +2768,66 @@ class QwenDirector(
             f"PLANT S{int(x.get('plant_scene', 0)):02d}: {x.get('plant')}; PAYOFF S{int(x.get('payoff_scene', 0)):02d}: {x.get('payoff')}"
             for x in (data.get("setup_payoff_map") or []) if isinstance(x, dict)
         )
+        state_events_text = "\n".join(
+            f"  S{int(event.get('scene', 0)):02d} {event.get('kind')}: entity={event.get('entity')}; "
+            f"actor={event.get('actor')}; from={event.get('from_state')}; to={event.get('to_state')}; cause={event.get('cause')}"
+            for event in (data.get("state_events") or []) if isinstance(event, dict)
+        ) or "  none"
+        timeline_text = "\n".join(
+            f"  S{number:02d}: EVENT={as_text(scene.get('event'))}; "
+            f"ON_SCREEN={as_text(scene.get('on_screen_present'))}; EXIT={as_text(scene.get('exit_present'))}"
+            for number, scene in enumerate(scenes, 1)
+        )
+        fate_repair_rules = (
+            "(4) This is a cross-record FATE repair. Reconcile the full scene timeline, CAST death_scene, "
+            "character_fate state_events, on_screen_present/exit_present, and setup_payoff_map. Determine the actual "
+            "death scene from the scene EVENT sequence, not from the currently declared CAST/state-event number. "
+            "For every dying character, set CAST.death_scene and exactly one terminal character_fate event scene to "
+            "the same actual scene; ensure the character is on_screen_present in that death scene and absent from "
+            "exit_present and all later physical-presence snapshots. Correct setup_payoff_map payoff_scene when the "
+            "payoff is that death. Keep unrelated cast members and non-fate state events unchanged. The returned "
+            "cast, state_events and setup_payoff_map are complete replacement arrays. "
+            if include_character_state else ""
+        )
         system_prompt = (
             f"You are the Story Architect repairing a rejected {total}-scene short-film plan. Return only the requested "
-            "scene patches and/or global plot-field patches. The application preserves the original CAST and every "
-            "unrequested scene/field unchanged.\n"
-            "For each requested scene, correct every named finding, changing only the fields listed under ALLOWED TO CHANGE. "
-            "Returning a failing field unchanged is a failure. CAST fate is authoritative and immutable. Keep the same "
-            "characters, premise and story direction; keep each event 25-45 words.\n"
-            "RULES: (1) exit_present lists only people physically present at the end of the scene; a character who dies in "
+            "scene patches and/or global plot-field patches. "
+            + ("CAST, state_events and setup_payoff_map are included for this cross-record fate repair; all unrelated "
+               "records must remain unchanged.\n" if include_character_state else
+               "The application preserves the original CAST and every unrequested scene/field unchanged.\n")
+            + "For each requested scene, correct every named finding, changing only the fields listed under ALLOWED TO CHANGE. "
+            "Returning a failing field unchanged is a failure. "
+            + ("CAST fate may change only to agree with the actual scene EVENT and terminal fate ledger. " if include_character_state else
+               "CAST fate is authoritative and immutable. ")
+            + "Keep the same characters, premise and story direction; keep each event 25-45 words.\n"
+            + "RULES: (1) exit_present lists only people physically present at the end of the scene; a character who dies in "
             "the scene is shown dying and is removed. (2) next_cause is a concrete result that forces the next scene "
             "(only scene 12 may be 'none'). (3) When a map correction is requested, return the complete corrected "
             "non-empty `setup_payoff_map` (plant scene before payoff scene, plain wording, no scene references such as (S03) "
-            "inside the text); otherwise omit that key entirely.\n"
-            "If no scenes are requested, return scenes as []. Do not use semicolons or pipe characters inside values. JSON only."
+            "inside the text); otherwise omit that key entirely. " + fate_repair_rules + "\n"
+            + "If no scenes are requested, return scenes as []. Do not use semicolons or pipe characters inside values. JSON only."
         )
         other_scenes_text = ""
         field_lines = [f"{key}: {as_text(data.get(key))}" for key in plot_fields]
         required_events_text = ""
         user_prompt = (
             "PREMISE: " + self._compact_story_context(user_input, 600) + "\n"
-            f"CAST (canonical names only): {cast_names}\n"
-            f"STORY ENGINE: {as_text(data.get('story_engine'))}\n"
-            f"CLIMAX CHOICE: {as_text(data.get('climax_choice'))}\n"
-            f"SETUP_PAYOFF_MAP: {map_text}\n\n"
-            "VALIDATION FINDINGS TO FIX:\n- " + "\n- ".join(cleaned) + "\n\n"
-            + required_events_text +
-            "GLOBAL PLOT FIELDS TO REWRITE (return only these exact keys):\n"
+            + f"CAST (canonical names only): {cast_names}\n"
+            + ("CAST RECORDS (full current records; reconcile only the affected fate fields):\n"
+               + json.dumps(data.get("cast") or [], ensure_ascii=False) + "\n" if include_character_state else "")
+            + f"STORY ENGINE: {as_text(data.get('story_engine'))}\n"
+            + f"CLIMAX CHOICE: {as_text(data.get('climax_choice'))}\n"
+            + f"SETUP_PAYOFF_MAP: {map_text}\n\n"
+            + ("STATE_EVENTS (full current ledger):\n" + state_events_text
+               + "\n\nFULL SCENE TIMELINE (context for deciding actual fate scene):\n"
+               + timeline_text + "\n\n" if include_character_state else "")
+            + "VALIDATION FINDINGS TO FIX:\n- " + "\n- ".join(cleaned) + "\n\n"
+            + required_events_text
+            + "GLOBAL PLOT FIELDS TO REWRITE (return only these exact keys):\n"
             + ("\n".join(field_lines) if field_lines else "none") + "\n\n"
-            + other_scenes_text +
-            "SCENES TO REWRITE (return exactly these scene numbers, in order: "
-            + (", ".join(str(n) for n in affected) if affected else "none") + "):\n\n"
+            + other_scenes_text
+            + "SCENES TO REWRITE (return exactly these scene numbers, in order: "
+            + (", ".join(str(n) for n in affected) if affected else "none") + "): \n\n"
             + "\n\n".join(blocks)
         )
         try:
@@ -2759,7 +2856,8 @@ class QwenDirector(
                 patch_thinking_reserve
                 + 250 * len(affected)
                 + 250 * len(plot_fields)
-                + (450 if map_needs_patch else 0),
+                + (450 if map_needs_patch else 0)
+                + (850 if include_character_state else 0),
             ),
         )
         print(
@@ -2808,6 +2906,7 @@ class QwenDirector(
             thinking_token_budget=int(DIRECTOR_STORY_PLAN_THINKING_BUDGET),
             response_format=self._patch_response_format(
                 affected, plot_fields, include_setup_payoff_map=map_needs_patch,
+                include_character_state=include_character_state,
                 extra_scenes=2 if map_needs_patch else 0,
             ),
         )
@@ -2815,6 +2914,75 @@ class QwenDirector(
             patch = json.loads(raw) if isinstance(raw, str) else raw
         except ValueError as exc:
             raise RuntimeError(f"Scene patch returned malformed JSON ({exc}).") from exc
+        if include_character_state:
+            new_cast = (patch or {}).get("cast")
+            new_state_events = (patch or {}).get("state_events")
+            if not isinstance(new_cast, list) or not isinstance(new_state_events, list):
+                raise RuntimeError("Fate repair must return complete cast and state_events arrays.")
+            old_cast = [item for item in (data.get("cast") or []) if isinstance(item, dict)]
+            new_cast = [item for item in new_cast if isinstance(item, dict)]
+            old_names = sorted(str(item.get("name", "")).strip().casefold() for item in old_cast)
+            new_names = sorted(str(item.get("name", "")).strip().casefold() for item in new_cast)
+            if old_names != new_names or len(new_cast) != len(old_cast):
+                raise RuntimeError("Fate repair changed the canonical cast roster; character additions/removals are not allowed.")
+            old_cast_by_name = {str(item.get("name", "")).strip().casefold(): item for item in old_cast}
+            changed_deaths: list[dict[str, object]] = []
+            for revised in new_cast:
+                canonical_key = str(revised.get("name", "")).strip().casefold()
+                original = old_cast_by_name[canonical_key]
+                for locked_key in ("kind", "role", "wants", "pressure", "voice", "aliases"):
+                    if revised.get(locked_key) != original.get(locked_key):
+                        raise RuntimeError(
+                            f"Fate repair changed locked CAST field {locked_key!r} for {original.get('name')!r}."
+                        )
+                old_dies = str(original.get("fate", "")).casefold() == "dies"
+                new_dies = str(revised.get("fate", "")).casefold() == "dies"
+                try:
+                    old_death_scene = int(original.get("death_scene") or 0)
+                    new_death_scene = int(revised.get("death_scene") or 0)
+                except (TypeError, ValueError):
+                    old_death_scene = new_death_scene = 0
+                if old_dies and new_dies and old_death_scene != new_death_scene:
+                    changed_deaths.append({
+                        "surfaces": [
+                            str(value).strip()
+                            for value in (original.get("name"), *(original.get("aliases") or []))
+                            if str(value or "").strip()
+                        ],
+                        "old_scene": old_death_scene,
+                        "new_scene": new_death_scene,
+                    })
+            old_non_fate = [item for item in (data.get("state_events") or [])
+                            if isinstance(item, dict) and str(item.get("kind", "")).casefold() != "character_fate"]
+            new_non_fate = [item for item in new_state_events
+                            if isinstance(item, dict) and str(item.get("kind", "")).casefold() != "character_fate"]
+            if old_non_fate != new_non_fate:
+                raise RuntimeError("Fate repair modified unrelated non-character_fate state events.")
+            old_fate_names = sorted(str(item.get("entity", "")).strip().casefold()
+                                    for item in (data.get("state_events") or [])
+                                    if isinstance(item, dict) and str(item.get("kind", "")).casefold() == "character_fate")
+            new_fate_names = sorted(str(item.get("entity", "")).strip().casefold()
+                                    for item in new_state_events
+                                    if isinstance(item, dict) and str(item.get("kind", "")).casefold() == "character_fate")
+            if old_fate_names != new_fate_names:
+                raise RuntimeError("Fate repair added or removed character_fate identities; only existing fate transitions may move.")
+            old_events = [item for item in (data.get("state_events") or []) if isinstance(item, dict)]
+            if len(new_state_events) != len(old_events):
+                raise RuntimeError("Fate repair changed the number/order of state_events; existing ledger entries must be preserved.")
+            for index, (old_event, new_event) in enumerate(zip(old_events, new_state_events), 1):
+                if not isinstance(new_event, dict):
+                    raise RuntimeError(f"Fate repair state_events item {index} is not an object.")
+                if str(old_event.get("kind", "")).casefold() != "character_fate":
+                    if old_event != new_event:
+                        raise RuntimeError(f"Fate repair modified unrelated state_events item {index}.")
+                else:
+                    for locked_key in ("kind", "entity", "actor"):
+                        if str(old_event.get(locked_key, "")).strip().casefold() != str(new_event.get(locked_key, "")).strip().casefold():
+                            raise RuntimeError(
+                                f"Fate repair changed {locked_key!r} identity in character_fate state_events item {index}."
+                            )
+            data["cast"] = new_cast
+            data["state_events"] = new_state_events
         patched = {int(item.get("scene", 0)): item for item in (patch or {}).get("scenes", []) if isinstance(item, dict)}
         new_map = [x for x in (patch or {}).get("setup_payoff_map", []) if isinstance(x, dict)]
         missing_scenes = sorted(set(affected) - set(patched))
@@ -2885,6 +3053,41 @@ class QwenDirector(
         if map_needs_patch:
             if not new_map:
                 raise RuntimeError("Setup/payoff repair was requested, but the Architect returned no replacement map.")
+            if include_character_state:
+                old_map = [item for item in (data.get("setup_payoff_map") or []) if isinstance(item, dict)]
+                if len(new_map) != len(old_map):
+                    raise RuntimeError("Fate repair changed the number of setup/payoff pairs; unrelated pairs must be preserved.")
+                for index, (old_pair, new_pair) in enumerate(zip(old_map, new_map), 1):
+                    old_plant = str(old_pair.get("plant", "")).strip()
+                    old_payoff = str(old_pair.get("payoff", "")).strip()
+                    new_plant = str(new_pair.get("plant", "")).strip()
+                    new_payoff = str(new_pair.get("payoff", "")).strip()
+                    if (int(old_pair.get("plant_scene", 0) or 0) != int(new_pair.get("plant_scene", 0) or 0)
+                            or old_plant != new_plant):
+                        raise RuntimeError(
+                            f"Fate repair modified the plant side of setup_payoff_map item {index}; only a linked payoff may change."
+                        )
+                    old_payoff_scene = int(old_pair.get("payoff_scene", 0) or 0)
+                    new_payoff_scene = int(new_pair.get("payoff_scene", 0) or 0)
+                    pair_text = f"{old_plant} {old_payoff} {new_plant} {new_payoff}".casefold()
+                    payoff_text = f"{old_payoff} {new_payoff}".casefold()
+                    describes_death = bool(re.search(
+                        r"\b(?:die|dies|died|death|dead|decease[ds]?|kill|kills|killed|killing|perish(?:es|ed)?)\b",
+                        payoff_text,
+                    ))
+                    linked_to_changed_death = any(
+                        (old_payoff_scene == int(change["old_scene"]) or new_payoff_scene == int(change["new_scene"]))
+                        and any(
+                            re.search(r"(?<!\w)" + re.escape(surface.casefold()) + r"(?!\w)", pair_text)
+                            for surface in change["surfaces"]
+                        )
+                        and describes_death
+                        for change in changed_deaths
+                    )
+                    if not linked_to_changed_death and old_pair != new_pair:
+                        raise RuntimeError(
+                            f"Fate repair modified unrelated setup_payoff_map item {index}; only a payoff linked to a character whose death scene moved may change."
+                        )
             for item in new_map:
                 for key in ("plant", "payoff"):
                     item[key] = re.sub(r"\s*\(\s*S\d{1,2}\s*\)", "", str(item.get(key, ""))).strip()
@@ -2925,6 +3128,14 @@ class QwenDirector(
         This prevents valid plants from being rewritten just because their payoff needs work.
         """
         total = int(DIRECTOR_STORY_SCENES)
+        fate_markers = (
+            "CAST appearance for", "CAST fate says", "ON_SCREEN_PRESENT includes",
+            "physical appearances after their planned death",
+            "death scene must be included", "CHARACTER_FATE_ALIGNMENT", "character_fate",
+        )
+        fate_problems = [str(p) for p in problems if any(
+            marker.casefold() in str(p).casefold() for marker in fate_markers
+        )]
         map_problems = [str(p) for p in problems if "SETUP_PAYOFF_MAP" in str(p)]
         other_problems = [p for p in problems if "SETUP_PAYOFF_MAP" not in str(p)]
         map_scenes: set[int] = set()
@@ -2963,7 +3174,7 @@ class QwenDirector(
         scene_scenes = set(self._patch_affected_scenes(other_problems, data))
         combined = sorted(map_scenes | scene_scenes)
         if combined:
-            return [(combined, bool(map_problems))]
+            return [(combined, bool(map_problems or fate_problems))]
         if map_problems:
             # Map-level fields can still be corrected when there is no scene-specific
             # target. The response schema permits a map-only patch.
@@ -2979,7 +3190,9 @@ class QwenDirector(
         "duplicate canonical character", "is underdeveloped", "blueprint beat is too short",
         "repeats the preceding scene beat", "missing state fields", "contains unrostered identity",
         "event is too thin to dramatize", "Architect dropped source character", "has an out-of-range on-screen scene",
-        "unsupported fate metadata",
+        "unsupported fate metadata", "CAST appearance for", "ON_SCREEN_PRESENT includes",
+        "CAST fate says", "physical appearances after their planned death",
+        "death scene must be included", "CHARACTER_FATE_ALIGNMENT",
     )
 
     # Narrative/continuity judgements that may be recorded after the single repair. A finding that matches neither list
@@ -3019,89 +3232,15 @@ class QwenDirector(
     _PATCH_MAX_TOUCHES = _PATCH_MAX_CALLS
 
     def _reconcile_fates_and_map(self, mode: str, user_input: str, data: dict, findings: list[str], source_character_names):
-        """No-model reconciliation of two pure data contradictions inside the Architect's own plan.
+        """Preserve authored fate/presence conflicts for the bounded Architect repair.
 
-        1. CAST fate says a character dies in scene N but scene N's EXIT_PRESENT still lists them: remove them from that
-           list (the plan's own declared fate wins). Whether the death is shown in the EVENT stays a separate gate.
-        2. Setup/payoff map scene numbers are never moved here. A map correction requires an evidence-specific
-           repair request; an aggregate reduction in validator findings is not proof of a valid plant or payoff.
-        The application writes no story text.
+        Removing a character from EXIT_PRESENT or later scene snapshots based only on
+        the current CAST death_scene can conceal a wrong death scene. CAST, scene
+        presence, terminal state events and death-related payoff placement must be
+        reconciled together from the actual event sequence by the existing one-call
+        Architect patch. This method therefore performs no silent mutation.
         """
-        import copy
-        current = list(findings)
-        for item in list(current):
-            match = re.search(r"scene\s+0*(\d+)\s+CAST fate says '([^']+)' dies here but EXIT_PRESENT still includes", str(item), re.I)
-            if not match:
-                continue
-            number, name = int(match.group(1)), match.group(2).strip().casefold()
-            scenes = data.get("scenes") or []
-            if not (1 <= number <= len(scenes)) or not isinstance(scenes[number - 1], dict):
-                continue
-            present = scenes[number - 1].get("exit_present")
-            if not isinstance(present, list):
-                continue
-            def same_person(who) -> bool:
-                label = str(who).strip().casefold()
-                return bool(label) and (label == name or name in label or label in name)
-            kept = [who for who in present if not same_person(who)]
-            if len(kept) == len(present):
-                continue
-            trial = copy.deepcopy(data)
-            trial["scenes"][number - 1]["exit_present"] = kept
-            trial_findings = self._blueprint_findings(mode, user_input, trial, source_character_names)
-            old_set = set(current)
-            introduced = [f for f in trial_findings if f not in old_set]
-            if len(trial_findings) < len(current) and not introduced:
-                print(
-                    f"[QWEN] story_architecture fate_reconciled scene={number} removed_from_exit_present={match.group(2)!r}; no model call",
-                    flush=True,
-                )
-                data, current = trial, trial_findings
-        # 1b. The same rule one step further: a character whose declared fate is "dies in scene N" is not physically
-        # present in any later scene. Qwen often keeps listing them, and the text-level CAST trim then turns that
-        # single defect into one confusing "CAST omits it" finding per later scene. Remove the dead character from
-        # the later presence lists on the JSON itself, under the same acceptance rule as above.
-        for member in [m for m in (data.get("cast") or []) if isinstance(m, dict)]:
-            if str(member.get("fate", "")).casefold() != "dies":
-                continue
-            try:
-                death_scene = int(member.get("death_scene") or 0)
-            except (TypeError, ValueError):
-                continue
-            scenes = data.get("scenes") or []
-            if not 1 <= death_scene < len(scenes):
-                continue
-            who = {"name": str(member.get("name", "")), "aliases": list(member.get("aliases") or [])}
-            trial = copy.deepcopy(data)
-            removed: list[int] = []
-            for index in range(death_scene, len(scenes)):
-                scene = trial["scenes"][index]
-                if not isinstance(scene, dict):
-                    continue
-                for key in ("entry_present", "on_screen_present", "exit_present"):
-                    present = scene.get(key)
-                    if isinstance(present, list):
-                        kept = [w for w in present if not _name_is_present(str(w), who)]
-                        if len(kept) != len(present):
-                            scene[key] = kept
-                            if index + 1 not in removed:
-                                removed.append(index + 1)
-            if not removed:
-                continue
-            trial_findings = self._blueprint_findings(mode, user_input, trial, source_character_names)
-            old_set = set(current)
-            introduced = [f for f in trial_findings if f not in old_set]
-            if len(trial_findings) <= len(current) and not introduced:
-                print(
-                    f"[QWEN] story_architecture fate_reconciled dead={member.get('name')!r} removed_from_scenes={removed}; no model call",
-                    flush=True,
-                )
-                data, current = trial, trial_findings
-        # The previous automatic map relocation searched candidate scene numbers until the aggregate
-        # validator returned fewer map errors. That can mistake a related topic for a completed plant/payoff
-        # (e.g. a relay inspection becomes the payoff for a broken-keycard discovery). Keep the map unchanged;
-        # the evidence-anchored repair request below is the only path allowed to change it.
-        return data, current
+        return data, list(findings or [])
 
     def _blueprint_findings(self, mode: str, user_input: str, data: dict, source_character_names) -> list[str]:
         """Deterministic validation of the current plan (no model call). Empty when the plan passes."""
@@ -3164,7 +3303,15 @@ class QwenDirector(
             for finding in repair_queue:
                 text = str(finding)
                 numbers = {int(v) for v in re.findall(r"\bscenes?\s+0*(\d+)", text, re.I)}
+                is_fate_finding = any(marker.casefold() in text.casefold() for marker in (
+                    "CAST appearance for", "CAST fate says", "ON_SCREEN_PRESENT includes",
+                    "physical appearances after their planned death", "death scene must be included",
+                    "CHARACTER_FATE_ALIGNMENT", "character_fate",
+                ))
                 if "SETUP_PAYOFF_MAP" in text:
+                    if is_map and (not numbers or numbers & scope_set):
+                        relevant.append(text)
+                elif is_fate_finding:
                     if is_map and (not numbers or numbers & scope_set):
                         relevant.append(text)
                 elif scope_set and (numbers & scope_set):
