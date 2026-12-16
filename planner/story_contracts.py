@@ -280,7 +280,8 @@ class StoryPlan:
     def cast_line(self) -> str:
         return "CAST: " + " | ".join(f"{entry['name']} ({entry['metadata']})" for entry in self.cast)
 
-    def render(self) -> str:
+    def render(self, *, include_entity_diagnostics: bool = True) -> str:
+        """Render the canonical plan; diagnostics can be omitted from compact model prompts."""
         return format_blueprint(
             [dict(entry) for entry in self.cast],
             dict(self.plot_fields),
@@ -289,6 +290,7 @@ class StoryPlan:
             [dict(item) for item in self.state_events],
             [dict(item) for item in self.entity_registry],
             list(self.entity_diagnostics),
+            include_entity_diagnostics=include_entity_diagnostics,
         )
 
     def __str__(self) -> str:
