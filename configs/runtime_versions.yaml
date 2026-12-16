@@ -104,8 +104,10 @@ director:
   story_contract:
     scene_count: 12
     shots_per_scene: 3
-    words_per_scene: 130
-    target_words: 1560
+    # Qwen3-14B-AWQ (non-thinking) lands about 20-25% below the words it is asked for (a 1,560 target produced 1,201),
+    # so the drafting target is set well above the 1,400 floor. The 190 per-scene ceiling is unchanged.
+    words_per_scene: 160
+    target_words: 1920
     minimum_words: 1400
     writer_words_per_scene: 190
     accept_min_words: 1400
