@@ -612,7 +612,14 @@ class QwenDirectorPromptMixin:
                a stock movement sentence. A location is a place, not its condition: keep the same name when a room floods
                or is damaged; show that change in the EVENT.
             6. State events are sparse, chronological, use canonical identities and describe genuine persistent changes.
-            7. No adjacent events repeat the same completed action; Scenes 10, 11 and 12 are distinct.
+            7. For every CAST member whose fate is `dies`, exactly one terminal `character_fate` state event names the
+               same canonical character and the same actual death scene. The scene EVENT, CAST `death_scene`, state-event
+               `scene`, `on_screen_present`, `exit_present`, later scene presence and any death-related payoff scene
+               must all agree. Determine the death scene from the EVENT sequence; do not copy a guessed scene number
+               across records. The character must be physically present in the death scene and absent from its exit
+               snapshot and every later physical-presence snapshot. Preserve honorific forms as aliases when the
+               canonical CAST name omits a title (for example, `Dr. Lars Hagen` may have canonical name `Lars Hagen`).
+            8. No adjacent events repeat the same completed action; Scenes 10, 11 and 12 are distinct.
             Return one valid JSON object and stop.
         """).strip()
 
