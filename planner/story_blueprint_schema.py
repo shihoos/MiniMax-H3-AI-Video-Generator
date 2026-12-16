@@ -113,8 +113,11 @@ def blueprint_json_schema(scene_count: int) -> dict:
         key: (names if key in SCENE_LIST_FIELDS else text(scene_text_limits.get(key, 320)))
         for key in AUTHORED_SCENE_FIELDS
     }
-    # PURPOSE is required and bounded, but has no arbitrary minimum word count.
-    # Specificity is judged semantically by the Author/semantic audit, not by character length.
+    # Require enough structured detail for the Author to dramatize a scene. These are
+    # schema-shape safeguards on Architect EVENT/PURPOSE fields, not prose word-count
+    # gates and not Python judgements of narrative meaning.
+    scene_props["purpose"] = {"type": "string", "minLength": 45, "maxLength": scene_text_limits["purpose"]}
+    scene_props["event"] = {"type": "string", "minLength": 140, "maxLength": scene_text_limits["event"]}
     scene_item = {
         "type": "object",
         "properties": scene_props,
@@ -401,6 +404,7 @@ def format_blueprint(
     cast: list[dict], fields: dict[str, str], states: dict[int, dict[str, str]],
     protagonist: str = "", state_events: list[dict] | tuple[dict, ...] = (),
     entity_registry: list[dict] | tuple[dict, ...] = (), entity_diagnostics: list[str] | tuple[str, ...] = (),
+    *, include_entity_diagnostics: bool = True,
 ) -> str:
     """The text the Author prompt and diagnostics read. One-way: rendered from the structured plan, never re-parsed.
 
@@ -413,14 +417,18 @@ def format_blueprint(
         lines.append("CANONICAL ENTITY REGISTRY (Qwen semantic classification; preserve these identities and types):")
         for entity in entity_registry:
             aliases = ", ".join(str(alias) for alias in entity.get("aliases", ()) or ()) or "none"
-            confidence = "verified" if entity.get("effective_class", "unresolved") != "unresolved" else "uncertain/unverified"
-            lines.append(
+            base = (
                 f"- {entity.get('canonical_name', '')} | class={entity.get('entity_class', 'unresolved')} | "
                 f"type={entity.get('semantic_type', 'unclassified')} | embodiment={entity.get('embodiment', 'uncertain')} | "
-                f"confidence={confidence} | status={entity.get('classification_status', 'uncertain')} | "
                 f"aliases={aliases} | description={entity.get('description', '') or 'none'}"
             )
-    if entity_diagnostics:
+            classification = str(entity.get("classification_status", "uncertain"))
+            base += f" | classification={classification}"
+            if include_entity_diagnostics:
+                evidence_status = str(entity.get("evidence_status", "verified" if entity.get("evidence_verified") else "unverified"))
+                base += f" | evidence={evidence_status}"
+            lines.append(base)
+    if include_entity_diagnostics and entity_diagnostics:
         lines.append("ENTITY REVIEW NOTES (preserve these entities and facts; do not silently delete them):")
         lines.extend(f"- {str(item)}" for item in entity_diagnostics[:24])
     for label, _key in PLOT_FIELD_LABELS:
@@ -739,15 +747,14 @@ def normalize_entity_registry(data: Mapping[str, Any], scene_count: int) -> tupl
                     "quote": str(item.get("quote", "") or "").strip(),
                 })
         evidence_ok, evidence_reason = verify_entity_evidence(data, evidence, scene_count)
-        if status == "confirmed" and not evidence_ok:
-            # A bad/missing evidence anchor makes the classification unverified, but does not
-            # erase Qwen's proposed class, entity identity, aliases, or linked state events.
-            status = "uncertain"
+        if not evidence_ok:
+            # Evidence anchoring and semantic classification are separate dimensions. Qwen owns
+            # the class; a bad scene/field/quote pointer must not demote a supported Qwen class.
             warnings.append(
-                f"ENTITY_CLASSIFICATION_UNVERIFIED: {name!r} classification={entity_class!r}; "
-                f"Qwen proposal retained as uncertain ({evidence_reason})"
+                f"ENTITY_EVIDENCE_UNVERIFIED: {name!r} classification={entity_class!r} retained; "
+                f"only the evidence pointer is unverified ({evidence_reason})"
             )
-        effective = entity_class if status == "confirmed" and evidence_ok else "unresolved"
+        effective = entity_class if status == "confirmed" else "unresolved"
         # Only a direct contradiction between two explicit Qwen fields lowers confidence.
         # Unknown/uncertain embodiment is not evidence that Qwen's semantic class is wrong.
         definite_conflict = (
@@ -771,6 +778,8 @@ def normalize_entity_registry(data: Mapping[str, Any], scene_count: int) -> tupl
             "description": str(raw.get("description", "") or "").strip()[:180],
             "evidence": evidence[:3],
             "evidence_verified": bool(evidence_ok),
+            "evidence_status": "verified" if evidence_ok else "unverified",
+            "evidence_reason": "" if evidence_ok else evidence_reason,
             "effective_class": effective,
             "source": "qwen_entity_registry",
         })
@@ -820,13 +829,13 @@ def normalize_entity_registry(data: Mapping[str, Any], scene_count: int) -> tupl
         # uncertainty with the source records' individual 'confirmed' labels.
         merge_uncertain = (
             semantic_type_conflict
-            or not merged["evidence_verified"]
             or not all(item["classification_status"] == "confirmed" for item in group)
         )
         merged["classification_status"] = "uncertain" if merge_uncertain else "confirmed"
         merged["effective_class"] = (
             merged["entity_class"] if merged["classification_status"] == "confirmed" else "unresolved"
         )
+        merged["evidence_status"] = "verified" if merged["evidence_verified"] else "unverified"
         coalesced.append(merged)
     records = coalesced
 
@@ -923,20 +932,18 @@ def normalize_entity_registry(data: Mapping[str, Any], scene_count: int) -> tupl
             for record in owners_for(surface):
                 cls = str(record.get("effective_class", "unresolved"))
                 if cls == "non_embodied_system":
-                    record["classification_status"] = "uncertain"
-                    record["effective_class"] = "unresolved"
+                    record["consistency_status"] = "needs_review"
                     warnings.append(
-                        f"ENTITY_CLASS_PRESENCE_CONFLICT: {record['canonical_name']!r} is classified as non_embodied_system "
-                        f"but appears in ON_SCREEN_PRESENT scene {scene_no}; preserved with uncertain effective class"
+                        f"ENTITY_CLASS_PRESENCE_CONFLICT: {record['canonical_name']!r} is Qwen-classified non_embodied_system "
+                        f"but is referenced by ON_SCREEN_PRESENT scene {scene_no}; Qwen class retained, reference conflict needs review"
                     )
                 elif cls == "physical_character":
                     cast_surfaces = {normalize_surface(item.get("name")) for item in data.get("cast", []) if isinstance(item, dict)}
                     if normalize_surface(record["canonical_name"]) not in cast_surfaces:
-                        record["classification_status"] = "uncertain"
-                        record["effective_class"] = "unresolved"
+                        record["consistency_status"] = "needs_review"
                         warnings.append(
                             f"ENTITY_CLASS_CAST_CONFLICT: {record['canonical_name']!r} is present in scene {scene_no} "
-                            "and classified physical_character but is not in CAST; preserved as uncertain"
+                            "and Qwen-classified physical_character but is not in CAST; Qwen class retained, roster conflict needs review"
                         )
     for cast_item in data.get("cast") or []:
         if not isinstance(cast_item, dict):
@@ -944,11 +951,10 @@ def normalize_entity_registry(data: Mapping[str, Any], scene_count: int) -> tupl
         for record in owners_for(cast_item.get("name")):
             cls = str(record.get("effective_class", "unresolved"))
             if cls not in {"unresolved", "physical_character"}:
-                record["classification_status"] = "uncertain"
-                record["effective_class"] = "unresolved"
+                record["consistency_status"] = "needs_review"
                 warnings.append(
                     f"ENTITY_CLASS_CAST_CONFLICT: {record['canonical_name']!r} is in CAST but Qwen registry proposes "
-                    f"{record.get('entity_class')!r}; preserved without Python choosing either interpretation"
+                    f"{record.get('entity_class')!r}; Qwen classification preserved; CAST/registry disagreement needs review"
                 )
 
     # Detect canonical/alias collisions. Keep every record and mark ambiguity; never guess.
@@ -961,9 +967,9 @@ def normalize_entity_registry(data: Mapping[str, Any], scene_count: int) -> tupl
         unique = sorted(set(indexes))
         if surface and len(unique) > 1:
             for index in unique:
-                records[index]["classification_status"] = "uncertain"
-                records[index]["effective_class"] = "unresolved"
-            warnings.append(f"ENTITY_IDENTITY_AMBIGUOUS: {surface!r} maps to multiple entities; all candidates preserved")
+                records[index]["identity_status"] = "ambiguous"
+                records[index]["consistency_status"] = "needs_review"
+            warnings.append(f"ENTITY_IDENTITY_AMBIGUOUS: {surface!r} maps to multiple entities; all candidates and Qwen classifications preserved")
 
     # Assign stable plan-local IDs after alias/collision analysis. IDs are derived from normalized
     # canonical identity, never used to infer semantic type. Colliding identities remain distinct
@@ -1002,12 +1008,11 @@ def resolve_entity(value: Any, records: list[Mapping[str, Any]]) -> Mapping[str,
 
 
 def effective_entity_class(record: Mapping[str, Any] | None) -> str:
+    """Return Qwen's confirmed semantic class; evidence and reference consistency stay separate."""
     if not record:
         return "unresolved"
-    effective = str(record.get("effective_class", "") or "").casefold()
-    if effective in ENTITY_CLASSES:
-        return effective
-    if str(record.get("classification_status", "uncertain")).casefold() == "confirmed" and record.get("evidence_verified"):
-        value = str(record.get("entity_class", "unresolved")).casefold()
-        return value if value in ENTITY_CLASSES else "unresolved"
+    value = str(record.get("entity_class", "unresolved") or "unresolved").casefold()
+    status = str(record.get("classification_status", "uncertain") or "uncertain").casefold()
+    if status == "confirmed" and value in ENTITY_CLASSES and value != "unresolved":
+        return value
     return "unresolved"
