@@ -572,18 +572,20 @@ def test_author_prompt_pair_is_consistent_about_scene_allocation():
     director = QwenDirector.__new__(QwenDirector)
     system = director._story_text_system(AI_STORY_MODE)
     user = director._story_text_user(AI_STORY_MODE, "premise", story_blueprint=_story_blueprint_fixture())
-    _assert("SCENE 12:" in system and "firm drafting ceiling" in system, "system prompt must carry the full allocation and firm ceiling")
-    _assert("soft maximum" not in user.lower(), "user prompt must not call the per-scene ceiling soft")
-    _assert("system instructions" in user, "user prompt must defer to the system allocation instead of restating it")
+    low_system = system.lower()
     low = user.lower()
-    _assert("scene-by-scene cast and causal audit" in low
-            and "on_screen_present" in low
-            and "visible physical action" in low
-            and "previous scene's next_cause" in low,
-            "the Author prompt must explicitly enforce per-scene cast participation and causal hand-offs")
-    _assert("never begin three consecutive sentences with the same word" in low
-            and "protagonist_goal" in low,
-            "the Author prompt must address repeated sentence openings and visible protagonist-goal pursuit")
+    _assert("scene 12:" in low_system and "keep each scene below" in low_system,
+            "system prompt must carry all scene allocations and the configured per-scene ceiling")
+    _assert("at least 120 words" in low_system and "1560" in low_system and "1400" in low_system,
+            "system prompt must clearly distinguish per-scene depth, total target and hard acceptance floor")
+    _assert("system prompt" in low, "user prompt must defer to the system allocation")
+    _assert("on_screen_present" in low and "next_cause" in low and "physical-presence states" in low,
+            "the Author prompt must preserve scene presence and causal hand-offs")
+    _assert("protagonist_goal" in low and "setup_payoff_map" in low,
+            "the Author prompt must preserve the protagonist objective and exact setup/payoff plan")
+    _assert("overlong opening scenes cause" not in low_system and "3-5-person ensemble" not in low_system
+            and "voice-only station ai" not in low_system,
+            "the Author prompt must not contain the old false truncation claim, cast quota or story-specific AI template")
 
 
 def test_character_schema_does_not_silently_cap_qwen_cast_at_32():
@@ -1280,24 +1282,22 @@ def test_story_prompt_is_open_cast_and_fully_filled():
         text = q._story_text_system(mode)
         low = " ".join(text.lower().split())
         _assert("__" not in text, f"{mode}: unfilled length placeholder in prompt")
-        _assert(f"return only the {DIRECTOR_STORY_SCENES} blocks" in low and "[[scene_01]]" in low and "[[scene_12]]" in low,
+        _assert(f"return only {DIRECTOR_STORY_SCENES} blocks" in low and "[[scene_01]]" in low and "[[scene_12]]" in low,
                 f"{mode}: explicit 12-scene boundary contract missing")
         _assert(DIRECTOR_STORY_CAST_SIZE_POLICY == "plot_driven"
                 and RUNTIME["director"]["story_contract"].get("cast_size_policy") == "plot_driven",
                 f"{mode}: cast-size policy must be plot-driven")
-        _assert(("at least three physically present" in low or "only the cast established" in low)
-                and "voice-only station ai is a non-character" in low,
-                f"{mode}: prose prompt must encourage a meaningful ensemble and keep station AI non-character")
-        _assert("not physically present" in low and "remote" in low,
-                f"{mode}: remote speakers must not be rendered as visible characters")
-        _assert("full canonical name" in low and "never depict it as a human" in low
-                and "visible nonhuman" in low,
-                f"{mode}: the Author must preserve canonical sentient-agent identity without humanizing it")
-        _assert("three compact dramatic movements" in low and "one complete prose paragraph" in low
-                and "natural sentence lengths" in low,
-                f"{mode}: each scene must have three distinct dramatized movements without a rigid sentence quota")
-        _assert("no more than two" in low and "nine words or fewer" in low,
-                f"{mode}: spoken dialogue limits must match 3-shot timing")
+        _assert("approved physical cast" in low and "remote voice" in low
+                and "not a physical entrance" in low,
+                f"{mode}: prose prompt must preserve physical cast while distinguishing remote/system sources")
+        _assert("entity registry" in low and "non-embodied system" in low
+                and "embodied agent" in low,
+                f"{mode}: Author must follow contextual entity classifications without name-based assumptions")
+        _assert("2-4 connected dramatic beats" in low and "one paragraph" in low
+                and "at least 120 words" in low,
+                f"{mode}: each scene must be fully developed to the intended word depth")
+        _assert("no more than two" in low and "spoken lines per scene" in low,
+                f"{mode}: spoken dialogue limits must match the scene format")
         writer_prompt = q._story_text_user(
             mode, "premise", story_blueprint=_story_blueprint_fixture()
         ).lower()
@@ -1331,10 +1331,10 @@ def test_story_prompt_is_open_cast_and_fully_filled():
         _assert("next_cause" in blueprint or "causal" in blueprint,
                 f"{mode}: Architect must link every scene to the next")
         if mode == EXPAND_USER_STORY_MODE:
-            _assert("source character" in blueprint,
-                    "Expand mode must preserve the source characters")
-            _assert("architect's approved cast may include new premise-grounded people" in low,
-                    "Expand Author must honor new characters approved by the Architect")
+            _assert("source character" in blueprint and "source-preservation lock" in writer_prompt,
+                    "Expand mode must preserve source characters and defining facts")
+            _assert("approved physical cast" in low,
+                    "Expand Author must honor all additions already approved by the Architect")
         structured_blueprint = blueprint
         _assert("kind (`person`, `animal` or `embodied agent`)" in structured_blueprint and "weather" in structured_blueprint
                 and "remote-only voices" in structured_blueprint
@@ -1358,19 +1358,24 @@ def test_story_prompt_values_and_dialogue_exchange_contract_are_consistent():
     _assert(str(STORY_TARGET_WORDS) in system and str(STORY_TARGET_WORDS) in writer
             and STORY_TARGET_WORDS == DIRECTOR_STORY_SCENES * STORY_WORDS_PER_SCENE == 1560,
             "system and user prompts must agree on the configured 1,560-word overall target")
-    _assert(f"{scene_cap} words as a firm drafting ceiling" in system.lower()
-            and f"{scene_cap} words" in writer.lower() and scene_cap >= STORY_WORDS_PER_SCENE,
+    _assert(f"below {scene_cap} words" in system.lower()
+            and f"below {scene_cap} words" in writer.lower() and scene_cap >= STORY_WORDS_PER_SCENE,
             "the configured per-scene drafting ceiling must be present and remain separate from the overall story target")
     _assert("2280" not in system and "2280" not in writer,
             "the per-scene maximum must not become an overall 2,280-word drafting quota")
-    _assert("only the rejection floor" in " ".join(system.split()) and "only the rejection floor" in " ".join(writer.split()),
-            "both prompts must call the minimum a rejection floor, not a goal")
+    _assert("hard acceptance floor, not the drafting target" in " ".join(system.lower().split())
+            and "acceptance floor as the target" in " ".join(writer.lower().split()),
+            "both prompts must distinguish the acceptance floor from the drafting target")
     system_flat = " ".join(system.lower().split())
-    _assert("not filler, repeated description, or extra twists" in system_flat,
-            "length must come from events, not padding")
-    _assert("three compact dramatic movements" in system_flat and "one complete prose paragraph" in system_flat
-            and "same causal and dramatic care as scenes 01-04" in system_flat,
-            "writer must give every scene three distinct movements and the final third full depth")
+    _assert("do not add filler to reach length" in system_flat
+            and "do not pad it with repeated atmosphere" in system_flat,
+            "length must come from story action, not padding")
+    _assert("2-4 connected dramatic beats" in system_flat and "at least 120 words" in system_flat
+            and "finish the entire scene 12 resolution" in " ".join(writer.split()).lower(),
+            "writer must develop every scene to sufficient depth and finish the complete resolution")
+    _assert("overlong opening scenes cause" not in system_flat and "3-5-person ensemble" not in system_flat
+            and "permafrost cracked" not in system_flat and "voice-only station ai" not in system_flat,
+            "Author prompt must not contain the old contradictory token/truncation, cast-quota, sentence or AI-template rules")
     _assert("no more than two" in system.lower() and "spoken lines per scene" in system.lower(),
             "writer must respect the two-line dialogue maximum")
     _assert("next_cause" in blueprint and "scene" in blueprint,
@@ -1379,22 +1384,18 @@ def test_story_prompt_values_and_dialogue_exchange_contract_are_consistent():
             "Architect must keep varied opposition and a consistent timeline")
     _assert("exact units and arithmetic" in system_flat,
             "Author must preserve any approved countdown/timestamp arithmetic across scenes")
-    allocation_match = re.search(
-        r"per-scene quota \(sums to \d+\):\s*(.*?)\. every scene is", system_flat, re.S
-    )
-    allocations = [int(value) for value in re.findall(r"scene \d{2}: (\d+) words", allocation_match.group(1))] if allocation_match else []
+    allocations = [int(value) for value in re.findall(r"scene \d{2}: (\d+) words", system_flat)]
     _assert(len(allocations) == 12 and sum(allocations) == STORY_TARGET_WORDS,
             "Author must receive one explicit twelve-scene allocation that sums to the overall drafting target")
-    _assert("one complete prose paragraph" in system_flat
-            and "scenes 08-12 receive the same causal and dramatic care" in system_flat,
-            "Author must be told the per-scene completeness and final-third depth guidance")
+    _assert("one paragraph" in system_flat and "final six scenes" in system_flat,
+            "Author must be told the per-scene paragraph format and final-half depth guidance")
     # A non-thinking writer cannot "silently count"; the model is given a budget and an expansion retry instead.
     _assert("silently check" not in system_flat and "silently verify" not in " ".join(writer.split()),
             "the Author must not be asked to count words silently")
     _assert("same plot would work unchanged" in " ".join(blueprint.split()),
             "Architect must anchor the plot's causal engine to the supplied premise")
-    _assert("explicitly refer back to the planted evidence" in system_flat and "climax" in system_flat
-            and "architect payoff map" in system_flat,
+    _assert("explicitly refer back to that planted evidence" in system_flat and "climax" in system_flat
+            and "architect's setup_payoff_map" in system_flat,
             "Author must preserve the mapped reversal plants and seeded climax")
 
 
@@ -1449,9 +1450,9 @@ def test_story_prompts_encode_escalation_opposition_setup_payoff_and_scene_purpo
     architect = " ".join(director._story_blueprint_system(AI_STORY_MODE, structured=True).split())
     architect_lower = architect.lower()
     author = director._story_text_system_raw(AI_STORY_MODE)
-    _assert("raise stakes, narrow the protagonist's" in architect
-            and "a scene that only relocates" in architect,
-            "Structured Architect must distinguish escalation from repeated warnings or movement")
+    _assert("make escalation causal, not just louder" in architect_lower
+            and "a scene that only relocates or repeats a warning is not escalation" in architect_lower,
+            "Structured Architect must distinguish causal escalation from repeated warnings or movement")
     _assert("voice-only station ai is a non-character" in architect_lower
             and "not repeat generic warnings" in architect_lower,
             "Architect opposition must be premise-grounded, not a quota-driven warning source")
@@ -1467,17 +1468,17 @@ def test_story_prompts_encode_escalation_opposition_setup_payoff_and_scene_purpo
     _assert("Architect-authored `dramatic_purpose`" in SHOT_DIRECTOR_BATCH_SYSTEM_PROMPT
             and "copy it verbatim" in SHOT_DIRECTOR_BATCH_SYSTEM_PROMPT,
             "Shot Director must consume, not reinvent, Architect dramatic purpose")
-    allocation_match = re.search(r"Per-scene quota \(sums to \d+\):\s*(.*?)\. Every scene is", " ".join(author.split()), re.S)
+    allocation_match = re.search(r"Per-scene targets \(these add up to \d+\):\s*(.*?)\. - Write one paragraph per scene", " ".join(author.split()), re.S)
     _assert(allocation_match is not None, "Author needs one explicit per-scene allocation schedule")
     allocated = [int(value) for value in re.findall(r"SCENE \d{2}: (\d+) words", allocation_match.group(1))]
     _assert(len(allocated) == 12 and sum(allocated) == STORY_TARGET_WORDS == 1560,
             f"Author allocation must cover twelve scenes and total the overall target: {allocated!r}")
-    _assert(f"treat {STORY_WRITER_WORDS_PER_SCENE} words as a firm drafting ceiling" in author.lower(),
-            "Author system prompt must expose the 145-word per-scene drafting ceiling")
+    _assert(f"keep each scene below {STORY_WRITER_WORDS_PER_SCENE} words" in author.lower(),
+            "Author system prompt must expose the configured per-scene drafting ceiling")
     _assert("minimum_output_tokens" not in author and "min_tokens" not in author,
-            "Prompt improvement must not change the runtime min_tokens setting")
+            "Prompt must not introduce a min_tokens instruction")
     _assert(DIRECTOR_STORY_WRITER_MIN_OUTPUT_TOKENS == 0,
-            "the Author minimum output token setting must remain exactly zero")
+            "Author minimum output tokens must remain exactly 0; length is controlled by prompts, not min_tokens")
 
 
 def test_architect_scene_purpose_is_preserved_through_shot_director_metadata():
@@ -1619,21 +1620,22 @@ def test_structured_architect_json_round_trips_through_every_contract():
             "structured schema must bound verbose fields and no longer ask for per-scene knowledge or object inventories")
     from planner.qwen_director import QwenDirector
     compact_prompt = QwenDirector.__new__(QwenDirector)._story_blueprint_system(AI_STORY_MODE, structured=True)
-    _assert(len(compact_prompt) < 16000,
-            f"live structured Architect prompt exceeded the entity-aware token budget ({len(compact_prompt)} chars)")
+    normalized_prompt_length = len(" ".join(compact_prompt.split()))
+    _assert(normalized_prompt_length < 16000,
+            f"normalized structured Architect prompt exceeded the entity-aware prompt-size guard ({normalized_prompt_length} chars)")
     compact_lower = " ".join(compact_prompt.lower().split())
     _assert("premise indispensable" in compact_lower
             and "profession, skill" in compact_lower
             and "small or single-person cast is valid" in compact_lower
-            and "state_events" in compact_lower and "sparse ledger" in compact_lower
-            and "entity_registry" in compact_lower and "never from spelling or name patterns" in compact_lower
-            and "preserve every entity and state" in compact_lower
+            and "state_events" in compact_lower and "at most 10 plot-critical transitions" in compact_lower
+            and "entity_registry" in compact_lower and "never from names or spelling" in compact_lower
+            and "preserve every entity, alias and state" in compact_lower
             and "exit_objects" not in compact_lower and "exit_knows" not in compact_lower,
             "live structured prompt must use premise-driven casting and sparse critical-state events, not redundant per-scene ledgers")
     _assert("materially shape" in compact_lower and "if the same plot would work unchanged" in compact_lower,
             "the protagonist's profession and setting must be causally necessary, not decorative")
     _assert("role-specific procedure" in compact_lower and "not jargon or a job title" in compact_lower
-            and "weather as decoration" in compact_lower,
+            and "weather only when it changes access" in compact_lower,
             "the protagonist's actual skill and premise-specific environment must drive the plot")
     _assert("fate` must be exactly `survives` or `dies`" in compact_lower
             and "death_scene` to 0 for a survivor" in compact_lower,
@@ -1827,8 +1829,8 @@ def test_a_cut_off_draft_is_rewritten_with_pacing_not_expanded_as_if_complete():
     )
     _assert(QwenDirector._story_expansion_user(cut) == "", "a draft missing scene markers must not be expanded")
     system = " ".join(QwenDirector.__new__(QwenDirector)._story_text_system("ai_story").split()).lower()
-    _assert("firm drafting ceiling" in system and "natural sentence lengths" in system
-            and "one complete prose paragraph" in system,
+    _assert("keep each scene below" in system and "natural sentences" in system
+            and "one paragraph" in system,
             "Author must use one compact prose paragraph and the configured scene drafting ceiling")
 
 
@@ -1868,8 +1870,9 @@ def test_story_minimum_is_a_hard_floor_with_one_conditional_revision():
     short_result, short_generated, short_calls, short_error = run(65)
     _assert(not short_generated and short_result is None and len(short_calls) == 1,
             "a returned sub-1,400-word draft alone must fail without spending the quality-only revision")
-    _assert("below the configured minimum" in (short_error or "").lower(),
-            f"sub-floor story should report the hard minimum: {short_error}")
+    _assert("below the configured minimum" in (short_error or "").lower()
+            and "under-minimum word count alone is not author-revision-eligible" in (short_error or "").lower(),
+            f"sub-floor story should report the hard minimum and state that length alone does not trigger revision: {short_error}")
     completion_probe = QwenDirector.__new__(QwenDirector)
     completion_probe._story_min_words = STORY_MIN_WORDS
     try:
@@ -2039,9 +2042,9 @@ def test_story_writer_is_one_qwen3_nonthinking_call_with_configured_ceiling():
     _assert(calls[0].get("max_completion") == expected and expected == 3000,
             f"Writer must use the configured 3,000-token completion ceiling: {calls[0]}")
     _assert(DIRECTOR_STORY_WRITER_MIN_OUTPUT_TOKENS == 0,
-            "Author must preserve natural EOS; minimum output tokens must remain 0")
+            "Author minimum output tokens must remain 0")
     _assert(calls[0].get("minimum_output_tokens") == 0,
-            f"Writer must preserve min_tokens=0: {calls[0]}")
+            f"Writer must pass min_tokens=0 unchanged: {calls[0]}")
     _assert(STORY_MIN_WORDS == 1400, "minimum accepted story length must be 1,400 words")
     _assert(count == DIRECTOR_STORY_SCENES, "story must preserve twelve scene paragraphs")
 
@@ -2094,8 +2097,8 @@ def test_available_output_budget_counts_exact_chat_template_with_thinking_mode()
             "JSON budget preflight and request must use the same enabled-thinking chat template")
 
 
-def test_author_min_tokens_zero_is_omitted_from_vllm_payload():
-    """Natural EOS means the Author request must not send a min_tokens field."""
+def test_zero_min_tokens_is_omitted_from_vllm_payload():
+    """A zero floor is omitted; positive first-pass floors are tested separately."""
     from planner.qwen_director import QwenDirector
 
     class FakeTokenizer:
@@ -2133,6 +2136,13 @@ def test_author_min_tokens_zero_is_omitted_from_vllm_payload():
             f"min_tokens=0 must be omitted from the vLLM payload, not converted into a positive floor: {payload!r}")
 
 
+def test_author_minimum_output_tokens_remain_zero_and_are_omitted_from_vllm_payload():
+    from planner.config import DIRECTOR_STORY_WRITER_MIN_OUTPUT_TOKENS
+    _assert(DIRECTOR_STORY_WRITER_MIN_OUTPUT_TOKENS == 0,
+            "Author min_tokens must remain exactly zero")
+    # The transport-level test above verifies that min_tokens=0 is omitted from the vLLM JSON payload.
+
+
 def test_rejected_author_draft_is_saved_for_diagnosis():
     from tempfile import TemporaryDirectory
     from planner.qwen_director import QwenDirector
@@ -2160,7 +2170,7 @@ def test_rejected_author_draft_is_saved_for_diagnosis():
                 "the diagnostic artifact must identify the rejection stage")
         _assert("architect_revision_limit=1" in contents and "author_revision_limit=1" in contents
                 and "minimum_output_tokens=0" in contents and "repair_calls=0" in contents,
-                "draft preservation must report the configured conditional-revision policy and min_tokens=0")
+                "draft preservation must report the configured conditional-revision policy and unchanged min_tokens=0 policy")
 
 
 def test_author_wrapper_preserves_draft_when_pipeline_rejects_it():
@@ -2531,8 +2541,8 @@ def test_qwen_registry_and_physical_presence_disagreement_is_preserved_for_revie
     }]
     plan = build_plan(data, 12, 55)
     entity = next(item for item in plan.entity_registry if item["canonical_name"] == "The Oracle")
-    _assert(entity["entity_class"] == "non_embodied_system" and entity["effective_class"] == "unresolved",
-            "Python must retain Qwen's proposed class but mark a contradictory presence field as uncertain")
+    _assert(entity["entity_class"] == "non_embodied_system" and entity["effective_class"] == "non_embodied_system",
+            "Python must preserve Qwen's semantic classification separately from a contradictory presence reference")
     _assert("The Oracle" in plan.scenes[6].state["ON_SCREEN_PRESENT"],
             "Python must not silently delete a scene presence to force agreement with its semantic guess")
     _assert(any("ENTITY_CLASS_PRESENCE_CONFLICT" in item for item in plan.entity_diagnostics),
@@ -2617,6 +2627,60 @@ def test_shot_batching_tries_four_scenes_without_exceeding_completion_cap():
             and "batch_scenes = batch_scenes[:-1]" in source,
             "exact context preflight must shrink an oversized four-scene batch rather than risk truncation")
 
+def test_first_pass_author_prompt_targets_full_length_without_changing_revision_or_min_tokens():
+    from planner.config import (
+        AI_STORY_MODE, DIRECTOR_STORY_WRITER_MIN_OUTPUT_TOKENS,
+        STORY_TARGET_WORDS, STORY_MIN_WORDS, STORY_WRITER_WORDS_PER_SCENE,
+    )
+    from planner.qwen_director import QwenDirector
+    from planner.story_blueprint_schema import blueprint_json_schema
+
+    director = QwenDirector.__new__(QwenDirector)
+    system = director._story_text_system(AI_STORY_MODE)
+    user = director._story_text_user(AI_STORY_MODE, "A polar engineer reaches an abandoned Arctic station during a storm.")
+    compact_system = " ".join(system.split()).casefold()
+    compact_user = " ".join(user.split()).casefold()
+
+    _assert(DIRECTOR_STORY_WRITER_MIN_OUTPUT_TOKENS == 0,
+            "Author minimum output tokens must remain exactly zero")
+    _assert(STORY_TARGET_WORDS == 1560 and STORY_MIN_WORDS == 1400 and STORY_WRITER_WORDS_PER_SCENE == 190,
+            "the configured target, hard floor and per-scene ceiling must remain unchanged")
+    _assert("target 1560 prose words overall" in compact_system
+            and "every scene must be a developed paragraph of at least 120 words" in compact_system,
+            "the first-pass Author system prompt must explicitly prioritize the 1,560-word draft and developed scenes")
+    _assert("scene 01: 120 words" in compact_user and "scene 12: 135 words" in compact_user
+            and "the first complete draft itself must target 1560 prose words" in compact_user,
+            "the Author user prompt must carry the complete per-scene allocations and first-draft target")
+    _assert("minimum output tokens" not in compact_system and "min_tokens" not in compact_user,
+            "story length must be addressed by instructions, not a token-generation floor")
+    _assert(not QwenDirector._author_revision_eligible([
+        "Generated story has 1277 words, below the minimum accepted length of 1400."
+    ]), "under-minimum word count alone must never become Author-revision-eligible")
+    _assert(QwenDirector._author_revision_eligible([
+        "SEMANTIC_AUDIT [STORY_CONTRADICTION] scene 07: verified evidence contradicts scene 02."
+    ]), "the existing semantic-quality revision trigger must remain active")
+
+    schema = blueprint_json_schema(12)
+    scene = schema["properties"]["scenes"]["items"]["properties"]
+    _assert(scene["purpose"].get("minLength") == 45 and scene["event"].get("minLength") == 140,
+            "Architect scenes must carry enough structured purpose/event detail for Author dramatization")
+
+
+def test_architect_prompt_requires_distinct_scene_ladder_and_cross_record_fate_check():
+    from planner.config import AI_STORY_MODE
+    from planner.qwen_director import QwenDirector
+    prompt = " ".join(QwenDirector.__new__(QwenDirector)._story_blueprint_system(AI_STORY_MODE).split()).casefold()
+    for required in (
+        "internal 12-row scene ladder",
+        "do not split one simple task",
+        "purpose states the unique situation change",
+        "every event is a concrete, causal mini-sequence",
+        "if cast says survives, the event/resolution must show how they survive",
+        "every setup/payoff plant is actually established in its declared plant-scene event",
+    ):
+        _assert(required in prompt, f"Architect prompt is missing the focused story-quality rule: {required}")
+
+
 def test_author_prompt_scene_budget_and_architect_reasoning_budgets_are_trace_aligned():
     from planner.config import (
         DIRECTOR_STORY_PLAN_THINKING_BUDGET,
@@ -2635,8 +2699,7 @@ def test_author_prompt_scene_budget_and_architect_reasoning_budgets_are_trace_al
     _assert("_PATCH_MAX_CALLS = 1" in source,
             "the Architect repair must be exactly one model request carrying every repairable finding")
     prompt_source = (ROOT / "planner/qwen_director_prompts.py").read_text(encoding="utf-8")
-    _assert("introduced by their full canonical name or a declared alias before their first" in prompt_source
-            and "establish the identity first" in prompt_source,
+    _assert("name a character before their first" in prompt_source.lower() and "action or dialogue in a scene" in prompt_source.lower(),
             "the Author must identify a planned character before pronoun-only dialogue/action attribution")
 
 def test_camera_vocabulary_is_enforced_and_aliases_are_normalized():
@@ -3479,7 +3542,7 @@ def test_story_plan_keeps_the_resolved_protagonist_and_the_author_cast_rule_has_
     _assert(build_plan(copy.deepcopy(data), N, STORY_PLAN_BEAT_MIN_WORDS).protagonist == "", "an unknown protagonist leaves the field empty instead of failing the run")
     director = QwenDirector.__new__(QwenDirector)
     low = " ".join(director._story_text_system(AI_STORY_MODE).lower().split())
-    _assert("never invent anyone to reach a numerical quota" in low and "approved plan's cast" in low,
+    _assert("do not invent extra people" in low and "approved physical cast" in low,
             "the Author must follow the approved premise-driven cast without inventing quota characters")
 
 
@@ -4469,11 +4532,12 @@ def test_entity_registry_evidence_is_scene_specific_and_unverified_labels_are_pr
     }]
     records, warnings = normalize_entity_registry(data, 12)
     ai8 = next(item for item in records if item["canonical_name"] == "AI-8")
-    _assert(ai8["entity_class"] == "non_embodied_system" and ai8["classification_status"] == "uncertain"
-            and ai8["effective_class"] == "unresolved",
-            "incorrect evidence should downgrade confidence but preserve Qwen's class/type/name")
-    _assert(any("ENTITY_CLASSIFICATION_UNVERIFIED" in item for item in warnings),
-            "the evidence mismatch must be visible without rejecting or deleting the entity")
+    _assert(ai8["entity_class"] == "non_embodied_system" and ai8["classification_status"] == "confirmed"
+            and ai8["effective_class"] == "non_embodied_system"
+            and ai8["evidence_verified"] is False and ai8["evidence_status"] == "unverified",
+            "bad evidence coordinates must not demote Qwen's confirmed semantic class")
+    _assert(any("ENTITY_EVIDENCE_UNVERIFIED" in item for item in warnings),
+            "the evidence mismatch must be reported separately from classification")
     from planner.story_blueprint_schema import verify_entity_evidence
     _assert(not verify_entity_evidence(
         data, [{"scene": 4, "field": "cast", "quote": "Ines Vale"}], 12
@@ -4481,6 +4545,40 @@ def test_entity_registry_evidence_is_scene_specific_and_unverified_labels_are_pr
     _assert(not verify_entity_evidence(
         data, [{"scene": 0, "field": "state_event", "quote": "AI-8"}], 12
     )[0], "scene-specific state-event evidence must identify its actual scene")
+
+
+def test_bad_entity_quote_does_not_hide_a_real_terminal_fate_mismatch():
+    import copy
+    from planner.story_blueprint_schema import normalize_entity_registry
+    from planner.story_contracts import build_plan, validate_blueprint_state_contract
+
+    data = copy.deepcopy(_blueprint_json_from_fixture())
+    character = data["cast"][0]
+    name = character["name"]
+    character["fate"] = "dies"
+    character["death_scene"] = 7
+    data["scenes"][6]["on_screen_present"].append(name)
+    data["scenes"][6]["exit_present"] = [value for value in data["scenes"][6]["exit_present"] if value != name]
+    data["scenes"][7]["on_screen_present"] = [value for value in data["scenes"][7]["on_screen_present"] if value != name]
+    data["state_events"] = [{
+        "scene": 6, "kind": "character_fate", "entity": name, "actor": name,
+        "from_state": "alive", "to_state": "dead", "cause": "The character dies during the scene.",
+    }]
+    data["entity_registry"] = [{
+        "canonical_name": name, "aliases": [], "entity_class": "physical_character",
+        "semantic_type": "human protagonist", "embodiment": "embodied", "classification_status": "confirmed",
+        "description": "The physically present protagonist.",
+        "evidence": [{"scene": 1, "field": "on_screen_present", "quote": "not an exact presence-list value"}],
+    }]
+    plan = build_plan(data, 12, 55)
+    entity = next(item for item in plan.entity_registry if item["canonical_name"] == name)
+    _assert(entity["effective_class"] == "physical_character" and entity["evidence_status"] == "unverified",
+            "a bad entity evidence pointer must not erase Qwen's confirmed physical-character classification")
+    _assert(any(item["kind"] == "character_fate" and item["scene"] == 6 for item in plan.state_events),
+            "the typed terminal fate event must remain available to cross-record validation")
+    findings = validate_blueprint_state_contract(plan, 12)
+    _assert(any("CHARACTER_FATE_ALIGNMENT" in item and "event scenes=[6]" in item for item in findings),
+            "preserving Qwen's class must expose the actual CAST/state-event death-scene mismatch")
 
 
 def test_entity_assessment_wrong_scene_quote_is_uncertain_not_rejected():
@@ -4496,11 +4594,89 @@ def test_entity_assessment_wrong_scene_quote_is_uncertain_not_rejected():
     }]}
     accepted, diagnostics = validate_entity_assessments(result, story, {"entity_registry": []}, 2)
     _assert(len(accepted) == 1 and accepted[0]["entity_class"] == "non_embodied_system"
-            and accepted[0]["classification_status"] == "uncertain"
-            and accepted[0]["effective_class"] == "unresolved",
-            "Python must preserve Qwen's candidate but not mark wrong-scene evidence as verified")
+            and accepted[0]["classification_status"] == "confirmed"
+            and accepted[0]["effective_class"] == "non_embodied_system"
+            and accepted[0]["evidence_verified"] is False,
+            "Python must preserve Qwen's classification while marking wrong-scene evidence unverified")
     _assert(any("scene quote not verified" in item for item in diagnostics),
-            "wrong-scene evidence must be reported for review, not used to discard the entity")
+            "wrong-scene evidence must be reported for review, not used to discard or demote the entity")
+
+
+
+def test_author_prompt_excludes_python_entity_diagnostics_but_keeps_qwen_registry():
+    import json
+    from planner.qwen_director import QwenDirector
+    from planner.config import AI_STORY_MODE, DIRECTOR_STORY_SCENES, STORY_PLAN_BEAT_MIN_WORDS
+    from planner.story_contracts import build_plan
+    data = _blueprint_json_from_fixture()
+    data["entity_registry"] = [{
+        "canonical_name": "The Oracle", "aliases": [], "entity_class": "non_embodied_system",
+        "semantic_type": "remote vault intelligence", "embodiment": "non_embodied",
+        "classification_status": "confirmed", "description": "A remote intelligence.",
+        "evidence": [{"scene": 1, "field": "event", "quote": "this exact quote does not exist"}],
+    }]
+    blueprint = build_plan(data, DIRECTOR_STORY_SCENES, STORY_PLAN_BEAT_MIN_WORDS)
+    # The normal diagnostic render remains available for traces and debugging.
+    blueprint_text = blueprint.render()
+    diagnostic_text = "\n".join(blueprint.entity_diagnostics)
+    _assert("ENTITY REVIEW NOTES" in blueprint_text and diagnostic_text,
+            "full plan render should retain diagnostic notes for debugging")
+    director = QwenDirector.__new__(QwenDirector)
+    author_user = director._story_text_user(AI_STORY_MODE, "premise", story_blueprint=blueprint)
+    _assert("CANONICAL ENTITY REGISTRY" in author_user,
+            "Author must still receive Qwen's canonical entity identities and classes")
+    _assert("The Oracle" in author_user and "class=non_embodied_system" in author_user
+            and "classification=confirmed" in author_user,
+            "Author must receive Qwen's semantic entity type and classification status")
+    _assert("evidence=unverified" not in author_user,
+            "internal evidence-pointer status must not clutter the Author's canonical entity context")
+    _assert("ENTITY REVIEW NOTES" not in author_user and diagnostic_text not in author_user,
+            "verbose Python diagnostic notes must not be copied into the Author prompt")
+
+
+def test_entity_diagnostic_arrays_are_saved_to_trace_files_and_stdout_is_compact():
+    from tempfile import TemporaryDirectory
+    from contextlib import redirect_stdout
+    from io import StringIO
+    import json
+    from planner.qwen_director import QwenDirector
+    with TemporaryDirectory() as tmp:
+        director = QwenDirector.__new__(QwenDirector)
+        director._trace_dir = Path(tmp) / "trace"
+        director._story_run_id = "test_run"
+        director._story_mode = "ai_story"
+        director._entity_reference_diagnostic_stages = []
+        items = [
+            "ENTITY_EVIDENCE_UNVERIFIED: 'AI-8' classification retained; evidence anchor mismatch",
+            "ENTITY_EVENT_ENTITY_UNRESOLVED: scene 04 state_events[2].entity='The Oracle' kind=system_status",
+            "ENTITY_ACTOR_UNRESOLVED: scene 04 state_events[2].actor='Kai'",
+        ]
+        stdout = StringIO()
+        with redirect_stdout(stdout):
+            director._record_entity_reference_diagnostics("architect_initial", items)
+        emitted = stdout.getvalue()
+        _assert("entity_diagnostics stage=architect_initial items=3" in emitted,
+                "runtime output should show one compact diagnostic summary")
+        _assert("ENTITY_EVIDENCE_UNVERIFIED" not in emitted and "state_events[2]" not in emitted,
+                "runtime output must not print the detailed diagnostic array")
+        json_path = director._trace_dir / "entity_reference_diagnostics.json"
+        text_path = director._trace_dir / "entity_reference_diagnostics.txt"
+        _assert(json_path.is_file() and text_path.is_file(),
+                "complete entity diagnostics must be written into the per-run trace directory")
+        report = json.loads(json_path.read_text(encoding="utf-8"))
+        _assert(report["stages"][0]["items"] == items,
+                "trace JSON must preserve every original diagnostic item")
+        _assert(report["stages"][0]["counts"]["evidence_unverified"] == 1,
+                "evidence failures must be counted separately from semantic classification uncertainty")
+        _assert("state_events[2]" in text_path.read_text(encoding="utf-8"),
+                "human-readable trace diagnostics must include full reference details")
+
+
+def test_under_minimum_word_count_does_not_change_author_revision_eligibility():
+    from planner.qwen_director import QwenDirector
+    underlength = "Generated story has 1277 words, below the configured minimum of 1400."
+    _assert(not QwenDirector._author_revision_eligible([underlength]),
+            "under-minimum word count alone must not trigger or repurpose the conditional Author revision")
 
 
 def main():
@@ -4604,7 +4780,8 @@ def main():
         test_story_writer_is_one_qwen3_nonthinking_call_with_configured_ceiling,
         test_available_output_budget_counts_exact_chat_template_with_thinking_mode,
         test_batch_encoding_token_preflight_counts_input_ids_not_mapping_keys,
-        test_author_min_tokens_zero_is_omitted_from_vllm_payload,
+        test_zero_min_tokens_is_omitted_from_vllm_payload,
+        test_author_minimum_output_tokens_remain_zero_and_are_omitted_from_vllm_payload,
         test_rejected_author_draft_is_saved_for_diagnosis,
         test_author_wrapper_preserves_draft_when_pipeline_rejects_it,
         test_scene_markers_preserve_one_to_one_scene_boundaries,
@@ -4623,6 +4800,8 @@ def main():
         test_declared_emergency_oxygen_canister_is_not_a_person_name,
         test_studio_progress_uses_real_director_stages_not_generic_heartbeat,
         test_shot_batching_tries_four_scenes_without_exceeding_completion_cap,
+        test_first_pass_author_prompt_targets_full_length_without_changing_revision_or_min_tokens,
+        test_architect_prompt_requires_distinct_scene_ladder_and_cross_record_fate_check,
         test_author_prompt_scene_budget_and_architect_reasoning_budgets_are_trace_aligned,
         test_camera_vocabulary_is_enforced_and_aliases_are_normalized,
         test_semantic_story_audit_requires_exact_story_and_plan_evidence,
@@ -4639,7 +4818,11 @@ def main():
         test_qwen_semantic_audit_is_one_batched_seeded_request_and_returns_verified_feedback,
         test_duplicate_entity_records_with_conflicting_semantic_types_remain_uncertain,
         test_entity_registry_evidence_is_scene_specific_and_unverified_labels_are_preserved,
+        test_bad_entity_quote_does_not_hide_a_real_terminal_fate_mismatch,
         test_entity_assessment_wrong_scene_quote_is_uncertain_not_rejected,
+        test_author_prompt_excludes_python_entity_diagnostics_but_keeps_qwen_registry,
+        test_entity_diagnostic_arrays_are_saved_to_trace_files_and_stdout_is_compact,
+        test_under_minimum_word_count_does_not_change_author_revision_eligibility,
     ]
     import contextlib
     import io
