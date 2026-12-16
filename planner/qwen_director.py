@@ -73,6 +73,11 @@ from planner.story_blueprint_schema import (
     blueprint_response_format,
     parse_blueprint_json,
     STORY_PLAN_SCHEMA_VERSION,
+    entity_registry_schema,
+    normalize_entity_registry,
+    resolve_entity,
+    effective_entity_class,
+    normalize_surface,
 )
 from planner.story_semantic_audit import (
     story_audit_schema, story_audit_system_prompt,
@@ -2543,6 +2548,7 @@ class QwenDirector(
         *,
         include_setup_payoff_map: bool = False,
         include_character_state: bool = False,
+        include_entity_registry: bool = False,
         extra_scenes: int = 0,
     ) -> dict:
         """Build a strict schema for scene-only, field-only, or combined bounded repairs.
@@ -2642,8 +2648,13 @@ class QwenDirector(
                 "additionalProperties": False,
             }
             properties["cast"] = {"type": "array", "minItems": 1, "items": cast_item}
-            properties["state_events"] = {"type": "array", "maxItems": 10, "items": state_event_item}
+            properties["state_events"] = {"type": "array", "maxItems": STATE_EVENT_LIMIT, "items": state_event_item}
             required.extend(["cast", "state_events"])
+        if include_entity_registry:
+            # Only a Qwen-confirmed entity-class/lifecycle conflict needs the registry
+            # re-emitted. Ordinary physical-character fate repairs leave it immutable.
+            properties["entity_registry"] = entity_registry_schema(int(DIRECTOR_STORY_SCENES))
+            required.append("entity_registry")
         schema = {
             "type": "object", "properties": properties, "required": required,
             "additionalProperties": False,
@@ -2681,16 +2692,94 @@ class QwenDirector(
             raise RuntimeError("Cannot patch Architect plan: it does not contain every scene.")
         affected = sorted(set(scope)) if scope else self._patch_affected_scenes(problems, data)
         plot_fields = self._patch_affected_plot_fields(problems)
+        # Qwen's confirmed entity registry is the semantic authority. Detect lifecycle conflicts
+        # from the registry itself, not only from validator wording: a missing/renamed finding
+        # string must never downgrade a system-vs-CAST conflict into a scene-only patch.
+        normalized_registry, _registry_warnings = normalize_entity_registry(data, total)
+        raw_cast = [item for item in (data.get("cast") or []) if isinstance(item, dict)]
+        raw_events = [item for item in (data.get("state_events") or []) if isinstance(item, dict)]
+        non_embodied_targets: list[dict[str, object]] = []
+        for registry_record in normalized_registry:
+            if (
+                effective_entity_class(registry_record) != "non_embodied_system"
+                or str(registry_record.get("embodiment", "")).casefold() != "non_embodied"
+                or str(registry_record.get("classification_status", "")).casefold() != "confirmed"
+            ):
+                continue
+            surfaces = list(dict.fromkeys([
+                str(registry_record.get("canonical_name", "") or "").strip(),
+                *(str(value).strip() for value in (registry_record.get("aliases") or [])),
+            ]))
+            surface_keys = {normalize_surface(value) for value in surfaces if value}
+            matching_cast = [
+                member for member in raw_cast
+                if normalize_surface(member.get("name")) in surface_keys
+                or any(normalize_surface(alias) in surface_keys for alias in (member.get("aliases") or []))
+            ]
+            for member in matching_cast:
+                member_surfaces = [str(member.get("name", "") or "").strip(),
+                                   *(str(value).strip() for value in (member.get("aliases") or []))]
+                for value in member_surfaces:
+                    if value and value not in surfaces:
+                        surfaces.append(value)
+                        surface_keys.add(normalize_surface(value))
+            cast_keys = [normalize_surface(member.get("name")) for member in matching_cast]
+            presence_scenes = []
+            for scene_number, scene in enumerate(scenes, 1):
+                values = [*(scene.get("on_screen_present") or []), *(scene.get("exit_present") or [])]
+                if any(normalize_surface(value) in surface_keys for value in values):
+                    presence_scenes.append(scene_number)
+            lifecycle_event_scenes = []
+            for event in raw_events:
+                event_kind = str(event.get("kind", "") or "").casefold()
+                if event_kind not in {"character_fate", "character_location", "entity_state"}:
+                    continue
+                if normalize_surface(event.get("entity")) in surface_keys or normalize_surface(event.get("actor")) in surface_keys:
+                    try:
+                        lifecycle_event_scenes.append(int(event.get("scene", 0) or 0))
+                    except (TypeError, ValueError):
+                        pass
+            # Only schedule a repair when the confirmed system is misrepresented as physical
+            # CAST/presence or has a character-only lifecycle event. Do not touch clean systems.
+            if not matching_cast and not presence_scenes and not lifecycle_event_scenes:
+                continue
+            declared_death_scenes = []
+            for member in matching_cast:
+                try:
+                    scene_number = int(member.get("death_scene") or 0)
+                except (TypeError, ValueError):
+                    scene_number = 0
+                if scene_number:
+                    declared_death_scenes.append(scene_number)
+            non_embodied_targets.append({
+                "canonical_name": str(registry_record.get("canonical_name", "")),
+                "surfaces": [value for value in surfaces if value],
+                "surface_keys": surface_keys,
+                "presence_scenes": presence_scenes,
+                "lifecycle_event_scenes": lifecycle_event_scenes,
+                "cast_keys": cast_keys,
+                "old_scene": declared_death_scenes[0] if declared_death_scenes else 0,
+            })
+            affected = sorted(
+                set(affected) | set(presence_scenes) | set(lifecycle_event_scenes)
+                | set(declared_death_scenes)
+            )
         fate_markers = (
             "CAST appearance for", "CAST fate says", "ON_SCREEN_PRESENT includes",
             "physical appearances after their planned death",
             "death scene must be included", "CHARACTER_FATE_ALIGNMENT", "character_fate",
+            "ENTITY_CLASS_CAST_CONFLICT", "ENTITY_CLASS_PRESENCE_CONFLICT",
+            "ENTITY_CLASS_EMBODIMENT_CONFLICT", "non_embodied_system",
         )
-        include_character_state = any(
+        # A registry-confirmed non-embodied system represented in CAST/presence is
+        # intrinsically a cross-record lifecycle repair, even if the prose validator's
+        # diagnostic wording does not contain a known marker.
+        include_character_state = bool(non_embodied_targets) or any(
             marker.casefold() in str(problem).casefold()
             for problem in problems for marker in fate_markers
         )
-        map_needs_patch = any("SETUP_PAYOFF_MAP" in str(problem) for problem in problems) or include_character_state
+        include_entity_registry = bool(non_embodied_targets)
+        map_needs_patch = include_entity_registry or any("SETUP_PAYOFF_MAP" in str(problem) for problem in problems) or include_character_state
         if not affected and not plot_fields and not map_needs_patch:
             raise RuntimeError(
                 "Cannot patch Architect plan: findings identify neither a scene nor a supported global field: "
@@ -2703,12 +2792,18 @@ class QwenDirector(
                 if part and part not in cleaned:
                     cleaned.append(part[:260])
         dying: dict[int, list[str]] = {}
+        non_embodied_surface_keys = {
+            key for target in non_embodied_targets for key in target["surface_keys"]
+        }
         for member in data.get("cast") or []:
-            if isinstance(member, dict) and str(member.get("fate", "")).casefold() == "dies":
-                try:
-                    dying.setdefault(int(member.get("death_scene") or 0), []).append(str(member.get("name", "")))
-                except (TypeError, ValueError):
-                    pass
+            if not isinstance(member, dict) or str(member.get("fate", "")).casefold() != "dies":
+                continue
+            if normalize_surface(member.get("name")) in non_embodied_surface_keys:
+                continue
+            try:
+                dying.setdefault(int(member.get("death_scene") or 0), []).append(str(member.get("name", "")))
+            except (TypeError, ValueError):
+                pass
         cast_names = ", ".join(str(m.get("name", "")) for m in (data.get("cast") or []) if isinstance(m, dict))
 
         def as_text(value: object) -> str:
@@ -2757,6 +2852,9 @@ class QwenDirector(
         for number in affected:
             if not allowed_by_scene.get(number):
                 allowed_by_scene[number] = {"event", "next_cause"}
+        for target in non_embodied_targets:
+            for number in target["presence_scenes"]:
+                allowed_by_scene.setdefault(int(number), set()).update({"on_screen_present", "exit_present"})
 
         blocks = []
         for number in affected:
@@ -2809,33 +2907,59 @@ class QwenDirector(
             f"ON_SCREEN={as_text(scene.get('on_screen_present'))}; EXIT={as_text(scene.get('exit_present'))}"
             for number, scene in enumerate(scenes, 1)
         )
+        system_entity_rules = ""
+        if non_embodied_targets:
+            target_lines = []
+            for target in non_embodied_targets:
+                target_lines.append(
+                    f"- {target['canonical_name']} | confirmed class=non_embodied_system | embodiment=non_embodied | "
+                    f"aliases={', '.join(target['surfaces'])} | physical-presence scenes={target['presence_scenes']} | "
+                    f"old CAST death_scene={target['old_scene']}"
+                )
+            system_entity_rules = (
+                "NON-EMBODIED SYSTEM RECONCILIATION (Qwen's confirmed registry classification is authoritative):\n"
+                + "\n".join(target_lines) + "\n"
+                "For each listed confirmed non_embodied_system, it is NOT a physical character: remove only its matching CAST record; "
+                "retain the entity and its classification in entity_registry; remove its canonical name and aliases from every "
+                "requested scene's on_screen_present and exit_present, while keeping valid mentions, warnings and dialogue in EVENT. "
+                "Do NOT assign it CAST fate/death_scene and do NOT emit character_fate. If the scene EVENT shows its operation "
+                "terminating, add exactly one terminal system_status event at the actual shutdown/failure scene, with a concrete "
+                "from_state, to_state and cause grounded in that EVENT. Do not delete or alter unrelated state events. "
+                "Move only the setup/payoff pair that plants this system's warning/setup and pays off its terminal system_status; "
+                "its payoff_scene must equal that system_status scene.\n"
+            )
         fate_repair_rules = (
-            "(4) This is a cross-record FATE repair. Reconcile the full scene timeline, CAST death_scene, "
-            "character_fate/system_status/entity_state events, on_screen_present/exit_present, and setup_payoff_map. Determine the actual "
-            "death scene from the scene EVENT sequence, not from the currently declared CAST/state-event number. "
-            "For every dying character, set CAST.death_scene and exactly one terminal character_fate event scene to "
-            "the same actual scene; ensure the character is on_screen_present in that death scene and absent from "
-            "exit_present and all later physical-presence snapshots. Correct setup_payoff_map payoff_scene when the "
-            "payoff is that death. Keep unrelated cast members and non-fate state events unchanged. The returned "
-            "cast, state_events and setup_payoff_map are complete replacement arrays. "
+            "(4) This is a cross-record lifecycle repair. Reconcile the full scene timeline, ENTITY_REGISTRY, CAST, "
+            "character_fate/system_status/entity_state events, on_screen_present/exit_present, and setup_payoff_map. "
+            "For a confirmed physical_character with embodiment=embodied, determine the actual death scene from the scene EVENT sequence, "
+            "set CAST.death_scene and exactly one terminal character_fate event to that same scene, show the character in "
+            "on_screen_present for that scene and remove them from exit_present and all later physical-presence snapshots. "
+            "For a confirmed non_embodied_system with embodiment=non_embodied, apply the NON-EMBODIED SYSTEM RECONCILIATION rules "
+            "instead; its terminal transition is system_status, never character_fate. Correct only the payoff endpoint linked to "
+            "the affected character fate or system status. Keep all unrelated registry records, cast members, map plants and "
+            "state events unchanged. The returned cast, state_events and setup_payoff_map are complete replacement arrays. "
+            + ("The returned entity_registry is also a complete replacement array; preserve every unrelated record exactly. "
+               if include_entity_registry else "Keep entity_registry locked and unchanged. ")
             if include_character_state else ""
         )
         system_prompt = (
             f"You are the Story Architect repairing a rejected {total}-scene short-film plan. Return only the requested "
             "scene patches and/or global plot-field patches. "
-            + ("CAST, state_events and setup_payoff_map are included for this cross-record fate repair; all unrelated "
-               "records must remain unchanged.\n" if include_character_state else
+            + (("CAST, state_events, entity_registry and setup_payoff_map are included for this cross-record system lifecycle repair; all unrelated "
+                "records must remain unchanged.\n") if include_entity_registry else
+               ("CAST, state_events and setup_payoff_map are included for this cross-record character-fate repair; all unrelated "
+                "records must remain unchanged.\n") if include_character_state else
                "The application preserves the original CAST and every unrequested scene/field unchanged.\n")
             + "For each requested scene, correct every named finding, changing only the fields listed under ALLOWED TO CHANGE. "
             "Returning a failing field unchanged is a failure. "
             + ("CAST fate may change only to agree with the actual scene EVENT and terminal fate ledger. " if include_character_state else
                "CAST fate is authoritative and immutable. ")
             + "Keep the same characters, premise and story direction; keep each event 25-45 words.\n"
-            + "RULES: (1) exit_present lists only people physically present at the end of the scene; a character who dies in "
-            "the scene is shown dying and is removed. (2) next_cause is a concrete result that forces the next scene "
-            "(only scene 12 may be 'none'). (3) When a map correction is requested, return the complete corrected "
-            "non-empty `setup_payoff_map` (plant scene before payoff scene, plain wording, no scene references such as (S03) "
-            "inside the text); otherwise omit that key entirely. " + fate_repair_rules + "\n"
+            + "RULES: (1) exit_present lists only entities physically present at the end of the scene; a system with "
+            "embodiment=non_embodied must never appear in physical-presence snapshots. (2) next_cause is a concrete result "
+            "that forces the next scene (only scene 12 may be 'none'). (3) When a map correction is requested, return the "
+            "complete corrected non-empty `setup_payoff_map` (plant scene before payoff scene, plain wording, no scene references "
+            "such as (S03) inside the text); otherwise omit that key entirely. " + system_entity_rules + fate_repair_rules + "\n"
             + "If no scenes are requested, return scenes as []. Do not use semicolons or pipe characters inside values. JSON only."
         )
         other_scenes_text = ""
@@ -2850,6 +2974,10 @@ class QwenDirector(
             + f"CLIMAX CHOICE: {as_text(data.get('climax_choice'))}\n"
             + f"SETUP_PAYOFF_MAP: {map_text}\n\n"
             + ("ENTITY_REGISTRY (Qwen-authored classifications; do not infer from names):\n" + entity_registry_text + "\n\n" if include_character_state else "")
+            + ("NON-EMBODIED SYSTEM TARGETS TO RECONCILE:\n" + "\n".join(
+                f"  {target['canonical_name']}: remove from physical CAST/presence; preserve as a system; add terminal system_status at the actual shutdown scene"
+                for target in non_embodied_targets
+            ) + "\n\n" if include_character_state and non_embodied_targets else "")
             + ("STATE_EVENTS (full current ledger):\n" + state_events_text
                + "\n\nFULL SCENE TIMELINE (context for deciding actual fate scene):\n"
                + timeline_text + "\n\n" if include_character_state else "")
@@ -2939,6 +3067,7 @@ class QwenDirector(
             response_format=self._patch_response_format(
                 affected, plot_fields, include_setup_payoff_map=map_needs_patch,
                 include_character_state=include_character_state,
+                include_entity_registry=include_entity_registry,
                 extra_scenes=2 if map_needs_patch else 0,
             ),
         )
@@ -2946,27 +3075,106 @@ class QwenDirector(
             patch = json.loads(raw) if isinstance(raw, str) else raw
         except ValueError as exc:
             raise RuntimeError(f"Scene patch returned malformed JSON ({exc}).") from exc
+        changed_systems: list[dict[str, object]] = []
+        changed_deaths: list[dict[str, object]] = []
+        target_surface_keys = {key for target in non_embodied_targets for key in target["surface_keys"]}
         if include_character_state:
             new_cast = (patch or {}).get("cast")
             new_state_events = (patch or {}).get("state_events")
+            new_entity_registry = (
+                (patch or {}).get("entity_registry") if include_entity_registry
+                else copy.deepcopy(data.get("entity_registry") or [])
+            )
             if not isinstance(new_cast, list) or not isinstance(new_state_events, list):
-                raise RuntimeError("Fate repair must return complete cast and state_events arrays.")
+                raise RuntimeError("Lifecycle repair must return complete cast and state_events arrays.")
+            if include_entity_registry and not isinstance(new_entity_registry, list):
+                raise RuntimeError("System lifecycle repair must return the complete Qwen-authored entity_registry array.")
+            if len(new_state_events) > STATE_EVENT_LIMIT:
+                raise RuntimeError(f"Lifecycle repair exceeded the {STATE_EVENT_LIMIT}-event state ledger cap.")
+
+            old_registry_raw = [item for item in (data.get("entity_registry") or []) if isinstance(item, dict)]
+            new_registry_raw = [item for item in new_entity_registry if isinstance(item, dict)]
+            old_registry_by_name = {normalize_surface(item.get("canonical_name")): item for item in old_registry_raw}
+            new_registry_by_name = {normalize_surface(item.get("canonical_name")): item for item in new_registry_raw}
+            if set(old_registry_by_name) != set(new_registry_by_name) or len(old_registry_by_name) != len(new_registry_by_name):
+                raise RuntimeError("Lifecycle repair changed canonical entity identities; existing entity records must be preserved.")
+            target_registry_keys = {normalize_surface(target["canonical_name"]) for target in non_embodied_targets}
+            for key, old_record in old_registry_by_name.items():
+                new_record = new_registry_by_name[key]
+                if old_record.get("canonical_name") != new_record.get("canonical_name"):
+                    raise RuntimeError("Lifecycle repair changed a canonical entity name; identity renaming is not allowed in this repair.")
+                if key not in target_registry_keys:
+                    if old_record != new_record:
+                        raise RuntimeError(
+                            f"Lifecycle repair modified unrelated entity_registry record {old_record.get('canonical_name')!r}."
+                        )
+                else:
+                    if old_record.get("aliases", []) != new_record.get("aliases", []):
+                        raise RuntimeError(
+                            f"Lifecycle repair changed aliases for {old_record.get('canonical_name')!r}; alias edits require a separate identity repair."
+                        )
+                    for semantic_key in ("entity_class", "semantic_type", "embodiment", "classification_status"):
+                        if old_record.get(semantic_key) != new_record.get(semantic_key):
+                            raise RuntimeError(
+                                f"Lifecycle repair changed Qwen-confirmed {semantic_key} for {old_record.get('canonical_name')!r}; "
+                                "this repair reconciles references to the existing confirmed classification."
+                            )
+                    allowed_registry_fields = {
+                        "canonical_name", "aliases", "entity_class", "semantic_type", "embodiment",
+                        "classification_status", "description", "evidence",
+                    }
+                    if set(new_record) - allowed_registry_fields:
+                        raise RuntimeError("Lifecycle repair added unsupported entity_registry fields.")
+
+            registry_candidate = dict(data)
+            registry_candidate["entity_registry"] = new_entity_registry
+            normalized_new_registry, _new_registry_warnings = normalize_entity_registry(registry_candidate, total)
+            new_registry_by_name = {
+                normalize_surface(item.get("canonical_name")): item for item in normalized_new_registry
+            }
+
             old_cast = [item for item in (data.get("cast") or []) if isinstance(item, dict)]
             new_cast = [item for item in new_cast if isinstance(item, dict)]
-            old_names = sorted(str(item.get("name", "")).strip().casefold() for item in old_cast)
-            new_names = sorted(str(item.get("name", "")).strip().casefold() for item in new_cast)
-            if old_names != new_names or len(new_cast) != len(old_cast):
-                raise RuntimeError("Fate repair changed the canonical cast roster; character additions/removals are not allowed.")
-            old_cast_by_name = {str(item.get("name", "")).strip().casefold(): item for item in old_cast}
-            changed_deaths: list[dict[str, object]] = []
-            for revised in new_cast:
-                canonical_key = str(revised.get("name", "")).strip().casefold()
+            old_cast_by_name = {normalize_surface(item.get("name")): item for item in old_cast}
+            new_cast_by_name = {normalize_surface(item.get("name")): item for item in new_cast}
+            if len(new_cast_by_name) != len(new_cast):
+                raise RuntimeError("Lifecycle repair returned duplicate canonical CAST identities.")
+            if set(new_cast_by_name) - set(old_cast_by_name):
+                raise RuntimeError("Lifecycle repair added a new CAST identity; additions are not allowed in a fate repair.")
+
+            removable_system_cast: set[str] = set()
+            for target in non_embodied_targets:
+                key = normalize_surface(target["canonical_name"])
+                record = new_registry_by_name.get(key)
+                if not record:
+                    raise RuntimeError(f"Lifecycle repair omitted targeted entity_registry record {target['canonical_name']!r}.")
+                cls = effective_entity_class(record)
+                embodiment = str(record.get("embodiment", "")).casefold()
+                status = str(record.get("classification_status", "")).casefold()
+                if cls == "non_embodied_system" and embodiment == "non_embodied" and status == "confirmed":
+                    # Remove only existing CAST records that resolve through this entity's
+                    # canonical name or aliases; CAST may legitimately use an alias.
+                    removable_system_cast.update(target.get("cast_keys", []))
+            expected_cast_names = set(old_cast_by_name) - removable_system_cast
+            if set(new_cast_by_name) != expected_cast_names:
+                missing = sorted(expected_cast_names - set(new_cast_by_name))
+                extra = sorted(set(new_cast_by_name) - expected_cast_names)
+                raise RuntimeError(
+                    f"Lifecycle repair CAST membership disagrees with Qwen's confirmed entity classes; "
+                    f"missing={missing}, unexpected={extra}. Only confirmed non-embodied systems may leave physical CAST."
+                )
+
+            for canonical_key, revised in new_cast_by_name.items():
                 original = old_cast_by_name[canonical_key]
-                for locked_key in ("kind", "role", "wants", "pressure", "voice", "aliases"):
+                target_match = canonical_key in target_registry_keys
+                locked_keys = ("role", "wants", "pressure", "voice", "aliases")
+                for locked_key in locked_keys:
                     if revised.get(locked_key) != original.get(locked_key):
                         raise RuntimeError(
                             f"Fate repair changed locked CAST field {locked_key!r} for {original.get('name')!r}."
                         )
+                if not target_match and revised.get("kind") != original.get("kind"):
+                    raise RuntimeError(f"Lifecycle repair changed CAST kind for unrelated character {original.get('name')!r}.")
                 old_dies = str(original.get("fate", "")).casefold() == "dies"
                 new_dies = str(revised.get("fate", "")).casefold() == "dies"
                 try:
@@ -2984,37 +3192,85 @@ class QwenDirector(
                         "old_scene": old_death_scene,
                         "new_scene": new_death_scene,
                     })
-            old_non_fate = [item for item in (data.get("state_events") or [])
-                            if isinstance(item, dict) and str(item.get("kind", "")).casefold() != "character_fate"]
-            new_non_fate = [item for item in new_state_events
-                            if isinstance(item, dict) and str(item.get("kind", "")).casefold() != "character_fate"]
-            if old_non_fate != new_non_fate:
-                raise RuntimeError("Fate repair modified unrelated non-character_fate state events.")
-            old_fate_names = sorted(str(item.get("entity", "")).strip().casefold()
-                                    for item in (data.get("state_events") or [])
-                                    if isinstance(item, dict) and str(item.get("kind", "")).casefold() == "character_fate")
-            new_fate_names = sorted(str(item.get("entity", "")).strip().casefold()
-                                    for item in new_state_events
-                                    if isinstance(item, dict) and str(item.get("kind", "")).casefold() == "character_fate")
-            if old_fate_names != new_fate_names:
-                raise RuntimeError("Fate repair added or removed character_fate identities; only existing fate transitions may move.")
+
             old_events = [item for item in (data.get("state_events") or []) if isinstance(item, dict)]
-            if len(new_state_events) != len(old_events):
-                raise RuntimeError("Fate repair changed the number/order of state_events; existing ledger entries must be preserved.")
-            for index, (old_event, new_event) in enumerate(zip(old_events, new_state_events), 1):
-                if not isinstance(new_event, dict):
-                    raise RuntimeError(f"Fate repair state_events item {index} is not an object.")
-                if str(old_event.get("kind", "")).casefold() != "character_fate":
-                    if old_event != new_event:
-                        raise RuntimeError(f"Fate repair modified unrelated state_events item {index}.")
+            new_events = [item for item in new_state_events if isinstance(item, dict)]
+            if len(new_events) != len(new_state_events):
+                raise RuntimeError("Lifecycle repair returned a malformed state_events record.")
+
+            mutable_surfaces = set(target_surface_keys)
+            for change in changed_deaths:
+                mutable_surfaces.update(normalize_surface(value) for value in change["surfaces"] if normalize_surface(value))
+            def is_mutable_entity_event(event: dict) -> bool:
+                return normalize_surface(event.get("entity")) in mutable_surfaces
+            def event_fingerprint(event: dict) -> str:
+                return json.dumps(event, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
+            old_unrelated_events = sorted(event_fingerprint(item) for item in old_events if not is_mutable_entity_event(item))
+            new_unrelated_events = sorted(event_fingerprint(item) for item in new_events if not is_mutable_entity_event(item))
+            if old_unrelated_events != new_unrelated_events:
+                raise RuntimeError("Fate repair modified unrelated state_events item(s); unrelated ledger entries must remain exact.")
+
+            for target in non_embodied_targets:
+                key = normalize_surface(target["canonical_name"])
+                record = new_registry_by_name[key]
+                cls = effective_entity_class(record)
+                embodiment = str(record.get("embodiment", "")).casefold()
+                status = str(record.get("classification_status", "")).casefold()
+                target_events = [item for item in new_events if normalize_surface(item.get("entity")) in target["surface_keys"]]
+                if cls == "non_embodied_system" and embodiment == "non_embodied" and status == "confirmed":
+                    wrong_kinds = [item for item in target_events if str(item.get("kind", "")).casefold() in {"character_fate", "character_location"}]
+                    if wrong_kinds:
+                        raise RuntimeError(
+                            f"Confirmed non-embodied system {target['canonical_name']!r} must use system_status, not character_fate/character_location."
+                        )
+                    system_events = [item for item in target_events if str(item.get("kind", "")).casefold() == "system_status"]
+                    terminal_states = {
+                        "offline", "inactive", "disabled", "deactivated", "shutdown", "shut down", "destroyed",
+                        "terminated", "non functional", "nonfunctional", "failed", "failed permanently",
+                        "non operational", "nonoperational", "unresponsive", "collapsed",
+                    }
+                    terminal_events = [
+                        item for item in system_events
+                        if re.sub(r"[\W_]+", " ", str(item.get("to_state", "")).casefold()).strip() in terminal_states
+                    ]
+                    original_members = [
+                        old_cast_by_name[cast_key]
+                        for cast_key in target.get("cast_keys", [])
+                        if cast_key in old_cast_by_name
+                    ]
+                    originally_declared_dead = any(
+                        str(original_member.get("fate", "")).casefold() == "dies"
+                        for original_member in original_members
+                    )
+                    if originally_declared_dead and len(terminal_events) != 1:
+                        raise RuntimeError(
+                            f"Non-embodied system {target['canonical_name']!r} must have exactly one terminal system_status event; "
+                            f"found {len(terminal_events)}."
+                        )
+                    if terminal_events:
+                        event_scene = int(terminal_events[0].get("scene", 0) or 0)
+                        if not (1 <= event_scene <= total):
+                            raise RuntimeError(f"Terminal system_status scene is invalid for {target['canonical_name']!r}.")
+                        changed_systems.append({
+                            "surfaces": list(target["surfaces"]),
+                            "old_scene": int(target.get("old_scene", 0) or 0),
+                            "new_scene": event_scene,
+                        })
+                elif cls == "physical_character" and embodiment == "embodied" and status == "confirmed":
+                    # Physical AI/robots remain characters. Their normal character_fate contract
+                    # is enforced by validate_blueprint_state_contract after the patch is merged.
+                    pass
                 else:
-                    for locked_key in ("kind", "entity", "actor"):
-                        if str(old_event.get(locked_key, "")).strip().casefold() != str(new_event.get(locked_key, "")).strip().casefold():
-                            raise RuntimeError(
-                                f"Fate repair changed {locked_key!r} identity in character_fate state_events item {index}."
-                            )
+                    # An ambiguous classification is never resolved by Python. Keep the record and
+                    # the original state attribution; semantic review can adjudicate it later.
+                    if key in old_cast_by_name and key not in new_cast_by_name:
+                        raise RuntimeError(
+                            f"Uncertain entity {target['canonical_name']!r} cannot be removed from CAST without a confirmed Qwen non-physical classification."
+                        )
+
             data["cast"] = new_cast
-            data["state_events"] = new_state_events
+            data["state_events"] = new_events
+            data["entity_registry"] = new_entity_registry
         patched = {int(item.get("scene", 0)): item for item in (patch or {}).get("scenes", []) if isinstance(item, dict)}
         new_map = [x for x in (patch or {}).get("setup_payoff_map", []) if isinstance(x, dict)]
         missing_scenes = sorted(set(affected) - set(patched))
@@ -3102,13 +3358,13 @@ class QwenDirector(
                     old_payoff_scene = int(old_pair.get("payoff_scene", 0) or 0)
                     new_payoff_scene = int(new_pair.get("payoff_scene", 0) or 0)
                     pair_text = f"{old_plant} {old_payoff} {new_plant} {new_payoff}".casefold()
-                    payoff_text = f"{old_payoff} {new_payoff}".casefold()
+                    payoff_text = f"{new_payoff}".casefold()
                     describes_death = bool(re.search(
                         r"\b(?:die|dies|died|death|dead|decease[ds]?|kill|kills|killed|killing|perish(?:es|ed)?)\b",
                         payoff_text,
                     ))
                     linked_to_changed_death = any(
-                        (old_payoff_scene == int(change["old_scene"]) or new_payoff_scene == int(change["new_scene"]))
+                        new_payoff_scene == int(change["new_scene"])
                         and any(
                             re.search(r"(?<!\w)" + re.escape(surface.casefold()) + r"(?!\w)", pair_text)
                             for surface in change["surfaces"]
@@ -3116,9 +3372,25 @@ class QwenDirector(
                         and describes_death
                         for change in changed_deaths
                     )
-                    if not linked_to_changed_death and old_pair != new_pair:
+                    # A non-embodied system has a terminal system_status, not a character
+                    # death. Permit the payoff endpoint to move only when the new pair names
+                    # that same Qwen-confirmed system and lands on its terminal status scene.
+                    linked_to_changed_system = any(
+                        new_payoff_scene == int(change["new_scene"])
+                        # Link the move through the original plant, not merely an incidental
+                        # mention in an unrelated payoff (e.g. a vault-door setup that happens
+                        # to mention the AI being overridden). The new endpoint is then anchored
+                        # to the verified terminal system_status scene.
+                        and any(
+                            re.search(r"(?<!\w)" + re.escape(surface.casefold()) + r"(?!\w)", old_plant.casefold())
+                            for surface in change["surfaces"]
+                        )
+                        for change in changed_systems
+                    )
+                    if not (linked_to_changed_death or linked_to_changed_system) and old_pair != new_pair:
                         raise RuntimeError(
-                            f"Fate repair modified unrelated setup_payoff_map item {index}; only a payoff linked to a character whose death scene moved may change."
+                            f"Fate repair modified unrelated setup_payoff_map item {index}; only a payoff linked to the "
+                            "same character_fate or system_status transition and its terminal scene may change."
                         )
             for item in new_map:
                 for key in ("plant", "payoff"):
