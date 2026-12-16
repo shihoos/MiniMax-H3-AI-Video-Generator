@@ -568,7 +568,7 @@ def test_compact_shot_prompt_example_is_valid_json():
 
 def test_author_prompt_pair_is_consistent_about_scene_allocation():
     from planner.qwen_director import QwenDirector
-    from planner.config import AI_STORY_MODE
+    from planner.config import AI_STORY_MODE, STORY_TARGET_WORDS
     director = QwenDirector.__new__(QwenDirector)
     system = director._story_text_system(AI_STORY_MODE)
     user = director._story_text_user(AI_STORY_MODE, "premise", story_blueprint=_story_blueprint_fixture())
@@ -576,7 +576,7 @@ def test_author_prompt_pair_is_consistent_about_scene_allocation():
     low = user.lower()
     _assert("scene 12:" in low_system and "keep each scene below" in low_system,
             "system prompt must carry all scene allocations and the configured per-scene ceiling")
-    _assert("at least 120 words" in low_system and "1560" in low_system and "1400" in low_system,
+    _assert("at least 120 words" in low_system and str(STORY_TARGET_WORDS) in low_system and "1400" in low_system,
             "system prompt must clearly distinguish per-scene depth, total target and hard acceptance floor")
     _assert("system prompt" in low, "user prompt must defer to the system allocation")
     _assert("on_screen_present" in low and "next_cause" in low and "physical-presence states" in low,
@@ -1354,10 +1354,10 @@ def test_story_prompt_values_and_dialogue_exchange_contract_are_consistent():
         _assert(not re.search(r"__[A-Z0-9_]+__", rendered), "rendered prompt has unresolved placeholders")
     _assert(str(STORY_MIN_WORDS) in system and str(STORY_MIN_WORDS) in writer and STORY_MIN_WORDS >= 1400,
             "1,400-word minimum must be explicit to both system and user prompts")
-    # The 1,560-word overall target and 145-word per-scene hard drafting ceiling are separate controls.
+    # The overall drafting target and 145-word per-scene hard drafting ceiling are separate controls.
     _assert(str(STORY_TARGET_WORDS) in system and str(STORY_TARGET_WORDS) in writer
-            and STORY_TARGET_WORDS == DIRECTOR_STORY_SCENES * STORY_WORDS_PER_SCENE == 1560,
-            "system and user prompts must agree on the configured 1,560-word overall target")
+            and STORY_TARGET_WORDS == DIRECTOR_STORY_SCENES * STORY_WORDS_PER_SCENE >= STORY_MIN_WORDS,
+            "system and user prompts must agree on the configured overall target")
     _assert(f"below {scene_cap} words" in system.lower()
             and f"below {scene_cap} words" in writer.lower() and scene_cap >= STORY_WORDS_PER_SCENE,
             "the configured per-scene drafting ceiling must be present and remain separate from the overall story target")
@@ -1471,7 +1471,7 @@ def test_story_prompts_encode_escalation_opposition_setup_payoff_and_scene_purpo
     allocation_match = re.search(r"Per-scene targets \(these add up to \d+\):\s*(.*?)\. - Write one paragraph per scene", " ".join(author.split()), re.S)
     _assert(allocation_match is not None, "Author needs one explicit per-scene allocation schedule")
     allocated = [int(value) for value in re.findall(r"SCENE \d{2}: (\d+) words", allocation_match.group(1))]
-    _assert(len(allocated) == 12 and sum(allocated) == STORY_TARGET_WORDS == 1560,
+    _assert(len(allocated) == 12 and sum(allocated) == STORY_TARGET_WORDS,
             f"Author allocation must cover twelve scenes and total the overall target: {allocated!r}")
     _assert(f"keep each scene below {STORY_WRITER_WORDS_PER_SCENE} words" in author.lower(),
             "Author system prompt must expose the configured per-scene drafting ceiling")
@@ -2643,13 +2643,13 @@ def test_first_pass_author_prompt_targets_full_length_without_changing_revision_
 
     _assert(DIRECTOR_STORY_WRITER_MIN_OUTPUT_TOKENS == 0,
             "Author minimum output tokens must remain exactly zero")
-    _assert(STORY_TARGET_WORDS == 1560 and STORY_MIN_WORDS == 1400 and STORY_WRITER_WORDS_PER_SCENE == 190,
-            "the configured target, hard floor and per-scene ceiling must remain unchanged")
-    _assert("target 1560 prose words overall" in compact_system
+    _assert(STORY_TARGET_WORDS == 1920 and STORY_MIN_WORDS == 1400 and STORY_WRITER_WORDS_PER_SCENE == 190,
+            "the configured target, hard floor and per-scene ceiling must remain as set")
+    _assert(f"target {STORY_TARGET_WORDS} prose words overall" in compact_system
             and "every scene must be a developed paragraph of at least 120 words" in compact_system,
-            "the first-pass Author system prompt must explicitly prioritize the 1,560-word draft and developed scenes")
-    _assert("scene 01: 120 words" in compact_user and "scene 12: 135 words" in compact_user
-            and "the first complete draft itself must target 1560 prose words" in compact_user,
+            "the first-pass Author system prompt must explicitly prioritize the drafting target and developed scenes")
+    _assert("scene 01: 148 words" in compact_user and "scene 12: 166 words" in compact_user
+            and f"the first complete draft itself must target {STORY_TARGET_WORDS} prose words" in compact_user,
             "the Author user prompt must carry the complete per-scene allocations and first-draft target")
     _assert("minimum output tokens" not in compact_system and "min_tokens" not in compact_user,
             "story length must be addressed by instructions, not a token-generation floor")
