@@ -779,9 +779,7 @@ def normalize_entity_registry(data: Mapping[str, Any], scene_count: int) -> tupl
             "evidence": evidence[:3],
             "evidence_verified": bool(evidence_ok),
             "evidence_status": "verified" if evidence_ok else "unverified",
-            "evidence_reason": "" if evidence_ok else evidence_reason,
             "effective_class": effective,
-            "source": "qwen_entity_registry",
         })
 
     # Coalesce repeated declarations only when Qwen gave the same type and embodiment.
@@ -857,7 +855,18 @@ def normalize_entity_registry(data: Mapping[str, Any], scene_count: int) -> tupl
             "classification_status": "confirmed", "description": "Derived from an explicitly typed Architect field.",
             "evidence": [{"scene": scene, "field": field, "quote": canonical}],
             "evidence_verified": True, "effective_class": entity_class,
-            "source": "typed_architect_field",
+        })
+
+    def add_unresolved(name: Any, scene: int, field: str, description: str) -> None:
+        canonical = re.sub(r"\s+", " ", str(name or "")).strip()
+        if not canonical or owners_for(canonical):
+            return
+        records.append({
+            "canonical_name": canonical, "aliases": [], "entity_class": "unresolved",
+            "semantic_type": "unclassified referenced entity", "embodiment": "uncertain",
+            "classification_status": "uncertain", "description": description,
+            "evidence": [{"scene": scene, "field": field, "quote": canonical}],
+            "evidence_verified": True, "effective_class": "unresolved",
         })
 
     # These are semantic types declared by the output schema, not guessed from names.
@@ -887,64 +896,51 @@ def normalize_entity_registry(data: Mapping[str, Any], scene_count: int) -> tupl
         if typed:
             add_typed(event.get("entity"), typed[0], typed[1], "state_event", int(event.get("scene", 0) or 0))
         for key in ("entity", "actor"):
-            surface = str(event.get(key, "") or "").strip()
-            if surface and not owners_for(surface):
-                records.append({
-                    "canonical_name": surface, "aliases": [], "entity_class": "unresolved", "semantic_type": "unclassified referenced entity",
-                    "embodiment": "uncertain", "classification_status": "uncertain",
-                    "description": "Referenced by a state event; semantic entity type is not established.",
-                    "evidence": [{"scene": int(event.get("scene", 0) or 0), "field": "state_event", "quote": surface}],
-                    "evidence_verified": True, "effective_class": "unresolved", "source": "unresolved_reference",
-                })
+            add_unresolved(
+                event.get(key), int(event.get("scene", 0) or 0), "state_event",
+                "Referenced by a state event; semantic entity type is not established.",
+            )
 
-    # Presence-only surfaces are preserved as unresolved; their wording/name does not decide
-    # whether they are people, animals, systems, images, or something else.
+    # Presence-only surfaces remain unresolved until Qwen classifies them.
     for surface in _strings(opening.get("present")):
-        if surface and not owners_for(surface):
-            records.append({
-                "canonical_name": surface, "aliases": [], "entity_class": "unresolved", "semantic_type": "unclassified referenced entity",
-                "embodiment": "uncertain", "classification_status": "uncertain",
-                "description": "Appears in the opening presence field but has no Qwen entity classification.",
-                "evidence": [{"scene": 0, "field": "opening", "quote": surface}],
-                "evidence_verified": True, "effective_class": "unresolved", "source": "unresolved_reference",
-            })
+        add_unresolved(surface, 0, "opening", "Appears in the opening presence field without a Qwen classification.")
     for scene_no, scene in enumerate(data.get("scenes") or [], 1):
-        if not isinstance(scene, dict):
-            continue
-        for surface in _strings([*(scene.get("on_screen_present") or []), *(scene.get("entry_present") or []), *(scene.get("exit_present") or [])]):
-            if surface and not owners_for(surface):
-                records.append({
-                    "canonical_name": surface, "aliases": [], "entity_class": "unresolved", "semantic_type": "unclassified referenced entity",
-                    "embodiment": "uncertain", "classification_status": "uncertain",
-                    "description": "Appears in a physical-presence field but has no Qwen entity classification.",
-                    "evidence": [{"scene": scene_no, "field": "on_screen_present", "quote": surface}],
-                    "evidence_verified": True, "effective_class": "unresolved", "source": "unresolved_reference",
-                })
+        if isinstance(scene, dict):
+            for field in ("on_screen_present", "entry_present", "exit_present"):
+                for surface in _strings(scene.get(field)):
+                    add_unresolved(surface, scene_no, field, "Appears in a physical-presence field without a Qwen classification.")
 
-    # Cross-check Qwen's semantic registry against the typed physical-presence fields.
-    # A disagreement is not resolved by Python: retain the proposed class, mark it uncertain,
-    # and let the existing semantic audit/review path adjudicate it.
+    # Cross-check every physical-presence field without changing Qwen's proposed class.
+    cast_surfaces = {
+        normalize_surface(surface)
+        for item in data.get("cast", []) if isinstance(item, dict)
+        for surface in [item.get("name"), *_strings(item.get("aliases"))]
+        if normalize_surface(surface)
+    }
     for scene_no, scene in enumerate(data.get("scenes") or [], 1):
         if not isinstance(scene, dict):
             continue
-        present_surfaces = _strings(scene.get("on_screen_present"))
-        for surface in present_surfaces:
-            for record in owners_for(surface):
-                cls = str(record.get("effective_class", "unresolved"))
-                if cls == "non_embodied_system":
-                    record["consistency_status"] = "needs_review"
-                    warnings.append(
-                        f"ENTITY_CLASS_PRESENCE_CONFLICT: {record['canonical_name']!r} is Qwen-classified non_embodied_system "
-                        f"but is referenced by ON_SCREEN_PRESENT scene {scene_no}; Qwen class retained, reference conflict needs review"
-                    )
-                elif cls == "physical_character":
-                    cast_surfaces = {normalize_surface(item.get("name")) for item in data.get("cast", []) if isinstance(item, dict)}
-                    if normalize_surface(record["canonical_name"]) not in cast_surfaces:
+        for field in ("entry_present", "on_screen_present", "exit_present"):
+            for surface in _strings(scene.get(field)):
+                for record in owners_for(surface):
+                    cls = str(record.get("effective_class", "unresolved"))
+                    if cls == "non_embodied_system":
                         record["consistency_status"] = "needs_review"
                         warnings.append(
-                            f"ENTITY_CLASS_CAST_CONFLICT: {record['canonical_name']!r} is present in scene {scene_no} "
-                            "and Qwen-classified physical_character but is not in CAST; Qwen class retained, roster conflict needs review"
+                            f"ENTITY_CLASS_PRESENCE_CONFLICT: {record['canonical_name']!r} is Qwen-classified non_embodied_system "
+                            f"but is referenced by {field.upper()} scene {scene_no}; Qwen class retained, reference conflict needs review"
                         )
+                    elif cls == "physical_character":
+                        entity_surfaces = {
+                            normalize_surface(record["canonical_name"]),
+                            *(normalize_surface(alias) for alias in record.get("aliases", [])),
+                        }
+                        if not entity_surfaces.intersection(cast_surfaces):
+                            record["consistency_status"] = "needs_review"
+                            warnings.append(
+                                f"ENTITY_CLASS_CAST_CONFLICT: {record['canonical_name']!r} is present in scene {scene_no} "
+                                "and Qwen-classified physical_character but is not in CAST; Qwen class retained, roster conflict needs review"
+                            )
     for cast_item in data.get("cast") or []:
         if not isinstance(cast_item, dict):
             continue
@@ -967,7 +963,6 @@ def normalize_entity_registry(data: Mapping[str, Any], scene_count: int) -> tupl
         unique = sorted(set(indexes))
         if surface and len(unique) > 1:
             for index in unique:
-                records[index]["identity_status"] = "ambiguous"
                 records[index]["consistency_status"] = "needs_review"
             warnings.append(f"ENTITY_IDENTITY_AMBIGUOUS: {surface!r} maps to multiple entities; all candidates and Qwen classifications preserved")
 
