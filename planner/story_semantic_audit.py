@@ -174,8 +174,8 @@ def validate_entity_assessments(
 ) -> tuple[list[dict[str, Any]], list[str]]:
     """Preserve Qwen's supplemental entity judgements; Python checks only shape and evidence anchors.
 
-    A bad or missing quote never deletes an entity or turns the whole story into a rejection. It downgrades
-    only the assessment's verification status and leaves Qwen's proposed class/type visible for review.
+    A bad or missing quote never deletes an entity or demotes a supported Qwen classification. It changes only
+    evidence_status; class/type, identity resolution and cross-record consistency remain separate dimensions.
     """
     accepted: list[dict[str, Any]] = []
     diagnostics: list[str] = []
@@ -218,15 +218,19 @@ def validate_entity_assessments(
             quote_supported and scene_supported and len(paragraphs) == scene_count
             and quote in paragraphs[scene - 1]
         )
-        verified = bool(class_supported and embodiment_supported and scene_supported and scene_supported_quote
-                        and status == "confirmed" and len(explanation) >= 8)
+        # Qwen owns semantic classification. Python validates label shape and quote provenance
+        # independently; a bad scene/quote pointer must not demote a supported Qwen class.
+        classification_confirmed = bool(
+            class_supported and embodiment_supported and status == "confirmed" and len(explanation) >= 8
+        )
+        evidence_verified = bool(scene_supported and scene_supported_quote)
         if not class_supported or not embodiment_supported:
             diagnostics.append(
                 f"entity assessment {index} {name!r}: unsupported label retained as proposal; effective class unresolved"
             )
-        if not scene_supported or not scene_supported_quote:
+        if not evidence_verified:
             diagnostics.append(
-                f"entity assessment {index} {name!r}: scene quote not verified; Qwen proposal retained as uncertain"
+                f"entity assessment {index} {name!r}: scene quote not verified; Qwen classification retained separately"
             )
         registry_match = resolve_entity(name, registry)
         registry_class = str(registry_match.get("entity_class", "unresolved")) if registry_match else "unregistered"
@@ -242,18 +246,19 @@ def validate_entity_assessments(
                 f"ENTITY_CLASS_REVIEW_CONFLICT: {name!r} registry={registry_class!r} audit={assessment_class!r}; "
                 "both Qwen judgements retained without Python selecting a winner"
             )
-        effective = assessment_class if verified and not conflict else "unresolved"
+        effective = assessment_class if classification_confirmed and not conflict else "unresolved"
         accepted.append({
             "canonical_name": name,
             "aliases": aliases,
             "entity_class": declared_class,
             "semantic_type": semantic_type,
             "embodiment": embodiment,
-            "classification_status": "confirmed" if verified and not conflict else "uncertain",
+            "classification_status": "confirmed" if classification_confirmed and not conflict else "uncertain",
             "effective_class": effective,
             "scene_number": scene if scene_supported else None,
             "story_quote": quote,
-            "evidence_verified": bool(scene_supported_quote),
+            "evidence_verified": evidence_verified,
+            "evidence_status": "verified" if evidence_verified else "unverified",
             "explanation": explanation,
             "registry_match": bool(registry_match),
             "registry_class": registry_class,
