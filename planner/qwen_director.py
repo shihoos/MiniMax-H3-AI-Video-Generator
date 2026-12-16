@@ -76,7 +76,7 @@ from planner.story_blueprint_schema import (
 )
 from planner.story_semantic_audit import (
     story_audit_schema, story_audit_system_prompt,
-    validate_story_audit_result, format_story_audit_feedback,
+    validate_story_audit_result, validate_entity_assessments, format_story_audit_feedback,
 )
 
 from planner.qwen_director_runtime import (
@@ -2283,99 +2283,23 @@ class QwenDirector(
             self.blueprint = blueprint
 
     @staticmethod
-    def _demote_non_embodied_systems(data: dict) -> tuple[dict, list[str]]:
-        """Move disembodied AI/system voices out of physical cast and into operational opposition."""
-        import copy
-
-        candidate = copy.deepcopy(data)
-        cast = [item for item in (candidate.get("cast") or []) if isinstance(item, dict)]
-        scenes = candidate.get("scenes") if isinstance(candidate.get("scenes"), list) else []
-        demoted: list[str] = []
-        keep: list[dict] = []
-        system_pattern = re.compile(
-            r"\b(?:vault|station|ship|facility|security|control|terminal|shipboard)\s+"
-            r"(?:AI|system|computer|voice|intelligence|interface)\b|"
-            r"\b(?:automated system|operating system|system voice|robotic voice|"
-            r"intercom system|terminal interface|control interface|station interface)\b",
-            re.I,
-        )
-        embodiment_pattern = re.compile(
-            r"\b(?:visible (?:robot|android|body|avatar|hologram)|physical (?:robot|chassis|body)|"
-            r"robot(?:ic)? body|android body|embodied robot|hologram(?:matic)? (?:figure|avatar|body)|"
-            r"projected avatar|avatar (?:appears|materiali[sz]es|stands|walks|moves)|"
-            r"walks? on (?:its|two) (?:legs|feet)|physical embodiment)\b", re.I,
-        )
-        for member in cast:
-            name = str(member.get("name", "") or "").strip()
-            role = str(member.get("role", "") or "")
-            voice = str(member.get("voice", "") or "")
-            aliases = [str(value).strip() for value in (member.get("aliases") or []) if str(value).strip()]
-            identity_text = " ".join([name, role, voice, *aliases])
-            system_labeled = bool(
-                system_pattern.search(name)
-                or any(system_pattern.search(alias) for alias in aliases)
-                or (name.casefold() in {"ai", "the ai", "system", "station system"}
-                    and re.search(r"\b(?:voice|computer|interface|security|automated|station|vault)\b", identity_text, re.I))
-                or re.search(r"\b(?:voice-only|disembodied|non-character)\s+(?:ai|system|computer|interface)\b", role, re.I)
-            )
-            if not system_labeled:
-                keep.append(member)
-                continue
-            # A system is physical cast only if THIS identity has an explicit embodiment,
-            # not merely because another robot/avatar appears somewhere in the film.
-            identity_surfaces = [value for value in [name, *aliases] if value]
-            identity_event_contexts = []
-            for scene in scenes:
-                if not isinstance(scene, dict):
-                    continue
-                event = str(scene.get("event", "") or "")
-                for surface in identity_surfaces:
-                    for match in re.finditer(r"(?<!\w)" + re.escape(surface) + r"(?!\w)", event, re.I):
-                        identity_event_contexts.append(event[max(0, match.start()-100):min(len(event), match.end()+160)])
-            explicit_embodiment = bool(
-                embodiment_pattern.search(identity_text)
-                or any(embodiment_pattern.search(context) for context in identity_event_contexts)
-            )
-            if explicit_embodiment:
-                keep.append(member)
-                continue
-
-            demoted.append(name or "unnamed system voice")
-            hidden_names = {value.casefold() for value in [name, *aliases] if value}
-            for state in ([candidate.get("opening")] + scenes):
-                if not isinstance(state, dict):
-                    continue
-                for key in ("present", "entry_present", "on_screen_present", "exit_present"):
-                    values = state.get(key)
-                    if isinstance(values, list):
-                        state[key] = [
-                            value for value in values
-                            if str(value).strip().casefold() not in hidden_names
-                        ]
-                    elif values and str(values).strip().casefold() in hidden_names:
-                        state[key] = []
-        candidate["cast"] = keep
-        if demoted:
-            opposition = str(candidate.get("opposition", "") or "").strip().rstrip(".;")
-            for name in demoted:
-                voice_note = (
-                    f"{name}: non-character station/system voice; clipped synthetic/robotic audio through speakers, "
-                    "intercom or terminal; operational pressure via access, locks, sensors or power; no physical body "
-                    "or visual identity."
-                )
-                if name.casefold() not in opposition.casefold() or "non-character automated system voice" not in opposition.casefold():
-                    opposition = (opposition + "; " + voice_note).strip(" ;")
-            candidate["opposition"] = opposition
-        return candidate, demoted
-
-    @staticmethod
     def _prepare_blueprint_json_data(raw: str):
+        """Decode Architect JSON without Python-side semantic entity classification.
+
+        Qwen's required entity_registry is the semantic source of truth. Older/replayed plans
+        without it receive an empty registry; build_plan preserves every structured reference
+        as unresolved rather than inferring a class from the name or deleting the entity.
+        """
         data = parse_blueprint_json(raw)
         if data is None:
             return None
-        data, demoted = QwenDirector._demote_non_embodied_systems(data)
-        if demoted:
-            print(f"[QWEN] story_architecture non_embodied_systems_demoted={demoted}", flush=True)
+        if not isinstance(data.get("entity_registry"), list):
+            data["entity_registry"] = []
+            print(
+                "[QWEN] entity_registry_missing=true; entity references will be preserved as unresolved; "
+                "Python will not infer entity classes from names",
+                flush=True,
+            )
         return data
 
     @staticmethod
@@ -2605,13 +2529,14 @@ class QwenDirector(
                     "scene": {"type": "integer", "minimum": 1, "maximum": int(DIRECTOR_STORY_SCENES)},
                     "kind": {"type": "string", "enum": [
                         "object_custody", "object_condition", "knowledge_acquisition",
-                        "character_location", "character_fate",
+                        "character_location", "character_fate", "system_status", "location_condition", "entity_state",
                     ]},
                     "entity": {"type": "string", "minLength": 1, "maxLength": 100},
                     "actor": {"type": "string", "maxLength": 80},
                     "from_state": {"type": "string", "maxLength": 120},
                     "to_state": {"type": "string", "minLength": 1, "maxLength": 120},
                     "cause": {"type": "string", "minLength": 1, "maxLength": 180},
+                    "declared_kind": {"type": "string", "maxLength": 40},
                 },
                 "required": ["scene", "kind", "entity", "actor", "from_state", "to_state", "cause"],
                 "additionalProperties": False,
@@ -2773,6 +2698,12 @@ class QwenDirector(
             f"actor={event.get('actor')}; from={event.get('from_state')}; to={event.get('to_state')}; cause={event.get('cause')}"
             for event in (data.get("state_events") or []) if isinstance(event, dict)
         ) or "  none"
+        entity_registry_text = "\n".join(
+            f"  {item.get('canonical_name')}: class={item.get('entity_class')}; embodiment={item.get('embodiment')}; "
+            f"status={item.get('classification_status')}; aliases={', '.join(item.get('aliases') or [])}; "
+            f"description={item.get('description')}"
+            for item in (data.get("entity_registry") or []) if isinstance(item, dict)
+        ) or "  none"
         timeline_text = "\n".join(
             f"  S{number:02d}: EVENT={as_text(scene.get('event'))}; "
             f"ON_SCREEN={as_text(scene.get('on_screen_present'))}; EXIT={as_text(scene.get('exit_present'))}"
@@ -2780,7 +2711,7 @@ class QwenDirector(
         )
         fate_repair_rules = (
             "(4) This is a cross-record FATE repair. Reconcile the full scene timeline, CAST death_scene, "
-            "character_fate state_events, on_screen_present/exit_present, and setup_payoff_map. Determine the actual "
+            "character_fate/system_status/entity_state events, on_screen_present/exit_present, and setup_payoff_map. Determine the actual "
             "death scene from the scene EVENT sequence, not from the currently declared CAST/state-event number. "
             "For every dying character, set CAST.death_scene and exactly one terminal character_fate event scene to "
             "the same actual scene; ensure the character is on_screen_present in that death scene and absent from "
@@ -2818,6 +2749,7 @@ class QwenDirector(
             + f"STORY ENGINE: {as_text(data.get('story_engine'))}\n"
             + f"CLIMAX CHOICE: {as_text(data.get('climax_choice'))}\n"
             + f"SETUP_PAYOFF_MAP: {map_text}\n\n"
+            + ("ENTITY_REGISTRY (Qwen-authored classifications; do not infer from names):\n" + entity_registry_text + "\n\n" if include_character_state else "")
             + ("STATE_EVENTS (full current ledger):\n" + state_events_text
                + "\n\nFULL SCENE TIMELINE (context for deciding actual fate scene):\n"
                + timeline_text + "\n\n" if include_character_state else "")
@@ -4279,7 +4211,7 @@ class QwenDirector(
             temperature=0.10,
             top_p=0.70,
             call_name="story_semantic_audit",
-            max_completion=1100,
+            max_completion=1600,
             json_mode=True,
             disable_thinking=True,
             response_schema=story_audit_schema(DIRECTOR_STORY_SCENES),
@@ -4290,6 +4222,9 @@ class QwenDirector(
             ),
         )
         findings, rejected = validate_story_audit_result(
+            result, story, plan_data, DIRECTOR_STORY_SCENES,
+        )
+        entity_assessments, entity_review_notes = validate_entity_assessments(
             result, story, plan_data, DIRECTOR_STORY_SCENES,
         )
         feedback = format_story_audit_feedback(findings)
@@ -4304,11 +4239,24 @@ class QwenDirector(
             "rejected_findings": rejected,
             "verified_finding_count": len(findings),
             "blocking_finding_count": len(feedback),
+            "entity_assessments": entity_assessments,
+            "entity_review_notes": entity_review_notes,
+            "entity_assessment_count": len(entity_assessments),
+            "entity_review_count": sum(
+                1 for item in entity_assessments
+                if item.get("classification_status") != "confirmed" or item.get("classification_conflict")
+            ),
             "plan_fingerprint": story_blueprint.fingerprint,
         }
+        if entity_review_notes:
+            self._last_story_quality_warnings.extend(
+                f"Entity classification review: {note}" for note in entity_review_notes
+            )
         print(
             f"[QWEN] story_semantic_audit status={self._last_story_semantic_audit['status']} "
-            f"verified_findings={len(findings)} blocking={len(feedback)} rejected_unverified={len(rejected)}",
+            f"verified_findings={len(findings)} blocking={len(feedback)} rejected_unverified={len(rejected)} "
+            f"entity_assessments={len(entity_assessments)} entity_review="
+            f"{self._last_story_semantic_audit['entity_review_count']}",
             flush=True,
         )
         return feedback
