@@ -1619,13 +1619,15 @@ def test_structured_architect_json_round_trips_through_every_contract():
             "structured schema must bound verbose fields and no longer ask for per-scene knowledge or object inventories")
     from planner.qwen_director import QwenDirector
     compact_prompt = QwenDirector.__new__(QwenDirector)._story_blueprint_system(AI_STORY_MODE, structured=True)
-    _assert(len(compact_prompt) < 13500,
-            f"live structured Architect prompt regressed in size ({len(compact_prompt)} chars)")
+    _assert(len(compact_prompt) < 16000,
+            f"live structured Architect prompt exceeded the entity-aware token budget ({len(compact_prompt)} chars)")
     compact_lower = " ".join(compact_prompt.lower().split())
     _assert("premise indispensable" in compact_lower
             and "profession, skill" in compact_lower
             and "small or single-person cast is valid" in compact_lower
             and "state_events" in compact_lower and "sparse ledger" in compact_lower
+            and "entity_registry" in compact_lower and "never from spelling or name patterns" in compact_lower
+            and "preserve every entity and state" in compact_lower
             and "exit_objects" not in compact_lower and "exit_knows" not in compact_lower,
             "live structured prompt must use premise-driven casting and sparse critical-state events, not redundant per-scene ledgers")
     _assert("materially shape" in compact_lower and "if the same plot would work unchanged" in compact_lower,
@@ -1907,20 +1909,20 @@ def test_story_hard_quality_gate_rejects_overlong_dialogue_but_never_style():
             f"overlong dialogue must fail: {errors!r}")
 
 
-def test_blueprint_state_ledger_rejects_unrostered_people_and_post_death_presence():
+def test_blueprint_state_ledger_preserves_unclassified_presence_and_rejects_post_death_presence():
     from planner.story_contracts import validate_blueprint_state_contract
     blueprint = _story_blueprint_fixture()
     _assert(not validate_blueprint_state_contract(blueprint), "valid fixture state ledger should pass")
-    unrostered = blueprint.replace(
+    unclassified = blueprint.replace(
         "ENTRY_PRESENT=Ines Vale;", "ENTRY_PRESENT=Ines Vale, Rourke;", 1
     )
-    issues = validate_blueprint_state_contract(unrostered)
-    _assert(any("unrostered identity" in issue for issue in issues),
-            f"state ledger must reject a person outside CAST: {issues!r}")
+    issues = validate_blueprint_state_contract(unclassified)
+    _assert(not any("unrostered identity" in issue for issue in issues),
+            f"Python must not reject an unfamiliar name merely because it is outside CAST: {issues!r}")
     post_death = blueprint.replace("fate: survives", "fate: dies in scene 06", 1)
     issues = validate_blueprint_state_contract(post_death)
     _assert(any("physical appearances after their planned death" in issue for issue in issues),
-            f"a character cannot be scheduled physically after death: {issues!r}")
+            f"a confirmed character cannot be scheduled physically after death: {issues!r}")
 
 
 def test_story_cinematic_coverage_enforces_unique_framing_without_camera_motion_quota():
@@ -2385,31 +2387,156 @@ def test_architect_revision_is_one_structured_patch_or_a_clear_failure():
     _assert(len(attempts) == 1 and not patches, "no extra model call when there is no plan to patch")
 
 
-def test_voice_only_vault_ai_is_demoted_to_system_interface_not_cast():
-    import json
-    from planner.qwen_director import QwenDirector
+def test_qwen_entity_registry_classifies_arbitrary_named_system_without_name_heuristics():
+    import copy
+    from planner.story_contracts import build_plan
 
-    data = _blueprint_json_from_fixture()
-    system = {
-        "name": "Vault AI", "kind": "person", "role": "vault security and station system voice",
-        "wants": "enforce access protocol", "pressure": "power and sensors are failing",
-        "voice": "clipped synthetic robotic voice through intercom", "aliases": ["Vault system"],
-        "fate": "survives", "death_scene": 0,
-    }
-    data["cast"].append(system)
-    data["opening"]["present"].append("Vault AI")
-    for scene in data["scenes"]:
-        scene["on_screen_present"].append("Vault AI")
-        scene["exit_present"].append("Vault AI")
-    normalized = QwenDirector._prepare_blueprint_json_data(json.dumps(data))
-    _assert(all(item["name"] != "Vault AI" for item in normalized["cast"]),
-            "a voice-only AI must never be canonicalized as a visual/physical cast character")
-    _assert(all("Vault AI" not in scene["on_screen_present"] and "Vault AI" not in scene["exit_present"]
-                for scene in normalized["scenes"]),
-            "the system voice must be removed from physical scene-presence arrays")
-    _assert("non-character station/system voice" in normalized["opposition"].lower()
-            and "synthetic/robotic" in normalized["opposition"].lower(),
-            "the AI must remain a distinctive operational opposition/interface, not be erased from the story")
+    data = copy.deepcopy(_blueprint_json_from_fixture())
+    data["state_events"].extend([
+        {"scene": 11, "kind": "character_location", "entity": "The Oracle", "actor": "Ines Vale",
+         "from_state": "remote uplink", "to_state": "vault channel", "cause": "The Oracle reroutes its remote signal."},
+        {"scene": 12, "kind": "character_fate", "entity": "AI-8", "actor": "AI-8",
+         "from_state": "operational", "to_state": "offline", "cause": "The vault's collapse disconnects AI-8."},
+    ])
+    data["entity_registry"] = [
+        {"canonical_name": "The Oracle", "semantic_type": "remote non-embodied station intelligence",
+         "aliases": ["Oracle Core"], "entity_class": "non_embodied_system", "embodiment": "uncertain",
+         "classification_status": "confirmed", "description": "A remote intelligence speaking through station channels.",
+         "evidence": [{"scene": 11, "field": "state_event", "quote": "The Oracle reroutes its remote signal."}]},
+        {"canonical_name": "AI-8", "semantic_type": "vault control intelligence", "aliases": ["Vault Intelligence"],
+         "entity_class": "non_embodied_system", "embodiment": "non_embodied", "classification_status": "confirmed",
+         "description": "The intelligence controlling the vault systems.",
+         "evidence": [{"scene": 12, "field": "state_event", "quote": "The vault's collapse disconnects AI-8."}]},
+    ]
+    plan = build_plan(data, 12, 55)
+    entities = {item["canonical_name"]: item for item in plan.entity_registry}
+    _assert(entities["The Oracle"]["effective_class"] == "non_embodied_system",
+            "Qwen's evidenced system classification must survive an uncertain embodiment field")
+    _assert(entities["AI-8"]["effective_class"] == "non_embodied_system",
+            "coded or unfamiliar names must use Qwen's evidence-grounded class, not a name heuristic")
+    events = [item for item in plan.state_events if item["entity"] in {"The Oracle", "AI-8"}]
+    _assert(len(events) == 2 and all(item["kind"] == "system_status" for item in events),
+            "Qwen-confirmed non-embodied entities must retain their state changes as system_status")
+    _assert(not any(item["name"] in {"The Oracle", "AI-8"} for item in plan.cast),
+            "non-embodied systems must not be promoted into physical CAST")
+
+
+def test_qwen_classified_embodied_ai_remains_physical_character():
+    import copy
+    from planner.story_contracts import build_plan
+
+    data = copy.deepcopy(_blueprint_json_from_fixture())
+    data["cast"].append({
+        "name": "Unit K-9", "kind": "embodied agent", "role": "Embodied rescue android",
+        "wants": "Protect the survivors and reach the control room", "pressure": "Its power core is failing",
+        "voice": "Synthetic and measured", "aliases": ["K-9"], "fate": "dies", "death_scene": 12,
+    })
+    data["scenes"][11]["on_screen_present"].append("Unit K-9")
+    data["scenes"][11]["event"] += " Unit K-9's visible mechanical body collapses beside Ines."
+    data["state_events"].append({
+        "scene": 12, "kind": "character_fate", "entity": "Unit K-9", "actor": "Ines Vale",
+        "from_state": "operational", "to_state": "destroyed", "cause": "The android's physical power core ruptures.",
+    })
+    data["entity_registry"] = [{
+        "canonical_name": "Unit K-9", "semantic_type": "embodied rescue android", "aliases": ["K-9"],
+        "entity_class": "physical_character", "embodiment": "uncertain", "classification_status": "confirmed",
+        "description": "A physical android that acts alongside Ines.",
+        "evidence": [{"scene": 12, "field": "event", "quote": "Unit K-9's visible mechanical body collapses beside Ines."}],
+    }]
+    plan = build_plan(data, 12, 55)
+    entity = next(item for item in plan.entity_registry if item["canonical_name"] == "Unit K-9")
+    _assert(entity["effective_class"] == "physical_character",
+            "Python must not overrule Qwen's physical-character class merely because embodiment is uncertain")
+    _assert(any(item["name"] == "Unit K-9" for item in plan.cast),
+            "a schema-declared embodied agent must remain in CAST")
+    _assert(any(item["kind"] == "character_fate" and item["entity"] == "Unit K-9" for item in plan.state_events),
+            "an embodied AI's death must remain a character_fate event")
+
+
+def test_qwen_arbitrary_entity_names_and_classes_are_preserved_without_regex_inference():
+    import copy
+    from planner.story_contracts import build_plan
+
+    data = copy.deepcopy(_blueprint_json_from_fixture())
+    data["scenes"][11]["event"] += " The Vault Chamber floods as the emergency generator fails."
+    data["scenes"][10]["event"] += " The Oracle sends a final signal to AI-9."
+    data["entity_registry"] = [
+        {"canonical_name": "Vault Chamber", "semantic_type": "underground facility room", "aliases": ["Central Vault"],
+         "entity_class": "location", "embodiment": "not_applicable", "classification_status": "confirmed",
+         "description": "The underground chamber containing the emergency generator.",
+         "evidence": [{"scene": 12, "field": "event", "quote": "The Vault Chamber floods as the emergency generator fails."}]},
+        {"canonical_name": "The Oracle", "semantic_type": "remote intelligence", "aliases": ["Oracle Core"],
+         "entity_class": "non_embodied_system", "embodiment": "non_embodied", "classification_status": "confirmed",
+         "description": "A remote intelligence communicating with AI-9.",
+         "evidence": [{"scene": 11, "field": "event", "quote": "The Oracle sends a final signal to AI-9."}]},
+        {"canonical_name": "AI-9", "semantic_type": "unknown named system endpoint", "aliases": [],
+         "entity_class": "other", "embodiment": "uncertain", "classification_status": "uncertain",
+         "description": "A named endpoint whose precise nature is not established.",
+         "evidence": [{"scene": 11, "field": "event", "quote": "The Oracle sends a final signal to AI-9."}]},
+    ]
+    plan = build_plan(data, 12, 55)
+    entities = {item["canonical_name"]: item for item in plan.entity_registry}
+    _assert(entities["Vault Chamber"]["effective_class"] == "location",
+            "arbitrary place names must retain Qwen's location classification")
+    _assert(entities["The Oracle"]["effective_class"] == "non_embodied_system",
+            "arbitrary system names must retain Qwen's non-embodied classification")
+    _assert(entities["AI-9"]["entity_class"] == "other" and entities["AI-9"]["effective_class"] == "unresolved",
+            "an uncertain but informative Qwen proposal must remain present without being treated as confirmed")
+    _assert(any("AI-9" in note and "NEEDS_REVIEW" in note for note in plan.entity_diagnostics),
+            "genuinely uncertain entities must be preserved with a review diagnostic, not rejected")
+
+
+def test_non_present_person_keeps_person_state_events_without_entering_physical_cast():
+    import copy
+    from planner.story_contracts import build_plan
+
+    data = copy.deepcopy(_blueprint_json_from_fixture())
+    data["state_events"].append({
+        "scene": 9, "kind": "character_fate", "entity": "Professor Ilyan", "actor": "Ines Vale",
+        "from_state": "alive", "to_state": "deceased",
+        "cause": "The recovered transmission confirms that Professor Ilyan died before the expedition.",
+    })
+    data["entity_registry"] = [{
+        "canonical_name": "Professor Ilyan", "aliases": ["Ilyan"],
+        "entity_class": "non_present_person", "semantic_type": "historical expedition scientist",
+        "embodiment": "not_applicable", "classification_status": "confirmed",
+        "description": "A scientist who is discussed but never physically appears.",
+        "evidence": [{
+            "scene": 9, "field": "state_event",
+            "quote": "The recovered transmission confirms that Professor Ilyan died before the expedition.",
+        }],
+    }]
+    plan = build_plan(data, 12, 55)
+    event = next(item for item in plan.state_events if item["entity"] == "Professor Ilyan")
+    _assert(event["kind"] == "character_fate",
+            "a Qwen-confirmed non-present person may have a person-fate event without becoming physical CAST")
+    _assert(not any(item["name"] == "Professor Ilyan" for item in plan.cast),
+            "non_present_person must not be promoted into physical CAST")
+    entity = next(item for item in plan.entity_registry if item["canonical_name"] == "Professor Ilyan")
+    _assert(entity["effective_class"] == "non_present_person",
+            "Python must preserve Qwen's evidenced non-present-person classification")
+
+
+def test_qwen_registry_and_physical_presence_disagreement_is_preserved_for_review():
+    import copy
+    from planner.story_contracts import build_plan
+
+    data = copy.deepcopy(_blueprint_json_from_fixture())
+    data["scenes"][5]["on_screen_present"].append("The Oracle")
+    data["entity_registry"] = [{
+        "canonical_name": "The Oracle", "semantic_type": "remote voice system", "aliases": [],
+        "entity_class": "non_embodied_system", "embodiment": "non_embodied", "classification_status": "confirmed",
+        "description": "A remote intelligence that speaks through the station.",
+        "evidence": [{"scene": 6, "field": "on_screen_present", "quote": "The Oracle"}],
+    }]
+    plan = build_plan(data, 12, 55)
+    entity = next(item for item in plan.entity_registry if item["canonical_name"] == "The Oracle")
+    _assert(entity["entity_class"] == "non_embodied_system" and entity["effective_class"] == "unresolved",
+            "Python must retain Qwen's proposed class but mark a contradictory presence field as uncertain")
+    _assert("The Oracle" in plan.scenes[6].state["ON_SCREEN_PRESENT"],
+            "Python must not silently delete a scene presence to force agreement with its semantic guess")
+    _assert(any("ENTITY_CLASS_PRESENCE_CONFLICT" in item for item in plan.entity_diagnostics),
+            "the Qwen-vs-structure disagreement must be recorded for semantic review")
 
 
 
@@ -3622,14 +3749,13 @@ def test_unrostered_non_character_event_actor_is_preserved_and_reported():
             "an attribution outside the physical cast must be preserved, not silently discarded")
     _assert(len(plan.cast) == 1 and plan.cast[0]["name"] == "Ines Vale",
             "an unresolved attribution must never create a new CAST member")
-    _assert(len(diagnostics) == 1 and "scene 05" in diagnostics[0]
-            and "Station Automation" in diagnostics[0] and "preserved verbatim" in diagnostics[0],
+    _assert(any("scene 05" in item and "Station Automation" in item and "preserved verbatim" in item
+                for item in diagnostics),
             f"the unresolved attribution must be visible in diagnostics: {diagnostics!r}")
 
 
-def test_unrostered_character_fate_entity_error_is_scene_addressable_for_bounded_repair():
+def test_unrostered_character_fate_entity_is_preserved_as_unresolved_without_python_rejection():
     import copy
-    from planner.qwen_director import QwenDirector
     from planner.story_contracts import build_plan
 
     data = copy.deepcopy(_blueprint_json_from_fixture())
@@ -3637,19 +3763,16 @@ def test_unrostered_character_fate_entity_error_is_scene_addressable_for_bounded
         "scene": 9, "kind": "character_fate", "entity": "Rover", "actor": "Rover",
         "from_state": "injured", "to_state": "dead", "cause": "The animal succumbs to its injuries.",
     })
-    try:
-        build_plan(data, 12, 55)
-    except RuntimeError as exc:
-        finding = str(exc)
-    else:
-        raise AssertionError("an unrostered character_fate entity must remain a hard structural error")
-    _assert("STATE_EVENT_ENTITY_UNROSTERED" in finding and "scene 09" in finding
-            and "state_events[2].entity" in finding and "character_fate" in finding,
-            f"the validation error must identify the exact event and scene: {finding!r}")
-    director = QwenDirector.__new__(QwenDirector)
-    batches = director._patch_batches([finding], data)
-    _assert(batches == [([9], True)],
-            f"an addressable fate-reference error must reach the existing cross-record repair: {batches!r}")
+    diagnostics = []
+    plan = build_plan(data, 12, 55, event_diagnostics=diagnostics)
+    event = next(item for item in plan.state_events if item["entity"] == "Rover")
+    _assert(event["kind"] == "entity_state" and event["declared_kind"] == "character_fate",
+            "an unclassified fate reference must retain its original intent as an unresolved entity_state")
+    _assert(event["actor"] == "Rover" and event["to_state"] == "dead",
+            "an unknown entity's identity, attribution and transition must be preserved verbatim")
+    _assert(any("ENTITY_EVENT_ENTITY_UNRESOLVED" in item and "scene 09" in item and "Rover" in item
+                for item in diagnostics),
+            f"unresolved entity fate must be visible to Author and audit, not rejected: {diagnostics!r}")
 
 
 def test_bounded_fate_patch_repairs_rover_and_hagen_cross_record_timeline_in_one_call():
@@ -4026,7 +4149,12 @@ def test_global_field_only_revision_does_not_require_a_scene_number():
 
 def test_semantic_story_audit_requires_exact_story_and_plan_evidence():
     from planner.story_semantic_audit import validate_story_audit_result, format_story_audit_feedback
-    story = "Mira retrieves the evidence drive from the locked archive and hands it to Arin."
+    story_paragraphs = [f"Scene {number:02d}: Ines Vale advances the investigation through a new concrete obstacle." for number in range(1, 13)]
+    story_paragraphs[2] = (
+        "Mira retrieves the evidence drive from the locked archive and hands it to Arin. "
+        "The remote AI-8 disables the vault lights."
+    )
+    story = "\n\n".join(story_paragraphs)
     plan = {
         "scenes": {"3": {"event": "Mira retrieves the evidence drive from the locked archive."}},
         "state_events": [{"scene": 3, "kind": "object_custody", "entity": "evidence drive"}],
@@ -4216,12 +4344,15 @@ def test_story_semantic_audit_schema_is_strict_and_batched():
     schema = story_audit_schema(12)
     _assert(schema["additionalProperties"] is False
             and schema["properties"]["findings"]["maxItems"] == 4
-            and schema["properties"]["findings"]["items"]["additionalProperties"] is False,
-            "semantic audit must be strict JSON with a bounded findings list")
+            and schema["properties"]["findings"]["items"]["additionalProperties"] is False
+            and schema["properties"]["entity_assessments"]["maxItems"] == 24
+            and "entity_assessments" in schema["required"],
+            "semantic audit must be strict JSON with bounded findings and same-call entity reassessments")
     prompt = story_audit_system_prompt()
     _assert("Do NOT grade prose style" in prompt and "exact verbatim story_quote" in prompt
-            and "case-sensitive JSON Pointer" in prompt and "STORY_CONTRADICTION" in prompt and "earlier_quote" in prompt,
-            "semantic audit must judge meaning and require evidence rather than wording templates")
+            and "case-sensitive JSON Pointer" in prompt and "STORY_CONTRADICTION" in prompt and "earlier_quote" in prompt
+            and "entity_assessment" in prompt and "classification disagreement" in prompt,
+            "semantic audit must judge meaning, recheck uncertain entities and require evidence rather than wording templates")
 
 def test_qwen_semantic_audit_is_one_batched_seeded_request_and_returns_verified_feedback():
     import json
@@ -4230,7 +4361,12 @@ def test_qwen_semantic_audit_is_one_batched_seeded_request_and_returns_verified_
     from planner.story_contracts import build_plan
     data = _blueprint_json_from_fixture()
     plan = build_plan(data, DIRECTOR_STORY_SCENES, STORY_PLAN_BEAT_MIN_WORDS)
-    story = "Mira retrieves the evidence drive from the locked archive and hands it to Arin."
+    story_paragraphs = [f"Scene {number:02d}: Ines Vale advances the investigation through a new concrete obstacle." for number in range(1, 13)]
+    story_paragraphs[2] = (
+        "Mira retrieves the evidence drive from the locked archive and hands it to Arin. "
+        "The remote AI-8 disables the vault lights."
+    )
+    story = "\n\n".join(story_paragraphs)
     event = plan.to_dict()["scenes"]["3"]["EVENT"]
     director = QwenDirector.__new__(QwenDirector)
     director._vllm_session = object()
@@ -4238,13 +4374,23 @@ def test_qwen_semantic_audit_is_one_batched_seeded_request_and_returns_verified_
     director._author_revision_spent = False
     director._stage_seed = lambda mode, stage: 321 if stage == "story_semantic_audit" else 0
     captured = {}
+    calls = []
+    director._last_story_quality_warnings = []
     def fake_chat(system, user, **kwargs):
+        calls.append(1)
         captured.update(kwargs)
         payload = json.loads(user)
         _assert(payload["canonical_story_plan"]["protagonist"] == "Ines Vale",
                 "semantic verifier must receive canonical plan, not rendered blueprint text")
         return {
             "verdict": "review",
+            "entity_assessments": [{
+                "canonical_name": "AI-8", "aliases": ["Vault Intelligence"],
+                "entity_class": "non_embodied_system", "semantic_type": "remote vault intelligence",
+                "embodiment": "non_embodied", "classification_status": "confirmed", "scene_number": 3,
+                "story_quote": "The remote AI-8 disables the vault lights.",
+                "explanation": "It operates remotely through the vault control network.",
+            }],
             "findings": [{
                 "code": "OBJECT_STATE_CONTRADICTION", "severity": "error", "scene_number": 3,
                 "entity_id": "evidence_drive",
@@ -4260,8 +4406,101 @@ def test_qwen_semantic_audit_is_one_batched_seeded_request_and_returns_verified_
     _assert(len(feedback) == 1 and "SEMANTIC_AUDIT [OBJECT_STATE_CONTRADICTION]" in feedback[0],
             "verified Qwen findings must be converted into one scene-scoped repair instruction")
     _assert(captured["call_name"] == "story_semantic_audit" and captured["seed"] == 321
-            and captured["max_completion"] == 1100,
+            and captured["max_completion"] == 1600 and len(calls) == 1,
             "semantic audit must be one bounded request with its own deterministic stage seed")
+    assessments = director._last_story_semantic_audit["entity_assessments"]
+    _assert(len(assessments) == 1 and assessments[0]["canonical_name"] == "AI-8"
+            and assessments[0]["effective_class"] == "non_embodied_system"
+            and assessments[0]["evidence_verified"],
+            "the existing audit call must confirm a previously unresolved entity from exact scene evidence")
+    _assert(director._last_story_semantic_audit["entity_review_count"] == 0,
+            "a scene-grounded, internally consistent Qwen classification should not be downgraded")
+
+
+def test_duplicate_entity_records_with_conflicting_semantic_types_remain_uncertain():
+    import copy
+    from planner.story_blueprint_schema import normalize_entity_registry
+
+    data = copy.deepcopy(_blueprint_json_from_fixture())
+    quote = data["scenes"][11]["event"][:80]
+    evidence = [{"scene": 12, "field": "event", "quote": quote}]
+    data["entity_registry"] = [
+        {
+            "canonical_name": "AI-X", "aliases": ["X"],
+            "entity_class": "non_embodied_system", "semantic_type": "remote vault intelligence",
+            "embodiment": "non_embodied", "classification_status": "confirmed",
+            "description": "Remote system.", "evidence": evidence,
+        },
+        {
+            "canonical_name": "AI-X", "aliases": ["X-2"],
+            "entity_class": "non_embodied_system", "semantic_type": "physical android character",
+            "embodiment": "non_embodied", "classification_status": "confirmed",
+            "description": "Remote system.", "evidence": evidence,
+        },
+    ]
+    records, warnings = normalize_entity_registry(data, 12)
+    matches = [item for item in records if item["canonical_name"] == "AI-X"]
+    _assert(len(matches) == 1, "same canonical entity declarations should be coalesced")
+    entity = matches[0]
+    _assert(entity["classification_status"] == "uncertain" and entity["effective_class"] == "unresolved",
+            "conflicting semantic descriptions must not be overwritten as confirmed during coalescing")
+    _assert({"X", "X-2"}.issubset(set(entity["aliases"])),
+            "coalescing must preserve non-conflicting aliases from every Qwen declaration")
+    _assert(any("ENTITY_SEMANTIC_TYPE_CONFLICT" in item for item in warnings),
+            "the semantic disagreement must be visible for review")
+
+
+def test_entity_registry_evidence_is_scene_specific_and_unverified_labels_are_preserved():
+    from planner.story_blueprint_schema import normalize_entity_registry
+
+    data = _blueprint_json_from_fixture()
+    data["state_events"].extend([
+        {"scene": 4, "kind": "system_status", "entity": "AI-8", "actor": "Ines Vale",
+         "from_state": "online", "to_state": "offline", "cause": "AI-8 disconnects."},
+        {"scene": 5, "kind": "system_status", "entity": "AI-8", "actor": "Ines Vale",
+         "from_state": "offline", "to_state": "online", "cause": "AI-8 restarts."},
+    ])
+    data["entity_registry"] = [{
+        "canonical_name": "AI-8", "aliases": [], "entity_class": "non_embodied_system",
+        "semantic_type": "remote vault intelligence", "embodiment": "uncertain", "classification_status": "confirmed",
+        "description": "Remote intelligence controlling the vault.",
+        # This quote exists in Scene 5, not Scene 4. Python must not confirm it for Scene 4.
+        "evidence": [{"scene": 4, "field": "state_event", "quote": "AI-8 restarts."}],
+    }]
+    records, warnings = normalize_entity_registry(data, 12)
+    ai8 = next(item for item in records if item["canonical_name"] == "AI-8")
+    _assert(ai8["entity_class"] == "non_embodied_system" and ai8["classification_status"] == "uncertain"
+            and ai8["effective_class"] == "unresolved",
+            "incorrect evidence should downgrade confidence but preserve Qwen's class/type/name")
+    _assert(any("ENTITY_CLASSIFICATION_UNVERIFIED" in item for item in warnings),
+            "the evidence mismatch must be visible without rejecting or deleting the entity")
+    from planner.story_blueprint_schema import verify_entity_evidence
+    _assert(not verify_entity_evidence(
+        data, [{"scene": 4, "field": "cast", "quote": "Ines Vale"}], 12
+    )[0], "global CAST evidence must use scene 0 rather than a fabricated scene number")
+    _assert(not verify_entity_evidence(
+        data, [{"scene": 0, "field": "state_event", "quote": "AI-8"}], 12
+    )[0], "scene-specific state-event evidence must identify its actual scene")
+
+
+def test_entity_assessment_wrong_scene_quote_is_uncertain_not_rejected():
+    from planner.story_semantic_audit import validate_entity_assessments
+
+    story = "Scene 1: A remote intelligence wakes.\n\nScene 2: A vault door closes."
+    result = {"entity_assessments": [{
+        "canonical_name": "The Oracle", "aliases": [], "entity_class": "non_embodied_system",
+        "semantic_type": "remote intelligence", "embodiment": "non_embodied",
+        "classification_status": "confirmed", "scene_number": 1,
+        "story_quote": "A vault door closes.",
+        "explanation": "It is described as a remote intelligence.",
+    }]}
+    accepted, diagnostics = validate_entity_assessments(result, story, {"entity_registry": []}, 2)
+    _assert(len(accepted) == 1 and accepted[0]["entity_class"] == "non_embodied_system"
+            and accepted[0]["classification_status"] == "uncertain"
+            and accepted[0]["effective_class"] == "unresolved",
+            "Python must preserve Qwen's candidate but not mark wrong-scene evidence as verified")
+    _assert(any("scene quote not verified" in item for item in diagnostics),
+            "wrong-scene evidence must be reported for review, not used to discard the entity")
 
 
 def main():
@@ -4334,7 +4573,7 @@ def main():
         test_death_cast_missing_presence_and_honorific_alias_are_preserved_for_bounded_repair,
         test_honorific_alias_deduplication_is_case_insensitive,
         test_unrostered_non_character_event_actor_is_preserved_and_reported,
-        test_unrostered_character_fate_entity_error_is_scene_addressable_for_bounded_repair,
+        test_unrostered_character_fate_entity_is_preserved_as_unresolved_without_python_rejection,
         test_bounded_fate_patch_repairs_rover_and_hagen_cross_record_timeline_in_one_call,
         test_survivor_cast_cannot_have_terminal_dead_state_event,
         test_fate_patch_schema_returns_cast_and_state_ledger_together,
@@ -4358,7 +4597,7 @@ def main():
         test_story_minimum_is_a_hard_floor_with_one_conditional_revision,
         test_story_hard_quality_gate_rejects_overlong_dialogue_but_never_style,
         test_cast_absent_from_one_scene_is_advisory_but_never_appearing_is_fatal,
-        test_blueprint_state_ledger_rejects_unrostered_people_and_post_death_presence,
+        test_blueprint_state_ledger_preserves_unclassified_presence_and_rejects_post_death_presence,
         test_story_cinematic_coverage_enforces_unique_framing_without_camera_motion_quota,
         test_story_completion_contract_reports_an_unresolved_final_hook_as_a_warning,
         test_story_pipeline_uses_two_bounded_stages_and_only_conditional_revisions,
@@ -4375,7 +4614,11 @@ def main():
         test_duplicate_scene_blocks_are_hard_and_author_revision_rebuilds_from_architecture,
         test_architect_revision_feedback_lists_findings_and_the_output_rule,
         test_architect_revision_is_one_structured_patch_or_a_clear_failure,
-        test_voice_only_vault_ai_is_demoted_to_system_interface_not_cast,
+        test_qwen_entity_registry_classifies_arbitrary_named_system_without_name_heuristics,
+        test_qwen_classified_embodied_ai_remains_physical_character,
+        test_qwen_arbitrary_entity_names_and_classes_are_preserved_without_regex_inference,
+        test_non_present_person_keeps_person_state_events_without_entering_physical_cast,
+        test_qwen_registry_and_physical_presence_disagreement_is_preserved_for_review,
         test_qwen_extraction_keeps_vault_ai_as_remote_audio_source_only,
         test_declared_emergency_oxygen_canister_is_not_a_person_name,
         test_studio_progress_uses_real_director_stages_not_generic_heartbeat,
@@ -4394,6 +4637,9 @@ def main():
         test_canonical_plan_keeps_typed_setup_payoff_and_sparse_state_events,
         test_story_semantic_audit_schema_is_strict_and_batched,
         test_qwen_semantic_audit_is_one_batched_seeded_request_and_returns_verified_feedback,
+        test_duplicate_entity_records_with_conflicting_semantic_types_remain_uncertain,
+        test_entity_registry_evidence_is_scene_specific_and_unverified_labels_are_preserved,
+        test_entity_assessment_wrong_scene_quote_is_uncertain_not_rejected,
     ]
     import contextlib
     import io
