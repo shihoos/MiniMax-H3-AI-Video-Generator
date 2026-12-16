@@ -10,6 +10,8 @@ from typing import Any
 import json
 import re
 
+from planner.story_blueprint_schema import ENTITY_CLASSES, EMBODIMENTS, normalize_surface, resolve_entity
+
 
 AUDIT_CODES = {
     "UNPLANNED_CHARACTER",
@@ -53,13 +55,35 @@ def story_audit_schema(scene_count: int = 12) -> dict[str, Any]:
         ],
         "additionalProperties": False,
     }
+    entity_assessment = {
+        "type": "object",
+        "properties": {
+            "canonical_name": {"type": "string", "minLength": 1, "maxLength": 100},
+            "aliases": {"type": "array", "maxItems": 8, "items": {"type": "string", "maxLength": 100}},
+            "entity_class": {"type": "string", "enum": sorted(ENTITY_CLASSES)},
+            "semantic_type": {"type": "string", "minLength": 1, "maxLength": 64},
+            "embodiment": {"type": "string", "enum": sorted(EMBODIMENTS)},
+            "classification_status": {"type": "string", "enum": ["confirmed", "uncertain"]},
+            "scene_number": {"type": "integer", "minimum": 1, "maximum": scene_count},
+            "story_quote": {"type": "string", "minLength": 8, "maxLength": 320},
+            "explanation": {"type": "string", "minLength": 8, "maxLength": 200},
+        },
+        "required": [
+            "canonical_name", "aliases", "entity_class", "semantic_type", "embodiment",
+            "classification_status", "scene_number", "story_quote", "explanation",
+        ],
+        "additionalProperties": False,
+    }
     return {
         "type": "object",
         "properties": {
             "verdict": {"type": "string", "enum": ["pass", "review"]},
             "findings": {"type": "array", "maxItems": 4, "items": finding},
+            # Reassess only unresolved/ambiguous registry entries and material named entities
+            # introduced in the finished prose. This is part of the same audit request.
+            "entity_assessments": {"type": "array", "maxItems": 24, "items": entity_assessment},
         },
-        "required": ["verdict", "findings"],
+        "required": ["verdict", "findings", "entity_assessments"],
         "additionalProperties": False,
     }
 
@@ -98,6 +122,15 @@ CHECK:
    contradiction.
 9. Unseeded entities: a newly invented named person, organization, facility or protocol materially enters
    the story without source/plan support. Do not flag ordinary nouns, generic roles or incidental mentions.
+10. Entity identity/type review: inspect the canonical entity registry. For each entry marked uncertain/unresolved,
+    each material entity whose registry class conflicts with its story role, and each newly introduced plot-relevant
+    named entity, provide an entity_assessment. Classify from the complete story context, not from its name.
+    `entity_class` is the broad category; `semantic_type` is open-vocabulary detail. Distinguish a physical person,
+    animal or embodied machine from a remote/non-embodied system, a non-present person, a location, object,
+    organization or consequential knowledge. The same name/prefix can describe different classes. If context is
+    insufficient, preserve the best-supported candidate as `uncertain`, or use `unresolved`; do not guess.
+    Quote an exact sentence from the scene that demonstrates the entity's role. Do not change the canonical plan;
+    assessments are supplemental findings for diagnostics/review, not a second plan generator.
 
 EVIDENCE REQUIREMENTS:
 - Report only a defect you can prove by comparing exact source text with the canonical plan.
@@ -110,7 +143,11 @@ EVIDENCE REQUIREMENTS:
   consequential contradiction that should be corrected before production.
 - Prefer the smallest repair_scope. Never invent a fix or new event.
 - Return no more than four distinct findings, most consequential first. Merge duplicates.
-- If no provable defect exists, return {"verdict":"pass","findings":[]}.
+- Entity assessments do not need to be emitted for already-confirmed, consistent registry entries.
+- An entity classification disagreement or missing anchor is not, by itself, a story defect. Preserve the entity
+  and return an uncertain assessment rather than rejecting the story. Only report a blocking finding when a
+  separate consequential narrative contradiction has exact evidence.
+- If no provable defect exists, return {"verdict":"pass","findings":[],"entity_assessments":[]}.
 Return only the JSON object required by the response schema."""
 
 
@@ -127,6 +164,103 @@ def _pointer_value(root: Any, pointer: str) -> Any:
         else:
             raise KeyError(pointer)
     return current
+
+
+def validate_entity_assessments(
+    result: Any,
+    story: str,
+    plan_data: dict[str, Any],
+    scene_count: int = 12,
+) -> tuple[list[dict[str, Any]], list[str]]:
+    """Preserve Qwen's supplemental entity judgements; Python checks only shape and evidence anchors.
+
+    A bad or missing quote never deletes an entity or turns the whole story into a rejection. It downgrades
+    only the assessment's verification status and leaves Qwen's proposed class/type visible for review.
+    """
+    accepted: list[dict[str, Any]] = []
+    diagnostics: list[str] = []
+    raw_items = result.get("entity_assessments", []) if isinstance(result, dict) else []
+    if not isinstance(raw_items, list):
+        return [], ["entity_assessments has an invalid shape; no entity was removed"]
+    paragraphs = [part.strip() for part in re.split(r"\n\s*\n+", str(story or "")) if part.strip()]
+    registry = plan_data.get("entity_registry", []) if isinstance(plan_data, dict) else []
+    for index, raw in enumerate(raw_items[:24], 1):
+        if not isinstance(raw, dict):
+            diagnostics.append(f"entity assessment {index}: malformed record preserved as diagnostic")
+            continue
+        name = str(raw.get("canonical_name", "") or "").strip()
+        if not name:
+            diagnostics.append(f"entity assessment {index}: missing name; assessment not applied")
+            continue
+        declared_class = str(raw.get("entity_class", "unresolved") or "unresolved").strip().casefold()
+        semantic_type = str(raw.get("semantic_type", "unclassified entity") or "unclassified entity").strip()[:64]
+        embodiment = str(raw.get("embodiment", "uncertain") or "uncertain").strip().casefold()
+        status = str(raw.get("classification_status", "uncertain") or "uncertain").strip().casefold()
+        try:
+            scene = int(raw.get("scene_number", 0) or 0)
+        except (TypeError, ValueError):
+            scene = 0
+        quote = str(raw.get("story_quote", "") or "").strip()
+        explanation = str(raw.get("explanation", "") or "").strip()[:200]
+        aliases = []
+        seen = {normalize_surface(name)}
+        for alias in raw.get("aliases", []) if isinstance(raw.get("aliases", []), list) else []:
+            text = str(alias or "").strip()
+            key = normalize_surface(text)
+            if text and key not in seen:
+                aliases.append(text)
+                seen.add(key)
+        class_supported = declared_class in ENTITY_CLASSES
+        embodiment_supported = embodiment in EMBODIMENTS
+        scene_supported = 1 <= scene <= scene_count
+        quote_supported = len(quote) >= 8 and quote in str(story or "")
+        scene_supported_quote = bool(
+            quote_supported and scene_supported and len(paragraphs) == scene_count
+            and quote in paragraphs[scene - 1]
+        )
+        verified = bool(class_supported and embodiment_supported and scene_supported and scene_supported_quote
+                        and status == "confirmed" and len(explanation) >= 8)
+        if not class_supported or not embodiment_supported:
+            diagnostics.append(
+                f"entity assessment {index} {name!r}: unsupported label retained as proposal; effective class unresolved"
+            )
+        if not scene_supported or not scene_supported_quote:
+            diagnostics.append(
+                f"entity assessment {index} {name!r}: scene quote not verified; Qwen proposal retained as uncertain"
+            )
+        registry_match = resolve_entity(name, registry)
+        registry_class = str(registry_match.get("entity_class", "unresolved")) if registry_match else "unregistered"
+        assessment_class = declared_class if class_supported else "unresolved"
+        conflict = bool(registry_match and registry_class not in {"unresolved", assessment_class})
+        if not registry_match:
+            diagnostics.append(
+                f"ENTITY_AUDIT_DISCOVERED: {name!r} is material in the completed story but absent from the Architect registry; "
+                "Qwen's evidence-grounded assessment is preserved for review"
+            )
+        if conflict:
+            diagnostics.append(
+                f"ENTITY_CLASS_REVIEW_CONFLICT: {name!r} registry={registry_class!r} audit={assessment_class!r}; "
+                "both Qwen judgements retained without Python selecting a winner"
+            )
+        effective = assessment_class if verified and not conflict else "unresolved"
+        accepted.append({
+            "canonical_name": name,
+            "aliases": aliases,
+            "entity_class": declared_class,
+            "semantic_type": semantic_type,
+            "embodiment": embodiment,
+            "classification_status": "confirmed" if verified and not conflict else "uncertain",
+            "effective_class": effective,
+            "scene_number": scene if scene_supported else None,
+            "story_quote": quote,
+            "evidence_verified": bool(scene_supported_quote),
+            "explanation": explanation,
+            "registry_match": bool(registry_match),
+            "registry_class": registry_class,
+            "classification_conflict": conflict,
+            "source": "qwen_semantic_audit",
+        })
+    return accepted, diagnostics
 
 
 def validate_story_audit_result(
