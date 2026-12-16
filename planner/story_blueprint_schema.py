@@ -283,18 +283,28 @@ def cast_records(data: dict, scenes: list[dict], scene_count: int) -> tuple[list
         name = re.sub(r"[()]", "", _clean(member.get("name")))
         aliases = [_clean(a) for a in (member.get("aliases") or []) if _clean(a)]
         scene_numbers = derive_on_screen_scenes(name, aliases, scenes, shared)
-        if not scene_numbers:
-            gone.append(name)
-            continue
         fate, death = "survives", 0
         if str(member.get("fate", "")).casefold() == "dies":
             try:
                 death = int(member.get("death_scene") or 0)
             except (TypeError, ValueError):
                 death = 0
-            death = death if 1 <= death <= scene_count else max(scene_numbers)
+            # A declared death is itself a claimed physical appearance. Preserve the
+            # record even when the scene snapshot omitted the character: the state
+            # contract must report that mismatch so the bounded Architect patch can
+            # repair CAST, presence and fate together. Do not silently drop the person.
+            if 1 <= death <= scene_count:
+                scene_numbers = sorted(set(scene_numbers) | {death})
+            elif scene_numbers:
+                death = max(scene_numbers)
+            else:
+                gone.append(name)
+                continue
             fate = f"dies in scene {death:02d}"
             scene_numbers = sorted({v for v in scene_numbers if v <= death} | {death})
+        elif not scene_numbers:
+            gone.append(name)
+            continue
         records.append({
             "name": name, "aliases": aliases, "scenes": scene_numbers, "fate": fate, "death": death,
             "kind": _clean(member.get("kind")).casefold(), "role": _clean(member.get("role")),
