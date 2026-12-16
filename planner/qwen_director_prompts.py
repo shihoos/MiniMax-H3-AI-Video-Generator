@@ -590,10 +590,27 @@ class QwenDirectorPromptMixin:
               unless the actual event sequence proves another placement. Natural wording is allowed; do not force a
               fixed verb list or sentence template.
             - `protagonist`: the exact canonical CAST name of the one person the story follows (the climax choice is theirs).
+            - `entity_registry`: include EVERY plot-relevant named entity in CAST, opening/presence/location, every scene
+              PURPOSE/EVENT/NEXT_CAUSE, state_events, setup_payoff_map, named_entities and key_objects: people, animals,
+              embodied agents, remote systems, non-present people, places, objects, organizations, collectives and consequential
+              knowledge. One canonical record per real entity; titles/call signs/aliases belong to that record. Classify from
+              the whole story context, NEVER from spelling or name patterns. `entity_class` is the broad category;
+              `semantic_type` is open vocabulary and describes the specific role. `other` is valid when the type is clear
+              but outside the listed categories. `unresolved` is only for genuine contextual ambiguity after checking all
+              fields; an unfamiliar/coded/non-human name is NOT a reason to use it. AI-8, The Oracle and Vault Chamber are
+              classified from actions, relations and narrative function, not their names. Set embodiment to embodied,
+              non_embodied, not_applicable or uncertain. Provide exact scene/field evidence. Preserve every entity and state
+              even when uncertain; include every CAST member and critical state-event entity. Do not list incidental nouns.
             - `state_events`: a sparse ledger of plot-critical transitions only. Each record has scene, kind, entity, actor,
               from_state, to_state and cause. Kinds are object_custody, object_condition, knowledge_acquisition,
-              character_location and character_fate. Use canonical CAST names for character entities/actors. Record only
-              changes that later scenes must respect; do not inventory routine props or routine movement. At most 10 records; return [] if none.
+              character_location, character_fate, system_status, location_condition and entity_state. Use `character_fate` and
+              `character_location` only for entities classified as `physical_character`; use `system_status` for non-embodied
+              systems, `location_condition` for locations, and `entity_state` when the entity's class is genuinely unresolved.
+              Before returning, cross-check every CAST/presence/location/state-event reference against entity_registry.
+              If two authored fields disagree, preserve both facts and mark classification_status uncertain; do not omit,
+              demote or rewrite an entity merely to satisfy a Python heuristic.
+              Use canonical registry names/aliases consistently. Record only changes later scenes must respect; do not inventory
+              routine props or routine movement. At most 10 records; return [] if none. Never label a system shutdown as a human/animal death.
             - `opening`: location and present (array).
             - `scenes`: exactly {n} objects in order. Each has purpose, on_screen_present (array), event,
               exit_location, exit_present (array) and next_cause. `purpose` must clearly state the specific dramatic
@@ -612,7 +629,7 @@ class QwenDirectorPromptMixin:
                a stock movement sentence. A location is a place, not its condition: keep the same name when a room floods
                or is damaged; show that change in the EVENT.
             6. State events are sparse, chronological, use canonical identities and describe genuine persistent changes.
-            7. For every CAST member whose fate is `dies`, exactly one terminal `character_fate` state event names the
+            7. For every physical CAST member whose fate is `dies`, exactly one terminal `character_fate` state event names the
                same canonical character and the same actual death scene. The scene EVENT, CAST `death_scene`, state-event
                `scene`, `on_screen_present`, `exit_present`, later scene presence and any death-related payoff scene
                must all agree. Determine the death scene from the EVENT sequence; do not copy a guessed scene number
@@ -620,6 +637,9 @@ class QwenDirectorPromptMixin:
                snapshot and every later physical-presence snapshot. Preserve honorific forms as aliases when the
                canonical CAST name omits a title (for example, `Dr. Lars Hagen` may have canonical name `Lars Hagen`).
             8. No adjacent events repeat the same completed action; Scenes 10, 11 and 12 are distinct.
+            9. Registry coverage, aliases, evidence and state-event types are consistent. Preserve every entity and transition.
+               Python verifies schema/reference/evidence integrity only; it must not override Qwen's semantic class from a
+               name pattern. If uncertain, retain the best-supported type with uncertain status rather than omit the entity.
             Return one valid JSON object and stop.
         """).strip()
 
