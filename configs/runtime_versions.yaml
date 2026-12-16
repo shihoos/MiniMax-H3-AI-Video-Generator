@@ -110,8 +110,9 @@ director:
     writer_words_per_scene: 190
     accept_min_words: 1400
     cast_size_policy: plot_driven
-    # One non-thinking Author completion plus at most one conditional revision
-    # after a returned hard-gate rejection or a demonstrably starved ending.
+    # One non-thinking Author completion plus at most one conditional revision for the existing
+    # qualifying quality/continuity findings. Under-minimum word count alone is NOT revision-eligible.
+    # Sufficient first-pass length is the responsibility of the Author prompt and normal completion budget.
     # Transport failures and token truncation never trigger a content revision.
     author_revision_retries: 1
   prompt_limits:
