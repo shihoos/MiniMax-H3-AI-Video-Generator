@@ -2819,7 +2819,7 @@ def test_story_purpose_contract_does_not_enforce_arbitrary_word_count():
             f"PURPOSE must be meaningful but not rejected by an arbitrary word-count rule: {findings!r}")
 
 
-def test_dead_character_is_removed_from_every_later_presence_list_without_a_model_call():
+def test_dead_character_presence_conflict_is_preserved_for_architect_patch_without_silent_mutation():
     from contextlib import redirect_stdout
     from io import StringIO
     from planner.config import AI_STORY_MODE
@@ -2840,20 +2840,13 @@ def test_dead_character_is_removed_from_every_later_presence_list_without_a_mode
         "setup_payoff_map": [],
     }
     finding = "scene 05 ON_SCREEN_PRESENT includes 'Raj Patel', but the CAST on-screen scene list omits it"
-    director._blueprint_findings = lambda mode, user, d, names: (
-        [finding] if any("Patel" in w for sc in d["scenes"][2:] for w in sc["on_screen_present"]) else []
-    )
     with redirect_stdout(StringIO()):
         fixed, remaining = director._reconcile_fates_and_map(AI_STORY_MODE, "A premise.", plan, [finding], [])
-    _assert(remaining == [] and not calls, "the repair is deterministic and must not call the model")
-    _assert(all("Dr. Raj Patel" not in sc["on_screen_present"] for sc in fixed["scenes"][2:]),
-            "a character who dies in scene 2 must leave every later presence list")
-    _assert("Dr. Raj Patel" in fixed["scenes"][0]["on_screen_present"] and "Dr. Raj Patel" in fixed["scenes"][1]["on_screen_present"],
-            "scenes up to and including the death scene keep the character")
-    _assert(all("Diana Cole" in sc["on_screen_present"] for sc in fixed["scenes"]),
-            "a different character whose name shares letters must not be removed")
-    _assert(any("Dr. Raj Patel" in sc["on_screen_present"] for sc in plan["scenes"][2:]),
-            "the original plan must not be mutated")
+    _assert(remaining == [finding] and not calls, "fate/presence conflicts must remain queued for the one Architect patch")
+    _assert(fixed["scenes"][2]["on_screen_present"] == ["Elena Voss", "Dr. Raj Patel", "Diana Cole"],
+            "the reconciliation pre-pass must not delete physical appearances based on a possibly wrong death_scene")
+    _assert(plan["scenes"][2]["on_screen_present"] == fixed["scenes"][2]["on_screen_present"],
+            "the original plan must remain unchanged")
 
 
 def test_architect_map_stays_put_without_grounded_repair_and_fate_reconciles_without_a_model_call():
@@ -2884,17 +2877,14 @@ def test_architect_map_stays_put_without_grounded_repair_and_fate_reconciles_wit
         _assert(map_plan["setup_payoff_map"][0]["plant_scene"] == 7, "the original plan must not be mutated")
         _assert(not calls, "reconciliation must never call the model")
 
-        # Fate contradiction: the plan says X dies in scene 3 but still lists X as present at its end.
+        # Fate contradictions are not silently normalized: the single Architect patch must reconcile CAST,
+        # scene presence and terminal state events together.
         fate_plan = {"scenes": [{"exit_present": ["Dr. Raj Patel", "Elena Voss"]} for _ in range(4)], "setup_payoff_map": []}
         finding = "scene 03 CAST fate says 'Raj Patel' dies here but EXIT_PRESENT still includes them"
-        director._blueprint_findings = lambda mode, user, d, names: (
-            [finding] if "Dr. Raj Patel" in d["scenes"][2]["exit_present"] else []
-        )
         with redirect_stdout(StringIO()):
             fixed, remaining = director._reconcile_fates_and_map(AI_STORY_MODE, "A premise.", fate_plan, [finding], [])
-        _assert(remaining == [] and fixed["scenes"][2]["exit_present"] == ["Elena Voss"]
-                and "Dr. Raj Patel" in fixed["scenes"][3]["exit_present"],
-                "only the dying scene's exit list may change, and an alias such as 'Dr. Raj Patel' must match 'Raj Patel'")
+        _assert(remaining == [finding] and fixed["scenes"][2]["exit_present"] == ["Dr. Raj Patel", "Elena Voss"],
+                "the pre-pass must preserve the conflict so the Architect can reconcile all fate records")
 
 
 def test_author_revision_rewrites_only_flagged_scenes_and_keeps_the_rest_verbatim():
@@ -2948,7 +2938,6 @@ def test_architect_repair_is_one_call_carrying_every_failed_scene():
         "SETUP_PAYOFF_MAP payoff in scene 10 must show a named character taking the mapped consequential action",
         "SETUP_PAYOFF_MAP payoff scene 10 does not show a named character acting on the distinctive planted evidence from scene 05",
         "scene 03 changes its physical location without an explicit transition",
-        "scene 07 CAST fate says 'Raj Patel' dies here but EXIT_PRESENT still includes them",
         "scene 09 changes its physical location without an explicit transition",
         "scene 11 has no NEXT_CAUSE handoff",
         "scene 12 has no NEXT_CAUSE handoff",
@@ -3011,7 +3000,6 @@ def test_semantic_findings_are_recorded_after_the_single_repair_but_structure_st
     semantic = [
         "SETUP_PAYOFF_MAP has invalid ordering/range: plant scene 05, payoff scene 04",
         "scene 03 has no planned on-screen scenes",
-        "scene 07 CAST fate says 'Raj Patel' dies here but EXIT_PRESENT still includes them",
         "scene 11 has no NEXT_CAUSE handoff",
     ]
     director._last_story_quality_errors = list(semantic)
@@ -3539,6 +3527,357 @@ def test_cast_and_state_ledger_are_reconciled_like_the_real_failure():
     _assert(not issues, f"reconciled blueprint must pass the state contract: {issues!r}")
 
 
+
+def test_death_cast_missing_presence_and_honorific_alias_are_preserved_for_bounded_repair():
+    from planner.story_contracts import build_plan, validate_blueprint_state_contract
+
+    scenes = []
+    for number in range(1, 13):
+        scenes.append({
+            "purpose": f"The engineer changes the investigation after discovering evidence stage {number}.",
+            "on_screen_present": ["Elena Voss"] if number != 1 else ["Elena Voss"],
+            "event": f"Elena Voss examines the station records and advances evidence stage {number} before the danger increases.",
+            "exit_location": "Station archive interior",
+            "exit_present": ["Elena Voss"] if number != 1 else ["Elena Voss"],
+            "next_cause": "The next evidence stage forces Elena to investigate the next locked station section." if number < 12 else "none",
+        })
+    data = {
+        "cast": [
+            {"name": "Elena Voss", "kind": "person", "role": "Engineer", "wants": "Recover the original station ledger",
+             "pressure": "The storm is destroying the station", "voice": "Measured", "aliases": [], "fate": "survives", "death_scene": 0},
+            {"name": "Dr. Lars Hagen", "kind": "person", "role": "Researcher", "wants": "Escape the failing station",
+             "pressure": "His injuries worsen", "voice": "Cautious", "aliases": ["Hagen"], "fate": "dies", "death_scene": 1},
+        ],
+        "protagonist": "Elena Voss",
+        "logline": "An engineer must uncover the station's hidden climate system before the storm destroys the installation.",
+        "protagonist_goal": "Recover the original station ledger and understand the sealed system before the storm arrives.",
+        "opposition": "The failing station and a researcher who fears the sealed climate system will cause a catastrophe.",
+        "pressure": "The storm worsens while the station loses power and the remaining access routes begin to fail.",
+        "story_engine": "The engineer follows physical evidence through the station to discover what the hidden climate system actually does.",
+        "reversal": "The system is a climate stabilizer rather than the weapon the researcher feared it contained.",
+        "climax_choice": "The engineer must activate the stabilizer or preserve the station and allow the wider climate failure to continue.",
+        "resolution": "She activates the stabilizer and accepts the loss of the station as the climate begins to recover.",
+        "relationships": "none", "named_entities": "none", "key_objects": "station ledger and sealed climate system",
+        "setup_payoff_map": [{"plant_scene": 2, "plant": "Elena finds the researcher's warning in a physical station ledger.",
+                              "payoff_scene": 10, "payoff": "Elena uses the warning to make the final activation decision."}],
+        "state_events": [{"scene": 1, "kind": "character_fate", "entity": "Dr. Lars Hagen", "actor": "Dr. Lars Hagen",
+                          "from_state": "alive", "to_state": "dead", "cause": "The station collapse traps him."}],
+        "opening": {"location": "Station exterior", "present": ["Elena Voss"]},
+        "scenes": scenes,
+    }
+    plan = build_plan(data, 12, 55)
+    parsed = {item["name"]: item for item in plan.cast}
+    hagen = parsed["Lars Hagen"]
+    _assert("Dr. Lars Hagen" in hagen["aliases"], "the original honorific spelling must survive as an alias")
+    _assert(list(hagen["scenes"]) == [1], "a declared death scene remains in the CAST scene list even when presence omitted it")
+    event = next(item for item in plan.state_events if item["kind"] == "character_fate")
+    _assert(event["entity"] == "Lars Hagen" and event["actor"] == "Lars Hagen",
+            "honorific-bearing fate ledger references must canonicalize to the same roster identity")
+    issues = validate_blueprint_state_contract(plan)
+    _assert(any("CAST appearance for 'Lars Hagen' is absent from ON_SCREEN_PRESENT" in item for item in issues),
+            f"missing death-scene presence must remain a repairable contract finding, not be silently synthesized: {issues!r}")
+
+
+
+def test_honorific_alias_deduplication_is_case_insensitive():
+    import copy
+    from planner.story_contracts import build_plan
+
+    data = copy.deepcopy(_blueprint_json_from_fixture())
+    data["cast"].append({
+        "name": "Dr. Lars Hagen", "kind": "person", "role": "Researcher",
+        "wants": "Escape the failing station before the storm arrives",
+        "pressure": "His injuries are worsening", "voice": "Cautious",
+        "aliases": ["dr. lars hagen", "Hagen", "DR. LARS HAGEN"],
+        "fate": "dies", "death_scene": 1,
+    })
+    data["state_events"].append({
+        "scene": 1, "kind": "character_fate", "entity": "Dr. Lars Hagen", "actor": "Dr. Lars Hagen",
+        "from_state": "alive", "to_state": "dead", "cause": "The station collapse traps him.",
+    })
+    plan = build_plan(data, 12, 55)
+    hagen = next(item for item in plan.cast if item["name"] == "Lars Hagen")
+    matches = [alias for alias in hagen["aliases"] if alias.casefold() == "dr. lars hagen"]
+    _assert(len(matches) == 1,
+            f"honorific aliases differing only by case must deduplicate, got {hagen['aliases']!r}")
+    event = next(item for item in plan.state_events if item["kind"] == "character_fate")
+    _assert(event["entity"] == "Lars Hagen" and event["actor"] == "Lars Hagen",
+            "case-insensitive honorific aliases must still canonicalize fate references")
+
+
+def test_unrostered_non_character_event_actor_is_preserved_and_reported():
+    import copy
+    from planner.story_contracts import build_plan
+
+    data = copy.deepcopy(_blueprint_json_from_fixture())
+    data["state_events"].append({
+        "scene": 5, "kind": "object_condition", "entity": "emergency_generator",
+        "actor": "Station Automation", "from_state": "offline", "to_state": "running",
+        "cause": "The station automation restarts the emergency generator.",
+    })
+    diagnostics = []
+    plan = build_plan(data, 12, 55, event_diagnostics=diagnostics)
+    event = next(item for item in plan.state_events if item["entity"] == "emergency_generator")
+    _assert(event["actor"] == "Station Automation",
+            "an attribution outside the physical cast must be preserved, not silently discarded")
+    _assert(len(plan.cast) == 1 and plan.cast[0]["name"] == "Ines Vale",
+            "an unresolved attribution must never create a new CAST member")
+    _assert(len(diagnostics) == 1 and "scene 05" in diagnostics[0]
+            and "Station Automation" in diagnostics[0] and "preserved verbatim" in diagnostics[0],
+            f"the unresolved attribution must be visible in diagnostics: {diagnostics!r}")
+
+
+def test_unrostered_character_fate_entity_error_is_scene_addressable_for_bounded_repair():
+    import copy
+    from planner.qwen_director import QwenDirector
+    from planner.story_contracts import build_plan
+
+    data = copy.deepcopy(_blueprint_json_from_fixture())
+    data["state_events"].append({
+        "scene": 9, "kind": "character_fate", "entity": "Rover", "actor": "Rover",
+        "from_state": "injured", "to_state": "dead", "cause": "The animal succumbs to its injuries.",
+    })
+    try:
+        build_plan(data, 12, 55)
+    except RuntimeError as exc:
+        finding = str(exc)
+    else:
+        raise AssertionError("an unrostered character_fate entity must remain a hard structural error")
+    _assert("STATE_EVENT_ENTITY_UNROSTERED" in finding and "scene 09" in finding
+            and "state_events[2].entity" in finding and "character_fate" in finding,
+            f"the validation error must identify the exact event and scene: {finding!r}")
+    director = QwenDirector.__new__(QwenDirector)
+    batches = director._patch_batches([finding], data)
+    _assert(batches == [([9], True)],
+            f"an addressable fate-reference error must reach the existing cross-record repair: {batches!r}")
+
+
+def test_bounded_fate_patch_repairs_rover_and_hagen_cross_record_timeline_in_one_call():
+    import copy
+    import json
+    from planner.qwen_director import QwenDirector, AI_STORY_MODE
+    from planner.story_contracts import build_plan, validate_blueprint_state_contract
+
+    scenes = []
+    for number in range(1, 13):
+        present = ["Elena Voss"]
+        if 4 <= number <= 8:
+            present.append("Dr. Lars Hagen")
+        # Reproduce the failure: Rover's events occur in S06/S07, but its physical
+        # presence was omitted from both snapshots.
+        exit_present = list(present)
+        if number == 8:
+            exit_present = ["Elena Voss"]
+        event = f"Elena Voss investigates the station and advances the evidence trail in scene {number}."
+        if number == 6:
+            event = "Rover, the search dog, is found injured and lost in the lower levels of the station."
+        elif number == 7:
+            event = "Rover dies from its injuries, and Elena is forced to continue alone."
+        elif number == 8:
+            event = "Dr. Hagen is trapped in a collapsing section of the station and is killed."
+        scenes.append({
+            "purpose": f"Elena Voss advances the station investigation and faces a consequential obstacle in scene {number}.",
+            "event": event,
+            "exit_location": "Lower station interior",
+            "on_screen_present": present,
+            "exit_present": exit_present,
+            "next_cause": "Elena must follow the new evidence into the next station section." if number < 12 else "none",
+        })
+
+    data = {
+        "cast": [
+            {"name": "Elena Voss", "kind": "person", "role": "Systems engineer",
+             "wants": "Discover the station's sealed climate system", "pressure": "The storm is destroying the station",
+             "voice": "Analytical", "aliases": ["Voss"], "fate": "survives", "death_scene": 0},
+            {"name": "Dr. Lars Hagen", "kind": "person", "role": "Geological researcher",
+             "wants": "Escape the station before the storm arrives", "pressure": "His injuries are worsening",
+             "voice": "Cautious", "aliases": ["Hagen", "Dr. Hagen"], "fate": "dies", "death_scene": 7},
+            {"name": "Rover", "kind": "animal", "role": "Search dog",
+             "wants": "Find the source of its handler's distress", "pressure": "It is injured and lost",
+             "voice": "none", "aliases": ["The Dog"], "fate": "dies", "death_scene": 6},
+        ],
+        "protagonist": "Elena Voss",
+        "logline": "A systems engineer must uncover the station's sealed climate mechanism before a polar storm destroys it.",
+        "protagonist_goal": "Discover the true purpose of the underground climate mechanism and decide whether to activate it before the storm arrives.",
+        "opposition": "The failing station infrastructure and a researcher who fears the sealed mechanism will cause a catastrophe.",
+        "pressure": "The polar storm intensifies while the station loses power and the remaining access routes begin to collapse.",
+        "story_engine": "The engineer follows physical evidence through the failing research station to uncover the purpose of its sealed climate mechanism.",
+        "reversal": "The mechanism is a climate stabilizer rather than the weapon the researcher believed it contained.",
+        "climax_choice": "Elena must activate the climate stabilizer or preserve the station and allow the wider environmental failure to continue.",
+        "resolution": "Elena activates the stabilizer and accepts the loss of the station as the climate begins to recover.",
+        "relationships": "Elena and Hagen disagree over the risks of opening the sealed climate system.",
+        "named_entities": "The abandoned polar research station and its underground climate vault are central locations.",
+        "key_objects": "The research notes and sealed climate control mechanism determine the final decision.",
+        "setup_payoff_map": [
+            {"plant_scene": 4, "plant": "Rover is injured and lost in the lower station.",
+             "payoff_scene": 6, "payoff": "Rover dies, emphasizing the danger of the station."},
+            {"plant_scene": 2, "plant": "Elena discovers Hagen's notes about the sealed climate vault.",
+             "payoff_scene": 10, "payoff": "Elena uses the notes to understand and activate the system."},
+        ],
+        "state_events": [
+            {"scene": 2, "kind": "knowledge_acquisition", "entity": "Elena Voss", "actor": "Elena Voss",
+             "from_state": "unaware of the vault warning", "to_state": "aware of Hagen's warning",
+             "cause": "Elena reads the research notes."},
+            {"scene": 6, "kind": "character_fate", "entity": "Rover", "actor": "Rover",
+             "from_state": "injured and lost", "to_state": "dead", "cause": "Trapped in the lower station."},
+            {"scene": 7, "kind": "character_fate", "entity": "Dr. Lars Hagen", "actor": "Dr. Lars Hagen",
+             "from_state": "alive and resisting", "to_state": "dead", "cause": "Trapped by the collapsing station."},
+        ],
+        "opening": {"location": "Polar station entrance", "present": ["Elena Voss"]},
+        "scenes": scenes,
+    }
+
+    initial = build_plan(data, 12, 55)
+    findings = validate_blueprint_state_contract(initial, 12)
+    from planner.story_contracts import split_contract_findings
+    fatal_findings, soft_findings = split_contract_findings(findings)
+    _assert(fatal_findings == findings and not soft_findings,
+            f"all CAST/presence/fate mismatches must reach the Architect repair queue: fatal={fatal_findings!r}, soft={soft_findings!r}")
+    director = QwenDirector.__new__(QwenDirector)
+    batches = director._patch_batches(findings, data)
+    _assert(batches == [([6, 7, 8], True)], f"all related fate scenes must enter one repair batch: {batches!r}")
+
+    repaired_scenes = []
+    for number in (6, 7, 8):
+        original = data["scenes"][number - 1]
+        item = {key: copy.deepcopy(original[key]) for key in (
+            "purpose", "event", "exit_location", "on_screen_present", "exit_present", "next_cause"
+        )}
+        item["scene"] = number
+        if number in (6, 7):
+            if "Rover" not in item["on_screen_present"]:
+                item["on_screen_present"].append("Rover")
+            if number == 6 and "Rover" not in item["exit_present"]:
+                item["exit_present"].append("Rover")
+            if number == 7:
+                item["exit_present"] = [name for name in item["exit_present"] if name != "Rover"]
+        repaired_scenes.append(item)
+
+    revised_cast = copy.deepcopy(data["cast"])
+    for member in revised_cast:
+        if member["name"] == "Rover":
+            member["death_scene"] = 7
+        elif member["name"] == "Dr. Lars Hagen":
+            member["death_scene"] = 8
+    revised_events = copy.deepcopy(data["state_events"])
+    for event in revised_events:
+        if event["kind"] == "character_fate" and event["entity"] == "Rover":
+            event["scene"] = 7
+        elif event["kind"] == "character_fate" and event["entity"] == "Dr. Lars Hagen":
+            event["scene"] = 8
+    revised_map = copy.deepcopy(data["setup_payoff_map"])
+    revised_map[0]["payoff_scene"] = 7
+    patch_response = {
+        "scenes": repaired_scenes,
+        "cast": revised_cast,
+        "state_events": revised_events,
+        "setup_payoff_map": revised_map,
+    }
+
+    director.project_root = ROOT
+    director._trace_dir = None
+    director._architect_patch_calls = 0
+    director._available_output_tokens = lambda *args, **kwargs: (1000, 1000)
+    director._compact_story_context = lambda text, limit: str(text)[:limit]
+    director._emit_progress = lambda *args, **kwargs: None
+    director._stage_seed = lambda *args, **kwargs: 17
+    calls = []
+    director._chat_text = lambda *args, **kwargs: (calls.append(kwargs) or json.dumps(patch_response))
+    director._save_story_run_diagnostics = lambda *args, **kwargs: None
+    repaired = director._patch_scenes_once(
+        AI_STORY_MODE, "An engineer investigates an abandoned polar station.", data, findings,
+        scope=[6, 7, 8], validate=False,
+    )
+    _assert(len(calls) == 1, f"cross-record repair must use exactly one Architect request, got {len(calls)}")
+    final_plan = build_plan(repaired, 12, 55)
+    final_errors = validate_blueprint_state_contract(final_plan, 12)
+    _assert(not final_errors, f"the repaired cross-record plan must pass its structural contract: {final_errors!r}")
+    final_cast = {member["name"]: member for member in final_plan.cast}
+    _assert(final_cast["Rover"]["fate"] == "dies in scene 7" and final_cast["Lars Hagen"]["fate"] == "dies in scene 8",
+            "CAST death scenes must match the actual scene events")
+    _assert("Dr. Lars Hagen" in final_cast["Lars Hagen"]["aliases"],
+            "the title-bearing identity must remain resolvable after canonicalization")
+    scene6 = final_plan.scenes[6].state
+    scene7 = final_plan.scenes[7].state
+    scene8 = final_plan.scenes[8].state
+    _assert("Rover" in scene6["ON_SCREEN_PRESENT"] and "Rover" in scene7["ON_SCREEN_PRESENT"]
+            and "Rover" not in scene7["EXIT_PRESENT"],
+            "Rover must be present when found and killed, then absent at the Scene 07 exit")
+    _assert("Lars Hagen" in scene8["ON_SCREEN_PRESENT"] and "Lars Hagen" not in scene8["EXIT_PRESENT"],
+            "Hagen must be present during his Scene 08 death and absent at its exit")
+    final_fates = {event["entity"]: event["scene"] for event in final_plan.state_events if event["kind"] == "character_fate"}
+    _assert(final_fates == {"Rover": 7, "Lars Hagen": 8}, f"fate ledger must move with CAST: {final_fates!r}")
+    rover_pair = next(pair for pair in final_plan.setup_payoff_map if "Rover" in pair["plant"] + pair["payoff"])
+    _assert(rover_pair["payoff_scene"] == 7, "the death-related setup/payoff endpoint must follow the corrected fate scene")
+
+    # A repair must not use the full-map response as permission to rewrite an unrelated pair.
+    bad_response = copy.deepcopy(patch_response)
+    bad_response["setup_payoff_map"][1]["payoff"] += " Hagen dies during this unrelated activation decision."
+    guard = QwenDirector.__new__(QwenDirector)
+    guard.project_root = ROOT
+    guard._trace_dir = None
+    guard._architect_patch_calls = 0
+    guard._available_output_tokens = lambda *args, **kwargs: (1000, 1000)
+    guard._compact_story_context = lambda text, limit: str(text)[:limit]
+    guard._emit_progress = lambda *args, **kwargs: None
+    guard._stage_seed = lambda *args, **kwargs: 17
+    guard._chat_text = lambda *args, **kwargs: json.dumps(bad_response)
+    guard._save_story_run_diagnostics = lambda *args, **kwargs: None
+    try:
+        guard._patch_scenes_once(
+            AI_STORY_MODE, "An engineer investigates an abandoned polar station.", data, findings,
+            scope=[6, 7, 8], validate=False,
+        )
+    except RuntimeError as exc:
+        _assert("unrelated setup_payoff_map item" in str(exc),
+                f"unrelated setup/payoff edits must be rejected explicitly: {exc!r}")
+    else:
+        raise AssertionError("fate repair must not rewrite an unrelated setup/payoff pair")
+
+
+def test_survivor_cast_cannot_have_terminal_dead_state_event():
+    from planner.story_contracts import build_plan, split_contract_findings, validate_blueprint_state_contract
+
+    data = _blueprint_json_from_fixture()
+    data["state_events"] = [{
+        "scene": 6, "kind": "character_fate", "entity": "Ines Vale", "actor": "Ines Vale",
+        "from_state": "alive", "to_state": "dead", "cause": "The station collapse traps Ines.",
+    }]
+    plan = build_plan(data, 12, 55)
+    findings = validate_blueprint_state_contract(plan, 12)
+    fatal, _soft = split_contract_findings(findings)
+    _assert(any("CAST says 'Ines Vale' survives" in item for item in fatal),
+            f"a surviving CAST record must not coexist with a terminal dead state event: {fatal!r}")
+
+
+def test_fate_patch_schema_returns_cast_and_state_ledger_together():
+    from planner.qwen_director import QwenDirector
+    response = QwenDirector._patch_response_format(
+        [6, 7, 8], include_setup_payoff_map=True, include_character_state=True, extra_scenes=2,
+    )
+    schema = response["json_schema"]["schema"]
+    _assert({"cast", "state_events", "setup_payoff_map", "scenes"} <= set(schema["required"]),
+            f"cross-record fate patch must require every linked record family: {schema['required']!r}")
+    _assert(schema["properties"]["state_events"]["maxItems"] == 10,
+            "the bounded patch must preserve the existing ten-event ledger cap")
+
+
+def test_fate_repair_preserves_non_fate_state_events_and_canonical_cast_identity():
+    from planner.qwen_director import QwenDirector
+    director = QwenDirector.__new__(QwenDirector)
+    # The patch response contract is tested separately; this guards the deterministic policy markers that route it.
+    source = (ROOT / "planner/qwen_director.py").read_text(encoding="utf-8")
+    _assert("Fate repair modified unrelated state_events item" in source,
+            "fate repair must reject edits to unrelated ledger entries")
+    _assert("Fate repair changed locked CAST field" in source,
+            "fate repair must preserve character identity, role and goals")
+    _assert(director._patch_batches([
+        "scene 06 CAST appearance for 'Rover' is absent from ON_SCREEN_PRESENT",
+        "scene 07 CAST fate says 'Dr. Lars Hagen' dies here but EXIT_PRESENT still includes them",
+        "scene 08 ON_SCREEN_PRESENT includes 'Dr. Lars Hagen', but the CAST scene list omits it",
+    ], {"setup_payoff_map": []})[0][1] is True,
+        "fate repair batches must include the linked CAST/state-event/map correction")
+
 def test_second_real_failure_surnames_call_signs_final_cause_and_connectors():
     from planner.config import DIRECTOR_STORY_SCENES as N
     from planner.story_contracts import parse_cast, validate_blueprint_state_contract
@@ -3610,7 +3949,10 @@ def test_third_real_failure_semantic_handoffs_block_and_death_scene_is_kept():
     _assert(6 in cast["Rian Kael"]["scenes"] and max(cast["Rian Kael"]["scenes"]) == 6,
             f"death scene must stay on screen and nothing follows it: {cast['Rian Kael']!r}")
     fatal, soft = split_contract_findings(validate_blueprint_state_contract(normalized, N))
-    _assert(not any("death scene" in item for item in fatal), f"death-scene error must not return: {fatal!r}")
+    _assert(any("CAST appearance for 'Rian Kael'" in item for item in fatal),
+            f"a declared death scene missing physical presence must be repairable as a structural finding: {fatal!r}")
+    _assert(any("CHARACTER_FATE_ALIGNMENT" in item for item in fatal),
+            f"a death declaration without its matching terminal state event must be structural: {fatal!r}")
     # Wording overlap between NEXT_CAUSE and the next EVENT is not a finding at all: the story is judged by meaning.
     _assert(not any("NEXT_CAUSE" in item and "anchored" in item for item in fatal + soft),
             f"a paraphrased handoff must produce no finding: fatal={fatal!r} soft={soft!r}")
@@ -3934,7 +4276,7 @@ def main():
         test_expand_user_story_repair_scope_contains_the_original_failed_plant_scenes,
         test_author_revision_rewrites_only_flagged_scenes_and_keeps_the_rest_verbatim,
         test_architect_map_stays_put_without_grounded_repair_and_fate_reconciles_without_a_model_call,
-        test_dead_character_is_removed_from_every_later_presence_list_without_a_model_call,
+        test_dead_character_presence_conflict_is_preserved_for_architect_patch_without_silent_mutation,
         test_multi_candidate_token_telemetry_labels_aggregate_usage,
         test_architect_budget_preflight_failure_is_not_retried_six_times,
         test_character_schema_does_not_silently_cap_qwen_cast_at_32,
@@ -3989,6 +4331,14 @@ def main():
         test_optional_plot_fields_accept_every_way_of_saying_none,
         test_scene_purpose_survives_scene_sanitizer_and_scene_floor_is_enforced,
         test_cast_and_state_ledger_are_reconciled_like_the_real_failure,
+        test_death_cast_missing_presence_and_honorific_alias_are_preserved_for_bounded_repair,
+        test_honorific_alias_deduplication_is_case_insensitive,
+        test_unrostered_non_character_event_actor_is_preserved_and_reported,
+        test_unrostered_character_fate_entity_error_is_scene_addressable_for_bounded_repair,
+        test_bounded_fate_patch_repairs_rover_and_hagen_cross_record_timeline_in_one_call,
+        test_survivor_cast_cannot_have_terminal_dead_state_event,
+        test_fate_patch_schema_returns_cast_and_state_ledger_together,
+        test_fate_repair_preserves_non_fate_state_events_and_canonical_cast_identity,
         test_second_real_failure_surnames_call_signs_final_cause_and_connectors,
         test_third_real_failure_semantic_handoffs_block_and_death_scene_is_kept,
         test_duplicate_adjacent_scene_block_is_cleaned_without_retry_and_isolated_repetition_is_advisory,
