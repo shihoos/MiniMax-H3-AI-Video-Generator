@@ -169,6 +169,8 @@ class QwenDirector(
         self._story_run_started_at = None
         self._run_seed = 0
         self._last_story_run_report: dict = {}
+        self._entity_reference_diagnostic_stages: list[dict] = []
+        self._last_entity_reference_diagnostic_paths: dict[str, str] = {}
         self._last_patch_result: dict = {}
         self._architect_patch_calls = 0
         self._cache_dir = self._optional_directory_env(
@@ -319,6 +321,8 @@ class QwenDirector(
         self._shot_batch_number = 0
         self._last_patch_result = {}
         self._last_story_run_report = {}
+        self._entity_reference_diagnostic_stages = []
+        self._last_entity_reference_diagnostic_paths = {}
         self._trace_dir = (
             Path(self._trace_root_dir) / safe_mode / self._story_run_id
             if self._trace_root_dir is not None else None
@@ -1851,7 +1855,11 @@ class QwenDirector(
                     "architect_max_tokens": DIRECTOR_STORY_PLAN_MAX_TOKENS,
                     "author_max_tokens": DIRECTOR_STORY_WRITER_MAX_TOKENS,
                     "author_minimum_output_tokens": DIRECTOR_STORY_WRITER_MIN_OUTPUT_TOKENS,
-                    "story_revision_policy": "one conditional Architect revision cycle and one conditional Author revision cycle",
+                    "story_revision_policy": (
+                        "one conditional Architect revision cycle and one conditional Author quality/continuity revision cycle; "
+                        "under-minimum word count alone never triggers an Author revision"
+                    ),
+                    "author_under_minimum_word_count_triggers_revision": False,
                     "patch_call_budget": self._PATCH_MAX_CALLS,
                     "patch_calls_attempted": int(getattr(self, "_architect_patch_calls", 0) or 0),
                 },
@@ -1864,6 +1872,10 @@ class QwenDirector(
                     "author": list(getattr(self, "_author_needs_review", []) or []),
                 },
                 "blueprint_warnings": list(getattr(self, "_last_story_blueprint_warnings", []) or []),
+                "entity_reference_diagnostics": {
+                    "stages": deepcopy(getattr(self, "_entity_reference_diagnostic_stages", []) or []),
+                    "files": dict(getattr(self, "_last_entity_reference_diagnostic_paths", {}) or {}),
+                },
                 "prose_audit_warnings": list(getattr(self, "_last_story_contract_warnings", []) or []),
                 "quality_warnings": list(getattr(self, "_last_story_quality_warnings", []) or []),
                 "quality_errors": list(getattr(self, "_last_story_quality_errors", []) or []),
@@ -1899,6 +1911,11 @@ class QwenDirector(
                 f"Author: {accounting['author_calls']} requests · {accounting['author_revision_cycles']} revision cycles",
                 f"Retries: {accounting['infrastructure_retries']} · Cache hits: {accounting['cache_hits']} · Deterministic recoveries: {accounting['deterministic_recoveries']}",
                 "Stage timings: " + json.dumps(stage_timings, sort_keys=True),
+                "Entity reference diagnostics: " + json.dumps({
+                    "stages": len(report["entity_reference_diagnostics"]["stages"]),
+                    "items": sum(int(stage.get("count", 0) or 0) for stage in report["entity_reference_diagnostics"]["stages"]),
+                    "files": report["entity_reference_diagnostics"]["files"],
+                }, ensure_ascii=False, sort_keys=True),
                 (
                     "generation_policy: "
                     f"architect_calls={accounting['architect_calls']}; author_calls={accounting['author_calls']}; "
@@ -2303,8 +2320,10 @@ class QwenDirector(
         return data
 
     @staticmethod
-    def _build_plan(data: dict, total: int | None = None) -> StoryPlan:
-        """The canonical plan from validated Architect JSON: hard shape checks plus one render, no re-parsing."""
+    def _build_plan(
+        data: dict, total: int | None = None, diagnostic_sink=None,
+    ) -> StoryPlan:
+        """Build the canonical plan; verbose diagnostics are handed to a file sink, never printed inline."""
         dropped: list[str] = []
         event_diagnostics: list[str] = []
         try:
@@ -2316,15 +2335,96 @@ class QwenDirector(
                 event_diagnostics,
             )
         finally:
-            if event_diagnostics:
-                print(
-                    "[QWEN] story_architecture state_event_reference_diagnostics="
-                    + json.dumps(event_diagnostics, ensure_ascii=False),
-                    flush=True,
-                )
+            if event_diagnostics and callable(diagnostic_sink):
+                diagnostic_sink(list(event_diagnostics))
         if dropped:
-            print(f"[QWEN] story_architecture cast_not_on_screen_removed={dropped}", flush=True)
+            print(
+                f"[QWEN] story_architecture cast_not_on_screen_removed_count={len(dropped)} "
+                "details=story_run_diagnostics.json",
+                flush=True,
+            )
         return plan
+
+    @staticmethod
+    def _entity_diagnostic_counts(items: list[str]) -> dict[str, int]:
+        counts = {
+            "total": len(items), "evidence_unverified": 0,
+            "classification_needs_review": 0, "unresolved_entities": 0,
+            "unresolved_actors": 0, "other": 0,
+        }
+        for item in items:
+            text = str(item)
+            if text.startswith("ENTITY_EVIDENCE_UNVERIFIED:") or text.startswith("ENTITY_CLASSIFICATION_UNVERIFIED:"):
+                counts["evidence_unverified"] += 1
+            elif text.startswith("ENTITY_CLASSIFICATION_NEEDS_REVIEW:"):
+                counts["classification_needs_review"] += 1
+            elif text.startswith(("ENTITY_EVENT_ENTITY_UNRESOLVED:", "ENTITY_REFERENCE_UNRESOLVED:")):
+                counts["unresolved_entities"] += 1
+            elif text.startswith(("ENTITY_ACTOR_UNRESOLVED:",)):
+                counts["unresolved_actors"] += 1
+            else:
+                counts["other"] += 1
+        return counts
+
+    def _record_entity_reference_diagnostics(self, stage: str, items: list[str]) -> None:
+        """Persist full entity/reference diagnostics in the run trace; emit one compact stdout line."""
+        clean_items = [str(item) for item in (items or []) if str(item).strip()]
+        snapshot = {
+            "stage": str(stage or "architect"),
+            "count": len(clean_items),
+            "counts": self._entity_diagnostic_counts(clean_items),
+            "items": clean_items,
+        }
+        stages = list(getattr(self, "_entity_reference_diagnostic_stages", []) or [])
+        stages = [item for item in stages if str(item.get("stage", "")) != snapshot["stage"]]
+        stages.append(snapshot)
+        self._entity_reference_diagnostic_stages = stages
+        trace_dir = getattr(self, "_trace_dir", None)
+        if trace_dir is None:
+            root = Path(getattr(self, "project_root", None) or Path.cwd()) / "diagnostics" / "entity_reference"
+            safe_run = re.sub(r"[^A-Za-z0-9_-]+", "_", str(getattr(self, "_story_run_id", "run_unknown")))
+            trace_dir = root / (safe_run or "run_unknown")
+        trace_dir = Path(trace_dir)
+        trace_dir.mkdir(parents=True, exist_ok=True)
+        aggregate = {
+            "schema": 1,
+            "run_id": str(getattr(self, "_story_run_id", "") or "run_unknown"),
+            "mode": str(getattr(self, "_story_mode", "") or "unknown"),
+            "stages": stages,
+            "summary": {
+                key: sum(int(item.get("counts", {}).get(key, 0) or 0) for item in stages)
+                for key in ("total", "evidence_unverified", "classification_needs_review", "unresolved_entities", "unresolved_actors", "other")
+            },
+        }
+        json_path = trace_dir / "entity_reference_diagnostics.json"
+        text_path = trace_dir / "entity_reference_diagnostics.txt"
+        text_lines = [
+            "ENTITY / REFERENCE DIAGNOSTICS",
+            f"run_id: {aggregate['run_id']}", f"mode: {aggregate['mode']}",
+            "summary: " + json.dumps(aggregate["summary"], sort_keys=True),
+        ]
+        for item in stages:
+            text_lines.extend(["", f"[STAGE {item['stage']} — {item['count']} items]"])
+            text_lines.extend(f"- {value}" for value in item["items"])
+        for path, payload in ((json_path, json.dumps(aggregate, indent=2, ensure_ascii=False)), (text_path, "\n".join(text_lines) + "\n")):
+            temporary = path.with_name(path.name + ".tmp")
+            temporary.write_text(payload, encoding="utf-8")
+            temporary.replace(path)
+        self._last_entity_reference_diagnostic_paths = {"json": str(json_path), "text": str(text_path)}
+        counts = snapshot["counts"]
+        print(
+            f"[QWEN] entity_diagnostics stage={snapshot['stage']} items={counts['total']} "
+            f"unverified_evidence={counts['evidence_unverified']} needs_review={counts['classification_needs_review']} "
+            f"unresolved_entities={counts['unresolved_entities']} unresolved_actors={counts['unresolved_actors']} "
+            "details=entity_reference_diagnostics.txt",
+            flush=True,
+        )
+
+    def _build_plan_for_run(self, data: dict, total: int | None = None, *, stage: str = "architect") -> StoryPlan:
+        return self._build_plan(
+            data, total,
+            diagnostic_sink=lambda items: self._record_entity_reference_diagnostics(stage, items),
+        )
 
     @staticmethod
     def _plan_from_raw(raw: str) -> StoryPlan:
@@ -3034,7 +3134,7 @@ class QwenDirector(
         blueprint: StoryPlan | None = None
         try:
             self._last_blueprint_data = data
-            blueprint = self._build_plan(data, total)
+            blueprint = self._build_plan_for_run(data, total, stage="architect_patch_candidate")
             self._validate_story_blueprint_contract(
                 mode, blueprint, user_input, source_character_names=source_character_names,
             )
@@ -3179,7 +3279,7 @@ class QwenDirector(
         total = int(DIRECTOR_STORY_SCENES)
         try:
             self._last_blueprint_data = data
-            blueprint = self._build_plan(data, total)
+            blueprint = self._build_plan_for_run(data, total, stage="architect_pre_patch_validation")
             self._validate_story_blueprint_contract(mode, blueprint, user_input, source_character_names=source_character_names)
         except RuntimeError as problem:
             return list(getattr(self, "_last_story_quality_errors", None) or [str(problem)])
@@ -3324,7 +3424,7 @@ class QwenDirector(
         blueprint: StoryPlan | None = None
         try:
             self._last_blueprint_data = data
-            blueprint = self._build_plan(data, total)
+            blueprint = self._build_plan_for_run(data, total, stage="architect_post_patch_validation")
             self._validate_story_blueprint_contract(
                 mode, blueprint, user_input, source_character_names=source_character_names,
             )
@@ -3487,7 +3587,7 @@ class QwenDirector(
             if plan_data is None:
                 blueprint = self._plan_from_raw(raw)  # raises the clear "no JSON plan" error
             else:
-                blueprint = self._build_plan(plan_data)
+                blueprint = self._build_plan_for_run(plan_data, stage="architect_initial")
                 declared = str(plan_data.get("protagonist") or "").strip()
                 if declared and not blueprint.protagonist:
                     note = f"PROTAGONIST {declared!r} is not a CAST member; the continuity summary uses the first person present"
@@ -3566,7 +3666,7 @@ class QwenDirector(
         required = (
             "LOGLINE", "PROTAGONIST_GOAL", "OPPOSITION", "PRESSURE",
             "STORY_ENGINE", "REVERSAL", "CLIMAX_CHOICE", "RESOLUTION",
-            "RELATIONSHIPS", "NAMED_ENTITIES", "KEY_OBJECTS", "SETUP_PAYOFF_MAP", "CONTINUITY_LEDGER",
+            "RELATIONSHIPS", "NAMED_ENTITIES", "KEY_OBJECTS",
         )
         errors: list[str] = []
         missing = [name for name in required if not fields.get(name)]
@@ -3751,11 +3851,11 @@ class QwenDirector(
         )
 
     def _run_author_with_one_revision(self, mode, user_input, story_system, story_user, **kwargs):
-        """One primary Author pass; after a returned draft fails validation, allow one informed revision.
+        """One primary Author pass; allow one revision only for the existing qualifying quality/continuity findings.
 
-        A first draft that passes with a healthy ending costs exactly one model call (a passing draft with a
-        starved ending may spend the one revision on a safe, fall-back-protected tail rebalance). Infrastructure failures (HTTP errors, a hit
-        token ceiling, no draft at all) are never retried, because a revision would not change them.
+        Under-minimum word count by itself is a hard rejection, not a revision trigger. The first-pass prompt
+        and ordinary completion budget are responsible for producing sufficient prose. Infrastructure failures (HTTP
+        errors, a hit token ceiling, no draft at all) are never retried, because a revision would not change them.
         """
         from planner.qwen_director_runtime import StoryTruncated
 
@@ -4291,10 +4391,9 @@ class QwenDirector(
             if mode == AI_STORY_MODE
             else "Expand Story generation failed validation: "
         )
-        # The YAML global ceiling remains authoritative; the dedicated non-thinking
-        # author cap keeps output bounded without spending its allowance on reasoning.
-        # The runtime further clamps each request to available 8K-context headroom.
-        story_min_output_tokens = DIRECTOR_STORY_WRITER_MIN_OUTPUT_TOKENS
+        # Preserve the configured Author min_tokens value exactly. It remains 0;
+        # first-pass length is addressed by the prompt and normal completion budget.
+        story_min_output_tokens = int(DIRECTOR_STORY_WRITER_MIN_OUTPUT_TOKENS)
         story_budget = min(
             int(DIRECTOR_STORY_MAX_TOKENS),
             int(DIRECTOR_STORY_WRITER_MAX_TOKENS),
@@ -4432,8 +4531,8 @@ class QwenDirector(
         if word_count < self._story_min_words:
             reason = (
                 f"Final story has {word_count} words, below the configured minimum of "
-                f"{self._story_min_words}. The current completion was not locally repaired; "
-                "the outer Author revision policy may issue one conditional revision."
+                f"{self._story_min_words}. Under-minimum word count alone is not Author-revision-eligible; "
+                "the existing conditional revision remains reserved for its configured quality/continuity findings."
             )
             self._last_story_quality_errors = [reason]
             raise RuntimeError(failure_prefix + reason)
@@ -4749,9 +4848,8 @@ class QwenDirector(
             kept.append(part)
             word_count += len(re.findall(r"\b[\w'’-]+\b", part))
 
-        # Catch runaway exact duplication, e.g. all 11 scenes emitted a second time
-        # to satisfy an incorrect min_tokens floor. Require a repeated block of >=3
-        # exact whole paragraphs after at least 350 narrative words.
+        # Catch runaway exact duplication, e.g. multiple scenes emitted a second time
+        # instead of completing distinct narrative events. Require >=3 repeated whole paragraphs.
         normalized = [re.sub(r"\s+", " ", part).strip().casefold() for part in kept]
         prefix_words = [0]
         for part in kept:
