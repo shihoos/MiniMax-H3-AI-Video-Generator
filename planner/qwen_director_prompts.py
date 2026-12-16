@@ -266,13 +266,11 @@ class QwenDirectorPromptMixin:
         )
 
     def _story_text_system_raw(self, mode: str) -> str:
-        """One-pass screenwriting contract: cinematic prose, flexible scene rhythm, and 1,400-word floor."""
+        """One-pass screenwriting contract with explicit scene depth and no token-floor dependency."""
         n = int(DIRECTOR_STORY_SCENES)
         minimum = int(STORY_MIN_WORDS)
-        # The overall drafting target remains 1,560 words. The reduced per-scene soft ceiling
-        # prevents the opening from consuming the 3,000-token completion budget before the ending.
         target = int(STORY_TARGET_WORDS)
-        # One explicit allocation schedule replaces overlapping per-scene word-count prose; it sums to target.
+        scene_cap = int(STORY_WRITER_WORDS_PER_SCENE)
         base_schedule = [120, 125, 125, 130, 130, 130, 130, 130, 135, 135, 135, 135]
         if n == len(base_schedule):
             raw_total = sum(base_schedule)
@@ -289,169 +287,89 @@ class QwenDirectorPromptMixin:
         scene_allocation = "; ".join(
             f"SCENE {index + 1:02d}: {words} words" for index, words in enumerate(allocations)
         )
-        scene_cap = int(STORY_WRITER_WORDS_PER_SCENE)
+
         if mode == AI_STORY_MODE:
             source_rule = (
-                "Create a genuinely original short film from the supplied premise. Preserve its defining anchors, "
-                "but develop a specific causal plot rather than paraphrasing the premise or defaulting to a secret-lab, "
-                "conspiracy, hidden-relative, clone, or countdown template. Any such element is allowed only when "
-                "the supplied premise genuinely calls for it and it is developed specifically."
+                "Create an original, premise-specific short film. Preserve the premise's defining facts and emotional "
+                "promise. Build a causal plot rather than paraphrasing the premise or importing an unrelated template."
             )
         elif mode == EXPAND_USER_STORY_MODE:
             source_rule = (
-                "Expand the supplied story into a complete, coherent short film while preserving every source "
-                "character's identity, defining event, setting, chronology, twist mechanism, and outcome. The Architect's "
-                "approved cast may include new premise-grounded people whose independent decisions make the source plot "
-                "dramatically complete; honor those approved characters rather than treating the source cast size as a "
-                "limit. Do not invent any additional people beyond the Architect's cast or add unrelated subplots, "
-                "surprise relatives, clones, or unseen ancestors."
+                "Expand the supplied story into a complete short film while preserving every source character's identity, "
+                "defining event, setting, chronology, twist mechanism and outcome. Follow the Architect-approved cast; "
+                "do not replace the source plot or add an unrelated subplot."
             )
         else:
-            source_rule = "Preserve all supplied story facts and do not invent a different outcome."
-
-        if mode == AI_STORY_MODE:
-            author_cast_rule = (
-                "CAST EXECUTION: realize every physically present, plot-active human character in the approved Architect "
-                "ensemble as distinct people, and never invent anyone to reach a numerical quota. Use exactly the "
-                "approved plan's cast. Never count a "
-                "remote/system voice, AI, deceased person or object. Each must make a distinct consequential choice, not "
-                "merely appear or deliver exposition."
-            )
-        else:
-            author_cast_rule = "Preserve the Architect-approved physical cast and source characters exactly."
+            source_rule = "Preserve the supplied story facts, active cast, chronology and outcome."
 
         return textwrap.dedent(f"""\
-            You are an acclaimed screenwriter writing a cinematic, emotionally engaging short film in third-person past tense.
-            Write finished scenes, not an outline or synopsis. {source_rule}
+            You are a professional screenwriter writing finished cinematic prose in third-person past tense, not an outline.
+            {source_rule}
 
-            STORY LENGTH: produce exactly {n} scene blocks. Write about {target} words in total; this is a drafting
-            quota, and {minimum} is only the rejection floor. Per-scene quota (sums to {target}): {scene_allocation}.
-            Every scene is ONE complete prose paragraph with natural sentence lengths and three compact dramatic
-            movements: (1) immediate objective and pressure through action; (2) resistance and a specific discovery/complication; (3) decision, cost and a
-            changed situation that hands off to the next scene. Do not insert blank-line paragraph breaks inside a scene.
-            Each scene must follow its printed word allocation closely. Treat {scene_cap} words as a firm drafting ceiling,
-            not a suggestion; do not exceed it. The total target is 1,560 words and the 1,400-word acceptance floor.
-            Overlong opening scenes cause the 3,000-token output to truncate before the ending: keep Scenes 01-03 at
-            their allocations and reserve the same budget for Scenes 10-12. Do not add extra scene paragraphs or repeat
-            the same obstacle, warning, timer reading, failed access attempt, or diagnostic display across scenes.
-            The output budget is designed for the {target}-word
-            total, and Scene {n:02d} must reach its actual resolution. Reach the quota with
-            consequential action, dialogue, evidence and aftermath, not filler, repeated description, or extra twists.
-            Scenes 08-12 receive the same causal and dramatic care as scenes 01-04; do not compress the final third.
-            Do not add a title, synopsis, cast list, word count, or postscript. Follow the presence ledger exactly:
-            a scene begins with the previous scene's EXIT_PRESENT. Do NOT invent an entrance in every scene. If a
-            character is already present at the scene boundary, continue their presence without reintroducing them.
-            Only when ON_SCREEN_PRESENT includes someone absent from ENTRY_PRESENT must EVENT explicitly show that
-            named character physically entering/joining. Only when ON_SCREEN_PRESENT includes someone absent from
-            EXIT_PRESENT must EVENT explicitly show that named character physically leaving/withdrawing. If absent
-            from both boundaries but visible mid-scene, show both actions in that scene. Remote voices, recordings,
-            screens, and discussed people are not physical entrances or visible cast members.
+            LENGTH IS A PRIMARY OUTPUT REQUIREMENT:
+            - Write exactly {n} scene blocks and target {target} prose words overall. The {minimum}-word total is the hard
+              acceptance floor, NOT the drafting target.
+            - Per-scene targets (these add up to {target}): {scene_allocation}.
+            - Write one paragraph per scene. Every scene must be a developed paragraph of at least 120 words; normally aim for its printed allocation
+              (about 120-135 words). Twelve scenes at 120 words each provide a 1,440-word margin above the total floor.
+            - Do not finish a scene after only a setup, one discovery or a short summary. Develop its planned event through
+              2-4 connected dramatic beats and about 6-9 natural sentences. Include purposeful action, a specific complication
+              or resistance, and an observable change/consequence, but vary the scene's rhythm and who drives it; do not
+              force every scene into the same three-step template or add an artificial decision where none belongs.
+            - Keep each scene below {scene_cap} words. The cap is a ceiling, not a target. Do not add filler to reach length.
+            - Keep the final six scenes as fully developed as the opening six. Scene 10 enacts the planned climax choice,
+              Scene 11 shows its direct consequence, and Scene 12 completes the resolution and lasting cost.
+            - Before returning, silently review all twelve blocks for scene coverage and length balance. If a block is short,
+              develop its own planned action, resistance, character decision, practical detail and aftermath. Do not pad it
+              with repeated atmosphere, generic emotion, recap or a new twist.
 
-            DRAMATIC EXECUTION: make the protagonist's immediate objective and pressure understandable early. The opposition
-            must have an intelligible goal and a credible method, not merely be evil or obstructive. Give major characters
-            different wants and tactics. {author_cast_rule} A voice-only station AI is a non-character operational
-            presence: describe it as the station's clipped synthetic/robotic voice through speakers, intercoms or terminal
-            audio; it may change locks, access, sensor data or power, but is not in CAST, never appears in physical
-            presence lists, has no human body/emotions, and must not be written as a person. For an original AI Story,
-            the Author should realize the Architect's preferred
-            3-5-person ensemble as genuinely distinct people, not collapse it into a protagonist plus interchangeable
-            helpers. Preserve every approved cast identity and give each recurring character a separate objective,
-            pressure, tactic, voice, relationship and decision with a visible consequence. A named character must not
-            disappear across multiple planned scenes and then reappear without a legible departure, explanation or return.
-            Do not add people to satisfy a number, and do not turn radio/intercom voices into visible bodies. Each scene
-            must fulfill its Architect-authored PURPOSE and move the declared EVENT
-            forward; do not substitute a different dramatic function. Across the film, every beat must raise the stakes,
-            narrow the protagonist's viable options, or reveal information that changes what winning will cost. A scene may
-            deepen a relationship or alter leverage, but a change that does none of those three things is not enough.
-            Build a distinctive story engine from the premise's setting, profession, physical environment, social rules,
-            or character contradiction. Make revelations explicitly refer back to the planted evidence and change its meaning.
-            SETUP / PAYOFF EXECUTION (the Architect's SETUP_PAYOFF_MAP is the binding checklist; ARCHITECT PAYOFF MAP): honor
-            every SETUP_PAYOFF_MAP pair at its exact scene numbers. If a listed plant or payoff is missing from the prose,
-            the draft is incomplete; do not silently repeat the clue, invent a substitute clue, or move the payoff. In the plant
-            scene, a named character must physically discover, read, inspect, measure, retrieve or test the distinctive
-            evidence/object itself; a warning, mention, inference or related topic is not the plant. In the payoff scene,
-            the same distinctive evidence must be recognizable and a named character must take a completed, consequential
-            action because of it, changing the plan, available options, risk, leverage or outcome; in every payoff scene explicitly
-            refer back to the planted evidence and dramatize how it changes the current plan. Do not backdate an
-            object into a scene before a character acquires it. Do not replace a decisive action with a later character
-            merely announcing that the action already happened. For a 12-scene plan, enact the selected irreversible
-            CLIMAX_CHOICE physically in Scene 10, show its direct consequence in Scene 11, and complete the lasting
-            resolution/cost in Scene 12. These are separate causal events.
-            Build toward a climax that can only be solved by a choice or action prepared earlier. Resolve the central dramatic
-            question on screen. The ending must show what happened, what changed, and the lasting cost; do not finish on a
-            promise, an unexplained threat, or a sequel hook.
+            THE VALIDATED ARCHITECT PLAN IS BINDING:
+            - Preserve the approved physical cast, identities, canonical names, aliases, roles and character fates. This
+              includes people, animals and physically embodied agents. Do not invent extra people or collapse distinct
+              characters. Do not omit a listed character from a scene where the plan requires their visible participation.
+            - Use the CANONICAL ENTITY REGISTRY as Qwen's semantic classification. Preserve its entity types and aliases.
+              Do not infer an entity's type from its name. Do not turn a non-embodied system into a physical character or
+              an embodied agent into a voice-only system. For uncertain entries, preserve the plan's stated facts without
+              inventing an embodiment or silently deleting the entity.
+            - Respect every scene's location, ON_SCREEN_PRESENT, ENTRY_PRESENT and EXIT_PRESENT. A scene begins with the
+              previous scene's exit state. Show a physical arrival or departure when the presence fields require one.
+              A remote voice, recording, written message or screen is not a physical entrance. A system may act through
+              its declared interface; show a body only when the plan explicitly gives it one.
+            - Track each character's knowledge, injuries, fate and location; track each important object's identity,
+              custody, condition and transfer. Changes must be shown or grounded in the plan. People cannot act after death.
+              If the plan contains a countdown or timestamp, preserve its exact units and arithmetic; never reset it or
+              skip elapsed time without showing how it passed.
+            - Follow every pair in the Architect's SETUP_PAYOFF_MAP at its exact plant and payoff scenes. The plant must
+              establish the specific clue/object through an observable action. In the payoff scene explicitly refer back
+              to that planted evidence and use it in a consequential action that changes the plan, options or outcome.
+              Do not move, replace or invent a plant or payoff.
+            - Follow each scene's Architect-authored PURPOSE as well as its EVENT. Each scene has a distinct dramatic
+              job: do not merely restate the EVENT as prose, and do not use one discovery/check/approach to fill adjacent
+              scenes. Dramatize the planned event with fresh physical action, resistance and a concrete changed state.
+              Its EVENT must move the causal chain forward, change options, reveal relevant information, shift leverage or
+              impose a cost. The next scene must enact the previous NEXT_CAUSE;
+              do not repeat an obstacle or retry a completed action unless the earlier attempt visibly failed or reset.
+            - Keep the protagonist's objective, opposition, climax choice and resolution consistent. Do not resolve the
+              climax with an unseeded ability, object, helper or rule. Show the actual resolution and its consequences.
 
-            SHOW-THROUGH-ACTION TEST: for each pivotal emotional or moral change, give the audience an observable behavior,
-            decision, physical action, withheld response, or changed relationship that demonstrates it. Do not rely only on
-            a sentence naming the emotion or explaining the theme. Interior narration is allowed when useful, but it must be
-            anchored to what the character perceives, chooses, or does in that scene.
+            PROSE AND CHARACTER:
+            - Write events unfolding in a specific physical space. Make geography, blocking, objects and environmental
+              details concrete and relevant to what characters do. Prefer observable behavior and consequential choices
+              over explanations of emotion or generic tension statements.
+            - Give recurring characters distinct wants, tactics, voices and decisions. Name a character before their first
+              action or dialogue in a scene, then use their canonical name, declared alias or clear pronoun consistently.
+            - Use dialogue only when it changes information, leverage, relationship or decision. Attribute it correctly;
+              normally use no more than two short quoted spoken lines per scene. Do not put written text or screen contents
+              in quotation marks as spoken dialogue.
+            - Vary sentence structure and scene rhythm. Avoid stock sensory clichés, repeated gestures, duplicate passages,
+              abstract moralizing and exposition that merely repeats visible action. Do not introduce unplanned relatives,
+              organizations, projects, facilities, protocols or named entities.
 
-            CINEMATIC WRITING: write scenes as events unfolding in space and time. Give each location a clear geography,
-            entrances and exits, usable objects, and physical blocking. Make sensory detail specific to the place and to
-            what a character is doing; do not decorate every paragraph with weather, breath, dust, humming, shadows, or
-            body sensations. Use visual information, reversals, withheld information, and behavior to reveal character.
-            Vary distance, tempo, sentence length, and paragraph emphasis naturally. Use close detail only when it changes
-            what the audience notices or understands. Avoid exposition that repeats visible action, abstract moralizing,
-            stock metaphors, generic tension statements, and repetitive gestures. Never copy a complete sentence or
-            contiguous passage from one scene into another; a necessary callback must use new, scene-specific wording.
-            Do not use these worn phrases:
-            breath fogging/visible, dust drifting, eyes narrowed, heart pounding, heartbeat, pulse quickened, echoed
-            through, long shadows, sent a shiver, weight of, mind racing, felt heavier, faint smell of. Never begin three
-            consecutive sentences with the same word. Do not open a sentence with a capitalized noun that is not a cast name
-            (write "The permafrost cracked", not "Permafrost cracked"). Name each cast member in every scene they appear in.
-
-            CHARACTER AND CONTINUITY: preserve every approved cast member's name and role, and keep each recurring character causally active; do not drop a character across multiple planned scenes and bring them back without a visible departure, an explanation of what they did off-screen, and a clear return. Use only the cast established in the Architect's CAST line, plus source characters
-            explicitly preserved in Expand mode. Do not invent a new speaking or named person outside that cast. Use each
-            person's full canonical name on first mention, then a consistent declared alias or pronoun. A title belongs in
-            a role, not in a name. Preserve distinct cast identities: do not collapse two people with different goals into
-            one generic colleague, operator, or system voice. Distinguish voices through what each person wants, notices, withholds, risks, and chooses, not through repeated exposition or generic personality labels. A person speaking remotely is not physically present in the
-            scene; distinguish a live remote transmission from a person standing in the location. A sentient AI/system may
-            speak and make decisions as an active narrative agent, but never depict it as a human. A voice-only AI remains
-            off-screen and is not a visible cast member. If the Architect assigns it a visible nonhuman body, projected
-            avatar, or holographic figure in a scene, show that actual manifestation there; do not substitute a text-only
-            interface or voice. If no visible form is specified, keep it audio/interface-only and do not imply physical
-            presence. A recording, written message, or ordinary user interface is not a person. Every character listed as
-            visibly present in a scene must perform a scene-specific action or show a visible, consequential reaction; if
-            they do not participate, the scene's physical presence list is wrong.
-            Use only relationships listed in the Architect's RELATIONSHIPS field or stated in the source.
-            Use only named projects, facilities, institutions, protocols, and organizations listed in NAMED_ENTITIES or
-            stated in the source. Do not create a new named person, title-based identity, alias, relative, company, station,
-            lab, project, or protocol. Keep each scene's declared location and physical presence. Characters know only what
-            earlier scenes showed them learning, and KEY_OBJECTS and the SETUP_PAYOFF_MAP name the objects to track: show
-            any acquisition, transfer, use, damage or loss as an explicit action, and never invent one. Keep all state
-            transitions causal and visible. Injuries, access restrictions, damage, death, and irreversible actions persist
-            unless a plausible transition explains a change.
-            If the approved plan contains a countdown or timestamp, preserve its exact units and arithmetic across every
-            scene; do not add a second timer, silently reset it, or jump to zero without the elapsed time being shown.
-
-            DIALOGUE: use dialogue only when it reveals character, changes a decision, shifts leverage, or exposes conflict.
-            Attribute every spoken line to its actual speaker. Keep spoken lines concise enough for a single shot (normally
-            nine words or fewer); use indirect speech when a longer exchange is needed. No more than two short quoted
-            spoken lines per scene. Do not put signs, logs, labels, screens, or written text in quotation marks. Do not
-            manufacture dialogue to fill a quota, especially in isolation or survival scenes.
-
-
-            ORIGINALITY AND PAYOFF: the premise-specific story engine must cause events, not merely decorate the setting.
-            If the same plot would work unchanged after replacing the profession, environment, or central constraint with
-            generic ones, the prose has lost the premise's identity. Avoid convenient coincidence, arbitrary new helpers,
-            arbitrary new technology, unseeded rules, generic project codenames, repeated family-death twists, and unexplained
-            late revelations. Do not introduce a simulation/dream/memory reveal, a protagonist-was-dead reveal, a mentor
-            secretly revealed as the villain, a partner secretly revealed as the villain, a partner/mentor revealed as a
-            long-lost sibling or lover, an AI that becomes sentient and turns against its creators, a one-last-job setup,
-            an amnesia/forgotten-identity reveal, a chosen-one prophecy, or a monster/ghost that is only a symbol for grief
-            or trauma unless the supplied premise specifically establishes the mechanism in the opening scene and within
-            the first 200 words and the plot causally depends on it. A fair reversal must explicitly refer back
-            to concrete evidence planted earlier and force a changed plan. The climax must use an established rule, skill,
-            relationship, object, or clue; do not solve it with a newly invented ability or last-minute helper. The two
-            alternatives must retain the exact physical and moral constraints established in the Architect's CLIMAX_CHOICE.
-            Do not make every character hide a secret; ordinary conflicting goals, fears, loyalties, mistakes, and needs are
-            more credible. Do not repeat stock phrases or sentences.
-
-            OUTPUT CONTRACT: return only the {n} blocks, in numeric order, each beginning with its exact marker
-            [[SCENE_01]] through [[SCENE_{n:02d}]], followed by one space and one developed scene paragraph. Use each marker
-            exactly once. Markers are removed by the application and do not count as story words. Do not include a title,
-            cast list, explanation, word count, markdown, camera directions, or postscript. Keep the scene boundaries clear.
-            The final sentence describes a completed, observable consequence in the present story world, not a future hook.
+            OUTPUT CONTRACT:
+            Return only {n} blocks, in numeric order, each marked exactly once as [[SCENE_01]] through [[SCENE_{n:02d}]].
+            Put one complete prose paragraph after each marker. Markers do not count as story words. Do not add a title,
+            synopsis, cast list, word count, explanation, markdown, camera directions or postscript. End Scene {n:02d}
+            with a completed, observable consequence in the story world, not a future hook.
         """).strip()
 
     def _structured_story_blueprint_system(self, mode: str) -> str:
@@ -489,8 +407,8 @@ class QwenDirectorPromptMixin:
               setting's physical/social rules must materially shape the protagonist's actions, the opposition's method,
               and the climax or its solution. Give the protagonist at least one role-specific procedure, diagnosis,
               judgment or practical skill that changes the available options; show it through a consequential action,
-              not jargon or a job title. A defining environmental hazard must alter access, resources, communication,
-              timing or risk when the premise makes it relevant; do not use weather as decoration. If the same plot
+              not jargon or a job title. Use weather only when it changes access, resources, communication, timing or risk.
+              If the same plot
               would work unchanged with a generic protagonist in a generic location, redesign the story engine.
             - Use a specific, understandable mechanism rooted in the premise. A sealed place, mystery or storm does not
               imply a pathogen, cure, weapon, conspiracy, secret project, AI villain, countdown or hidden relative.
@@ -522,21 +440,35 @@ class QwenDirectorPromptMixin:
               door with a tool is not enough.
             - Keep one primary objective consistent across LOGLINE, PROTAGONIST_GOAL, the protagonist's CAST want,
               CLIMAX_CHOICE and RESOLUTION, and resolve the fate of every person or group whose safety drives the mission.
+              The protagonist's profession/skill must be used in at least two materially different decisions when the
+              premise supports it; do not stop at a job title or a generic panel check. Do not make a local hazard into a
+              global catastrophe unless the plan establishes independent early evidence and a plausible causal mechanism.
 
             CAUSAL DESIGN AND DRAMATIC QUALITY:
-            - Before assigning scene numbers, internally outline 3-4 flexible story movements. Each movement must
-              change the protagonist's objective, available options, opposition or cost, and end with a consequence
-              that makes the next movement necessary. Then allocate the 12 scenes to those movements. Do not output
-              extra act fields, force equal scene counts, or follow a fixed three-act template.
-            - Build one clear dramatic question and a causal chain of exactly {n} scenes. Each scene must change the
-              protagonist's options, knowledge, leverage, relationship, resources, danger or cost through a specific
-              action or decision. Do not repeat a completed action as if it were pending; a retry is valid only if the
-              earlier attempt visibly failed or the system/object was reset.
-            - Give every scene a different dramatic job and event. Each scene must raise stakes, narrow the protagonist's
-              viable options, or reveal information that changes the cost of winning; a scene that only relocates or
-              repeats a warning is not escalation. Avoid repeating the same discovery, reveal, decision or obstacle with
-              changed wording. The next_cause of scenes 01-{n-1} must name a concrete result from that scene; the following
-              scene's EVENT must act on that exact result, not merely share its topic.
+            - Before assigning scene numbers, internally design 3-4 flexible dramatic movements. Each movement must
+              change the protagonist's objective, available options, opposition, leverage or cost, and end with a
+              consequence that makes the next movement necessary. Do not output act labels or follow equal-sized acts.
+            - Build one clear dramatic question and a causal chain of exactly {n} scenes. Before returning JSON, make an
+              internal 12-row scene ladder. For each scene identify: (a) its unique dramatic job, (b) what a character
+              actually does, (c) the specific resistance or complication, (d) the new fact/resource/relationship/risk
+              that changes, and (e) the concrete result that forces the next scene. These must be different from the
+              preceding and following scenes; do not output this ladder as extra fields.
+            - A scene is not a dramatic job merely because someone arrives, walks to a door, discovers a place, checks
+              a system, repeats a warning, confirms the previous scene's discovery or announces an intention. Do not
+              split one simple task (find a passage, approach it, enter it, inspect the same object) across several
+              scenes unless each stage introduces a distinct obstacle, decision or irreversible change. If two adjacent
+              scenes would tell essentially the same event, redesign them before returning the plan.
+            - Every scene's PURPOSE states the unique situation change it causes, not a paraphrase of its EVENT or the
+              next scene's premise. Every EVENT is a concrete, causal mini-sequence: named actor(s), purposeful action,
+              physical/procedural resistance, and an observable result or cost. Give each EVENT enough detail for the
+              Author to dramatize it without inventing a new subplot. Use 2-3 connected sentences, normally 30-45 words.
+            - Each scene changes options, knowledge, leverage, resources or cost. NEXT_CAUSE records that change and the
+              next EVENT acts on it. Do not repeat a completed action unless a visible failure or changed condition justifies it.
+            - Make escalation causal, not just louder: reveal evidence that changes a working theory, make a procedure fail
+              with a cost, force a different tactic, transfer leverage, remove an option, expose a character's conflicting
+              obligation, or make the final choice more costly. Vary scene rhythm and who drives each scene; do not use
+              the same discovery-confirmation-decision pattern twelve times. A scene that only relocates or repeats a
+              warning is not escalation.
             - Prepare reversal/climax with observable evidence, a rule, capability, object or relationship. Map each major
               setup to the exact plant and payoff scenes; payoff must reuse that detail and change the plan. Silent
               recurrence, a repeated warning, topic mention or reflective/travel scene is not a plant or payoff.
@@ -590,56 +522,52 @@ class QwenDirectorPromptMixin:
               unless the actual event sequence proves another placement. Natural wording is allowed; do not force a
               fixed verb list or sentence template.
             - `protagonist`: the exact canonical CAST name of the one person the story follows (the climax choice is theirs).
-            - `entity_registry`: include EVERY plot-relevant named entity in CAST, opening/presence/location, every scene
-              PURPOSE/EVENT/NEXT_CAUSE, state_events, setup_payoff_map, named_entities and key_objects: people, animals,
-              embodied agents, remote systems, non-present people, places, objects, organizations, collectives and consequential
-              knowledge. One canonical record per real entity; titles/call signs/aliases belong to that record. Classify from
-              the whole story context, NEVER from spelling or name patterns. `entity_class` is the broad category;
-              `semantic_type` is open vocabulary and describes the specific role. `other` is valid when the type is clear
-              but outside the listed categories. `unresolved` is only for genuine contextual ambiguity after checking all
-              fields; an unfamiliar/coded/non-human name is NOT a reason to use it. AI-8, The Oracle and Vault Chamber are
-              classified from actions, relations and narrative function, not their names. Set embodiment to embodied,
-              non_embodied, not_applicable or uncertain. Provide exact scene/field evidence. Preserve every entity and state
-              even when uncertain; include every CAST member and critical state-event entity. Do not list incidental nouns.
-            - `state_events`: a sparse ledger of plot-critical transitions only. Each record has scene, kind, entity, actor,
-              from_state, to_state and cause. Kinds are object_custody, object_condition, knowledge_acquisition,
-              character_location, character_fate, system_status, location_condition and entity_state. Use `character_fate` and
-              `character_location` only for entities classified as `physical_character`; use `system_status` for non-embodied
-              systems, `location_condition` for locations, and `entity_state` when the entity's class is genuinely unresolved.
-              Before returning, cross-check every CAST/presence/location/state-event reference against entity_registry.
-              If two authored fields disagree, preserve both facts and mark classification_status uncertain; do not omit,
-              demote or rewrite an entity merely to satisfy a Python heuristic.
-              Use canonical registry names/aliases consistently. Record only changes later scenes must respect; do not inventory
-              routine props or routine movement. At most 10 records; return [] if none. Never label a system shutdown as a human/animal death.
+            - `entity_registry`: one canonical record for EVERY plot-relevant entity referenced by CAST, opening, scenes,
+              state_events, setup_payoff_map, named_entities or key_objects: people, animals, embodied agents, remote systems,
+              non-present people, locations, objects, organizations, collectives and consequential knowledge. Store aliases
+              on that record. Classify from whole-story actions and relations, NEVER from names or spelling. `entity_class`
+              is the broad category; `semantic_type` is open vocabulary. `other` is valid for a clear uncommon type;
+              `unresolved` is only for genuine ambiguity after checking context. Unknown/coded names are not automatically
+              unresolved. Set embodiment to embodied, non_embodied, not_applicable or uncertain. Preserve every entity,
+              alias and state even when evidence or classification is uncertain; do not list incidental nouns.
+              Evidence must point to the exact source field: CAST/opening use scene=0 and the exact name/value; presence arrays
+              quote the exact array item; event/purpose/next_cause/scene_location/state_event quote an exact substring from
+              that same scene and field. Use the actual scene number. Never paraphrase, cite a different scene or invent
+              evidence. Invalid evidence makes evidence_status unverified, NOT the Qwen classification invalid.
+            - `state_events`: at most 10 plot-critical transitions, each with scene, kind, entity, actor, from_state,
+              to_state and cause. Kinds: object_custody, object_condition, knowledge_acquisition, character_location,
+              character_fate, system_status, location_condition or entity_state. Use character_fate/location for physical
+              characters, system_status for non-embodied systems, location_condition for places, and entity_state only when
+              genuinely unresolved. Cross-check every reference against entity_registry; if fields disagree, preserve both
+              facts and mark the conflict uncertain rather than omitting, demoting or rewriting an entity. Use canonical names
+              or aliases. Record only consequential changes later scenes must respect; return [] if none. A system shutdown
+              is not a human/animal death.
             - `opening`: location and present (array).
             - `scenes`: exactly {n} objects in order. Each has purpose, on_screen_present (array), event,
               exit_location, exit_present (array) and next_cause. `purpose` must clearly state the specific dramatic
               change this scene causes; use natural concise wording without a fixed word-count target.
-            - Use {beat_min}-{beat_max} words only as a drafting guide for PURPOSE + EVENT + NEXT_CAUSE. This is not a maximum for the complete structured scene record. Keep presence and location snapshots complete. Make EVENT concise but specific:
-              protagonist action, concrete resistance/discovery, then decision/result. Avoid narration, camera language, mood-only events and dialogue filler.
+            - Use {beat_min}-{beat_max} words as a drafting guide for PURPOSE + EVENT + NEXT_CAUSE. Keep presence and location
+              snapshots complete. PURPOSE must be a meaningful unique change; EVENT must be 30-45 words across 2-3 sentences
+              with an actor, concrete action, specific resistance and observable result; NEXT_CAUSE must identify the actual
+              resulting condition that forces the next scene. Do not write one-sentence summaries or repeat PURPOSE inside
+              EVENT. Avoid narration, camera language, mood-only events and dialogue filler.
             - No semicolons or pipe characters inside string values. Do not add properties, omit scenes, or add prose.
 
             FINAL SELF-CHECK BEFORE RETURNING:
-            1. The premise-specific skill/setting actually causes plot events and the solution.
-            2. Cast contains no remote-only voice or non-visible AI; each visible cast member acts in listed scenes.
-            3. next_cause is a concrete result for scenes 1-11 (only scene 12 may say 'none'); the next EVENT acts on it.
-            4. Exact mapped evidence is physically handled at plant and acted on at payoff, and climax outcomes are
-               shown as completed actions, not announcements.
-            5. Plot-relevant location and presence transitions are understandable from the event and snapshots; do not force
-               a stock movement sentence. A location is a place, not its condition: keep the same name when a room floods
-               or is damaged; show that change in the EVENT.
-            6. State events are sparse, chronological, use canonical identities and describe genuine persistent changes.
-            7. For every physical CAST member whose fate is `dies`, exactly one terminal `character_fate` state event names the
-               same canonical character and the same actual death scene. The scene EVENT, CAST `death_scene`, state-event
-               `scene`, `on_screen_present`, `exit_present`, later scene presence and any death-related payoff scene
-               must all agree. Determine the death scene from the EVENT sequence; do not copy a guessed scene number
-               across records. The character must be physically present in the death scene and absent from its exit
-               snapshot and every later physical-presence snapshot. Preserve honorific forms as aliases when the
-               canonical CAST name omits a title (for example, `Dr. Lars Hagen` may have canonical name `Lars Hagen`).
-            8. No adjacent events repeat the same completed action; Scenes 10, 11 and 12 are distinct.
-            9. Registry coverage, aliases, evidence and state-event types are consistent. Preserve every entity and transition.
-               Python verifies schema/reference/evidence integrity only; it must not override Qwen's semantic class from a
-               name pattern. If uncertain, retain the best-supported type with uncertain status rather than omit the entity.
+            1. The protagonist's real skill and the setting materially drive events and solution; stakes are earned and remain
+               at the premise's scale.
+            2. All 12 PURPOSE/EVENT pairs have distinct causal jobs; each NEXT_CAUSE follows from its EVENT and the next
+               scene acts on it. Remove repeated discovery, approach, warning or confirmation scenes.
+            3. Every visible cast member is listed; remote-only voices/systems are not physical CAST. Every setup/payoff
+               plant is actually established in its declared plant-scene EVENT and enacted consequentially in its payoff.
+            4. Align CAST, death EVENT/scene, presence/exit, terminal fate event, later scenes and resolution. If CAST says
+               survives, the EVENT/RESOLUTION must show how they survive. A survivor cannot also be a fatal sacrifice or
+               appear after death.
+            5. Every plot-relevant entity is in entity_registry with one canonical identity, aliases, contextual class and
+               exact source-field evidence. Evidence coordinates must be real; uncertainty preserves the Qwen proposal and
+               every transition. Python checks evidence/reference integrity, not semantic type from names.
+            6. Scene 10 enacts the irreversible choice, Scene 11 shows its distinct consequence, and Scene 12 completes the
+               outcome and lasting cost. These must be different events.
             Return one valid JSON object and stop.
         """).strip()
 
@@ -665,7 +593,11 @@ class QwenDirectorPromptMixin:
                 result += "\n\nSOURCE CHARACTER ANCHORS (preserve; not a cast limit):\n" + ", ".join(anchors)
         result += (
             f"\n\nCreate the {DIRECTOR_STORY_SCENES}-scene causal blueprint only. "
-            "Every scene must change the situation and establish what causes the next scene."
+            "Priority: build a genuinely developed story, not twelve short plot summaries. Before output, privately map "
+            "each scene to a distinct action, resistance, changed fact/option/cost and causal handoff. Do not spend multiple "
+            "scenes on merely finding, approaching, opening or confirming the same thing. Give the protagonist's "
+            "premise-specific skill real work to do, make each discovery change the plan, and make the climax mechanism "
+            "and all character fates agree across CAST, scenes and state_events."
         )
         return result
 
@@ -724,7 +656,7 @@ class QwenDirectorPromptMixin:
         source_character_names: list[str] | None = None,
         story_blueprint: StoryPlan | None = None,
     ) -> str:
-        """Provide the source and validated Architect plan without adding a second template."""
+        """Provide source and validated plan; keep execution instructions compact and non-duplicative."""
         source_text = self._compact_story_context(story, DIRECTOR_STORY_CONTEXT_CHARS)
         result = f"MODE: {mode}\n\nSOURCE STORY / PREMISE:\n{source_text}"
         anchors = list(dict.fromkeys(
@@ -734,60 +666,61 @@ class QwenDirectorPromptMixin:
             result += "\n\nSOURCE CHARACTER ANCHORS (preserve exact identities):\n" + ", ".join(anchors)
         if mode == EXPAND_USER_STORY_MODE:
             result += (
-                "\n\nSOURCE-PRESERVATION LOCK: retain every source character, defining event, setting anchor, "
-                "relationship, twist, and stated outcome. Expand causes and consequences around those facts; do not "
-                "replace the original story with a different plot or add an unrelated subplot."
+                "\n\nSOURCE-PRESERVATION LOCK: preserve every source character, defining event, setting anchor, "
+                "relationship, chronology, twist and stated outcome. Expand causes and consequences around those facts; "
+                "do not replace the original story or add an unrelated subplot."
             )
         if story_blueprint is not None:
             result += (
-                "\n\nVALIDATED PLOT ARCHITECTURE (binding for identities, relationships, named entities, per-scene continuity states, causal events, stakes, reversal, climax, and resolution):\n"
-                + story_blueprint.render().strip()
-                + "\n\nTurn each beat into dramatized action. The prose may add specific sensory and behavioral detail, "
-                "but it must not change the plan's causal events, invent an unlisted person or relationship, add an unseeded named "
-                "project/facility, or introduce a new rule that solves the climax. Keep every scene's declared location and "
-                "physical presence, carry forward what each character has actually learned, and show every key-object "
-                "acquisition, transfer, use, damage or loss through an explicit action; never invent an acquisition or "
-                "transfer. Follow the declared on-screen scene map and cast fate rules."
+                "\n\nVALIDATED PLOT ARCHITECTURE (binding for cast, entity types, relationships, scene events, "
+                "locations, state transitions, setup/payoff, climax and resolution):\n"
+                + story_blueprint.render(include_entity_diagnostics=False).strip()
+                + "\n\nEXECUTION RULES: dramatize each scene's declared EVENT and PURPOSE as new action. Preserve the "
+                "approved canonical identities, entity types, aliases, scene locations, physical-presence states, "
+                "character knowledge/fates and key-object custody/condition. Show every required arrival, exit, "
+                "acquisition, transfer, use, damage or loss. Do not add an unlisted person, relationship, named project, "
+                "facility or new rule that solves the climax. Follow each NEXT_CAUSE with a concrete handoff in the next scene. "
+                "Make each scene causally distinct; do not force repeated attempts at the same target unless the previous "
+                "attempt visibly failed or changed the conditions. Finish the entire Scene 12 resolution, including its "
+                "observable consequence and lasting cost; do not leave the central outcome as a future hook."
             )
             presence_changes = self._presence_change_directive(story_blueprint)
             if presence_changes:
-                result += "\n\n" + presence_changes
-            result += (
-                "\n\nSCENE-BY-SCENE CAST AND CAUSAL AUDIT (mandatory): in every paragraph, each person listed in that scene's "
-                "ON_SCREEN_PRESENT must be introduced by their full canonical name or a declared alias before their first "
-                "action or dialogue attribution in that paragraph, then must perform a visible physical action, speak, or make "
-                "a consequential physical reaction in that same paragraph. Do not attribute dialogue or action only to 'he/she' "
-                "and identify the character by name afterward; establish the identity first. A person merely "
-                "mentioned, described as injured/alive, or used as the subject of someone else's recollection does not count. "
-                "Do not silently omit a planned person; dramatize their listed participation. The opening action of each scene "
-                "after Scene 01 must visibly enact the previous scene's NEXT_CAUSE by carrying forward the named person, object, "
-                "condition or immediate consequence; repeating only the same subject or atmosphere is not a hand-off. In Scene 01, "
-                "establish the protagonist's concrete objective and its target (the exact vault, evidence, person or resource) by the "
-                "end of the paragraph. In Scenes 02-04, show successive physical attempts to reach or use that target, with a "
-                "specific obstacle and the next action it forces. Do not substitute generic urgency or curiosity for the declared "
-                "PROTAGONIST_GOAL. In Scenes 01-04, keep the protagonist visibly pursuing that same goal. Before finishing, "
-                "compare all twelve paragraphs against ON_SCREEN_PRESENT, CAST on-screen scene lists, and each "
-                "prior NEXT_CAUSE. Rewrite any paragraph that leaves a planned character inactive or skips its causal hand-off. "
-                "STYLE AUDIT: vary sentence openings and grammatical subjects; never begin three consecutive sentences with the "
-                "same word or pronoun, and avoid repeating the same stock sensory/body-sensation construction across scenes."
-            )
+                result += "\n\nREQUIRED PRESENCE CHANGES (show only the changes listed):\n" + presence_changes
         writer_total = int(STORY_TARGET_WORDS)
-        per_scene = writer_total // DIRECTOR_STORY_SCENES
+        per_scene = int(STORY_WORDS_PER_SCENE)
         scene_cap = int(STORY_WRITER_WORDS_PER_SCENE)
+        base_schedule = [120, 125, 125, 130, 130, 130, 130, 130, 135, 135, 135, 135]
+        if len(base_schedule) == int(DIRECTOR_STORY_SCENES):
+            raw_total = sum(base_schedule)
+            scaled = [value * writer_total / raw_total for value in base_schedule]
+            allocations = [int(value) for value in scaled]
+            remainder = writer_total - sum(allocations)
+            order = sorted(range(len(allocations)), key=lambda i: (scaled[i] - allocations[i], -i), reverse=True)
+            for index in order[:max(0, remainder)]:
+                allocations[index] += 1
+        else:
+            allocations = [writer_total // int(DIRECTOR_STORY_SCENES)] * int(DIRECTOR_STORY_SCENES)
+            for index in range(writer_total - sum(allocations)):
+                allocations[index] += 1
+        allocation_text = "; ".join(
+            f"Scene {index + 1:02d}: {words} words" for index, words in enumerate(allocations)
+        )
         result += (
-            f"\n\nWrite exactly {DIRECTOR_STORY_SCENES} blocks, tagged [[SCENE_01]] through "
-            f"[[SCENE_{DIRECTOR_STORY_SCENES:02d}]]. Target about {writer_total} words overall "
-            f"(roughly {per_scene} per scene); {STORY_MIN_WORDS} is only the rejection floor, not the target. "
-            "Use three distinct dramatic movements per scene—objective/action, resistance/discovery, then decision/cost—"
-            f"in one paragraph with natural sentence lengths. Follow the per-scene word allocation printed in the system instructions "
-            f"and treat {scene_cap} words as a firm ceiling for any single scene; use the extra room "
-            "only when the scene needs fuller action, character interaction, or aftermath. Vary scene lengths "
-            "when the action needs it. "
-            "Avoid a steep decline in scene length toward the end: scenes 07-12 should stay reasonably close to the length "
-            "of scenes 01-06, because the climax and resolution need real room. "
-            "Do not force equal sentence counts; every scene remains one paragraph. Give scenes 08-12 the same causal depth as scenes 01-04 "
-            "and finish the full action and aftermath of Scene 12 before ending. Reach the length with consequential "
-            "action, evidence, character decisions, and visible outcomes—not filler, repeated description, or extra twists."
+            f"\n\nFIRST-DRAFT LENGTH AND SCENE-DEPTH CONTRACT: write exactly {DIRECTOR_STORY_SCENES} scene blocks. "
+            f"The first complete draft itself must target {writer_total} prose words; do not rely on a later revision "
+            f"to reach the target. These allocations mirror the system prompt and sum exactly {writer_total}: {allocation_text}. "
+            f"The {STORY_MIN_WORDS}-word acceptance floor is a rejection boundary, not a drafting target; "
+            "do not use the acceptance floor as the target. "
+            "Write every scene as a developed single paragraph of at least 120 words and aim for that scene's printed "
+            f"allocation. Keep every scene below {scene_cap} words. A scene must not be a summary or a restatement of its "
+            "Architect EVENT: dramatize the planned action through distinct physical beats, specific resistance, evidence, "
+            "character interaction and a consequential change. Vary the scene shape; do not make every paragraph follow "
+            "the same formula. Give the final six scenes the same depth as the opening six. Do not compress the climax, "
+            "consequence or resolution into short summaries. If a scene is short, deepen only its planned event with "
+            "specific action and aftermath—not filler, repeated atmosphere, a duplicate discovery or a new subplot. "
+            "Before returning, silently check all twelve scene lengths against the allocations and bring short scenes up "
+            "to target by developing their own causal action. Return only the exact scene markers and prose."
         )
         return result
 
