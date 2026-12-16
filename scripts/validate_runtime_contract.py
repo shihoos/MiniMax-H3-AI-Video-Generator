@@ -629,6 +629,37 @@ def _validate_bootstrap_upgrade_source() -> None:
             raise RuntimeError(f"Bootstrap is missing required runtime upgrade contract: {marker}")
 
 
+def _validate_bootstrap_restore_after_gpu_toggle() -> None:
+    """A GPU toggle resets the image but keeps /kaggle/working: a valid Sage checkout must be re-registered, not rebuilt."""
+    import importlib.util
+    import subprocess
+    import tempfile
+
+    spec = importlib.util.spec_from_file_location("h3_bootstrap_under_test", ROOT / "kaggle/bootstrap.py")
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    with tempfile.TemporaryDirectory() as tmp:
+        tmp_path = Path(tmp)
+        checkout = tmp_path / "SageAttention-T4"
+        (checkout / "sageattention").mkdir(parents=True)
+        (checkout / "sageattention" / "__init__.py").write_text('__version__ = "9.9"\n', encoding="utf-8")
+        site_dir = tmp_path / "site"
+        site_dir.mkdir()
+        pth = module._register_sage_checkout(checkout, site_dir)
+        if pth is None or not pth.is_file():
+            raise RuntimeError("Sage checkout registration did not create a .pth file.")
+        probe = subprocess.run(
+            [sys.executable, "-I", "-c", f"import site; site.addsitedir({str(site_dir)!r}); import sageattention; print(sageattention.__version__)"],
+            capture_output=True, text=True, check=False,
+        )
+        if probe.returncode != 0 or probe.stdout.strip() != "9.9":
+            raise RuntimeError(f"A registered Sage checkout must import without rebuilding: {probe.stderr[-300:]}")
+        blocker = tmp_path / "not_a_dir"
+        blocker.write_text("x", encoding="utf-8")
+        if module._register_sage_checkout(checkout, blocker) is not None:
+            raise RuntimeError("Registration must report failure instead of raising when site-packages is unwritable.")
+
+
 def main() -> int:
     runtime_path = ROOT / "configs" / "runtime_versions.yaml"
     manifest_path = ROOT / "configs" / "custom_nodes.yaml"
@@ -651,6 +682,7 @@ def main() -> int:
     _validate_single_pass_story_writer(runtime)
     _validate_director_runtime_source()
     _validate_bootstrap_upgrade_source()
+    _validate_bootstrap_restore_after_gpu_toggle()
     director = dict(runtime.get("director", {}) or {})
     if str(director.get("backend", "") or "").strip().lower() != "vllm":
         raise RuntimeError("Director backend must be vllm.")
