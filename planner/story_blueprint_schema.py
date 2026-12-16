@@ -11,8 +11,11 @@ from __future__ import annotations
 
 import json
 import re
+import hashlib
+from collections import defaultdict
+from typing import Any, Mapping
 
-STORY_PLAN_SCHEMA_VERSION = "3.0"
+STORY_PLAN_SCHEMA_VERSION = "3.1"
 
 PLOT_TEXT_FIELDS = (
     "logline", "protagonist_goal", "opposition", "pressure", "story_engine", "reversal",
@@ -33,6 +36,48 @@ KINDS = ("person", "animal", "embodied agent")
 
 # Cap on the Architect's critical-state ledger; diagnostics report whether a run reached it.
 STATE_EVENT_LIMIT = 10
+
+
+def entity_registry_schema(scene_count: int) -> dict:
+    """Strict Qwen-authored entity registry schema shared by Architect and patch calls."""
+    entity_evidence = {
+        "type": "object",
+        "properties": {
+            "scene": {"type": "integer", "minimum": 0, "maximum": int(scene_count)},
+            "field": {"type": "string", "enum": [
+                "event", "purpose", "next_cause", "entry_location", "entry_present",
+                "on_screen_present", "exit_location", "exit_present", "scene_location",
+                "opening", "state_event", "plot_field", "cast",
+            ]},
+            "quote": {"type": "string", "minLength": 1, "maxLength": 240},
+        },
+        "required": ["scene", "field", "quote"],
+        "additionalProperties": False,
+    }
+    entity_record = {
+        "type": "object",
+        "properties": {
+            "canonical_name": {"type": "string", "minLength": 1, "maxLength": 100},
+            "semantic_type": {"type": "string", "minLength": 1, "maxLength": 64},
+            "aliases": {"type": "array", "maxItems": 8, "items": {"type": "string", "minLength": 1, "maxLength": 100}},
+            "entity_class": {"type": "string", "enum": [
+                "physical_character", "non_embodied_system", "non_present_person", "location",
+                "object", "organization", "knowledge_item", "other", "unresolved",
+            ]},
+            "embodiment": {"type": "string", "enum": [
+                "embodied", "non_embodied", "not_applicable", "uncertain",
+            ]},
+            "classification_status": {"type": "string", "enum": ["confirmed", "uncertain"]},
+            "description": {"type": "string", "minLength": 1, "maxLength": 180},
+            "evidence": {"type": "array", "maxItems": 3, "items": entity_evidence},
+        },
+        "required": [
+            "canonical_name", "semantic_type", "aliases", "entity_class", "embodiment",
+            "classification_status", "description", "evidence",
+        ],
+        "additionalProperties": False,
+    }
+    return {"type": "array", "maxItems": 96, "items": entity_record}
 
 def blueprint_json_schema(scene_count: int) -> dict:
     def text(max_length: int | None = None) -> dict:
@@ -103,6 +148,7 @@ def blueprint_json_schema(scene_count: int) -> dict:
     for key in PLOT_TEXT_FIELDS:
         properties[key] = text(plot_text_limits.get(key, 420))
     properties["setup_payoff_map"] = {"type": "array", "minItems": 1, "maxItems": 8, "items": payoff_item}
+    properties["entity_registry"] = entity_registry_schema(scene_count)
     # Sparse ConWriter-inspired state ledger. Only plot-critical transitions belong here;
     # ordinary props and routine movement stay in natural prose.
     state_event = {
@@ -111,13 +157,16 @@ def blueprint_json_schema(scene_count: int) -> dict:
             "scene": {"type": "integer", "minimum": 1, "maximum": scene_count},
             "kind": {"type": "string", "enum": [
                 "object_custody", "object_condition", "knowledge_acquisition",
-                "character_location", "character_fate",
+                "character_location", "character_fate", "system_status", "location_condition", "entity_state",
             ]},
             "entity": text(100),
             "actor": {"type": "string", "maxLength": 80},
             "from_state": {"type": "string", "maxLength": 120},
             "to_state": text(120),
             "cause": text(180),
+            # Set by deterministic normalization when Qwen's provisional event kind is
+            # preserved as a generic entity_state pending semantic confirmation.
+            "declared_kind": {"type": "string", "maxLength": 40},
         },
         "required": ["scene", "kind", "entity", "actor", "from_state", "to_state", "cause"],
         "additionalProperties": False,
@@ -351,6 +400,7 @@ def scene_state(scene: dict) -> dict[str, str]:
 def format_blueprint(
     cast: list[dict], fields: dict[str, str], states: dict[int, dict[str, str]],
     protagonist: str = "", state_events: list[dict] | tuple[dict, ...] = (),
+    entity_registry: list[dict] | tuple[dict, ...] = (), entity_diagnostics: list[str] | tuple[str, ...] = (),
 ) -> str:
     """The text the Author prompt and diagnostics read. One-way: rendered from the structured plan, never re-parsed.
 
@@ -359,6 +409,20 @@ def format_blueprint(
     lines = ["CAST: " + " | ".join(f"{r['name']} ({r['metadata']})" for r in cast)]
     if protagonist:
         lines.append(f"PROTAGONIST: {protagonist}")
+    if entity_registry:
+        lines.append("CANONICAL ENTITY REGISTRY (Qwen semantic classification; preserve these identities and types):")
+        for entity in entity_registry:
+            aliases = ", ".join(str(alias) for alias in entity.get("aliases", ()) or ()) or "none"
+            confidence = "verified" if entity.get("effective_class", "unresolved") != "unresolved" else "uncertain/unverified"
+            lines.append(
+                f"- {entity.get('canonical_name', '')} | class={entity.get('entity_class', 'unresolved')} | "
+                f"type={entity.get('semantic_type', 'unclassified')} | embodiment={entity.get('embodiment', 'uncertain')} | "
+                f"confidence={confidence} | status={entity.get('classification_status', 'uncertain')} | "
+                f"aliases={aliases} | description={entity.get('description', '') or 'none'}"
+            )
+    if entity_diagnostics:
+        lines.append("ENTITY REVIEW NOTES (preserve these entities and facts; do not silently delete them):")
+        lines.extend(f"- {str(item)}" for item in entity_diagnostics[:24])
     for label, _key in PLOT_FIELD_LABELS:
         if label in fields:
             lines.append(f"{label}: {fields[label]}")
@@ -374,22 +438,29 @@ def format_blueprint(
         for event in state_events:
             lines.append(
                 "- Scene {scene:02d} | {kind} | {entity} | actor={actor} | "
-                "from={from_state} | to={to_state} | cause={cause}".format(
+                "from={from_state} | to={to_state} | cause={cause}{declared}".format(
                     scene=int(event["scene"]), kind=event["kind"], entity=event["entity"],
                     actor=event.get("actor") or "unspecified", from_state=event.get("from_state") or "unknown",
                     to_state=event["to_state"], cause=event["cause"],
+                    declared=(f" | originally_declared={event.get('declared_kind')}" if event.get("declared_kind") else ""),
                 )
             )
     return "\n".join(lines)
 
 
 def render_blueprint_text(data: dict, scene_count: int, dropped: list[str] | None = None) -> str:
-    """Serialise a validated JSON plan to the text blueprint (kept for tests and traces; production uses build_plan)."""
+    """Render a JSON plan with the same entity-aware normalization used by build_plan.
+
+    This compatibility helper is used by regression tests and traces. It does not infer entity
+    types from names; it uses the Qwen registry plus explicitly typed schema fields, preserving
+    unresolved references in the rendered plan.
+    """
     scenes = resolve_scenes(data)
     if len(scenes) != scene_count:
         raise RuntimeError(
             f"Story Architect returned {len(scenes)} scenes; exactly {scene_count} are required."
         )
+    entity_registry, entity_diagnostics = normalize_entity_registry(data, scene_count)
     records, gone = cast_records(data, scenes, scene_count)
     if dropped is not None:
         dropped.extend(gone)
@@ -397,7 +468,21 @@ def render_blueprint_text(data: dict, scene_count: int, dropped: list[str] | Non
         relationships = _clean(data.get("relationships"))
         prefix = "" if not relationships or relationships.casefold() == "none" else relationships + ". "
         data = dict(data, relationships=prefix + "Named but never on screen: " + ", ".join(gone))
+    title_re = re.compile(
+        r"^(?:dr|doctor|mr|mrs|ms|miss|prof|professor|captain|capt|colonel|col|lieutenant|lt|major|maj|commander|cmdr|admiral|adm|general|gen|sir|lady|sergeant|sgt|officer|detective|inspector|reverend|rev)\.?\s+",
+        re.I,
+    )
     for record in records:
+        title = title_re.match(record["name"])
+        if title:
+            original = record["name"]
+            aliases = list(record.get("aliases", []))
+            if original.casefold() not in {value.casefold() for value in aliases}:
+                aliases.append(original)
+            record["aliases"] = aliases
+            record["name"] = original[title.end():].strip()
+        if record["death"]:
+            record["fate"] = f"dies in scene {record['death']}"
         record["metadata"] = cast_metadata(record)
     fields = {label: _clean(data.get(key)) or "none" for label, key in PLOT_FIELD_LABELS}
     fields["SETUP_PAYOFF_MAP"] = setup_payoff_text(data)
@@ -409,10 +494,9 @@ def render_blueprint_text(data: dict, scene_count: int, dropped: list[str] | Non
          if declared in {record["name"].casefold(), *(_clean(a).casefold() for a in record["aliases"])}),
         "",
     )
-    canonical_names = {
-        surface.casefold(): record["name"]
-        for record in records
-        for surface in [record["name"], *record["aliases"]]
+    cast_canonical = {
+        normalize_surface(surface): record["name"]
+        for record in records for surface in [record["name"], *record["aliases"]]
     }
     normalized_events = []
     for raw in data.get("state_events") or []:
@@ -420,18 +504,510 @@ def render_blueprint_text(data: dict, scene_count: int, dropped: list[str] | Non
             continue
         kind = _clean(raw.get("kind")).casefold()
         entity = _clean(raw.get("entity"))
-        if kind in {"object_custody", "object_condition", "knowledge_acquisition"}:
-            entity = re.sub(r"[^a-z0-9]+", "_", entity.casefold()).strip("_")[:100]
-        elif kind in {"character_location", "character_fate"}:
-            entity = canonical_names.get(entity.casefold(), entity)
-        actor = canonical_names.get(_clean(raw.get("actor")).casefold(), _clean(raw.get("actor")))
+        registry_record = resolve_entity(entity, entity_registry)
+        registry_class = effective_entity_class(registry_record)
+        if registry_record:
+            entity = str(registry_record.get("canonical_name", entity))
+        declared_kind = _clean(raw.get("declared_kind")).casefold()
+        original_kind = kind
+        if kind in {"character_fate", "character_location"}:
+            if registry_class == "non_embodied_system":
+                kind = "system_status"
+                declared_kind = original_kind
+            elif registry_class == "location" and original_kind == "character_location":
+                kind = "location_condition"
+                declared_kind = original_kind
+            elif registry_class == "physical_character":
+                entity = cast_canonical.get(normalize_surface(entity), entity)
+            else:
+                kind = "entity_state"
+                declared_kind = original_kind
+        actor = _clean(raw.get("actor"))
+        actor_record = resolve_entity(actor, entity_registry) if actor else None
+        if actor_record:
+            actor_surface = str(actor_record.get("canonical_name", actor))
+            actor = cast_canonical.get(normalize_surface(actor_surface), actor_surface) if effective_entity_class(actor_record) == "physical_character" else actor_surface
+        else:
+            actor = cast_canonical.get(normalize_surface(actor), actor)
         from_state = _clean(raw.get("from_state"))
         to_state = _clean(raw.get("to_state"))
-        from_state = canonical_names.get(from_state.casefold(), from_state)
-        to_state = canonical_names.get(to_state.casefold(), to_state)
-        normalized_events.append({
+        for state_value in (from_state, to_state):
+            state_record = resolve_entity(state_value, entity_registry)
+            if state_record:
+                if state_value == from_state:
+                    from_state = str(state_record.get("canonical_name", from_state))
+                else:
+                    to_state = str(state_record.get("canonical_name", to_state))
+        normalized = {
             "scene": int(raw.get("scene", 0) or 0), "kind": kind, "entity": entity,
             "actor": actor, "from_state": from_state, "to_state": to_state,
             "cause": _clean(raw.get("cause")),
+        }
+        if declared_kind:
+            normalized["declared_kind"] = declared_kind
+        normalized_events.append(normalized)
+    return format_blueprint(records, fields, states, protagonist, normalized_events, entity_registry, entity_diagnostics)
+
+
+# ---------------------------------------------------------------------------
+# Canonical narrative entity registry
+# ---------------------------------------------------------------------------
+# Qwen owns semantic classification. Python verifies evidence, identity and
+# cross-references without inferring types from names. Uncertain entities are
+# preserved for review rather than demoted, deleted or silently rejected.
+
+ENTITY_CLASSES = frozenset({
+    "physical_character",
+    "non_embodied_system",
+    "non_present_person",
+    "location",
+    "object",
+    "organization",
+    "knowledge_item",
+    "other",
+    "unresolved",
+})
+EMBODIMENTS = frozenset({"embodied", "non_embodied", "not_applicable", "uncertain"})
+CLASSIFICATION_STATUSES = frozenset({"confirmed", "uncertain"})
+EVIDENCE_FIELDS = frozenset({
+    "event", "purpose", "next_cause", "entry_location", "entry_present",
+    "on_screen_present", "exit_location", "exit_present", "scene_location",
+    "opening", "state_event", "plot_field", "cast",
+})
+
+
+def normalize_surface(value: Any) -> str:
+    """Normalization for identity matching only; never used to infer semantic type."""
+    return re.sub(r"\s+", " ", str(value or "")).strip().casefold()
+
+
+def _strings(value: Any) -> list[str]:
+    values = value if isinstance(value, (list, tuple)) else [value]
+    return [re.sub(r"\s+", " ", str(item or "")).strip() for item in values if str(item or "").strip()]
+
+
+def _source_text(data: Mapping[str, Any], scene: int, field: str) -> str:
+    scenes = data.get("scenes") if isinstance(data.get("scenes"), list) else []
+    opening = data.get("opening") if isinstance(data.get("opening"), dict) else {}
+    if field == "opening":
+        return " ".join([str(opening.get("location", "") or ""), *_strings(opening.get("present"))])
+    if field == "cast":
+        chunks: list[str] = []
+        for item in data.get("cast") or []:
+            if isinstance(item, dict):
+                for key in ("name", "kind", "role", "wants", "pressure", "voice"):
+                    chunks.append(str(item.get(key, "") or ""))
+                chunks.extend(_strings(item.get("aliases")))
+        return " ".join(chunks)
+    if field == "entry_location":
+        if scene <= 1:
+            return str(opening.get("location", "") or "")
+        if 1 < scene <= len(scenes):
+            previous = scenes[scene - 2]
+            return str(previous.get("exit_location", "") or "") if isinstance(previous, dict) else ""
+    if field == "entry_present":
+        if scene <= 1:
+            return " ".join(_strings(opening.get("present")))
+        if 1 < scene <= len(scenes):
+            previous = scenes[scene - 2]
+            return " ".join(_strings(previous.get("exit_present"))) if isinstance(previous, dict) else ""
+    if field == "state_event":
+        chunks = []
+        for item in data.get("state_events") or []:
+            if not isinstance(item, dict):
+                continue
+            try:
+                event_scene = int(item.get("scene", 0) or 0)
+            except (TypeError, ValueError):
+                event_scene = -1
+            if event_scene != scene:
+                continue
+            chunks.extend(str(item.get(key, "") or "") for key in (
+                "entity", "actor", "from_state", "to_state", "cause", "kind"
+            ))
+        return " ".join(chunks)
+    if field == "plot_field":
+        return " ".join(str(data.get(key, "") or "") for key in (
+            "logline", "protagonist_goal", "opposition", "pressure", "story_engine",
+            "reversal", "climax_choice", "resolution", "relationships", "named_entities", "key_objects",
+        ))
+    if 1 <= scene <= len(scenes):
+        item = scenes[scene - 1]
+        if isinstance(item, dict):
+            if field in {"on_screen_present", "exit_present"}:
+                return " ".join(_strings(item.get(field)))
+            if field == "scene_location":
+                return str(item.get("exit_location", "") or "")
+            return str(item.get(field, "") or "")
+    return ""
+
+
+def verify_entity_evidence(data: Mapping[str, Any], evidence: Any, scene_count: int) -> tuple[bool, str]:
+    """Verify every supplied anchor against its declared Architect field.
+
+    Missing or inaccurate evidence marks the classification unverified; it does not
+    invalidate the entity record or the whole plan.
+    """
+    if not isinstance(evidence, list) or not evidence:
+        return False, "no evidence anchor supplied"
+    failures: list[str] = []
+    verified = 0
+    for index, item in enumerate(evidence, 1):
+        if not isinstance(item, dict):
+            failures.append(f"evidence {index} is not an object")
+            continue
+        try:
+            scene = int(item.get("scene", 0) or 0)
+        except (TypeError, ValueError):
+            scene = -1
+        field = str(item.get("field", "") or "").strip().casefold()
+        quote = str(item.get("quote", "") or "").strip()
+        global_fields = {"opening", "cast", "plot_field"}
+        scene_field = field not in global_fields
+        if (
+            field not in EVIDENCE_FIELDS or scene < 0 or scene > scene_count or not quote
+            or (scene_field and scene == 0) or (not scene_field and scene != 0)
+        ):
+            failures.append(f"evidence {index} has invalid scene/field/quote scope")
+            continue
+        source = _source_text(data, scene, field)
+        compact_source = re.sub(r"\s+", " ", source).strip()
+        compact_quote = re.sub(r"\s+", " ", quote).strip()
+        if quote in source or (compact_quote and compact_quote in compact_source):
+            verified += 1
+        else:
+            failures.append(f"evidence {index} quote is not present in {field} scene={scene}")
+    if verified:
+        # At least one trustworthy anchor is enough to retain a Qwen classification.
+        # Other bad anchors are reported but do not erase the valid evidence.
+        return True, "; ".join(failures)
+    return False, "; ".join(failures) or "no verifiable evidence anchor"
+
+
+def normalize_entity_registry(data: Mapping[str, Any], scene_count: int) -> tuple[list[dict[str, Any]], list[str]]:
+    """Normalize Qwen classifications and add structurally typed reference records.
+
+    Explicitly typed schema fields can seed a registry record (CAST => physical character;
+    opening/exit location => location; ledger kind => its declared domain). A free-form name
+    is never classified from words such as 'AI', 'robot', 'vault' or a numeric code.
+    """
+    warnings: list[str] = []
+    raw_records = data.get("entity_registry") if isinstance(data.get("entity_registry"), list) else []
+    records: list[dict[str, Any]] = []
+
+    for index, raw in enumerate(raw_records):
+        if not isinstance(raw, dict):
+            warnings.append(f"ENTITY_REGISTRY_MALFORMED: entity_registry[{index}] is not an object; preserved as diagnostic")
+            continue
+        name = re.sub(r"\s+", " ", str(raw.get("canonical_name", "") or "")).strip()
+        if not name:
+            warnings.append(f"ENTITY_REGISTRY_MALFORMED: entity_registry[{index}] has no canonical_name")
+            continue
+        declared_class = str(raw.get("entity_class", "unresolved") or "unresolved").strip().casefold()
+        semantic_type = re.sub(r"\s+", " ", str(raw.get("semantic_type", "") or "")).strip()[:64]
+        embodiment = str(raw.get("embodiment", "uncertain") or "uncertain").strip().casefold()
+        status = str(raw.get("classification_status", "uncertain") or "uncertain").strip().casefold()
+        if declared_class not in ENTITY_CLASSES:
+            warnings.append(f"ENTITY_CLASS_UNSUPPORTED: {name!r} declared {declared_class!r}; retained unresolved")
+            entity_class = "unresolved"
+            status = "uncertain"
+        else:
+            entity_class = declared_class
+        if embodiment not in EMBODIMENTS:
+            warnings.append(f"ENTITY_EMBODIMENT_UNSUPPORTED: {name!r} declared {embodiment!r}; marked uncertain")
+            embodiment = "uncertain"
+            status = "uncertain"
+        if status not in CLASSIFICATION_STATUSES:
+            status = "uncertain"
+        aliases: list[str] = []
+        seen_aliases = {normalize_surface(name)}
+        for alias in _strings(raw.get("aliases")):
+            key = normalize_surface(alias)
+            if key and key not in seen_aliases:
+                aliases.append(alias)
+                seen_aliases.add(key)
+        evidence = []
+        for item in raw.get("evidence") or []:
+            if isinstance(item, dict):
+                try:
+                    ev_scene = int(item.get("scene", 0) or 0)
+                except (TypeError, ValueError):
+                    ev_scene = -1
+                evidence.append({
+                    "scene": ev_scene,
+                    "field": str(item.get("field", "") or "").strip().casefold(),
+                    "quote": str(item.get("quote", "") or "").strip(),
+                })
+        evidence_ok, evidence_reason = verify_entity_evidence(data, evidence, scene_count)
+        if status == "confirmed" and not evidence_ok:
+            # A bad/missing evidence anchor makes the classification unverified, but does not
+            # erase Qwen's proposed class, entity identity, aliases, or linked state events.
+            status = "uncertain"
+            warnings.append(
+                f"ENTITY_CLASSIFICATION_UNVERIFIED: {name!r} classification={entity_class!r}; "
+                f"Qwen proposal retained as uncertain ({evidence_reason})"
+            )
+        effective = entity_class if status == "confirmed" and evidence_ok else "unresolved"
+        # Only a direct contradiction between two explicit Qwen fields lowers confidence.
+        # Unknown/uncertain embodiment is not evidence that Qwen's semantic class is wrong.
+        definite_conflict = (
+            (entity_class == "physical_character" and embodiment == "non_embodied")
+            or (entity_class == "non_embodied_system" and embodiment == "embodied")
+        )
+        if definite_conflict:
+            warnings.append(
+                f"ENTITY_CLASS_EMBODIMENT_CONFLICT: {name!r} class={entity_class!r} embodiment={embodiment!r}; "
+                "both Qwen fields retained and classification marked uncertain for semantic review"
+            )
+            effective = "unresolved"
+            status = "uncertain"
+        records.append({
+            "canonical_name": name,
+            "aliases": aliases,
+            "entity_class": entity_class,
+            "semantic_type": semantic_type or (entity_class if entity_class != "unresolved" else "unclassified entity"),
+            "embodiment": embodiment,
+            "classification_status": status,
+            "description": str(raw.get("description", "") or "").strip()[:180],
+            "evidence": evidence[:3],
+            "evidence_verified": bool(evidence_ok),
+            "effective_class": effective,
+            "source": "qwen_entity_registry",
         })
-    return format_blueprint(records, fields, states, protagonist, normalized_events)
+
+    # Coalesce repeated declarations only when Qwen gave the same type and embodiment.
+    # Conflicting declarations remain visible and become uncertain; no type is selected by Python.
+    grouped: dict[str, list[dict[str, Any]]] = defaultdict(list)
+    for record in records:
+        grouped[normalize_surface(record["canonical_name"])].append(record)
+    coalesced: list[dict[str, Any]] = []
+    for key, group in grouped.items():
+        if len(group) == 1:
+            coalesced.append(group[0])
+            continue
+        type_pairs = {(item["entity_class"], item["embodiment"]) for item in group}
+        if len(type_pairs) > 1:
+            for item in group:
+                item["classification_status"] = "uncertain"
+                item["effective_class"] = "unresolved"
+            warnings.append(
+                f"ENTITY_IDENTITY_AMBIGUOUS: canonical {group[0]['canonical_name']!r} has conflicting Qwen classifications; all preserved"
+            )
+            coalesced.extend(group)
+            continue
+        merged = dict(group[0])
+        merged["aliases"] = list(group[0]["aliases"])
+        merged["evidence"] = list(group[0]["evidence"])
+        for duplicate in group[1:]:
+            alias_keys = {normalize_surface(alias) for alias in merged["aliases"]}
+            for alias in duplicate["aliases"]:
+                if normalize_surface(alias) not in alias_keys and normalize_surface(alias) != key:
+                    merged["aliases"].append(alias)
+                    alias_keys.add(normalize_surface(alias))
+            merged["evidence"].extend(duplicate["evidence"])
+        merged["evidence"] = merged["evidence"][:3]
+        merged["evidence_verified"] = all(item["evidence_verified"] for item in group)
+        semantic_types = {str(item.get("semantic_type", "") or "") for item in group if item.get("semantic_type")}
+        semantic_type_conflict = len(semantic_types) > 1
+        if semantic_type_conflict:
+            merged["semantic_type"] = " / ".join(sorted(semantic_types))[:64]
+            warnings.append(
+                f"ENTITY_SEMANTIC_TYPE_CONFLICT: {merged['canonical_name']!r} has conflicting semantic descriptions; "
+                "all proposals preserved as uncertain"
+            )
+        # A coalesced record is confirmed only when every duplicate agrees on the class,
+        # embodiment, semantic type, status and evidence. Do not overwrite a conflict-induced
+        # uncertainty with the source records' individual 'confirmed' labels.
+        merge_uncertain = (
+            semantic_type_conflict
+            or not merged["evidence_verified"]
+            or not all(item["classification_status"] == "confirmed" for item in group)
+        )
+        merged["classification_status"] = "uncertain" if merge_uncertain else "confirmed"
+        merged["effective_class"] = (
+            merged["entity_class"] if merged["classification_status"] == "confirmed" else "unresolved"
+        )
+        coalesced.append(merged)
+    records = coalesced
+
+    def owners_for(surface: str) -> list[dict[str, Any]]:
+        key = normalize_surface(surface)
+        if not key:
+            return []
+        return [r for r in records if key == normalize_surface(r["canonical_name"])
+                or key in {normalize_surface(a) for a in r["aliases"]}]
+
+    def add_typed(name: Any, entity_class: str, embodiment: str, field: str, scene: int = 0) -> None:
+        canonical = re.sub(r"\s+", " ", str(name or "")).strip()
+        if not canonical or owners_for(canonical):
+            return
+        records.append({
+            "canonical_name": canonical, "aliases": [],
+            "entity_class": entity_class, "semantic_type": entity_class,
+            "embodiment": embodiment,
+            "classification_status": "confirmed", "description": "Derived from an explicitly typed Architect field.",
+            "evidence": [{"scene": scene, "field": field, "quote": canonical}],
+            "evidence_verified": True, "effective_class": entity_class,
+            "source": "typed_architect_field",
+        })
+
+    # These are semantic types declared by the output schema, not guessed from names.
+    for item in data.get("cast") or []:
+        if isinstance(item, dict):
+            add_typed(item.get("name"), "physical_character", "embodied", "cast", 0)
+    opening = data.get("opening") if isinstance(data.get("opening"), dict) else {}
+    add_typed(opening.get("location"), "location", "not_applicable", "opening", 0)
+    for scene_no, scene in enumerate(data.get("scenes") or [], 1):
+        if isinstance(scene, dict):
+            add_typed(scene.get("exit_location"), "location", "not_applicable", "scene_location", scene_no)
+
+    event_types = {
+        "object_custody": ("object", "not_applicable"),
+        "object_condition": ("object", "not_applicable"),
+        "knowledge_acquisition": ("knowledge_item", "not_applicable"),
+        "system_status": ("non_embodied_system", "non_embodied"),
+        "location_condition": ("location", "not_applicable"),
+    }
+    for event in data.get("state_events") or []:
+        if not isinstance(event, dict):
+            continue
+        kind = str(event.get("kind", "") or "").casefold()
+        # Fate/location events do NOT prove that the entity is a physical character.
+        # This is intentionally the key distinction from D32's original AI-7 bug.
+        typed = event_types.get(kind)
+        if typed:
+            add_typed(event.get("entity"), typed[0], typed[1], "state_event", int(event.get("scene", 0) or 0))
+        for key in ("entity", "actor"):
+            surface = str(event.get(key, "") or "").strip()
+            if surface and not owners_for(surface):
+                records.append({
+                    "canonical_name": surface, "aliases": [], "entity_class": "unresolved", "semantic_type": "unclassified referenced entity",
+                    "embodiment": "uncertain", "classification_status": "uncertain",
+                    "description": "Referenced by a state event; semantic entity type is not established.",
+                    "evidence": [{"scene": int(event.get("scene", 0) or 0), "field": "state_event", "quote": surface}],
+                    "evidence_verified": True, "effective_class": "unresolved", "source": "unresolved_reference",
+                })
+
+    # Presence-only surfaces are preserved as unresolved; their wording/name does not decide
+    # whether they are people, animals, systems, images, or something else.
+    for surface in _strings(opening.get("present")):
+        if surface and not owners_for(surface):
+            records.append({
+                "canonical_name": surface, "aliases": [], "entity_class": "unresolved", "semantic_type": "unclassified referenced entity",
+                "embodiment": "uncertain", "classification_status": "uncertain",
+                "description": "Appears in the opening presence field but has no Qwen entity classification.",
+                "evidence": [{"scene": 0, "field": "opening", "quote": surface}],
+                "evidence_verified": True, "effective_class": "unresolved", "source": "unresolved_reference",
+            })
+    for scene_no, scene in enumerate(data.get("scenes") or [], 1):
+        if not isinstance(scene, dict):
+            continue
+        for surface in _strings([*(scene.get("on_screen_present") or []), *(scene.get("entry_present") or []), *(scene.get("exit_present") or [])]):
+            if surface and not owners_for(surface):
+                records.append({
+                    "canonical_name": surface, "aliases": [], "entity_class": "unresolved", "semantic_type": "unclassified referenced entity",
+                    "embodiment": "uncertain", "classification_status": "uncertain",
+                    "description": "Appears in a physical-presence field but has no Qwen entity classification.",
+                    "evidence": [{"scene": scene_no, "field": "on_screen_present", "quote": surface}],
+                    "evidence_verified": True, "effective_class": "unresolved", "source": "unresolved_reference",
+                })
+
+    # Cross-check Qwen's semantic registry against the typed physical-presence fields.
+    # A disagreement is not resolved by Python: retain the proposed class, mark it uncertain,
+    # and let the existing semantic audit/review path adjudicate it.
+    for scene_no, scene in enumerate(data.get("scenes") or [], 1):
+        if not isinstance(scene, dict):
+            continue
+        present_surfaces = _strings(scene.get("on_screen_present"))
+        for surface in present_surfaces:
+            for record in owners_for(surface):
+                cls = str(record.get("effective_class", "unresolved"))
+                if cls == "non_embodied_system":
+                    record["classification_status"] = "uncertain"
+                    record["effective_class"] = "unresolved"
+                    warnings.append(
+                        f"ENTITY_CLASS_PRESENCE_CONFLICT: {record['canonical_name']!r} is classified as non_embodied_system "
+                        f"but appears in ON_SCREEN_PRESENT scene {scene_no}; preserved with uncertain effective class"
+                    )
+                elif cls == "physical_character":
+                    cast_surfaces = {normalize_surface(item.get("name")) for item in data.get("cast", []) if isinstance(item, dict)}
+                    if normalize_surface(record["canonical_name"]) not in cast_surfaces:
+                        record["classification_status"] = "uncertain"
+                        record["effective_class"] = "unresolved"
+                        warnings.append(
+                            f"ENTITY_CLASS_CAST_CONFLICT: {record['canonical_name']!r} is present in scene {scene_no} "
+                            "and classified physical_character but is not in CAST; preserved as uncertain"
+                        )
+    for cast_item in data.get("cast") or []:
+        if not isinstance(cast_item, dict):
+            continue
+        for record in owners_for(cast_item.get("name")):
+            cls = str(record.get("effective_class", "unresolved"))
+            if cls not in {"unresolved", "physical_character"}:
+                record["classification_status"] = "uncertain"
+                record["effective_class"] = "unresolved"
+                warnings.append(
+                    f"ENTITY_CLASS_CAST_CONFLICT: {record['canonical_name']!r} is in CAST but Qwen registry proposes "
+                    f"{record.get('entity_class')!r}; preserved without Python choosing either interpretation"
+                )
+
+    # Detect canonical/alias collisions. Keep every record and mark ambiguity; never guess.
+    surfaces: dict[str, list[int]] = defaultdict(list)
+    for index, record in enumerate(records):
+        surfaces[normalize_surface(record["canonical_name"])].append(index)
+        for alias in record["aliases"]:
+            surfaces[normalize_surface(alias)].append(index)
+    for surface, indexes in surfaces.items():
+        unique = sorted(set(indexes))
+        if surface and len(unique) > 1:
+            for index in unique:
+                records[index]["classification_status"] = "uncertain"
+                records[index]["effective_class"] = "unresolved"
+            warnings.append(f"ENTITY_IDENTITY_AMBIGUOUS: {surface!r} maps to multiple entities; all candidates preserved")
+
+    # Assign stable plan-local IDs after alias/collision analysis. IDs are derived from normalized
+    # canonical identity, never used to infer semantic type. Colliding identities remain distinct
+    # and receive deterministic suffixes so no record is silently overwritten.
+    id_counts: dict[str, int] = defaultdict(int)
+    for record in records:
+        digest = hashlib.sha256(normalize_surface(record["canonical_name"]).encode("utf-8")).hexdigest()[:12]
+        id_counts[digest] += 1
+        suffix = f"_{id_counts[digest]}" if id_counts[digest] > 1 else ""
+        record["entity_id"] = f"ent_{digest}{suffix}"
+
+    # Missing/unverified classification is explicitly diagnostic, not a structural rejection.
+    # This is how arbitrary codenames (AI-8, The Oracle, etc.) remain represented until Qwen
+    # can classify them from context in the existing semantic-audit request.
+    for record in records:
+        if effective_entity_class(record) == "unresolved":
+            warnings.append(
+                f"ENTITY_CLASSIFICATION_NEEDS_REVIEW: {record['canonical_name']!r} retained; "
+                f"declared_class={record.get('entity_class')!r}; semantic_type={record.get('semantic_type')!r}; "
+                "Python did not reject, demote or delete this entity"
+            )
+
+    if len(records) > 96:
+        warnings.append(f"ENTITY_REGISTRY_LARGE: {len(records)} records; no records were truncated")
+    return records, list(dict.fromkeys(warnings))
+
+
+def resolve_entity(value: Any, records: list[Mapping[str, Any]]) -> Mapping[str, Any] | None:
+    """Resolve exact canonical name or unique alias; no fuzzy matching or semantic guessing."""
+    key = normalize_surface(value)
+    if not key:
+        return None
+    matches = [record for record in records or [] if key == normalize_surface(record.get("canonical_name"))
+               or key in {normalize_surface(a) for a in record.get("aliases", ()) or ()}]
+    return matches[0] if len(matches) == 1 else None
+
+
+def effective_entity_class(record: Mapping[str, Any] | None) -> str:
+    if not record:
+        return "unresolved"
+    effective = str(record.get("effective_class", "") or "").casefold()
+    if effective in ENTITY_CLASSES:
+        return effective
+    if str(record.get("classification_status", "uncertain")).casefold() == "confirmed" and record.get("evidence_verified"):
+        value = str(record.get("entity_class", "unresolved")).casefold()
+        return value if value in ENTITY_CLASSES else "unresolved"
+    return "unresolved"
