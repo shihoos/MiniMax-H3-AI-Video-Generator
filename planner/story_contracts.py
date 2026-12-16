@@ -27,6 +27,9 @@ from planner.story_blueprint_schema import (
     STORY_PLAN_SCHEMA_VERSION,
     _clean,
 )
+from planner.story_blueprint_schema import (
+    normalize_entity_registry, resolve_entity, effective_entity_class, normalize_surface,
+)
 
 TITLE_RE = re.compile(
     r"^(?:dr|doctor|mr|mrs|ms|miss|prof|professor|captain|capt|colonel|col|"
@@ -208,6 +211,15 @@ class SceneRecord:
         return "; ".join(f"{key.upper()}={self.state[key.upper()]}" for key in SCENE_ORDER if key.upper() in self.state)
 
 
+def _thaw(value: Any) -> Any:
+    """Convert recursively frozen canonical values into JSON-safe detached objects."""
+    if isinstance(value, Mapping):
+        return {str(key): _thaw(item) for key, item in value.items()}
+    if isinstance(value, (tuple, list)):
+        return [_thaw(item) for item in value]
+    return value
+
+
 @dataclass(frozen=True, slots=True, eq=False)
 class StoryPlan:
     """The canonical, immutable story plan. The Architect's JSON is its only source; nothing parses text into it.
@@ -221,29 +233,30 @@ class StoryPlan:
     protagonist: str = ""
     setup_payoff_map: tuple[Mapping[str, Any], ...] = ()
     state_events: tuple[Mapping[str, Any], ...] = ()
+    entity_registry: tuple[Mapping[str, Any], ...] = ()
+    entity_diagnostics: tuple[str, ...] = ()
 
     def to_dict(self) -> dict[str, Any]:
-        """Return a detached JSON-safe canonical snapshot; never serialize the rendered text adapter."""
+        """Return a detached JSON-safe canonical snapshot; never serialize rendered text."""
         return {
             "schema_version": STORY_PLAN_SCHEMA_VERSION,
             "protagonist": self.protagonist,
-            "plot_fields": dict(self.plot_fields),
-            "cast": [
-                {k: (list(v) if isinstance(v, tuple) else v) for k, v in item.items()}
-                for item in self.cast
-            ],
-            "scenes": {str(n): dict(record.state) for n, record in sorted(self.scenes.items())},
-            "setup_payoff_map": [dict(item) for item in self.setup_payoff_map],
-            "state_events": [dict(item) for item in self.state_events],
+            "plot_fields": _thaw(self.plot_fields),
+            "cast": _thaw(self.cast),
+            "scenes": {str(n): _thaw(record.state) for n, record in sorted(self.scenes.items())},
+            "setup_payoff_map": _thaw(self.setup_payoff_map),
+            "state_events": _thaw(self.state_events),
+            "entity_registry": _thaw(self.entity_registry),
+            "entity_diagnostics": list(self.entity_diagnostics),
         }
 
     @classmethod
     def from_dict(cls, payload: Mapping[str, Any]) -> "StoryPlan":
-        """Restore a canonical checkpoint snapshot without parsing rendered blueprint text."""
+        """Restore a canonical snapshot; schema 3.0 migrates with an unverified empty registry."""
         if not isinstance(payload, Mapping):
             raise TypeError("canonical StoryPlan snapshot must be a mapping")
         version = str(payload.get("schema_version", "") or "")
-        if version != STORY_PLAN_SCHEMA_VERSION:
+        if version not in {"3.0", STORY_PLAN_SCHEMA_VERSION}:
             raise RuntimeError(
                 f"StoryPlan checkpoint schema {version!r} is incompatible with {STORY_PLAN_SCHEMA_VERSION!r}."
             )
@@ -251,13 +264,16 @@ class StoryPlan:
         if not isinstance(raw_scenes, Mapping):
             raise TypeError("canonical StoryPlan snapshot scenes must be a mapping")
         states = {int(number): dict(state) for number, state in raw_scenes.items()}
+        diagnostics = list(payload.get("entity_diagnostics", ()) or ())
+        if version == "3.0" and not payload.get("entity_registry"):
+            diagnostics.append("LEGACY_ENTITY_REGISTRY_MISSING: schema 3.0 checkpoint has no semantic entity registry; unresolved references remain preserved")
         return _assemble_plan(
             [dict(item) for item in payload.get("cast", ())],
-            dict(payload.get("plot_fields", {})),
-            states,
+            dict(payload.get("plot_fields", {})), states,
             str(payload.get("protagonist", "") or ""),
             [dict(item) for item in payload.get("setup_payoff_map", ())],
             [dict(item) for item in payload.get("state_events", ())],
+            [dict(item) for item in payload.get("entity_registry", ())], diagnostics,
         )
 
     @property
@@ -271,6 +287,8 @@ class StoryPlan:
             {number: dict(record.state) for number, record in self.scenes.items()},
             self.protagonist,
             [dict(item) for item in self.state_events],
+            [dict(item) for item in self.entity_registry],
+            list(self.entity_diagnostics),
         )
 
     def __str__(self) -> str:
@@ -295,6 +313,8 @@ class StoryPlan:
             dict(self.plot_fields), states, self.protagonist,
             [dict(item) for item in self.setup_payoff_map],
             [dict(item) for item in self.state_events],
+            [dict(item) for item in self.entity_registry],
+            list(self.entity_diagnostics),
         )
 
 
@@ -398,6 +418,10 @@ def build_plan(
     if len(scenes) != scene_count:
         raise RuntimeError(f"Story Architect returned {len(scenes)} scenes; exactly {scene_count} are required.")
     scenes[-1]["next_cause"] = "none"  # the last scene has no next scene, whatever the model wrote
+    entity_registry, entity_warnings = normalize_entity_registry(data, scene_count)
+    plan_entity_diagnostics = list(entity_warnings)
+    if event_diagnostics is not None:
+        event_diagnostics.extend(entity_warnings)
     records, gone = cast_records(data, scenes, scene_count)
     if dropped is not None:
         dropped.extend(gone)
@@ -457,10 +481,9 @@ def build_plan(
         if record["death"]:
             record["fate"] = f"dies in scene {record['death']}"  # the canonical spelling every later contract parses
         record["metadata"] = cast_metadata(record)
-        if _NON_PERSON_KIND_RE.search(f"kind: {record['kind']}") or is_non_person_cast_entry(name, record["metadata"], fields):
-            continue
-        if re.match(r"^(?:the|a|an)\s+\w", name, re.IGNORECASE):
-            continue  # "The Vault": an article-led label is a place or thing, not a named person
+        # The Qwen-authored entity registry is stored with the canonical plan. Any conflict
+        # between it and CAST has already been marked uncertain by normalize_entity_registry;
+        # Python preserves both representations and never chooses a semantic type from names.
         if len(record["wants"]) < 3:
             raise RuntimeError(f"CAST entry {name!r} is missing a specific 'wants' goal.")
         key = re.sub(r"\s+", " ", name).casefold()
@@ -483,6 +506,30 @@ def build_plan(
         record["metadata"] = cast_metadata(record)
 
     states = {number: scene_state(scene) for number, scene in enumerate(scenes, 1)}
+    # Presence entries without a confident physical-character registration are not rejected by Python.
+    # The canonical registry retains them and the Author/auditor can interpret them in narrative context.
+    cast_surface_keys = {
+        normalize_surface(surface)
+        for record in cast for surface in (record["name"], *record.get("aliases", []))
+        if normalize_surface(surface)
+    }
+    for number, scene in enumerate(scenes, 1):
+        for field_name in ("entry_present", "on_screen_present", "exit_present"):
+            for surface in (scene.get(field_name) or []):
+                surface = _clean(surface)
+                if not surface or surface.casefold() in {"none", "nobody", "no one", "empty"}:
+                    continue
+                registry_record = resolve_entity(surface, entity_registry)
+                if normalize_surface(surface) not in cast_surface_keys and (
+                    not registry_record or effective_entity_class(registry_record) != "physical_character"
+                ):
+                    diagnostic = (
+                        f"ENTITY_PRESENCE_REVIEW: scene {number:02d} {field_name.upper()} contains {surface!r}; "
+                        "not confirmed as a physical CAST identity; preserved without Python reclassification"
+                    )
+                    plan_entity_diagnostics.append(diagnostic)
+                    if event_diagnostics is not None:
+                        event_diagnostics.append(diagnostic)
     floor = blueprint_beat_floor(beat_min_words)
     for number, state in states.items():
         text = "; ".join(f"{key.upper()}={state[key.upper()]}" for key in SCENE_ORDER)
@@ -530,12 +577,11 @@ def build_plan(
     state_events = []
     allowed_event_kinds = {
         "object_custody", "object_condition", "knowledge_acquisition",
-        "character_location", "character_fate",
+        "character_location", "character_fate", "system_status", "location_condition", "entity_state",
     }
-    canonical_names = {
-        alias.casefold(): record["name"]
-        for record in cast
-        for alias in [record["name"], *record.get("aliases", [])]
+    cast_canonical = {
+        normalize_surface(alias): record["name"]
+        for record in cast for alias in [record["name"], *record.get("aliases", [])]
     }
     seen_events = set()
     for index, item in enumerate(data.get("state_events") or [], 1):
@@ -550,43 +596,99 @@ def build_plan(
             "to_state": _clean(item.get("to_state")),
             "cause": _clean(item.get("cause")),
         }
-        if event["kind"] in {"object_custody", "object_condition", "knowledge_acquisition"}:
-            # Normalize descriptive labels into stable compact IDs so the same object/fact
-            # cannot silently split into separate ledger entries due to capitalization or spaces.
-            event["entity"] = re.sub(r"[^a-z0-9]+", "_", event["entity"].casefold()).strip("_")[:100]
+        declared_kind = _clean(item.get("declared_kind")).casefold()
+        registry_record = resolve_entity(event["entity"], entity_registry)
+        registry_class = effective_entity_class(registry_record)
+        if registry_record:
+            event["entity"] = str(registry_record.get("canonical_name", event["entity"]))
+            if registry_class == "unresolved":
+                diagnostic = (
+                    f"ENTITY_EVENT_ENTITY_UNRESOLVED: scene {event['scene']:02d} state_events[{index - 1}].entity="
+                    f"{event['entity']!r} kind={event['kind']!r}; entity and transition preserved for Qwen semantic classification"
+                )
+                plan_entity_diagnostics.append(diagnostic)
+                if event_diagnostics is not None:
+                    event_diagnostics.append(diagnostic)
+        original_kind = event["kind"]
+        if original_kind in {"character_fate", "character_location"}:
+            if registry_class == "non_embodied_system":
+                event["kind"] = "system_status"
+                event["declared_kind"] = original_kind
+                diagnostic = (
+                    f"ENTITY_EVENT_NORMALIZED: scene {event['scene']:02d} {event['entity']!r} "
+                    f"{original_kind} -> system_status from Qwen-confirmed entity registry"
+                )
+                plan_entity_diagnostics.append(diagnostic)
+                if event_diagnostics is not None:
+                    event_diagnostics.append(diagnostic)
+            elif registry_class == "location" and original_kind == "character_location":
+                event["kind"] = "location_condition"
+                event["declared_kind"] = original_kind
+            elif registry_class == "physical_character":
+                canonical_character = cast_canonical.get(normalize_surface(event["entity"]))
+                if canonical_character:
+                    event["entity"] = canonical_character
+                else:
+                    event["kind"] = "entity_state"
+                    event["declared_kind"] = original_kind
+                    diagnostic = (
+                        f"ENTITY_CAST_ALIGNMENT_UNCERTAIN: scene {event['scene']:02d} state_events[{index - 1}] "
+                        f"entity={event['entity']!r} is Qwen-classified physical_character but is not in CAST; "
+                        "event preserved as entity_state for semantic review"
+                    )
+                    plan_entity_diagnostics.append(diagnostic)
+                    if event_diagnostics is not None:
+                        event_diagnostics.append(diagnostic)
+            elif registry_class == "non_present_person":
+                # A person can have a fate or known-location transition without physically
+                # appearing in the story. Keep the character event type, but never promote
+                # this entity into the physical CAST.
+                event["entity"] = str(registry_record.get("canonical_name", event["entity"]))
+            else:
+                event["kind"] = "entity_state"
+                event["declared_kind"] = original_kind
+                diagnostic = (
+                    f"ENTITY_REFERENCE_UNRESOLVED: scene {event['scene']:02d} state_events[{index - 1}] "
+                    f"entity={event['entity']!r} declared_kind={original_kind!r}; preserved as entity_state; "
+                    "Python did not guess or reject the entity class"
+                )
+                plan_entity_diagnostics.append(diagnostic)
+                if event_diagnostics is not None:
+                    event_diagnostics.append(diagnostic)
+        elif declared_kind:
+            event["declared_kind"] = declared_kind
         if event["kind"] not in allowed_event_kinds:
             raise RuntimeError(f"state_events item {index} has unsupported kind {event['kind']!r}.")
         if not (1 <= event["scene"] <= scene_count) or not event["entity"] or not event["to_state"] or not event["cause"]:
             raise RuntimeError(f"state_events item {index} is missing a valid scene, entity, resulting state or cause.")
-        if event["actor"]:
-            canonical_actor = canonical_names.get(event["actor"].casefold())
-            if canonical_actor:
-                event["actor"] = canonical_actor
-            elif event_diagnostics is not None:
-                # Actor is an attribution field, not a cast-creation mechanism. Preserve
-                # its authored value (never add it to CAST or drop the whole event), and
-                # expose the unresolved attribution for trace review.
-                event_diagnostics.append(
-                    f"item {index} scene {event['scene']:02d} kind={event['kind']} "
-                    f"actor={event['actor']!r} is not a CAST identity; attribution preserved verbatim"
-                )
-        for state_key in ("from_state", "to_state"):
-            state_value = event[state_key]
-            if state_value.casefold() in canonical_names:
-                event[state_key] = canonical_names[state_value.casefold()]
-        if event["kind"] in {"character_location", "character_fate"}:
-            canonical_entity = canonical_names.get(event["entity"].casefold())
-            if not canonical_entity:
+        actor_record = resolve_entity(event["actor"], entity_registry) if event["actor"] else None
+        if actor_record:
+            actor_surface = str(actor_record.get("canonical_name", event["actor"]))
+            actor_class = effective_entity_class(actor_record)
+            event["actor"] = (
+                cast_canonical.get(normalize_surface(actor_surface), actor_surface)
+                if actor_class == "physical_character" else actor_surface
+            )
+            if actor_class == "unresolved":
                 diagnostic = (
-                    f"STATE_EVENT_ENTITY_UNROSTERED: scene {event['scene']:02d} "
-                    f"state_events[{index - 1}].entity={event['entity']!r} "
-                    f"kind={event['kind']!r}; character_location/character_fate entities "
-                    "must resolve to a canonical CAST identity or alias."
+                    f"ENTITY_ACTOR_UNRESOLVED: scene {event['scene']:02d} state_events[{index - 1}].actor="
+                    f"{event['actor']!r}; attribution preserved verbatim for Qwen semantic classification"
                 )
+                plan_entity_diagnostics.append(diagnostic)
                 if event_diagnostics is not None:
                     event_diagnostics.append(diagnostic)
-                raise RuntimeError(diagnostic)
-            event["entity"] = canonical_entity
+        elif event["actor"]:
+            diagnostic = (
+                f"ENTITY_ACTOR_UNRESOLVED: scene {event['scene']:02d} state_events[{index - 1}].actor="
+                f"{event['actor']!r}; attribution preserved verbatim"
+            )
+            plan_entity_diagnostics.append(diagnostic)
+            if event_diagnostics is not None:
+                event_diagnostics.append(diagnostic)
+        for state_key in ("from_state", "to_state"):
+            state_record = resolve_entity(event[state_key], entity_registry)
+            if state_record:
+                event[state_key] = str(state_record.get("canonical_name", event[state_key]))
         fingerprint = tuple(event.values())
         if fingerprint in seen_events:
             raise RuntimeError(f"state_events contains duplicate transition at item {index}.")
@@ -613,7 +715,7 @@ def build_plan(
     return _assemble_plan(
         [{"name": r["name"], "aliases": list(r["aliases"]), "scenes": list(r["scenes"]), "fate": r["fate"], "metadata": r["metadata"]}
          for r in cast],
-        fields, states, protagonist, setup_payoff_map, state_events,
+        fields, states, protagonist, setup_payoff_map, state_events, entity_registry, plan_entity_diagnostics,
     )
 
 
@@ -630,6 +732,8 @@ def _assemble_plan(
     cast: list[dict[str, Any]], fields: dict[str, str], states: dict[int, dict[str, str]], protagonist: str = "",
     setup_payoff_map: list[dict[str, Any]] | tuple[dict[str, Any], ...] = (),
     state_events: list[dict[str, Any]] | tuple[dict[str, Any], ...] = (),
+    entity_registry: list[dict[str, Any]] | tuple[dict[str, Any], ...] = (),
+    entity_diagnostics: list[str] | tuple[str, ...] = (),
 ) -> StoryPlan:
     """Freeze the normalised plan: a read-only deep copy, so nothing can change it after validation."""
     return StoryPlan(
@@ -639,6 +743,8 @@ def _assemble_plan(
         protagonist=protagonist,
         setup_payoff_map=_freeze(list(setup_payoff_map)),
         state_events=_freeze(list(state_events)),
+        entity_registry=_freeze(list(entity_registry)),
+        entity_diagnostics=tuple(str(item) for item in entity_diagnostics),
     )
 
 
@@ -780,7 +886,7 @@ def validate_blueprint_state_contract(blueprint: StoryPlan, expected_scenes: int
     # semantic realization in prose is checked separately by the Qwen evidence auditor.
     allowed_state_kinds = {
         "object_custody", "object_condition", "knowledge_acquisition",
-        "character_location", "character_fate",
+        "character_location", "character_fate", "system_status", "location_condition", "entity_state",
     }
     previous_custody: dict[str, tuple[int, str]] = {}
     for event in getattr(blueprint, "state_events", ()) or ():
@@ -833,29 +939,44 @@ def validate_blueprint_state_contract(blueprint: StoryPlan, expected_scenes: int
         for surface in _name_surfaces(item["name"], item.get("aliases", []))
     }
     terminal_fates: dict[str, list[int]] = {}
+    unresolved_fates: dict[str, list[int]] = {}
     for event in getattr(blueprint, "state_events", ()) or ():
-        if str(event.get("kind", "")).casefold() != "character_fate":
-            continue
+        kind = str(event.get("kind", "")).casefold()
         target = str(event.get("entity", "") or "").strip()
         state = re.sub(r"[^a-z]+", " ", str(event.get("to_state", "") or "").casefold()).strip()
-        if state in {"dead", "deceased", "killed", "dies"}:
+        is_terminal = state in {"dead", "deceased", "killed", "dies", "destroyed", "terminated", "non functional"}
+        if kind == "character_fate" and is_terminal:
             canonical = cast_by_surface.get(target.casefold())
             if canonical is None:
-                errors.append(f"CHARACTER_FATE_ALIGNMENT: state event references unrostered character {target!r}")
+                # A Qwen-confirmed character fate with a non-roster identity is a semantic/roster
+                # reconciliation issue. Preserve it as a diagnostic rather than letting Python
+                # invent or discard a character.
+                unresolved_fates.setdefault(target.casefold(), []).append(int(event.get("scene", 0) or 0))
                 continue
             terminal_fates.setdefault(canonical["name"].casefold(), []).append(int(event.get("scene", 0) or 0))
+        elif kind == "entity_state" and str(event.get("declared_kind", "")).casefold() == "character_fate" and is_terminal:
+            # The registry or its evidence was uncertain. Keep the event and do not convert that
+            # uncertainty into a fatal CAST mismatch; the Qwen semantic audit can adjudicate it.
+            canonical = cast_by_surface.get(target.casefold())
+            if canonical is not None:
+                unresolved_fates.setdefault(canonical["name"].casefold(), []).append(int(event.get("scene", 0) or 0))
+            else:
+                unresolved_fates.setdefault(target.casefold(), []).append(int(event.get("scene", 0) or 0))
     for item in cast:
         fate = item["fate"].casefold()
-        event_scenes = terminal_fates.get(item["name"].casefold(), [])
+        key = item["name"].casefold()
+        event_scenes = terminal_fates.get(key, [])
+        uncertain_scenes = unresolved_fates.get(key, [])
         if fate.startswith("dies in scene"):
             death_match = re.search(r"\d+", fate)
             death_scene = int(death_match.group(0)) if death_match else 0
             if len(event_scenes) != 1 or event_scenes[0] != death_scene:
-                errors.append(
-                    f"CHARACTER_FATE_ALIGNMENT: CAST death scene {death_scene:02d} for {item['name']!r} "
-                    f"does not match exactly one terminal character_fate event; event scenes={event_scenes}"
-                )
-        elif event_scenes:
+                if not uncertain_scenes:
+                    errors.append(
+                        f"CHARACTER_FATE_ALIGNMENT: CAST death scene {death_scene:02d} for {item['name']!r} "
+                        f"does not match exactly one terminal character_fate event; event scenes={event_scenes}"
+                    )
+        elif event_scenes and not uncertain_scenes:
             errors.append(
                 f"CHARACTER_FATE_ALIGNMENT: CAST says {item['name']!r} survives but a terminal "
                 f"character_fate event marks them dead in scene(s) {event_scenes}"
@@ -877,12 +998,8 @@ def validate_blueprint_state_contract(blueprint: StoryPlan, expected_scenes: int
         if number == expected_scenes and state["NEXT_CAUSE"].casefold() not in {"none", "resolved", "complete", "n/a"}:
             errors.append("scene 12 NEXT_CAUSE must be none/resolved; the final beat must not promise another episode")
 
-        for key in ("ENTRY_PRESENT", "ON_SCREEN_PRESENT", "EXIT_PRESENT"):
-            raw = state[key].casefold()
-            if raw.strip() not in {"none", "nobody", "no one", "empty"}:
-                unknown = _unknown_named_surfaces(state[key], cast)
-                if unknown:
-                    errors.append(f"scene {number:02d} {key} contains unrostered identity: {unknown[0]}")
+        # Do not reject capitalized/unknown surfaces using Python name heuristics. The Qwen-authored
+        # registry retains all such references; unresolved ones are diagnostics for the semantic audit.
         for item in cast:
             on_screen = _name_is_present(state["ON_SCREEN_PRESENT"], item)
             at_entry = _name_is_present(state["ENTRY_PRESENT"], item)
