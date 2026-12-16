@@ -76,7 +76,7 @@ SCENE_STATE_KEYS = (
 
 
 # Printed in the diagnostic artifacts so the code version that ran is unambiguous.
-CONTRACTS_REVISION = "2026-12-13.1.0"
+CONTRACTS_REVISION = "2026-12-16.1.0"
 
 # Hard findings cover structural facts and continuity contradictions: missing/invalid structure,
 # impossible cast state, ungrounded setup/payoff evidence, physical location jumps, and declared key-object
@@ -98,6 +98,9 @@ HARD_FINDING_MARKERS = (
     "unsupported fate metadata",
     "death scene must be included",
     "physical appearances after their planned death",
+    "CAST appearance for",
+    "ON_SCREEN_PRESENT includes",
+    "CHARACTER_FATE_ALIGNMENT",
     "missing state fields",
     "NEXT_CAUSE must be none/resolved",
     "kills ",
@@ -379,14 +382,17 @@ _NONE_LIKE_RE = re.compile(
 )
 
 
-def build_plan(data: dict, scene_count: int, beat_min_words: int, dropped: list[str] | None = None) -> StoryPlan:
+def build_plan(
+    data: dict, scene_count: int, beat_min_words: int, dropped: list[str] | None = None,
+    event_diagnostics: list[str] | None = None,
+) -> StoryPlan:
     """Normalise the Architect's JSON into the canonical plan; nothing is serialised and re-parsed.
 
     This is the single place that enforces the plan's hard shape: the scene count, a named person in the cast with a
-    specific goal and no duplicates, developed plot fields and scene records, and a last scene with no next cause. It
-    also applies the two deterministic implications the old text normaliser carried: a declared death is a physical
-    appearance in its scene, and nobody is on screen after it. Everything the Author and the audit read is rendered
-    from the result once, and the parsers read the structure directly.
+    specific goal and no duplicates, developed plot fields and scene records, and a last scene with no next cause.
+    A declared death contributes its scene to the CAST's expected appearance range, but the function does not invent
+    scene-presence entries: the state contract reports any mismatch for the bounded Architect repair. Everything the
+    Author and the audit read is rendered from the result once, and the parsers read the structure directly.
     """
     scenes = resolve_scenes(data)
     if len(scenes) != scene_count:
@@ -428,9 +434,24 @@ def build_plan(data: dict, scene_count: int, beat_min_words: int, dropped: list[
         if title:
             # Deterministic repair of a formatting slip: the honorific moves from the name into the role.
             honorific = title.group(0).strip()
+            original_name = name
             name = name[title.end():].strip()
             if not name:
                 raise RuntimeError(f"CAST name {record['name']!r} is only a title; give a name.")
+            # Keep the authored form as an alias, but deduplicate aliases by normalized
+            # case-folded text so "dr. Lars Hagen" and "Dr. Lars Hagen" are one identity.
+            normalized_aliases: list[str] = []
+            seen_aliases: set[str] = set()
+            for alias in record.get("aliases", []):
+                alias_text = re.sub(r"\s+", " ", str(alias or "")).strip()
+                alias_key = alias_text.casefold()
+                if alias_text and alias_key not in seen_aliases:
+                    normalized_aliases.append(alias_text)
+                    seen_aliases.add(alias_key)
+            original_key = re.sub(r"\s+", " ", original_name).strip().casefold()
+            if original_key and original_key not in seen_aliases:
+                normalized_aliases.append(original_name)
+            record["aliases"] = normalized_aliases
             record["role"] = f"{record['role']}, addressed as {honorific}" if record["role"] else f"addressed as {honorific}"
             record["name"] = name
         if record["death"]:
@@ -450,12 +471,9 @@ def build_plan(data: dict, scene_count: int, beat_min_words: int, dropped: list[
     if not cast:
         raise RuntimeError("Story Architect CAST line must contain at least one named person.")
 
-    # A declared death is a physical appearance in its scene.
-    for record in cast:
-        if record["death"]:
-            scene = scenes[record["death"] - 1]
-            if not _name_is_present(", ".join(scene["on_screen_present"]), record):
-                scene["on_screen_present"] = list(scene["on_screen_present"]) + [record["name"]]
+    # Do not synthesize scene presence from CAST fate. A death declaration without
+    # a matching physical presence is a cross-record defect that the bounded
+    # Architect patch must repair; silently inserting the name hides the defect.
     for record in cast:
         shown = [n for n, scene in enumerate(scenes, 1) if _name_is_present(", ".join(scene["on_screen_present"]), record)]
         if record["death"]:
@@ -542,9 +560,16 @@ def build_plan(data: dict, scene_count: int, beat_min_words: int, dropped: list[
             raise RuntimeError(f"state_events item {index} is missing a valid scene, entity, resulting state or cause.")
         if event["actor"]:
             canonical_actor = canonical_names.get(event["actor"].casefold())
-            if not canonical_actor:
-                raise RuntimeError(f"state_events item {index} references unrostered actor {event['actor']!r}.")
-            event["actor"] = canonical_actor
+            if canonical_actor:
+                event["actor"] = canonical_actor
+            elif event_diagnostics is not None:
+                # Actor is an attribution field, not a cast-creation mechanism. Preserve
+                # its authored value (never add it to CAST or drop the whole event), and
+                # expose the unresolved attribution for trace review.
+                event_diagnostics.append(
+                    f"item {index} scene {event['scene']:02d} kind={event['kind']} "
+                    f"actor={event['actor']!r} is not a CAST identity; attribution preserved verbatim"
+                )
         for state_key in ("from_state", "to_state"):
             state_value = event[state_key]
             if state_value.casefold() in canonical_names:
@@ -552,7 +577,15 @@ def build_plan(data: dict, scene_count: int, beat_min_words: int, dropped: list[
         if event["kind"] in {"character_location", "character_fate"}:
             canonical_entity = canonical_names.get(event["entity"].casefold())
             if not canonical_entity:
-                raise RuntimeError(f"state_events item {index} references unrostered character {event['entity']!r}.")
+                diagnostic = (
+                    f"STATE_EVENT_ENTITY_UNROSTERED: scene {event['scene']:02d} "
+                    f"state_events[{index - 1}].entity={event['entity']!r} "
+                    f"kind={event['kind']!r}; character_location/character_fate entities "
+                    "must resolve to a canonical CAST identity or alias."
+                )
+                if event_diagnostics is not None:
+                    event_diagnostics.append(diagnostic)
+                raise RuntimeError(diagnostic)
             event["entity"] = canonical_entity
         fingerprint = tuple(event.values())
         if fingerprint in seen_events:
@@ -789,6 +822,44 @@ def validate_blueprint_state_contract(blueprint: StoryPlan, expected_scenes: int
                     errors.append(f"CAST character {item['name']!r} death scene must be included in on-screen scenes")
                 elif any(scene > death_scene for scene in item["scenes"]):
                     errors.append(f"CAST character {item['name']!r} has physical appearances after their planned death")
+
+    # Terminal character fate is a cross-record contract: CAST, the typed fate event,
+    # and the scene presence snapshot must describe the same transition. The auditor
+    # judges whether EVENT prose truly depicts the death; Python checks only that the
+    # structured records agree and that the declared death scene is physically present.
+    cast_by_surface = {
+        surface.casefold(): item
+        for item in cast
+        for surface in _name_surfaces(item["name"], item.get("aliases", []))
+    }
+    terminal_fates: dict[str, list[int]] = {}
+    for event in getattr(blueprint, "state_events", ()) or ():
+        if str(event.get("kind", "")).casefold() != "character_fate":
+            continue
+        target = str(event.get("entity", "") or "").strip()
+        state = re.sub(r"[^a-z]+", " ", str(event.get("to_state", "") or "").casefold()).strip()
+        if state in {"dead", "deceased", "killed", "dies"}:
+            canonical = cast_by_surface.get(target.casefold())
+            if canonical is None:
+                errors.append(f"CHARACTER_FATE_ALIGNMENT: state event references unrostered character {target!r}")
+                continue
+            terminal_fates.setdefault(canonical["name"].casefold(), []).append(int(event.get("scene", 0) or 0))
+    for item in cast:
+        fate = item["fate"].casefold()
+        event_scenes = terminal_fates.get(item["name"].casefold(), [])
+        if fate.startswith("dies in scene"):
+            death_match = re.search(r"\d+", fate)
+            death_scene = int(death_match.group(0)) if death_match else 0
+            if len(event_scenes) != 1 or event_scenes[0] != death_scene:
+                errors.append(
+                    f"CHARACTER_FATE_ALIGNMENT: CAST death scene {death_scene:02d} for {item['name']!r} "
+                    f"does not match exactly one terminal character_fate event; event scenes={event_scenes}"
+                )
+        elif event_scenes:
+            errors.append(
+                f"CHARACTER_FATE_ALIGNMENT: CAST says {item['name']!r} survives but a terminal "
+                f"character_fate event marks them dead in scene(s) {event_scenes}"
+            )
 
     for number in range(1, expected_scenes + 1):
         state = parse_scene_state(beats[number])
