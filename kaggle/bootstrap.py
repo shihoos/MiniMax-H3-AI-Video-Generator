@@ -509,19 +509,48 @@ def _sage_install_is_reusable(runtime: dict, install_dir: Path) -> bool:
         return False
     env = _configure_cuda_environment(library_dirs)
     env["CUDA_VISIBLE_DEVICES"] = "0"
-    probe = subprocess.run(
-        [
-            sys.executable,
-            "-c",
-            f"import sageattention; assert sageattention.__version__ == {expected_version!r}; print(sageattention.__version__)",
-        ],
-        env=env,
-        cwd=str(ROOT),
-        capture_output=True,
-        text=True,
-        check=False,
-    )
-    return probe.returncode == 0
+
+    def _imports() -> bool:
+        probe = subprocess.run(
+            [
+                sys.executable,
+                "-c",
+                f"import sageattention; assert sageattention.__version__ == {expected_version!r}; print(sageattention.__version__)",
+            ],
+            env=env,
+            cwd=str(ROOT),
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        return probe.returncode == 0
+
+    if _imports():
+        return True
+    # The checkout, its stamp and its compiled .so live in /kaggle/working and survive a GPU toggle; the editable-install
+    # registration in the reset system site-packages does not. Re-register the checkout instead of recompiling for minutes.
+    pth = _register_sage_checkout(install_dir)
+    if pth is None:
+        return False
+    if _imports():
+        print(f"[BOOTSTRAP WARM] re-registered the SageAttention checkout without rebuilding ({pth.name})", flush=True)
+        return True
+    try:
+        pth.unlink()
+    except OSError:
+        pass
+    return False
+
+
+def _register_sage_checkout(install_dir: Path, site_dir: Path | None = None) -> Path | None:
+    """Make `import sageattention` resolve to the existing checkout (what an editable install would do)."""
+    try:
+        target = site_dir if site_dir is not None else _site_packages()[0]
+        pth = Path(target) / "h3_sageattention_checkout.pth"
+        pth.write_text(f"{install_dir}\n", encoding="utf-8")
+    except (OSError, IndexError, subprocess.CalledProcessError):
+        return None
+    return pth
 
 def _site_packages() -> list[Path]:
     result = subprocess.run(
