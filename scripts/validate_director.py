@@ -812,7 +812,8 @@ def test_shot_batch_dialogue_references_restore_exact_source_text_and_deduplicat
             {"dialogue_id": "scene_002_d001", "speaker": "Eli Rhee", "text": "Wait."},
         ]},
     ]}, ensure_ascii=False)
-    index, ids = QwenDirector._shot_batch_dialogue_index(payload)
+    index = QwenDirector._shot_batch_dialogue_index(payload)
+    ids = sorted(dialogue_id for scene in index.values() for dialogue_id in scene)
     _assert(ids == ["scene_001_d001", "scene_002_d001"], f"wrong indexed dialogue IDs: {ids}")
     director = QwenDirector.__new__(QwenDirector)
     recovered_events = []
@@ -2533,12 +2534,27 @@ def test_qwen_registry_and_physical_presence_disagreement_is_preserved_for_revie
 
     data = copy.deepcopy(_blueprint_json_from_fixture())
     data["scenes"][5]["on_screen_present"].append("The Oracle")
-    data["entity_registry"] = [{
-        "canonical_name": "The Oracle", "semantic_type": "remote voice system", "aliases": [],
-        "entity_class": "non_embodied_system", "embodiment": "non_embodied", "classification_status": "confirmed",
-        "description": "A remote intelligence that speaks through the station.",
-        "evidence": [{"scene": 6, "field": "on_screen_present", "quote": "The Oracle"}],
-    }]
+    data["scenes"][5]["exit_present"].append("The Oracle")
+    # A physical identity may appear under its approved CAST alias; that is not a class conflict.
+    alias_cast = copy.deepcopy(data["cast"][0])
+    alias_cast["name"] = "K9"
+    alias_cast["aliases"] = ["Unit K-9"]
+    data["cast"].append(alias_cast)
+    data["scenes"][4]["on_screen_present"].append("K9")
+    data["entity_registry"] = [
+        {
+            "canonical_name": "The Oracle", "semantic_type": "remote voice system", "aliases": [],
+            "entity_class": "non_embodied_system", "embodiment": "non_embodied", "classification_status": "confirmed",
+            "description": "A remote intelligence that speaks through the station.",
+            "evidence": [{"scene": 6, "field": "on_screen_present", "quote": "The Oracle"}],
+        },
+        {
+            "canonical_name": "Unit K-9", "semantic_type": "embodied robot", "aliases": ["K9"],
+            "entity_class": "physical_character", "embodiment": "embodied", "classification_status": "confirmed",
+            "description": "An embodied rescue robot.",
+            "evidence": [{"scene": 5, "field": "on_screen_present", "quote": "K9"}],
+        },
+    ]
     plan = build_plan(data, 12, 55)
     entity = next(item for item in plan.entity_registry if item["canonical_name"] == "The Oracle")
     _assert(entity["entity_class"] == "non_embodied_system" and entity["effective_class"] == "non_embodied_system",
@@ -2547,6 +2563,10 @@ def test_qwen_registry_and_physical_presence_disagreement_is_preserved_for_revie
             "Python must not silently delete a scene presence to force agreement with its semantic guess")
     _assert(any("ENTITY_CLASS_PRESENCE_CONFLICT" in item for item in plan.entity_diagnostics),
             "the Qwen-vs-structure disagreement must be recorded for semantic review")
+    _assert(any("EXIT_PRESENT scene 6" in item for item in plan.entity_diagnostics),
+            "exit-presence conflicts must be checked as well as on-screen presence")
+    _assert(not any("Unit K-9" in item and "ENTITY_CLASS_CAST_CONFLICT" in item for item in plan.entity_diagnostics),
+            "a canonical entity represented by an approved CAST alias must not be falsely flagged as missing from CAST")
 
 
 
@@ -4021,6 +4041,146 @@ def test_bounded_fate_patch_repairs_rover_and_hagen_cross_record_timeline_in_one
         raise AssertionError("fate repair must not rewrite an unrelated setup/payoff pair")
 
 
+
+def test_patch_problem_scenes_parses_bracketed_scene_lists():
+    from planner.qwen_director import QwenDirector
+    finding = "Causal event is not anchored to the previous scene's NEXT_CAUSE in scene(s) [09, 11]."
+    _assert(QwenDirector._patch_problem_scenes(finding) == {9, 11},
+            "scene(s) [09, 11] must both be selected for a bounded Architect repair")
+    _assert(QwenDirector._patch_affected_scenes([finding], {}) == [8, 9, 10, 11],
+            "bracketed causal findings must also include each scene's immediate predecessor")
+
+
+def test_lifecycle_patch_resolves_class_conflict_without_rewriting_unrelated_records():
+    import copy
+    import json
+    from planner.config import AI_STORY_MODE
+    from planner.qwen_director import QwenDirector
+    from planner.story_blueprint_schema import normalize_entity_registry
+    from planner.story_contracts import build_plan, validate_blueprint_state_contract
+
+    data = _blueprint_json_from_fixture()
+    drone = {
+        "name": "M-17", "kind": "embodied agent", "role": "Maintenance drone",
+        "wants": "Protect the sealed vault", "pressure": "Its programming conflicts with its physical limits",
+        "voice": "Mechanical", "aliases": ["M17"], "fate": "dies", "death_scene": 9,
+    }
+    data["cast"].append(drone)
+    for number in (5, 6, 7):
+        scene = data["scenes"][number - 1]
+        scene["on_screen_present"].append("M-17")
+        if number < 7:
+            scene["exit_present"].append("M-17")
+    data["scenes"][4]["event"] = "Elena discovers the maintenance drone M-17 guarding the sealed vault and warning her away from the controls."
+    data["scenes"][5]["event"] = "M-17 continues blocking the vault while Elena and Raj struggle through the failing station corridor."
+    duplicated_event = "Elena disables M-17 by overriding its programming and enters the sealed vault to retrieve the experiment data drive."
+    data["scenes"][6]["event"] = duplicated_event
+    data["scenes"][8]["event"] = duplicated_event
+    data["scenes"][6]["purpose"] = "Elena disables M-17 to gain access to the vault."
+    data["scenes"][8]["purpose"] = "Elena disables M-17 and accesses the vault."
+    data["setup_payoff_map"].append({
+        "plant_scene": 7, "plant": "M-17 activates the station lockdown and blocks the vault.",
+        "payoff_scene": 9, "payoff": "Elena disables M-17 to proceed.",
+    })
+    original_unrelated = {
+        "canonical_name": "Ines Vale", "semantic_type": "human", "aliases": [],
+        "entity_class": "physical_character", "embodiment": "embodied", "classification_status": "confirmed",
+        "description": "The harbor surveyor investigating the forged manifest.",
+        "evidence": [{"scene": 1, "field": "opening", "quote": "Ines Vale"}],
+    }
+    original_drone = {
+        "canonical_name": "M-17", "semantic_type": "machine", "aliases": ["M17"],
+        "entity_class": "non_embodied_system", "embodiment": "non_embodied", "classification_status": "confirmed",
+        "description": "A physical maintenance drone guarding the vault.",
+        "evidence": [{"scene": 5, "field": "event", "quote": "M-17"}],
+    }
+    data["entity_registry"] = [copy.deepcopy(original_unrelated), copy.deepcopy(original_drone)]
+    data["state_events"].append({
+        "scene": 9, "kind": "system_status", "entity": "M-17", "actor": "Ines Vale",
+        "from_state": "active", "to_state": "disabled", "cause": "Ines overrides M-17 and disables the drone.",
+    })
+
+    response_scenes = []
+    for number in (5, 6, 7, 9):
+        scene = copy.deepcopy(data["scenes"][number - 1])
+        scene["scene"] = number
+        response_scenes.append(scene)
+    response_scenes[2].update({
+        "purpose": "Ines overrides M-17 and disables the physical drone at the vault controls.",
+        "event": "Ines overrides M-17 programming and disables the physical maintenance drone, ending its blockade of the vault. She enters the chamber and secures the experiment data drive.",
+        "on_screen_present": ["Ines Vale", "M-17"], "exit_present": ["Ines Vale"],
+        "next_cause": "The recovered data forces Ines to examine the hidden experiment records.",
+    })
+    response_scenes[3].update({
+        "purpose": "Ines studies the recovered data drive for evidence about the experiment.",
+        "event": "Ines examines the recovered data drive and discovers that the experiment was deliberately concealed by the station director.",
+        "on_screen_present": ["Ines Vale"], "exit_present": ["Ines Vale"],
+        "next_cause": "The evidence points Ines toward the station director's final transmission.",
+    })
+    response_cast = copy.deepcopy(data["cast"])
+    next(member for member in response_cast if member["name"] == "M-17").update(fate="survives", death_scene=0)
+    response_registry = [copy.deepcopy(original_unrelated), copy.deepcopy(original_drone)]
+    response_registry[0]["description"] = "Incidental rewritten description that must be ignored."
+    response_registry[0]["evidence"] = [{"scene": 9, "field": "event", "quote": "unrelated patch text"}]
+    response_registry[1].update(
+        entity_class="physical_character", embodiment="embodied", classification_status="confirmed"
+    )
+    response_events = copy.deepcopy(data["state_events"])
+    next(event for event in response_events if event["entity"] == "M-17")["scene"] = 7
+    next(event for event in response_events if event["entity"] == "M-17")["cause"] = "Ines overrides M-17 programming and disables the physical maintenance drone."
+    response_map = copy.deepcopy(data["setup_payoff_map"])
+    response_map[-1].update(
+        plant_scene=5, plant="Ines discovers the physical maintenance drone M-17 guarding the vault.",
+        payoff_scene=7, payoff="Ines overrides M-17 and disables the physical drone.",
+    )
+    response = {
+        "scenes": response_scenes, "cast": response_cast, "entity_registry": response_registry,
+        "state_events": response_events, "setup_payoff_map": response_map,
+    }
+    findings = [
+        "CHARACTER_FATE_ALIGNMENT: CAST death scene 09 for 'M-17' does not match exactly one terminal character_fate event; event scenes=[]",
+        "scene 09 CAST appearance for 'M-17' is absent from ON_SCREEN_PRESENT",
+    ]
+    director = QwenDirector.__new__(QwenDirector)
+    director.project_root = ROOT
+    director._trace_dir = None
+    director._architect_patch_calls = 0
+    director._available_output_tokens = lambda *args, **kwargs: (1000, 1000)
+    director._compact_story_context = lambda text, limit: str(text)[:limit]
+    director._emit_progress = lambda *args, **kwargs: None
+    director._stage_seed = lambda *args, **kwargs: 17
+    calls = []
+    director._chat_text = lambda *args, **kwargs: (calls.append(kwargs) or json.dumps(response))
+    director._save_story_run_diagnostics = lambda *args, **kwargs: None
+    repaired = director._patch_scenes_once(
+        AI_STORY_MODE, "A drone guards a sealed vault.", data, findings, validate=False,
+    )
+    _assert(len(calls) == 1, "a registry/CAST conflict must be repaired in one bounded Architect call")
+    repaired_registry = {item["canonical_name"]: item for item in repaired["entity_registry"]}
+    _assert(repaired_registry["Ines Vale"] == original_unrelated,
+            "unrelated entity-registry rewrites from a full replacement array must be discarded")
+    target = {item["canonical_name"]: item for item in normalize_entity_registry(repaired, 12)[0]}["M-17"]
+    _assert(target["entity_class"] == "physical_character" and target.get("consistency_status") != "needs_review",
+            "the selected embodied classification must agree with CAST and physical-presence records")
+    m17_cast = next(item for item in repaired["cast"] if item["name"] == "M-17")
+    _assert(m17_cast["fate"] == "survives" and m17_cast["death_scene"] == 0,
+            "disabling a physical drone must not automatically be treated as its death")
+    terminal = [item for item in repaired["state_events"] if item.get("entity") == "M-17" and item.get("kind") == "system_status"]
+    _assert(len(terminal) == 1 and terminal[0]["scene"] == 7,
+            "the drone's single disabled transition must stay at the actual scene that disables it")
+    _assert(all("M-17" in repaired["scenes"][number - 1]["on_screen_present"] for number in (5, 6, 7))
+            and "M-17" not in repaired["scenes"][6]["exit_present"],
+            "the embodied drone must remain physically present through its disable scene, then exit")
+    _assert(repaired["scenes"][6]["event"] != repaired["scenes"][8]["event"],
+            "the same lifecycle transition must not be repeated in a second scene")
+    pair = next(item for item in repaired["setup_payoff_map"] if "M-17" in item["plant"] + item["payoff"])
+    _assert(pair["plant_scene"] == 5 and pair["payoff_scene"] == 7,
+            "the drone setup/payoff must align with its first appearance and actual disable scene")
+    final_plan = build_plan(repaired, 12, 55)
+    state_issues = validate_blueprint_state_contract(final_plan, 12)
+    _assert(not state_issues, f"the repaired cross-record lifecycle must pass the real state contract: {state_issues!r}")
+
+
 def test_survivor_cast_cannot_have_terminal_dead_state_event():
     from planner.story_contracts import build_plan, split_contract_findings, validate_blueprint_state_contract
 
@@ -4536,6 +4696,8 @@ def test_entity_registry_evidence_is_scene_specific_and_unverified_labels_are_pr
             and ai8["effective_class"] == "non_embodied_system"
             and ai8["evidence_verified"] is False and ai8["evidence_status"] == "unverified",
             "bad evidence coordinates must not demote Qwen's confirmed semantic class")
+    _assert(not ({"source", "evidence_reason", "identity_status"} & set(ai8)),
+            "unused provenance/reason/status fields must not be carried in normalized entity records")
     _assert(any("ENTITY_EVIDENCE_UNVERIFIED" in item for item in warnings),
             "the evidence mismatch must be reported separately from classification")
     from planner.story_blueprint_schema import verify_entity_evidence
@@ -4751,6 +4913,8 @@ def main():
         test_unrostered_non_character_event_actor_is_preserved_and_reported,
         test_unrostered_character_fate_entity_is_preserved_as_unresolved_without_python_rejection,
         test_bounded_fate_patch_repairs_rover_and_hagen_cross_record_timeline_in_one_call,
+        test_patch_problem_scenes_parses_bracketed_scene_lists,
+        test_lifecycle_patch_resolves_class_conflict_without_rewriting_unrelated_records,
         test_survivor_cast_cannot_have_terminal_dead_state_event,
         test_fate_patch_schema_returns_cast_and_state_ledger_together,
         test_fate_repair_preserves_non_fate_state_events_and_canonical_cast_identity,
