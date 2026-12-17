@@ -664,6 +664,18 @@ def build_plan(
             raise RuntimeError(f"state_events item {index} has unsupported kind {event['kind']!r}.")
         if not (1 <= event["scene"] <= scene_count) or not event["entity"] or not event["to_state"] or not event["cause"]:
             raise RuntimeError(f"state_events item {index} is missing a valid scene, entity, resulting state or cause.")
+        if event["kind"] in {"character_fate", "system_status"} or str(event.get("declared_kind", "")).casefold() in {"character_fate", "system_status"}:
+            anchored, method = anchor_lifecycle_cause(event["cause"], states[event["scene"]].get("EVENT", ""))
+            if method and anchored != event["cause"]:
+                diagnostic = (
+                    f"STATE_EVENT_CAUSE_ANCHORED: scene {event['scene']:02d} state_events[{index - 1}] "
+                    f"{event['kind']} for {event['entity']!r}: cause re-anchored to the exact same-scene EVENT quote "
+                    f"({method}); original={event['cause']!r}; anchored={anchored!r}"
+                )
+                plan_entity_diagnostics.append(diagnostic)
+                if event_diagnostics is not None:
+                    event_diagnostics.append(diagnostic)
+                event["cause"] = anchored
         actor_record = resolve_entity(event["actor"], entity_registry) if event["actor"] else None
         if actor_record:
             actor_surface = str(actor_record.get("canonical_name", event["actor"]))
@@ -841,6 +853,73 @@ _PLOT_GENERIC_ANCHORS = {
     "control", "archive", "archives", "laboratory", "laboratories", "lab", "arctic",
     "storm", "experiment", "instability", "unstable", "result", "results", "consequence",
 }
+
+
+_ANCHOR_STOPWORDS = frozenset({
+    "the", "and", "for", "with", "from", "that", "this", "his", "her", "its", "their", "them", "then",
+    "into", "onto", "over", "under", "about", "after", "before", "while", "when", "than", "are", "was",
+    "were", "been", "being", "has", "have", "had", "who", "whom", "which", "not", "but", "out", "off",
+})
+_ANCHOR_TRIM = " \t\r\n\"'\u201c\u201d\u2018\u2019.!?,:;\u2026"
+LIFECYCLE_CAUSE_ANCHOR_MIN_COVERAGE = 0.6
+LIFECYCLE_CAUSE_ANCHOR_MIN_MARGIN = 0.15
+LIFECYCLE_CAUSE_MAX_CHARS = 180  # matches the Architect schema maxLength for state_events.cause
+
+
+def _anchor_tokens(text: str) -> set[str]:
+    """Content-word stems (5-char prefixes) used only to locate WHICH sentence a paraphrased cause points at."""
+    tokens: set[str] = set()
+    for word in re.findall(r"[a-z0-9]+", str(text or "").casefold()):
+        if len(word) >= 3 and word not in _ANCHOR_STOPWORDS:
+            tokens.add(word[:5])
+    return tokens
+
+
+def anchor_lifecycle_cause(cause: str, event_text: str) -> tuple[str, str]:
+    """Re-anchor a character_fate/system_status ``cause`` to a literal quote of the same scene's EVENT.
+
+    The Architect contract requires ``cause`` to be an exact contiguous substring of the assigned scene's
+    EVENT. Small models routinely emit the right idea with a trailing period, different case or a light
+    paraphrase ("Elena escapes ... with Thorne." vs EVENT "Elena and Thorne escape ..."). That is a
+    quote-pointer defect, not a story defect, so it is repaired here without a model call:
+
+    1. punctuation/case/whitespace-only difference -> use the EVENT's own text for that span;
+    2. light paraphrase -> use the single EVENT sentence that clearly covers the cause's content words.
+
+    Nothing is invented: the returned text is always a literal slice of ``event_text``. If the cause points
+    at another scene's content (low overlap with this EVENT) or is ambiguous, it is returned unchanged and
+    the hard STATE_EVENT_CAUSE_ALIGNMENT finding stays in force. Whether the quote truly depicts the
+    transition remains the Qwen semantic audit's job.
+
+    Returns (cause, method) where method is "" when nothing changed.
+    """
+    cause = str(cause or "").strip()
+    event_text = str(event_text or "").strip()
+    if not cause or not event_text or cause in event_text:
+        return cause, ""
+    core = cause.strip(_ANCHOR_TRIM)
+    words = core.split()
+    if len(words) >= 3:
+        pattern = r"\s+".join(re.escape(part) for part in words)
+        match = re.search(pattern, event_text, re.IGNORECASE)
+        if match and len(match.group(0)) <= LIFECYCLE_CAUSE_MAX_CHARS:
+            return match.group(0), "punctuation_or_case"
+    cause_tokens = _anchor_tokens(cause)
+    if len(cause_tokens) < 3:
+        return cause, ""
+    sentences = [s.strip() for s in re.split(r"(?<=[.!?])\s+", event_text) if s.strip()]
+    scored = sorted(
+        ((len(cause_tokens & _anchor_tokens(s)) / len(cause_tokens), index) for index, s in enumerate(sentences)),
+        reverse=True,
+    )
+    if not scored or scored[0][0] < LIFECYCLE_CAUSE_ANCHOR_MIN_COVERAGE:
+        return cause, ""
+    if len(scored) > 1 and scored[0][0] - scored[1][0] < LIFECYCLE_CAUSE_ANCHOR_MIN_MARGIN:
+        return cause, ""
+    best = sentences[scored[0][1]]
+    if best not in event_text or len(best) > LIFECYCLE_CAUSE_MAX_CHARS:
+        return cause, ""
+    return best, "sentence_overlap"
 
 
 def validate_blueprint_state_contract(blueprint: StoryPlan, expected_scenes: int = 12) -> list[str]:
