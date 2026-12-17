@@ -530,8 +530,9 @@ class QwenDirectorPromptMixin:
               area, building or room; weather/forces such as a storm are `other`, not a location. Do not invent a physical object
               from a resource/pressure phrase unless a scene explicitly uses or reveals it. `other` is valid for a clear uncommon
               type; `unresolved` is only for genuine ambiguity. Preserve every entity, alias and state even when evidence is uncertain.
-              Evidence must be an exact contiguous substring from ONE source field/item: CAST/opening use scene=0; presence
-              arrays quote one item; event/purpose/next_cause/scene_location/state_event quote the same scene and field.
+              Evidence must be an exact contiguous substring from ONE source field/item: CAST/opening/plot_field use scene=0;
+              scene numbers are ONE-BASED (scene=1 is the first scene, scene={n} is the last); never use zero-based list indices.
+              Presence arrays quote one item; event/purpose/next_cause/scene_location/state_event quote the same numbered scene and field.
               Never combine fields/items, paraphrase or cite another scene. Case/whitespace differences are immaterial;
               invalid evidence means `unverified`, not an invalid semantic class.
             - `state_events`: at most 10 plot-critical transitions with scene, kind, entity, actor, from_state, to_state, cause.
