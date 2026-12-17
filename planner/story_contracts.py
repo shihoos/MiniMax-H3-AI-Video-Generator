@@ -79,7 +79,7 @@ SCENE_STATE_KEYS = (
 
 
 # Printed in the diagnostic artifacts so the code version that ran is unambiguous.
-CONTRACTS_REVISION = "2026-12-16.1.0"
+CONTRACTS_REVISION = "2026-12-17.1.0"
 
 # Hard findings cover structural facts and continuity contradictions: missing/invalid structure,
 # impossible cast state, ungrounded setup/payoff evidence, physical location jumps, and declared key-object
@@ -104,6 +104,7 @@ HARD_FINDING_MARKERS = (
     "CAST appearance for",
     "ON_SCREEN_PRESENT includes",
     "CHARACTER_FATE_ALIGNMENT",
+    "STATE_EVENT_CAUSE_ALIGNMENT",
     "missing state fields",
     "NEXT_CAUSE must be none/resolved",
     "kills ",
@@ -891,13 +892,35 @@ def validate_blueprint_state_contract(blueprint: StoryPlan, expected_scenes: int
         "character_location", "character_fate", "system_status", "location_condition", "entity_state",
     }
     previous_custody: dict[str, tuple[int, str]] = {}
-    for event in getattr(blueprint, "state_events", ()) or ():
+    state_events = list(getattr(blueprint, "state_events", ()) or ())
+    for event_index, event in enumerate(state_events):
         kind = str(event.get("kind", "")).casefold()
         scene_number = int(event.get("scene", 0) or 0)
         entity = str(event.get("entity", "") or "").strip()
         if kind not in allowed_state_kinds or not (1 <= scene_number <= expected_scenes) or not entity:
             errors.append(f"STATE_EVENT_INVALID: invalid kind, scene or entity in {dict(event)!r}")
             continue
+        # Character/system lifecycle evidence is a hard same-scene contract. The Architect
+        # prompt already requires a literal EVENT quote; enforce it here so a fate ledger
+        # cannot pass merely because its scene number and terminal state happen to align.
+        # This is deliberately limited to lifecycle kinds; other sparse ledger domains keep
+        # their existing semantic-review policy.
+        if kind in {"character_fate", "system_status"} or str(event.get("declared_kind", "")).casefold() in {"character_fate", "system_status"}:
+            cause = str(event.get("cause", "") or "").strip()
+            scene_event = parse_scene_state(beats[scene_number]).get("EVENT", "") if scene_number in beats else ""
+            if cause and cause not in scene_event:
+                other_scenes = [
+                    number for number, beat in beats.items()
+                    if number != scene_number and cause in parse_scene_state(beat).get("EVENT", "")
+                ]
+                relocation = (
+                    "; exact cause text appears in scene(s) [" + ", ".join(f"{n:02d}" for n in other_scenes) + "]"
+                    if other_scenes else ""
+                )
+                errors.append(
+                    f"STATE_EVENT_CAUSE_ALIGNMENT: state_events[{event_index}] {kind} for {entity!r} "
+                    f"cause is not an exact contiguous substring of EVENT in scene {scene_number:02d}{relocation}"
+                )
         if kind == "object_custody":
             key = entity.casefold()
             from_state = str(event.get("from_state", "") or "").strip().casefold()
