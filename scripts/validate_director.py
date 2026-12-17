@@ -4091,8 +4091,8 @@ def test_fate_repair_preserves_non_fate_state_events_and_canonical_cast_identity
         "scene 06 CAST appearance for 'Rover' is absent from ON_SCREEN_PRESENT",
         "scene 07 CAST fate says 'Dr. Lars Hagen' dies here but EXIT_PRESENT still includes them",
         "scene 08 ON_SCREEN_PRESENT includes 'Dr. Lars Hagen', but the CAST scene list omits it",
-    ], {"setup_payoff_map": []})[0][1] is True,
-        "fate repair batches must include the linked CAST/state-event/map correction")
+    ], {"setup_payoff_map": []})[0][1] is False,
+        "fate-only repair with no linked payoff must not request a map rewrite")
 
 def test_second_real_failure_surnames_call_signs_final_cause_and_connectors():
     from planner.config import DIRECTOR_STORY_SCENES as N
@@ -4344,7 +4344,7 @@ def test_story_vs_story_contradiction_needs_two_exact_quotes_the_earlier_from_an
         validate_story_audit_result, format_story_audit_feedback, story_audit_schema, AUDIT_CODES,
     )
     _assert("STORY_CONTRADICTION" in AUDIT_CODES, "the audit must be able to report story-vs-story contradictions")
-    _assert(story_audit_schema(12)["properties"]["findings"]["maxItems"] == 4, "four findings keep the reply inside its token budget")
+    _assert(story_audit_schema(12)["properties"]["findings"]["maxItems"] == 6, "six findings cover multiple independent story/plan defects")
     story = "\n\n".join(
         f"Scene {n}. " + ("The night is moonless and Ines wears a red coat." if n == 2 else
                           "Under the noon sun Ines wipes her brow." if n == 6 else f"Ines walks corridor number {n}.")
@@ -4372,9 +4372,9 @@ def test_unverified_audit_is_recorded_not_passed_and_state_event_cap_is_reported
     from planner.qwen_director import QwenDirector
     from planner.story_blueprint_schema import STATE_EVENT_LIMIT, blueprint_response_format
     source = inspect.getsource(QwenDirector._generate_story_once_impl)
-    _assert('audit_ran and getattr(self, "_last_story_semantic_audit", {}).get("status") == "unverified_findings"' in source
-            and "was not semantically verified" in source,
-            "an audit whose findings failed evidence verification must be recorded as not verified")
+    _assert('audit_status in {"review", "unverified_findings"}' in source
+            and "was not semantically verified" in source and "_author_needs_review" in source,
+            "review/unverified audit results must be recorded in needs_review, not silently passed")
     schema = json.dumps(blueprint_response_format(12), sort_keys=True)
     _assert(f'"maxItems": {STATE_EVENT_LIMIT}' in schema, "the schema cap must come from the reported limit")
     _assert("architect_state_events" in inspect.getsource(QwenDirector._save_story_run_diagnostics),
@@ -4436,7 +4436,7 @@ def test_story_semantic_audit_schema_is_strict_and_batched():
     from planner.story_semantic_audit import story_audit_schema, story_audit_system_prompt
     schema = story_audit_schema(12)
     _assert(schema["additionalProperties"] is False
-            and schema["properties"]["findings"]["maxItems"] == 4
+            and schema["properties"]["findings"]["maxItems"] == 6
             and schema["properties"]["findings"]["items"]["additionalProperties"] is False
             and schema["properties"]["entity_assessments"]["maxItems"] == 24
             and "entity_assessments" in schema["required"],
