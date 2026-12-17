@@ -2697,6 +2697,8 @@ def test_architect_prompt_requires_distinct_scene_ladder_and_cross_record_fate_c
         "every event is a concrete, causal mini-sequence",
         "if cast says survives, the event/resolution must show how they survive",
         "every setup/payoff plant is actually established in its declared plant-scene event",
+        "scene numbers are one-based",
+        "never use zero-based list indices",
     ):
         _assert(required in prompt, f"Architect prompt is missing the focused story-quality rule: {required}")
 
@@ -3969,8 +3971,10 @@ def test_bounded_fate_patch_repairs_rover_and_hagen_cross_record_timeline_in_one
     for event in revised_events:
         if event["kind"] == "character_fate" and event["entity"] == "Rover":
             event["scene"] = 7
+            event["cause"] = "Rover dies from its injuries, and Elena is forced to continue alone."
         elif event["kind"] == "character_fate" and event["entity"] == "Dr. Lars Hagen":
             event["scene"] = 8
+            event["cause"] = "Dr. Hagen is trapped in a collapsing section of the station and is killed."
     revised_map = copy.deepcopy(data["setup_payoff_map"])
     revised_map[0]["payoff_scene"] = 7
     patch_response = {
@@ -4040,6 +4044,191 @@ def test_bounded_fate_patch_repairs_rover_and_hagen_cross_record_timeline_in_one
     else:
         raise AssertionError("fate repair must not rewrite an unrelated setup/payoff pair")
 
+
+
+def test_lifecycle_event_cause_must_quote_its_own_scene_event():
+    from planner.story_contracts import build_plan, validate_blueprint_state_contract
+
+    data = _blueprint_json_from_fixture()
+    data["scenes"][4]["event"] = "Ines Vale is killed when the remote Vault AI seals the climate vault."
+    data["cast"][0]["fate"] = "dies"
+    data["cast"][0]["death_scene"] = 5
+    data["state_events"] = [{
+        "scene": 5, "kind": "character_fate", "entity": "Ines Vale", "actor": "Ines Vale",
+        "from_state": "alive", "to_state": "dead",
+        "cause": "Ines Vale is killed when the remote Vault AI seals the climate vault.",
+    }]
+    valid_findings = validate_blueprint_state_contract(build_plan(data, 12, 55), 12)
+    _assert(not any("STATE_EVENT_CAUSE_ALIGNMENT" in item for item in valid_findings),
+            f"a same-scene exact lifecycle quote must pass: {valid_findings!r}")
+
+    wrong_scene = _blueprint_json_from_fixture()
+    wrong_scene["scenes"][4]["event"] = "The crew checks the climate vault before opening the next room."
+    wrong_scene["scenes"][5]["event"] = "Ines Vale dies when the remote Vault AI seals the climate vault."
+    wrong_scene["cast"][0]["fate"] = "dies"
+    wrong_scene["cast"][0]["death_scene"] = 5
+    wrong_scene["state_events"] = [{
+        "scene": 5, "kind": "character_fate", "entity": "Ines Vale", "actor": "Ines Vale",
+        "from_state": "alive", "to_state": "dead",
+        "cause": "Ines Vale dies when the remote Vault AI seals the climate vault.",
+    }]
+    # Put the exact cause in scene 6, not in the event's declared scene 5.
+    findings = validate_blueprint_state_contract(build_plan(wrong_scene, 12, 55), 12)
+    _assert(any("STATE_EVENT_CAUSE_ALIGNMENT" in item and "scene 05" in item and "scene(s) [05]" not in item
+                and "scene(s) [06]" in item for item in findings),
+            f"a cause copied from a different scene must identify its true source and remain a hard finding: {findings!r}")
+
+
+def test_cause_quote_only_patch_does_not_reopen_an_already_aligned_death():
+    from planner.qwen_director import QwenDirector, AI_STORY_MODE
+
+    data = _blueprint_json_from_fixture()
+    data["cast"][0]["fate"] = "dies"
+    data["cast"][0]["death_scene"] = 5
+    data["state_events"] = [{
+        "scene": 5, "kind": "character_fate", "entity": "Ines Vale", "actor": "Ines Vale",
+        "from_state": "alive", "to_state": "dead", "cause": "A stale cause quotation from another scene.",
+    }]
+    finding = (
+        "STATE_EVENT_CAUSE_ALIGNMENT: state_events[0] character_fate for 'Ines Vale' "
+        "cause is not an exact contiguous substring of EVENT in scene 05"
+    )
+
+    class PromptCaptured(Exception):
+        pass
+
+    director = QwenDirector.__new__(QwenDirector)
+    director._available_output_tokens = lambda *args, **kwargs: (1000, 1000)
+    director._compact_story_context = lambda text, limit: str(text)[:limit]
+    director._emit_progress = lambda *args, **kwargs: None
+    director._stage_seed = lambda *args, **kwargs: 17
+    director._chat_text = lambda system, user, **kwargs: (_ for _ in ()).throw(PromptCaptured((system, user)))
+
+    try:
+        director._patch_scenes_once(
+            AI_STORY_MODE, "A surveyor uncovers a sealed climate vault.", data, [finding],
+            scope=[5], validate=False,
+        )
+    except PromptCaptured as captured:
+        system_prompt, user_prompt = captured.args[0]
+    else:
+        raise AssertionError("the prompt capture hook was not reached")
+
+    _assert("PHYSICAL CHARACTER DEATH RECONCILIATION" not in user_prompt,
+            "a cause-quote-only finding must not trigger a full physical-death rewrite")
+    _assert("CURRENT CAST DECLARATION" not in user_prompt,
+            "an already-aligned death must not be reintroduced as a scene-level death defect")
+    _assert("exact contiguous substring" in system_prompt,
+            "the generic same-scene lifecycle cause rule must still guide the quote repair")
+
+
+def test_confirmed_remote_system_patch_merges_registry_subset_and_removes_cast_presence():
+    import copy
+    import json
+    from planner.qwen_director import QwenDirector, AI_STORY_MODE
+    from planner.story_blueprint_schema import normalize_entity_registry
+
+    data = _blueprint_json_from_fixture()
+    data["cast"].append({
+        "name": "Vault AI", "kind": "embodied agent", "role": "Station security system",
+        "wants": "Maintain vault integrity", "pressure": "The shutdown is imminent",
+        "voice": "Mechanical", "aliases": ["AI", "Vault System"], "fate": "dies", "death_scene": 10,
+    })
+    data["scenes"][1]["event"] += " The Vault AI's voice is heard through the intercom, warning Ines to stop."
+    ai_quote = "The Vault AI's voice is heard through the intercom, warning Ines to stop."
+    data["scenes"][9]["event"] += " The Vault AI is destroyed in the shutdown."
+    data["scenes"][9]["on_screen_present"].append("Vault AI")
+    data["scenes"][9]["exit_present"].append("Vault AI")
+    data["entity_registry"] = [
+        {
+            "canonical_name": "Vault AI", "semantic_type": "embodied agent",
+            "aliases": ["AI", "Vault System"], "entity_class": "non_embodied_system",
+            "embodiment": "non_embodied", "classification_status": "confirmed",
+            "description": "Remote station security and maintenance system.",
+            "evidence": [{"scene": 2, "field": "event", "quote": ai_quote}],
+        },
+        {
+            "canonical_name": "Harbor Archive", "semantic_type": "location", "aliases": [],
+            "entity_class": "location", "embodiment": "non_embodied", "classification_status": "confirmed",
+            "description": "The station archive.", "evidence": [],
+        },
+        {
+            "canonical_name": "Original Shipping Ledger", "semantic_type": "object", "aliases": [],
+            "entity_class": "object", "embodiment": "non_embodied", "classification_status": "confirmed",
+            "description": "The original harbor shipping ledger.", "evidence": [],
+        },
+    ]
+    data["state_events"].append({
+        "scene": 10, "kind": "system_status", "entity": "Vault AI", "actor": "Vault AI",
+        "from_state": "active", "to_state": "destroyed", "cause": "The Vault AI is destroyed in the shutdown.",
+    })
+    normalized, _ = normalize_entity_registry(data, 12)
+    ai = next(item for item in normalized if item["canonical_name"] == "Vault AI")
+    _assert(ai.get("consistency_status") == "needs_review",
+            "the fixture must exercise a confirmed non-embodied class conflicting with CAST and physical presence")
+
+    findings = [
+        "CHARACTER_FATE_ALIGNMENT: CAST death scene 10 for 'Vault AI' does not match exactly one terminal character_fate event; event scenes=[]",
+        "scene 10 CAST appearance for 'Vault AI' is absent from ON_SCREEN_PRESENT",
+    ]
+    patch_cast = copy.deepcopy(data["cast"])
+    patch_events = copy.deepcopy(data["state_events"])
+    patch_registry = [copy.deepcopy(data["entity_registry"][0])]
+    patch_registry[0]["semantic_type"] = "non_embodied_system"
+    patch_response = {
+        "scenes": [{
+            "scene": 10,
+            **{key: copy.deepcopy(data["scenes"][9][key]) for key in (
+                "purpose", "event", "exit_location", "on_screen_present", "exit_present", "next_cause"
+            )},
+        }],
+        "cast": patch_cast,  # Deliberately echo the remote system; the application must canonicalize it away.
+        "state_events": patch_events,
+        "entity_registry": patch_registry,  # Only the target record, not the full registry.
+    }
+
+    director = QwenDirector.__new__(QwenDirector)
+    director.project_root = ROOT
+    director._trace_dir = None
+    director._architect_patch_calls = 0
+    director._available_output_tokens = lambda *args, **kwargs: (1000, 1000)
+    director._compact_story_context = lambda text, limit: str(text)[:limit]
+    director._emit_progress = lambda *args, **kwargs: None
+    director._stage_seed = lambda *args, **kwargs: 17
+    calls = []
+    director._chat_text = lambda *args, **kwargs: (calls.append((args, kwargs)) or json.dumps(patch_response))
+    director._save_story_run_diagnostics = lambda *args, **kwargs: None
+    _assert(not director._lifecycle_map_needs_patch(data, findings),
+            "a confirmed non-embodied system shutdown must not trigger a character-death payoff map patch")
+    patched = director._patch_scenes_once(
+        AI_STORY_MODE, "A surveyor uncovers a sealed climate vault.", data, findings,
+        scope=[10], validate=False,
+    )
+    _assert(len(calls) == 1, "remote-system reconciliation must fit in one Architect patch request")
+    system_prompt, user_prompt = calls[0][0][:2]
+    _assert("PHYSICAL CHARACTER DEATH RECONCILIATION" not in user_prompt,
+            "a confirmed remote system must not receive physical-character death instructions")
+    _assert("Vault AI" in user_prompt and "ENTITY CLASS/LIFECYCLE RECONCILIATION" in system_prompt
+            and "system_status" in system_prompt + user_prompt,
+            "the remote system must instead be handled by the system lifecycle rules")
+    schema = calls[0][1]["response_format"]["json_schema"]["schema"]
+    registry_array = schema["properties"]["entity_registry"]
+    _assert(registry_array["minItems"] == registry_array["maxItems"] == 1,
+            "the patch schema must request exactly one targeted registry record")
+    _assert(len(patched["entity_registry"]) == 3
+            and {item["canonical_name"] for item in patched["entity_registry"]} == {
+                "Vault AI", "Harbor Archive", "Original Shipping Ledger"
+            }, "the application must merge the targeted record and preserve all unrelated registry identities")
+    _assert([item["name"] for item in patched["cast"]] == ["Ines Vale"],
+            f"a confirmed non-embodied system must not remain in physical CAST: {patched['cast']!r}")
+    _assert("Vault AI" not in patched["scenes"][9]["on_screen_present"]
+            and "Vault AI" not in patched["scenes"][9]["exit_present"],
+            "a confirmed remote system must be removed from physical presence snapshots")
+    _assert(patched["entity_registry"][0]["semantic_type"] == "non_embodied_system",
+            "a contradictory semantic_type label must be corrected alongside the confirmed non-embodied class")
+    _assert(any(item["entity"] == "Vault AI" and item["kind"] == "system_status"
+                and item["to_state"] == "destroyed" for item in patched["state_events"]),
+            "the system's terminal system_status transition must be preserved")
 
 
 def test_patch_problem_scenes_parses_bracketed_scene_lists():
@@ -4781,6 +4970,9 @@ def main():
         test_unrostered_non_character_event_actor_is_preserved_and_reported,
         test_unrostered_character_fate_entity_is_preserved_as_unresolved_without_python_rejection,
         test_bounded_fate_patch_repairs_rover_and_hagen_cross_record_timeline_in_one_call,
+        test_lifecycle_event_cause_must_quote_its_own_scene_event,
+        test_cause_quote_only_patch_does_not_reopen_an_already_aligned_death,
+        test_confirmed_remote_system_patch_merges_registry_subset_and_removes_cast_presence,
         test_patch_problem_scenes_parses_bracketed_scene_lists,
         test_survivor_cast_cannot_have_terminal_dead_state_event,
         test_fate_patch_schema_returns_cast_and_state_ledger_together,
