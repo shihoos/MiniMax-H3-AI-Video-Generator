@@ -2500,6 +2500,72 @@ class QwenDirector(
     _PATCH_SCENE_FIELDS = ("purpose", "event", "exit_location", "on_screen_present", "exit_present", "next_cause")
 
     @staticmethod
+    def _repair_conflict_evidence_anchors(data: dict, targets: list[dict], total: int) -> list[str]:
+        """Make a repaired classification's evidence anchors verifiable WITHOUT discarding the whole patch.
+
+        The Architect often invents an evidence quote that is not in the plan (surfaced as
+        ENTITY_EVIDENCE_UNVERIFIED) and a repair that copies it used to void every other correct fix in the
+        same response. Only the quote POINTER is repaired here; the Qwen-confirmed class/embodiment is never
+        touched, and every quote written back is a literal slice of the plan text and re-verified:
+
+        1. an unverified anchor is snapped to the real sentence of its own scene/field it paraphrases;
+        2. if no anchor survives, the earliest EVENT sentence that names the entity (or an alias) is used.
+
+        If neither yields a verifiable anchor the record is left as-is and the caller's hard check still fails.
+        """
+        from planner.story_blueprint_schema import _source_text
+        from planner.story_contracts import anchor_lifecycle_cause, split_event_sentences
+
+        notes: list[str] = []
+        registry = [item for item in (data.get("entity_registry") or []) if isinstance(item, dict)]
+        by_name = {normalize_surface(item.get("canonical_name")): item for item in registry}
+        for target in targets:
+            record = by_name.get(normalize_surface(target.get("canonical_name")))
+            if record is None:
+                continue
+            surfaces = [s for s in dict.fromkeys(str(v).strip() for v in target.get("surfaces", [])) if len(s) >= 2]
+            patterns = [
+                re.compile(r"(?<!\w)" + re.escape(surface) + r"(?!\w)", re.IGNORECASE if len(surface) > 3 else 0)
+                for surface in surfaces
+            ]
+            kept: list[dict] = []
+            for anchor in [a for a in (record.get("evidence") or []) if isinstance(a, dict)]:
+                if verify_entity_evidence(data, [anchor], total)[0]:
+                    kept.append(anchor)
+                    continue
+                try:
+                    scene = int(anchor.get("scene", 0) or 0)
+                except (TypeError, ValueError):
+                    continue
+                field = str(anchor.get("field", "") or "").strip().casefold()
+                source = _source_text(data, scene, field) if 0 <= scene <= total else ""
+                quote, method = anchor_lifecycle_cause(str(anchor.get("quote", "") or ""), source)
+                candidate = {**anchor, "quote": quote[:240]}
+                # An evidence anchor must actually name the entity; a merely similar sentence is not evidence.
+                if method and any(p.search(quote) for p in patterns) and verify_entity_evidence(data, [candidate], total)[0]:
+                    kept.append(candidate)
+                    notes.append(f"{target['canonical_name']}: anchor snapped to scene {scene} {field} ({method})")
+            if not kept:
+                found = None
+                for pattern in patterns:
+                    for number in range(1, total + 1):
+                        for sentence in split_event_sentences(_source_text(data, number, "event")):
+                            candidate = {"scene": number, "field": "event", "quote": sentence.strip()[:240]}
+                            if sentence.strip() and pattern.search(sentence) and verify_entity_evidence(data, [candidate], total)[0]:
+                                found = candidate
+                                break
+                        if found:
+                            break
+                    if found:
+                        break
+                if found:
+                    kept.append(found)
+                    notes.append(f"{target['canonical_name']}: anchor located in scene {found['scene']} event (entity mention)")
+            if kept:
+                record["evidence"] = kept[:3]
+        return notes
+
+    @staticmethod
     def _patch_problem_scenes(problem: str) -> set[int]:
         text = str(problem or "")
         values = {int(value) for value in re.findall(r"\bscenes?\s+0*(\d+)", text, re.I)}
@@ -3760,6 +3826,8 @@ class QwenDirector(
             for key in ("entry_location", "entry_present"):
                 scene.pop(key, None)
         if classification_conflict_targets:
+            for note in self._repair_conflict_evidence_anchors(data, classification_conflict_targets, total):
+                print(f"[QWEN] story_architecture evidence_anchor_repaired {note}", flush=True)
             normalized_candidate, _ = normalize_entity_registry(data, total)
             candidate_by_name = {
                 normalize_surface(item.get("canonical_name")): item for item in normalized_candidate
