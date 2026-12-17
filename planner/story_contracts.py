@@ -866,6 +866,20 @@ LIFECYCLE_CAUSE_ANCHOR_MIN_MARGIN = 0.15
 LIFECYCLE_CAUSE_MAX_CHARS = 180  # matches the Architect schema maxLength for state_events.cause
 
 
+_SENTENCE_SPLIT_RE = re.compile(
+    r"(?<=[.!?])"
+    + "".join(rf"(?<!\b{abbr}\.)" for abbr in (
+        "Dr", "Mr", "Mrs", "Ms", "Prof", "St", "Capt", "Col", "Lt", "Gen", "Sgt", "Mt", "Jr", "Sr", "Cmdr", "Maj",
+    ))
+    + r"\s+"
+)
+
+
+def split_event_sentences(text: str) -> list[str]:
+    """Sentence split that does not break after honorifics ("Dr. Hale"); every piece is a literal slice of ``text``."""
+    return [part.strip() for part in _SENTENCE_SPLIT_RE.split(str(text or "")) if part.strip()]
+
+
 def _anchor_tokens(text: str) -> set[str]:
     """Content-word stems (5-char prefixes) used only to locate WHICH sentence a paraphrased cause points at."""
     tokens: set[str] = set()
@@ -907,7 +921,7 @@ def anchor_lifecycle_cause(cause: str, event_text: str) -> tuple[str, str]:
     cause_tokens = _anchor_tokens(cause)
     if len(cause_tokens) < 3:
         return cause, ""
-    sentences = [s.strip() for s in re.split(r"(?<=[.!?])\s+", event_text) if s.strip()]
+    sentences = split_event_sentences(event_text)
     scored = sorted(
         ((len(cause_tokens & _anchor_tokens(s)) / len(cause_tokens), index) for index, s in enumerate(sentences)),
         reverse=True,
