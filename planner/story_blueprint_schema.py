@@ -16,6 +16,7 @@ from collections import defaultdict
 from typing import Any, Mapping
 
 STORY_PLAN_SCHEMA_VERSION = "3.1"
+_EVIDENCE_FIELD_SEPARATOR = "\u241e"
 
 PLOT_TEXT_FIELDS = (
     "logline", "protagonist_goal", "opposition", "pressure", "story_engine", "reversal",
@@ -598,27 +599,32 @@ def _source_text(data: Mapping[str, Any], scene: int, field: str) -> str:
     scenes = data.get("scenes") if isinstance(data.get("scenes"), list) else []
     opening = data.get("opening") if isinstance(data.get("opening"), dict) else {}
     if field == "opening":
-        return " ".join([str(opening.get("location", "") or ""), *_strings(opening.get("present"))])
+        return _EVIDENCE_FIELD_SEPARATOR.join(
+            [str(opening.get("location", "") or ""), *_strings(opening.get("present"))]
+        )
     if field == "cast":
         chunks: list[str] = []
         for item in data.get("cast") or []:
             if isinstance(item, dict):
-                for key in ("name", "kind", "role", "wants", "pressure", "voice"):
-                    chunks.append(str(item.get(key, "") or ""))
+                chunks.extend(str(item.get(key, "") or "") for key in ("name", "kind", "role", "wants", "pressure", "voice"))
                 chunks.extend(_strings(item.get("aliases")))
-        return " ".join(chunks)
+        return _EVIDENCE_FIELD_SEPARATOR.join(chunks)
     if field == "entry_location":
+        if 1 <= scene <= len(scenes) and isinstance(scenes[scene - 1], dict) and scenes[scene - 1].get("entry_location"):
+            return str(scenes[scene - 1].get("entry_location") or "")
         if scene <= 1:
             return str(opening.get("location", "") or "")
         if 1 < scene <= len(scenes):
             previous = scenes[scene - 2]
             return str(previous.get("exit_location", "") or "") if isinstance(previous, dict) else ""
     if field == "entry_present":
+        if 1 <= scene <= len(scenes) and isinstance(scenes[scene - 1], dict) and scenes[scene - 1].get("entry_present"):
+            return _EVIDENCE_FIELD_SEPARATOR.join(_strings(scenes[scene - 1].get("entry_present")))
         if scene <= 1:
-            return " ".join(_strings(opening.get("present")))
+            return _EVIDENCE_FIELD_SEPARATOR.join(_strings(opening.get("present")))
         if 1 < scene <= len(scenes):
             previous = scenes[scene - 2]
-            return " ".join(_strings(previous.get("exit_present"))) if isinstance(previous, dict) else ""
+            return _EVIDENCE_FIELD_SEPARATOR.join(_strings(previous.get("exit_present"))) if isinstance(previous, dict) else ""
     if field == "state_event":
         chunks = []
         for item in data.get("state_events") or []:
@@ -633,9 +639,9 @@ def _source_text(data: Mapping[str, Any], scene: int, field: str) -> str:
             chunks.extend(str(item.get(key, "") or "") for key in (
                 "entity", "actor", "from_state", "to_state", "cause", "kind"
             ))
-        return " ".join(chunks)
+        return _EVIDENCE_FIELD_SEPARATOR.join(chunks)
     if field == "plot_field":
-        return " ".join(str(data.get(key, "") or "") for key in (
+        return _EVIDENCE_FIELD_SEPARATOR.join(str(data.get(key, "") or "") for key in (
             "logline", "protagonist_goal", "opposition", "pressure", "story_engine",
             "reversal", "climax_choice", "resolution", "relationships", "named_entities", "key_objects",
         ))
@@ -643,7 +649,7 @@ def _source_text(data: Mapping[str, Any], scene: int, field: str) -> str:
         item = scenes[scene - 1]
         if isinstance(item, dict):
             if field in {"on_screen_present", "exit_present"}:
-                return " ".join(_strings(item.get(field)))
+                return _EVIDENCE_FIELD_SEPARATOR.join(_strings(item.get(field)))
             if field == "scene_location":
                 return str(item.get("exit_location", "") or "")
             return str(item.get(field, "") or "")
@@ -679,9 +685,9 @@ def verify_entity_evidence(data: Mapping[str, Any], evidence: Any, scene_count: 
             failures.append(f"evidence {index} has invalid scene/field/quote scope")
             continue
         source = _source_text(data, scene, field)
-        compact_source = re.sub(r"\s+", " ", source).strip()
-        compact_quote = re.sub(r"\s+", " ", quote).strip()
-        if quote in source or (compact_quote and compact_quote in compact_source):
+        compact_source = re.sub(r"\s+", " ", source).strip().casefold()
+        compact_quote = re.sub(r"\s+", " ", quote).strip().casefold()
+        if compact_quote and compact_quote in compact_source:
             verified += 1
         else:
             failures.append(f"evidence {index} quote is not present in {field} scene={scene}")
@@ -989,6 +995,33 @@ def normalize_entity_registry(data: Mapping[str, Any], scene_count: int) -> tupl
 
     if len(records) > 96:
         warnings.append(f"ENTITY_REGISTRY_LARGE: {len(records)} records; no records were truncated")
+    raw_key_objects = data.get("key_objects")
+    key_objects = [item.strip() for item in re.split(r"[,;|\n]", raw_key_objects) if item.strip()] if isinstance(raw_key_objects, str) else _strings(raw_key_objects)
+    if len(key_objects) == 1 and key_objects[0].casefold() in {"none", "n/a", "null"}:
+        key_objects = []
+    object_source = " ".join(
+        str(value or "")
+        for value in [
+            *(data.get("opening", {}) or {}).values(),
+            *[
+                scene.get(field, "")
+                for scene in (data.get("scenes", []) or []) if isinstance(scene, dict)
+                for field in ("purpose", "event", "next_cause", "scene_location", "entry_location", "exit_location", "on_screen_present", "entry_present", "exit_present")
+            ],
+            *(data.get("state_events", []) or []),
+        ]
+    ).casefold()
+    for item in key_objects:
+        words = re.findall(r"[a-z0-9]+", item.casefold())
+        head = words[-1] if words else ""
+        if head.endswith("ies"):
+            head = head[:-3] + "y"
+        elif head.endswith("s") and not head.endswith(("ss", "us", "is")):
+            head = head[:-1]
+        if head and not re.search(r"(?<!\w)" + re.escape(head) + r"(?!\w)", object_source):
+            warnings.append(
+                f"ENTITY_REFERENCE_UNRESOLVED: key object {item!r} has no matching scene/opening/state-event reference; remove it or dramatize its use."
+            )
     return records, list(dict.fromkeys(warnings))
 
 
