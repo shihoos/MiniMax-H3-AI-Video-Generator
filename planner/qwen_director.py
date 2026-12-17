@@ -3078,7 +3078,7 @@ class QwenDirector(
                     bucket |= {"purpose", "event"}
                 if re.search(r"next_cause|handoff", low):
                     bucket |= {"event", "next_cause"}
-                if re.search(r"cast fate|dies here|presence|exit_present|on_screen_present|physical appearances|character_fate_alignment", low):
+                if re.search(r"cast fate|cast appearance|dies here|presence|exit_present|on_screen_present|physical appearances|character_fate_alignment", low):
                     bucket |= {"purpose", "event", "exit_present", "on_screen_present"}
                 if "state_event_cause_alignment" in low:
                     bucket.add("event")
@@ -3393,6 +3393,19 @@ class QwenDirector(
             and str(event.get("kind", "")).casefold() in {"character_fate", "system_status"}
             and normalize_surface(event.get("entity"))
         )
+        # Presence/fate findings also identify a sparse CAST/ledger repair target.
+        # The model may return only the affected CAST member and state event; do not
+        # mistake that targeted response for a replacement of the entire roster/ledger.
+        for problem in problems:
+            if "CAST appearance for" not in str(problem) and "CAST fate says" not in str(problem):
+                continue
+            for member in raw_cast:
+                name = str(member.get("name", "") or "").strip()
+                if name and re.search(r"(?<!\\w)" + re.escape(name) + r"(?!\\w)", str(problem), re.I):
+                    for surface in [name, *(member.get("aliases") or [])]:
+                        key = normalize_surface(surface)
+                        if key:
+                            target_surface_keys.add(key)
         if include_character_state:
             new_cast = (patch or {}).get("cast")
             new_state_events = (patch or {}).get("state_events")
@@ -3509,19 +3522,21 @@ class QwenDirector(
                     # Remove only existing CAST records that resolve through this entity's
                     # canonical name or aliases; CAST may legitimately use an alias.
                     removable_system_cast.update(target.get("cast_keys", []))
-            expected_cast_names = set(old_cast_by_name) - removable_system_cast
-            returned_non_system_cast = set(new_cast_by_name) - removable_system_cast
-            if returned_non_system_cast != expected_cast_names:
-                missing = sorted(expected_cast_names - returned_non_system_cast)
-                extra = sorted(returned_non_system_cast - expected_cast_names)
-                raise RuntimeError(
-                    f"Lifecycle repair CAST membership disagrees with Qwen's confirmed entity classes; "
-                    f"missing={missing}, unexpected={extra}. Only confirmed non-embodied systems may leave physical CAST."
-                )
-            # The model may echo a confirmed remote system in CAST despite explicit instructions.
-            # Its class is already Qwen-confirmed in the source registry, so omit it deterministically.
-            new_cast = [item for item in new_cast if normalize_surface(item.get("name")) not in removable_system_cast]
-            new_cast_by_name = {normalize_surface(item.get("name")): item for item in new_cast}
+            # CAST is a sparse patch: merge returned members into the original roster.
+            # Omitted characters are preserved; only registry-confirmed remote systems
+            # may be removed. This matches the scene-patch contract and avoids rejecting
+            # a valid one-character repair because Qwen did not echo unrelated CAST rows.
+            merged_cast_by_name = dict(old_cast_by_name)
+            for key, revised in new_cast_by_name.items():
+                merged_cast_by_name[key] = revised
+            if set(merged_cast_by_name) - set(old_cast_by_name):
+                raise RuntimeError("Lifecycle repair added a new CAST identity; additions are not allowed in a fate repair.")
+            merged_cast_by_name = {
+                key: value for key, value in merged_cast_by_name.items()
+                if key not in removable_system_cast
+            }
+            new_cast_by_name = merged_cast_by_name
+            new_cast = list(new_cast_by_name.values())
 
             for canonical_key, revised in new_cast_by_name.items():
                 original = old_cast_by_name[canonical_key]
@@ -3552,21 +3567,59 @@ class QwenDirector(
                     })
 
             old_events = [item for item in (data.get("state_events") or []) if isinstance(item, dict)]
-            new_events = [item for item in new_state_events if isinstance(item, dict)]
-            if len(new_events) != len(new_state_events):
+            patch_events = [item for item in new_state_events if isinstance(item, dict)]
+            if len(patch_events) != len(new_state_events):
                 raise RuntimeError("Lifecycle repair returned a malformed state_events record.")
 
             mutable_surfaces = set(target_surface_keys)
             for change in changed_deaths:
                 mutable_surfaces.update(normalize_surface(value) for value in change["surfaces"] if normalize_surface(value))
-            def is_mutable_entity_event(event: dict) -> bool:
-                return normalize_surface(event.get("entity")) in mutable_surfaces
+
             def event_fingerprint(event: dict) -> str:
                 return json.dumps(event, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
-            old_unrelated_events = sorted(event_fingerprint(item) for item in old_events if not is_mutable_entity_event(item))
-            new_unrelated_events = sorted(event_fingerprint(item) for item in new_events if not is_mutable_entity_event(item))
-            if old_unrelated_events != new_unrelated_events:
-                raise RuntimeError("Fate repair modified unrelated state_events item(s); unrelated ledger entries must remain exact.")
+
+            # Merge sparse event updates by entity + kind + state transition. Preserve
+            # every untouched ledger row. A patch may not alter an unrelated entity.
+            new_events = list(old_events)
+            for revised_event in patch_events:
+                entity_key = normalize_surface(revised_event.get("entity"))
+                if not entity_key:
+                    raise RuntimeError("Lifecycle repair returned a state event without an entity.")
+                if entity_key not in mutable_surfaces:
+                    if event_fingerprint(revised_event) in {event_fingerprint(item) for item in old_events}:
+                        continue
+                    raise RuntimeError(
+                        f"Fate repair modified unrelated state_events item(s) for {revised_event.get('entity')!r}; unrelated ledger entries must remain exact."
+                    )
+                kind_key = str(revised_event.get("kind", "")).casefold()
+                from_key = normalize_surface(revised_event.get("from_state"))
+                to_key = normalize_surface(revised_event.get("to_state"))
+                exact_transition = [
+                    index for index, old_event in enumerate(new_events)
+                    if normalize_surface(old_event.get("entity")) == entity_key
+                    and str(old_event.get("kind", "")).casefold() == kind_key
+                    and normalize_surface(old_event.get("from_state")) == from_key
+                    and normalize_surface(old_event.get("to_state")) == to_key
+                ]
+                same_kind = [
+                    index for index, old_event in enumerate(new_events)
+                    if normalize_surface(old_event.get("entity")) == entity_key
+                    and str(old_event.get("kind", "")).casefold() == kind_key
+                ]
+                if len(exact_transition) == 1:
+                    new_events[exact_transition[0]] = revised_event
+                elif len(exact_transition) > 1:
+                    raise RuntimeError("Lifecycle repair found duplicate state-event transition identities.")
+                elif len(same_kind) == 1:
+                    new_events[same_kind[0]] = revised_event
+                elif not same_kind:
+                    new_events.append(revised_event)
+                else:
+                    raise RuntimeError(
+                        f"Lifecycle repair cannot safely identify which {kind_key} event to replace for {revised_event.get('entity')!r}."
+                    )
+            if len(new_events) > STATE_EVENT_LIMIT:
+                raise RuntimeError(f"Merged lifecycle repair exceeds the {STATE_EVENT_LIMIT}-event state ledger cap.")
 
             shutdown_states = {"offline", "inactive", "disabled", "deactivated", "shutdown", "shut down"}
             terminal_states = shutdown_states | {
@@ -3720,6 +3773,39 @@ class QwenDirector(
                     target[key] = [str(v).strip() for v in (value or []) if str(v).strip()]
                 elif str(value or "").strip():
                     target[key] = str(value).strip()
+        # A terminal character is visible during the death scene, but cannot remain
+        # in that scene's EXIT_PRESENT snapshot. Apply this invariant only when CAST
+        # and exactly one terminal fate event agree on the same scene.
+        terminal_death_by_surface: dict[str, int] = {}
+        for member in data.get("cast") or []:
+            if not isinstance(member, dict) or str(member.get("fate", "")).casefold() != "dies":
+                continue
+            try:
+                death_scene = int(member.get("death_scene") or 0)
+            except (TypeError, ValueError):
+                continue
+            matching_terminal = [
+                event for event in (data.get("state_events") or [])
+                if isinstance(event, dict)
+                and normalize_surface(event.get("entity")) in {
+                    normalize_surface(value) for value in [member.get("name"), *(member.get("aliases") or [])]
+                }
+                and str(event.get("kind", "")).casefold() == "character_fate"
+                and re.sub(r"[\\W_]+", " ", str(event.get("to_state", "")).casefold()).strip()
+                    in {"dead", "deceased", "killed", "dies"}
+                and int(event.get("scene", 0) or 0) == death_scene
+            ]
+            if death_scene and len(matching_terminal) == 1:
+                for surface in [member.get("name"), *(member.get("aliases") or [])]:
+                    key = normalize_surface(surface)
+                    if key:
+                        terminal_death_by_surface[key] = death_scene
+        for surface_key, death_scene in terminal_death_by_surface.items():
+            exit_values = data["scenes"][death_scene - 1].get("exit_present") or []
+            data["scenes"][death_scene - 1]["exit_present"] = [
+                value for value in exit_values if normalize_surface(value) != surface_key
+            ]
+
         for key, value in ((patch or {}).get("plot_fields") or {}).items():
             if key in plot_fields and str(value or "").strip():
                 data[key] = str(value).strip()
