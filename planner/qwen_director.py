@@ -2500,175 +2500,8 @@ class QwenDirector(
     _PATCH_SCENE_FIELDS = ("purpose", "event", "exit_location", "on_screen_present", "exit_present", "next_cause")
 
     @staticmethod
-    def _structured_cast_repair_targets(data: dict, total: int, problems: list[str]) -> tuple[dict[int, set[str]], set[str], set[str]]:
-        """Derive CAST repair scope from typed CAST, fate-ledger and scene-state records.
-
-        No validator-message parsing, regex identity matching, entity inference, or semantic
-        scene editing occurs here. Qwen remains the authority for every returned correction.
-        """
-        from planner.story_blueprint_schema import resolve_scenes
-
-        plan = QwenDirector._build_plan(data, total)
-        cast_rows = parse_cast(plan)
-        scenes = resolve_scenes(data)
-        state_events = [item for item in (data.get("state_events") or []) if isinstance(item, dict)]
-        requested_fields: dict[int, set[str]] = {}
-        target_surfaces: set[str] = set()
-        death_target_keys: set[str] = set()
-        terminal_states = {"dead", "deceased", "killed", "dies", "destroyed", "terminated", "non functional"}
-        explicit_presence_finding = any(
-            marker in str(problem).casefold()
-            for problem in problems
-            for marker in ("physical appearances after their planned death", "on_screen_present includes", "cast appearance for")
-        )
-
-        for member in cast_rows:
-            surfaces = [member.get("name"), *(member.get("aliases") or [])]
-            surface_keys = {normalize_surface(value) for value in surfaces if normalize_surface(value)}
-            if not surface_keys:
-                continue
-            canonical_key = normalize_surface(member.get("name"))
-            has_presence_mismatch = False
-
-            for number in member.get("scenes", []):
-                number = int(number)
-                if not (1 <= number <= len(scenes)):
-                    continue
-                visible = {normalize_surface(value) for value in (scenes[number - 1].get("on_screen_present") or [])}
-                if not (surface_keys & visible):
-                    requested_fields.setdefault(number, set()).add("on_screen_present")
-                    target_surfaces.update(surface_keys)
-                    has_presence_mismatch = True
-
-            fate_parts = str(member.get("fate", "") or "").casefold().split()
-            declared_death_scene = 0
-            if len(fate_parts) == 4 and fate_parts[:3] == ["dies", "in", "scene"] and fate_parts[3].isdigit():
-                declared_death_scene = int(fate_parts[3])
-            terminal_events = [
-                event for event in state_events
-                if normalize_surface(event.get("entity")) in surface_keys
-                and str(event.get("kind", "")).casefold() == "character_fate"
-                and normalize_surface(event.get("to_state")) in {normalize_surface(value) for value in terminal_states}
-            ]
-            terminal_scenes = [int(event.get("scene", 0) or 0) for event in terminal_events]
-            if declared_death_scene > 0:
-                for number, scene in enumerate(scenes, 1):
-                    visible = {normalize_surface(value) for value in (scene.get("on_screen_present") or [])}
-                    exiting = {normalize_surface(value) for value in (scene.get("exit_present") or [])}
-                    if number > declared_death_scene and surface_keys & visible:
-                        requested_fields.setdefault(number, set()).add("event")
-                        if surface_keys & exiting:
-                            requested_fields[number].add("exit_present")
-                        target_surfaces.update(surface_keys)
-            post_death_presence = (
-                declared_death_scene > 0
-                and any(
-                    surface_keys & {normalize_surface(value) for value in (scene.get("on_screen_present") or []) + (scene.get("exit_present") or [])}
-                    for scene in scenes[declared_death_scene:]
-                )
-            )
-            has_fate_mismatch = (
-                (declared_death_scene > 0 and (len(terminal_scenes) != 1 or terminal_scenes[0] != declared_death_scene))
-                or (str(member.get("fate", "")).casefold() in {"survives", "alive"} and bool(terminal_scenes))
-            )
-            death_repair_target = (
-                has_fate_mismatch
-                or (has_presence_mismatch and str(member.get("fate", "")).casefold().startswith("dies"))
-                or (post_death_presence and explicit_presence_finding)
-            )
-            if death_repair_target:
-                death_target_keys.update(surface_keys)
-                target_surfaces.update(surface_keys)
-            if (has_fate_mismatch or (post_death_presence and explicit_presence_finding)) and declared_death_scene > 0:
-                requested_fields.setdefault(declared_death_scene, set()).add("event")
-                if surface_keys & {normalize_surface(value) for value in (scenes[declared_death_scene - 1].get("exit_present") or [])}:
-                    requested_fields[declared_death_scene].add("exit_present")
-                if surface_keys & {normalize_surface(value) for value in (scenes[declared_death_scene - 1].get("on_screen_present") or [])}:
-                    requested_fields[declared_death_scene].add("on_screen_present")
-
-        return requested_fields, target_surfaces, death_target_keys
-
-    @staticmethod
-    def _repair_conflict_evidence_anchors(data: dict, targets: list[dict], total: int) -> list[str]:
-        """Make a repaired classification's evidence anchors verifiable WITHOUT discarding the whole patch.
-
-        The Architect often invents an evidence quote that is not in the plan (surfaced as
-        ENTITY_EVIDENCE_UNVERIFIED) and a repair that copies it used to void every other correct fix in the
-        same response. Only the quote POINTER is repaired here; the Qwen-confirmed class/embodiment is never
-        touched, and every quote written back is a literal slice of the plan text and re-verified:
-
-        1. an unverified anchor is snapped to the real sentence of its own scene/field it paraphrases;
-        2. if no anchor survives, the earliest EVENT sentence that names the entity (or an alias) is used.
-
-        If neither yields a verifiable anchor the record is left as-is and the caller's hard check still fails.
-        """
-        from planner.story_blueprint_schema import _source_text
-        from planner.story_contracts import anchor_lifecycle_cause, split_event_sentences
-
-        notes: list[str] = []
-        registry = [item for item in (data.get("entity_registry") or []) if isinstance(item, dict)]
-        by_name = {normalize_surface(item.get("canonical_name")): item for item in registry}
-        for target in targets:
-            record = by_name.get(normalize_surface(target.get("canonical_name")))
-            if record is None:
-                continue
-            surfaces = [s for s in dict.fromkeys(str(v).strip() for v in target.get("surfaces", [])) if len(s) >= 2]
-            patterns = [
-                re.compile(r"(?<!\w)" + re.escape(surface) + r"(?!\w)", re.IGNORECASE if len(surface) > 3 else 0)
-                for surface in surfaces
-            ]
-            kept: list[dict] = []
-            for anchor in [a for a in (record.get("evidence") or []) if isinstance(a, dict)]:
-                if verify_entity_evidence(data, [anchor], total)[0]:
-                    kept.append(anchor)
-                    continue
-                try:
-                    scene = int(anchor.get("scene", 0) or 0)
-                except (TypeError, ValueError):
-                    continue
-                field = str(anchor.get("field", "") or "").strip().casefold()
-                source = _source_text(data, scene, field) if 0 <= scene <= total else ""
-                quote, method = anchor_lifecycle_cause(str(anchor.get("quote", "") or ""), source)
-                candidate = {**anchor, "quote": quote[:240]}
-                # An evidence anchor must actually name the entity; a merely similar sentence is not evidence.
-                if method and any(p.search(quote) for p in patterns) and verify_entity_evidence(data, [candidate], total)[0]:
-                    kept.append(candidate)
-                    notes.append(f"{target['canonical_name']}: anchor snapped to scene {scene} {field} ({method})")
-            if not kept:
-                found = None
-                for pattern in patterns:
-                    for number in range(1, total + 1):
-                        for sentence in split_event_sentences(_source_text(data, number, "event")):
-                            candidate = {"scene": number, "field": "event", "quote": sentence.strip()[:240]}
-                            if sentence.strip() and pattern.search(sentence) and verify_entity_evidence(data, [candidate], total)[0]:
-                                found = candidate
-                                break
-                        if found:
-                            break
-                    if found:
-                        break
-                if found:
-                    kept.append(found)
-                    notes.append(f"{target['canonical_name']}: anchor located in scene {found['scene']} event (entity mention)")
-            if kept:
-                record["evidence"] = kept[:3]
-        return notes
-
-    @staticmethod
     def _patch_problem_scenes(problem: str) -> set[int]:
         text = str(problem or "")
-        lowered = text.casefold()
-        if "cast appearance for" in lowered or "on_screen_present includes" in lowered:
-            marker = "cast appearance for" if "cast appearance for" in lowered else "on_screen_present includes"
-            marker_index = lowered.find(marker)
-            prefix = text[:marker_index]
-            tokens = prefix.strip().split()
-            if len(tokens) >= 2 and tokens[-2].casefold() == "scene":
-                try:
-                    number = int(tokens[-1].strip(" .:()[]"))
-                    return {number}
-                except ValueError:
-                    return set()
         values = {int(value) for value in re.findall(r"\bscenes?\s+0*(\d+)", text, re.I)}
         values.update(int(value) for value in re.findall(r"\bS0*(\d+)\b", text))
         for group in re.findall(r"\bscene\s*\(?s\)?\s*\[([0-9,\s]+)\]", text, re.I):
@@ -3088,11 +2921,8 @@ class QwenDirector(
                                 cleaned.append(finding)
 
         lifecycle_targets = non_embodied_targets + classification_conflict_targets
-        structured_presence_fields, structured_presence_surfaces, death_repair_surface_keys = (
-            self._structured_cast_repair_targets(data, total, problems)
-        )
         fate_markers = (
-            "CAST fate says", "ON_SCREEN_PRESENT includes",
+            "CAST appearance for", "CAST fate says", "ON_SCREEN_PRESENT includes",
             "physical appearances after their planned death",
             "death scene must be included", "CHARACTER_FATE_ALIGNMENT", "character_fate",
             "ENTITY_CLASS_CAST_CONFLICT", "ENTITY_CLASS_PRESENCE_CONFLICT",
@@ -3100,7 +2930,7 @@ class QwenDirector(
         )
         # A registry-confirmed non-embodied system represented in CAST/presence is
         # intrinsically a cross-record lifecycle repair, even if the validator wording varies.
-        include_character_state = bool(non_embodied_targets or classification_conflict_targets or structured_presence_fields) or any(
+        include_character_state = bool(non_embodied_targets or classification_conflict_targets) or any(
             marker.casefold() in str(problem).casefold()
             for problem in problems for marker in fate_markers
         )
@@ -3108,6 +2938,19 @@ class QwenDirector(
         # Only give full death-reconciliation instructions to characters named by an actual
         # death-alignment finding. A cause-quote-only finding needs the generic exact-quote
         # rule below, not a fresh rewrite of an already-correct death.
+        death_alignment_markers = (
+            "character_fate_alignment", "cast fate says", "death scene must be included",
+            "physical appearances after their planned death", "dies here",
+        )
+        death_repair_surface_keys = {
+            normalize_surface(member.get("name")) for member in raw_cast
+            if str(member.get("fate", "")).casefold() == "dies"
+            and any(
+                any(marker in finding.casefold() for marker in death_alignment_markers)
+                and normalize_surface(member.get("name")) in normalize_surface(finding)
+                for finding in cleaned
+            )
+        }
         map_needs_patch = self._lifecycle_map_needs_patch(data, problems)
         if not affected and not plot_fields and not map_needs_patch:
             raise RuntimeError(
@@ -3160,8 +3003,6 @@ class QwenDirector(
                 )
             return notes
 
-        # CAST repair targets were derived from typed plan records above.
-
         allowed_by_scene: dict[int, set[str]] = {}
         for item in cleaned:
             low = item.casefold()
@@ -3171,13 +3012,7 @@ class QwenDirector(
                     bucket |= {"purpose", "event"}
                 if re.search(r"next_cause|handoff", low):
                     bucket |= {"event", "next_cause"}
-                if (
-                    "cast fate says" in low
-                    or "dies here" in low
-                    or "character_fate_alignment" in low
-                    or "physical appearances after" in low
-                    or "boundary presence" in low
-                ):
+                if re.search(r"cast fate|dies here|presence|exit_present|on_screen_present|physical appearances|character_fate_alignment", low):
                     bucket |= {"purpose", "event", "exit_present", "on_screen_present"}
                 if "state_event_cause_alignment" in low:
                     bucket.add("event")
@@ -3185,11 +3020,6 @@ class QwenDirector(
                     bucket.add("event")
                 if "duplicate_scene_event" in low:
                     bucket |= {"purpose", "event", "next_cause"}
-        for number, fields in structured_presence_fields.items():
-            allowed_by_scene.setdefault(number, set()).update(fields)
-            if number not in affected:
-                affected.append(number)
-        affected.sort()
         for pair in data.get("setup_payoff_map") or []:
             if map_needs_patch and isinstance(pair, dict):
                 for key in ("plant_scene", "payoff_scene"):
@@ -3346,8 +3176,7 @@ class QwenDirector(
             "SETUP_PAYOFF_MAP finding exists or an existing character-death payoff names this target and points at its current "
             "declared CAST death scene; in that case move only that payoff_scene to the corrected death scene. Keep unrelated map pairs unchanged. "
             "Keep all unrelated registry records, cast members, map plants and state events unchanged. The returned cast and state_events "
-            "arrays are SPARSE PATCHES: include only records that need correction. The application merges them by canonical identity "
-            "and preserves every omitted record exactly; do not repeat unaffected rows. setup_payoff_map is returned only when explicitly requested. "
+            "are complete replacement arrays; setup_payoff_map is returned only when explicitly requested. "
             + ("The returned entity_registry contains ONLY the targeted records listed in the prompt; the application merges them into the original registry and preserves every unlisted record byte-for-byte. "
                if include_entity_registry else "Keep entity_registry locked and unchanged. ")
             + duplicate_event_rules
@@ -3486,7 +3315,6 @@ class QwenDirector(
             key for target in lifecycle_targets
             for key in target["surface_keys"]
         }
-        target_surface_keys.update(structured_presence_surfaces)
         cause_alignment_scenes = {
             number for problem in problems
             if "STATE_EVENT_CAUSE_ALIGNMENT" in str(problem)
@@ -3504,7 +3332,7 @@ class QwenDirector(
             new_state_events = (patch or {}).get("state_events")
             entity_registry_patch = (patch or {}).get("entity_registry") if include_entity_registry else None
             if not isinstance(new_cast, list) or not isinstance(new_state_events, list):
-                raise RuntimeError("Lifecycle repair must return cast and state_events patch arrays.")
+                raise RuntimeError("Lifecycle repair must return complete cast and state_events arrays.")
             if include_entity_registry and not isinstance(entity_registry_patch, list):
                 raise RuntimeError("System lifecycle repair must return the targeted entity_registry patch array.")
             if len(new_state_events) > STATE_EVENT_LIMIT:
@@ -3615,34 +3443,23 @@ class QwenDirector(
                     # Remove only existing CAST records that resolve through this entity's
                     # canonical name or aliases; CAST may legitimately use an alias.
                     removable_system_cast.update(target.get("cast_keys", []))
-            # CAST is a sparse Qwen patch. Merge returned records by canonical normalized name;
-            # omitted characters are preserved byte-for-byte. Python does not infer or create CAST rows.
-            unknown_cast_names = set(new_cast_by_name) - set(old_cast_by_name)
-            if unknown_cast_names:
+            expected_cast_names = set(old_cast_by_name) - removable_system_cast
+            returned_non_system_cast = set(new_cast_by_name) - removable_system_cast
+            if returned_non_system_cast != expected_cast_names:
+                missing = sorted(expected_cast_names - returned_non_system_cast)
+                extra = sorted(returned_non_system_cast - expected_cast_names)
                 raise RuntimeError(
-                    f"Lifecycle repair introduced unknown CAST identities: {sorted(unknown_cast_names)}."
+                    f"Lifecycle repair CAST membership disagrees with Qwen's confirmed entity classes; "
+                    f"missing={missing}, unexpected={extra}. Only confirmed non-embodied systems may leave physical CAST."
                 )
-            merged_cast_by_name = dict(old_cast_by_name)
-            merged_cast_by_name.update(new_cast_by_name)
-            # Only a registry-confirmed non-embodied system may be removed from physical CAST.
-            merged_cast_by_name = {
-                key: value for key, value in merged_cast_by_name.items()
-                if key not in removable_system_cast
-            }
-            new_cast_by_name = merged_cast_by_name
-            new_cast = list(new_cast_by_name.values())
+            # The model may echo a confirmed remote system in CAST despite explicit instructions.
+            # Its class is already Qwen-confirmed in the source registry, so omit it deterministically.
+            new_cast = [item for item in new_cast if normalize_surface(item.get("name")) not in removable_system_cast]
+            new_cast_by_name = {normalize_surface(item.get("name")): item for item in new_cast}
 
             for canonical_key, revised in new_cast_by_name.items():
                 original = old_cast_by_name[canonical_key]
                 target_match = canonical_key in target_registry_keys
-                fate_changed = (
-                    revised.get("fate") != original.get("fate")
-                    or int(revised.get("death_scene") or 0) != int(original.get("death_scene") or 0)
-                )
-                if fate_changed and canonical_key not in death_repair_surface_keys and not target_match:
-                    raise RuntimeError(
-                        f"Lifecycle repair changed fate metadata for untargeted CAST identity {original.get('name')!r}."
-                    )
                 locked_keys = ("role", "wants", "pressure", "voice", "aliases")
                 for locked_key in locked_keys:
                     if revised.get(locked_key) != original.get(locked_key):
@@ -3669,53 +3486,21 @@ class QwenDirector(
                     })
 
             old_events = [item for item in (data.get("state_events") or []) if isinstance(item, dict)]
-            patch_events = [item for item in new_state_events if isinstance(item, dict)]
-            if len(patch_events) != len(new_state_events):
+            new_events = [item for item in new_state_events if isinstance(item, dict)]
+            if len(new_events) != len(new_state_events):
                 raise RuntimeError("Lifecycle repair returned a malformed state_events record.")
 
             mutable_surfaces = set(target_surface_keys)
             for change in changed_deaths:
                 mutable_surfaces.update(normalize_surface(value) for value in change["surfaces"] if normalize_surface(value))
+            def is_mutable_entity_event(event: dict) -> bool:
+                return normalize_surface(event.get("entity")) in mutable_surfaces
             def event_fingerprint(event: dict) -> str:
                 return json.dumps(event, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
-
-            # State events are sparse updates, not a replacement ledger. Replace one uniquely
-            # identified event for a targeted entity; preserve all unrelated ledger rows exactly.
-            new_events = list(old_events)
-            for revised_event in patch_events:
-                entity_key = normalize_surface(revised_event.get("entity"))
-                if not entity_key:
-                    raise RuntimeError("Lifecycle repair returned a state event without an entity.")
-                if entity_key not in mutable_surfaces:
-                    if event_fingerprint(revised_event) in {event_fingerprint(item) for item in old_events}:
-                        continue
-                    raise RuntimeError(
-                        f"Lifecycle repair modified unrelated state event for {revised_event.get('entity')!r}."
-                    )
-                kind_key = str(revised_event.get("kind", "")).casefold()
-                scene_key = int(revised_event.get("scene", 0) or 0)
-                matches = [
-                    index for index, old_event in enumerate(new_events)
-                    if normalize_surface(old_event.get("entity")) == entity_key
-                    and str(old_event.get("kind", "")).casefold() == kind_key
-                    and int(old_event.get("scene", 0) or 0) == scene_key
-                ]
-                if not matches:
-                    # A relocated lifecycle event changes its scene. If that entity has
-                    # exactly one event of this kind, that is the unique row being moved.
-                    matches = [
-                        index for index, old_event in enumerate(new_events)
-                        if normalize_surface(old_event.get("entity")) == entity_key
-                        and str(old_event.get("kind", "")).casefold() == kind_key
-                    ]
-                if len(matches) == 1:
-                    new_events[matches[0]] = revised_event
-                elif len(matches) > 1:
-                    raise RuntimeError("Lifecycle repair cannot uniquely identify the state event to replace.")
-                else:
-                    new_events.append(revised_event)
-            if len(new_events) > STATE_EVENT_LIMIT:
-                raise RuntimeError(f"Merged lifecycle repair exceeds the {STATE_EVENT_LIMIT}-event state ledger cap.")
+            old_unrelated_events = sorted(event_fingerprint(item) for item in old_events if not is_mutable_entity_event(item))
+            new_unrelated_events = sorted(event_fingerprint(item) for item in new_events if not is_mutable_entity_event(item))
+            if old_unrelated_events != new_unrelated_events:
+                raise RuntimeError("Fate repair modified unrelated state_events item(s); unrelated ledger entries must remain exact.")
 
             shutdown_states = {"offline", "inactive", "disabled", "deactivated", "shutdown", "shut down"}
             terminal_states = shutdown_states | {
@@ -3975,8 +3760,8 @@ class QwenDirector(
             for key in ("entry_location", "entry_present"):
                 scene.pop(key, None)
         if classification_conflict_targets:
-            for note in self._repair_conflict_evidence_anchors(data, classification_conflict_targets, total):
-                print(f"[QWEN] story_architecture evidence_anchor_repaired {note}", flush=True)
+            # Entity classification and its evidence remain Qwen-authored semantic data.
+            # Validate the returned anchors; never manufacture or rewrite them in Python.
             normalized_candidate, _ = normalize_entity_registry(data, total)
             candidate_by_name = {
                 normalize_surface(item.get("canonical_name")): item for item in normalized_candidate
