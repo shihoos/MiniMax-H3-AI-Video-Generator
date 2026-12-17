@@ -501,9 +501,10 @@ def build_plan(
     # a matching physical presence is a cross-record defect that the bounded
     # Architect patch must repair; silently inserting the name hides the defect.
     for record in cast:
-        shown = [n for n, scene in enumerate(scenes, 1) if _name_is_present(", ".join(scene["on_screen_present"]), record)]
-        if record["death"]:
-            shown = sorted({n for n in shown if n <= record["death"]} | {record["death"]})
+        shown = [
+            n for n, scene in enumerate(scenes, 1)
+            if _name_is_present(scene.get("on_screen_present", []), record)
+        ]
         if shown:
             record["scenes"] = shown
         record["metadata"] = cast_metadata(record)
@@ -764,57 +765,39 @@ def _assemble_plan(
 
 
 def _name_surfaces(name: str, aliases: list[str] | None = None) -> list[str]:
-    values = [str(name or "").strip(), *(str(v).strip() for v in (aliases or []))]
-    surfaces: list[str] = []
+    """Return only Qwen-authored canonical identity and explicit aliases.
+
+    Do not infer first names, surnames, call-sign fragments, or other lexical variants.
+    Identity expansion belongs to the Architect/entity resolver, not Python heuristics.
+    """
+    values = [str(name or "").strip(), *(str(value).strip() for value in (aliases or []))]
+    result: list[str] = []
+    seen: set[str] = set()
     for value in values:
-        if not value:
-            continue
-        titleless = TITLE_RE.sub("", value).strip()
-        surfaces.extend([value, titleless])
-        first = titleless.split()[0] if titleless.split() else ""
-        if len(first) >= 3:
-            surfaces.append(first)
-        # People are also referred to by surname ("Petrov") and by a quoted call sign ('K-9 Unit "Rook"' -> Rook).
-        unquoted = re.sub(r"[\"“”‘’]", "", titleless).strip()
-        tokens = unquoted.split()
-        if len(tokens) >= 2 and len(tokens[-1]) >= 3 and re.search(r"[A-Za-z]", tokens[-1]):
-            surfaces.append(tokens[-1])
-        if unquoted != titleless:
-            surfaces.append(unquoted)
-        for quoted in re.findall(r"[\"“‘]([^\"”’]{2,30})[\"”’]", titleless):
-            surfaces.append(quoted.strip())
-    return list(dict.fromkeys(v for v in surfaces if v))
+        key = normalize_surface(value)
+        if key and key not in seen:
+            result.append(value)
+            seen.add(key)
+    return result
 
 
-def _name_is_present(value: str, item: dict[str, Any]) -> bool:
-    raw = str(value or "")
-    return any(
-        re.search(r"(?<!\w)" + re.escape(surface) + r"(?!\w)", raw, re.I)
-        for surface in _name_surfaces(item["name"], item.get("aliases", []))
-    )
+def _name_is_present(value: str | list[str] | tuple[str, ...], item: dict[str, Any]) -> bool:
+    """Match a CAST identity only against a complete presence-list entry.
 
-
-def _unknown_named_surfaces(value: str, cast: list[dict[str, Any]]) -> list[str]:
-    """Find capitalized person-like surfaces in a presence list not in the canonical roster."""
-    known = [surface.casefold() for item in cast for surface in _name_surfaces(item["name"], item["aliases"])]
-    # An honorific before a name is not a second person: "Dr. Elara Voss" is Elara Voss.
-    value = re.sub(
-        r"\b(?:Dr|Doctor|Mr|Mrs|Ms|Miss|Prof|Professor|Captain|Capt|Colonel|Col|Lieutenant|Lt|Major|Maj|Commander|Cmdr|Admiral|Adm|General|Gen|Sir|Lady|Sergeant|Sgt|Officer|Detective|Inspector|Reverend|Rev)\.?\s+(?=[A-Z])",
-        "", str(value or ""),
-    )
-    candidates = re.findall(r"\b[A-Z][a-z]+(?:\s+[A-Z][a-z]+){0,2}\b", str(value or ""))
-    out = []
-    for candidate in candidates:
-        normalized = candidate.casefold()
-        if normalized in known or normalized in {"none", "no one", "nobody"}:
-            continue
-        # Ignore sentence-start/generic labels and names embedded within a known full name.
-        if normalized.split()[0] in COMMON_SENTENCE_STARTERS:
-            continue
-        if any(normalized in full or full in normalized for full in known):
-            continue
-        out.append(candidate)
-    return list(dict.fromkeys(out))
+    Presence fields are structured lists in the blueprint. The parser's serialized form
+    is comma-delimited, so accept that representation too. No substring/regex name
+    guessing is performed.
+    """
+    if isinstance(value, (list, tuple)):
+        entries = [str(part or "").strip() for part in value]
+    else:
+        entries = [part.strip() for part in str(value or "").split(",")]
+    identity_keys = {
+        normalize_surface(surface)
+        for surface in _name_surfaces(item.get("name", ""), item.get("aliases", []))
+        if normalize_surface(surface)
+    }
+    return any(normalize_surface(entry) in identity_keys for entry in entries if entry)
 
 
 def _stemmed_content_tokens(value: str) -> set[str]:
@@ -1038,14 +1021,21 @@ def validate_blueprint_state_contract(blueprint: StoryPlan, expected_scenes: int
             errors.append(f"CAST character {item['name']!r} repeats an on-screen scene")
         if item["fate"].casefold() != "unspecified":
             fate = item["fate"].casefold()
-            if fate not in {"survives", "alive"} and not re.fullmatch(r"dies in scene\s+\d{1,2}", fate):
+            if fate not in {"survives", "alive"} and not (
+                fate.startswith("dies in scene ") and isinstance(item.get("death"), int) and item["death"] > 0
+            ):
                 errors.append(f"CAST character {item['name']!r} has unsupported fate metadata {item['fate']!r}")
             if fate.startswith("dies"):
-                death_scene = int(re.search(r"\d+", fate).group(0)) if re.search(r"\d+", fate) else None
+                death_scene = item.get("death") if isinstance(item.get("death"), int) else None
                 if death_scene is None or death_scene not in item["scenes"]:
                     errors.append(f"CAST character {item['name']!r} death scene must be included in on-screen scenes")
-                elif any(scene > death_scene for scene in item["scenes"]):
-                    errors.append(f"CAST character {item['name']!r} has physical appearances after their planned death")
+                else:
+                    for later_scene in item["scenes"]:
+                        if later_scene > death_scene:
+                            errors.append(
+                                f"scene {later_scene:02d} CAST character {item['name']!r} has a physical appearance "
+                                "after their planned death"
+                            )
 
     # Terminal character fate is a cross-record contract: CAST, the typed fate event,
     # and the scene presence snapshot must describe the same transition. The auditor
@@ -1086,8 +1076,7 @@ def validate_blueprint_state_contract(blueprint: StoryPlan, expected_scenes: int
         event_scenes = terminal_fates.get(key, [])
         uncertain_scenes = unresolved_fates.get(key, [])
         if fate.startswith("dies in scene"):
-            death_match = re.search(r"\d+", fate)
-            death_scene = int(death_match.group(0)) if death_match else 0
+            death_scene = item.get("death") if isinstance(item.get("death"), int) else 0
             if len(event_scenes) != 1 or event_scenes[0] != death_scene:
                 if not uncertain_scenes:
                     errors.append(
@@ -1134,8 +1123,8 @@ def validate_blueprint_state_contract(blueprint: StoryPlan, expected_scenes: int
                 )
             # CAST fate is the single authoritative death declaration: a character who dies in scene N may not
             # remain in that scene's EXIT_PRESENT. Whether the EVENT or prose shows the death is a semantic judgement.
-            death_match = re.fullmatch(r"dies in scene\s+(\d+)", item["fate"].casefold())
-            if death_match and int(death_match.group(1)) == number and at_exit:
+            death_scene = item.get("death") if isinstance(item.get("death"), int) else 0
+            if item["fate"].casefold().startswith("dies in scene ") and death_scene == number and at_exit:
                 errors.append(
                     f"scene {number:02d} CAST fate says {item['name']!r} dies here but EXIT_PRESENT still includes them"
                 )
