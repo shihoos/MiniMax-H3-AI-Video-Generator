@@ -190,6 +190,7 @@ DIALOGUE CONTRACT:
 - Treat shot duration as a hard production constraint: when dialogue is present, leave timing headroom; the compiler finalizes legal duration. Do not put timestamps in the response.
 
 Within each scene, vary framing/composition and use motivated camera movement instead of defaulting every shot to static: tracking for established motion, push-in/dolly for a source-supported reveal, pan/tilt for an established detail, handheld only for grounded instability. Static is valid for observation; never move just to meet a quota. Keep the same underlying story beat, but make the __SHOTS_PER_SCENE__ shot actions complementary (for example: establish the place, the main action, then a reaction or telling detail): show distinct observable facets, reactions, evidence, or state changes supported by the scene text; do not paraphrase the same action twice. If the source supports only one instant, use complementary coverage without inventing a new event.
+Do not invent a character entrance/exit, room entry, physical movement or visible body that the source scene does not establish. A visual_prompt must depict the same supported moment as its action; it may refine framing and lighting but must not add a new movement or location transition.
 LIGHT AND PLACE CONTINUITY: `scene_metadata.lighting` and `scene_metadata.color_temperature` are canonical for all shots of this scene. Do not emit duplicated per-shot lighting or color-temperature fields. Every `visual_prompt` must still name the setting and the physically motivated visible light source; never invent neon/tungsten lamps or use soft-overcast outdoor light indoors. The lighting vocabulary below is a spelling guide, NOT a menu to rotate.
 
 STORY FIDELITY: depict only events, objects, and states that the scene description or story context actually states.
@@ -503,71 +504,59 @@ class QwenDirectorPromptMixin:
               plausible recovery, repair, replenishment or reversal. Any countdown/timestamp/resource threshold must keep
               its starting value, units and arithmetic consistent; do not invent, reset or skip elapsed time.
 
-            OUTPUT CONTRACT — return JSON only, matching the supplied strict schema exactly:
-            - `cast`: physical cast only. Each item has name, kind (`person`, `animal` or `embodied agent`), role, wants,
-              pressure, voice, aliases, fate and death_scene. `fate` must be exactly `survives` or `dies`; set
-              `death_scene` to 0 for a survivor and to the actual on-screen death scene number (1-{n}) for someone who dies.
-              On-screen scene numbers are derived from `on_screen_present`. Weather, remote-only voices and non-embodied
-              systems are not physical cast.
-            - Required plot strings: logline, protagonist_goal, opposition, pressure, story_engine, reversal,
-              climax_choice, resolution, relationships, named_entities and key_objects.
-              Use 'none' only for empty relationships, named_entities or key_objects. Do not add names not used in the story.
-            - Do NOT emit `continuity_ledger`. The application derives that redundant 35-70-word summary after JSON decoding
-              from opening, CAST, KEY_OBJECTS and the scene snapshots. Do not spend output tokens on
-              a duplicate ledger and do not add a schema property for it.
-            - `setup_payoff_map`: map each major reversal/climax clue, rule, object or behavior to plant_scene, plant,
-              payoff_scene and payoff (plant before payoff). The plant EVENT must establish the distinctive evidence
-              through a concrete, observable encounter. The payoff EVENT must show a consequential action caused by
-              that same evidence. A mere mention, warning or repeated topic is not a payoff. Preserve scene numbers
-              unless the actual event sequence proves another placement. Natural wording is allowed; do not force a
-              fixed verb list or sentence template.
-            - `protagonist`: the exact canonical CAST name of the one person the story follows (the climax choice is theirs).
-            - `entity_registry`: one canonical record for EVERY plot-relevant entity referenced by CAST, opening, scenes,
-              state_events, setup_payoff_map, named_entities or key_objects: people, animals, embodied agents, remote systems,
-              non-present people, locations, objects, organizations, collectives and consequential knowledge. Store aliases
-              on that record. Classify from whole-story actions and relations, NEVER from names or spelling. `entity_class`
-              is the broad category; `semantic_type` is open vocabulary. `other` is valid for a clear uncommon type;
-              `unresolved` is only for genuine ambiguity after checking context. Unknown/coded names are not automatically
-              unresolved. Set embodiment to embodied, non_embodied, not_applicable or uncertain. Preserve every entity,
-              alias and state even when evidence or classification is uncertain; do not list incidental nouns.
-              Evidence must point to the exact source field: CAST/opening use scene=0 and the exact name/value; presence arrays
-              quote the exact array item; event/purpose/next_cause/scene_location/state_event quote an exact substring from
-              that same scene and field. Use the actual scene number. Never paraphrase, cite a different scene or invent
-              evidence. Invalid evidence makes evidence_status unverified, NOT the Qwen classification invalid.
-            - `state_events`: at most 10 plot-critical transitions, each with scene, kind, entity, actor, from_state,
-              to_state and cause. Kinds: object_custody, object_condition, knowledge_acquisition, character_location,
-              character_fate, system_status, location_condition or entity_state. Use character_fate/location for physical
-              characters, system_status for non-embodied systems, location_condition for places, and entity_state only when
-              genuinely unresolved. Cross-check every reference against entity_registry; if fields disagree, preserve both
-              facts and mark the conflict uncertain rather than omitting, demoting or rewriting an entity. Use canonical names
-              or aliases. Record only consequential changes later scenes must respect; return [] if none. A system shutdown
-              is not a human/animal death.
-            - `opening`: location and present (array).
-            - `scenes`: exactly {n} objects in order. Each has purpose, on_screen_present (array), event,
-              exit_location, exit_present (array) and next_cause. `purpose` must clearly state the specific dramatic
-              change this scene causes; use natural concise wording without a fixed word-count target.
-            - Use {beat_min}-{beat_max} words as a drafting guide for PURPOSE + EVENT + NEXT_CAUSE. Keep presence and location
-              snapshots complete. PURPOSE must be a meaningful unique change; EVENT must be 30-45 words across 2-3 sentences
-              with an actor, concrete action, specific resistance and observable result; NEXT_CAUSE must identify the actual
-              resulting condition that forces the next scene. Do not write one-sentence summaries or repeat PURPOSE inside
-              EVENT. Avoid narration, camera language, mood-only events and dialogue filler.
-            - No semicolons or pipe characters inside string values. Do not add properties, omit scenes, or add prose.
+            OUTPUT CONTRACT — JSON only, exactly matching the supplied schema:
+            - `cast`: physical cast only; each item has name, kind (`person`, `animal` or `embodied agent`), role, wants,
+              pressure, voice, aliases, fate and death_scene. Fate is `survives` or `dies`; death_scene is 0 or the actual
+              on-screen death scene. `fate` must be exactly `survives` or `dies`; set `death_scene` to 0 for a survivor.
+              Weather and remote-only voices/systems are not physical cast. A named AI, automated
+              system, intercom or security program is NOT an embodied agent
+              merely because it speaks or acts. Include it in CAST only if a physical body/avatar is explicitly visible
+              in an EVENT and `on_screen_present`; otherwise classify it as `non_embodied_system`, retain its speech/actions
+              in EVENT, and omit it from CAST and physical-presence arrays.
+            - Required plot strings: logline, protagonist_goal, opposition, pressure, story_engine, reversal, climax_choice,
+              resolution, relationships, named_entities and key_objects. Use `none` only for empty relationships,
+              named_entities or key_objects. Every key_object must appear in a scene EVENT/state_event and affect action or state;
+              do not infer a physical object from a pressure/resource phrase (limited oxygen supply is not an oxygen tank).
+            - Do NOT emit `continuity_ledger`; the application derives it after decoding.
+            - `setup_payoff_map`: map each major clue/rule/object/behavior to plant_scene, plant, payoff_scene and payoff.
+              The plant must be observable in its declared scene; the payoff must use it in a consequential action.
+              `payoff_scene` is where that action actually occurs, not a later consequence/death scene. If the payoff is a
+              realization/decision, use the scene where it is reached, not the later execution scene. Verify both endpoints
+              against their scene EVENTs. A mention, warning or repeated topic alone is not a payoff.
+            - `protagonist`: exact canonical CAST name.
+            - `entity_registry`: one canonical record for each plot-relevant person, animal, embodied agent, remote system,
+              non-present person, location, object, organization or consequential knowledge referenced by the plan. Store
+              aliases; classify from whole-story actions/relations, never from names or spelling. `location` means a place,
+              area, building or room; weather/forces such as a storm are `other`, not a location. Do not invent a physical object
+              from a resource/pressure phrase unless a scene explicitly uses or reveals it. `other` is valid for a clear uncommon
+              type; `unresolved` is only for genuine ambiguity. Preserve every entity, alias and state even when evidence is uncertain.
+              Evidence must be an exact contiguous substring from ONE source field/item: CAST/opening use scene=0; presence
+              arrays quote one item; event/purpose/next_cause/scene_location/state_event quote the same scene and field.
+              Never combine fields/items, paraphrase or cite another scene. Case/whitespace differences are immaterial;
+              invalid evidence means `unverified`, not an invalid semantic class.
+            - `state_events`: at most 10 plot-critical transitions with scene, kind, entity, actor, from_state, to_state, cause.
+              Kinds: object_custody, object_condition, knowledge_acquisition, character_location, character_fate,
+              system_status, location_condition or entity_state. Use character_fate/location for physical characters,
+              system_status for non-embodied systems, location_condition for places; use entity_state only if genuinely
+              unresolved. The scene is where the transition occurs; `cause` is an exact contiguous substring from that
+              same scene's EVENT, and the quoted cause itself must express the from_state→to_state change, not merely mention
+              the entity. Do not move an event to a scene where it is only discussed, infer room entry from a doorway
+              appearance, or open an object before the scene that opens it. A system shutdown is not a death.
+            - `opening`: location and present array. `scenes`: exactly {n} ordered objects with purpose, on_screen_present,
+              event, exit_location, exit_present and next_cause. PURPOSE states the unique situation change and must state a specific dramatic change without a fixed word-count target; EVENT is 30-45
+              words across 2-3 sentences with actor, action, resistance and observable result; NEXT_CAUSE is the actual
+              condition forcing the next scene. Use {beat_min}-{beat_max} words across PURPOSE+EVENT+NEXT_CAUSE as guidance.
+              Keep presence/location snapshots complete. No extra properties, scenes or prose; no semicolons or pipes in strings.
 
-            FINAL SELF-CHECK BEFORE RETURNING:
-            1. The protagonist's real skill and the setting materially drive events and solution; stakes are earned and remain
-               at the premise's scale.
-            2. All 12 PURPOSE/EVENT pairs have distinct causal jobs; each NEXT_CAUSE follows from its EVENT and the next
-               scene acts on it. Remove repeated discovery, approach, warning or confirmation scenes.
-            3. Every visible cast member is listed; remote-only voices/systems are not physical CAST. Every setup/payoff
-               plant is actually established in its declared plant-scene EVENT and enacted consequentially in its payoff.
-            4. Align CAST, death EVENT/scene, presence/exit, terminal fate event, later scenes and resolution. If CAST says
-               survives, the EVENT/RESOLUTION must show how they survive. A survivor cannot also be a fatal sacrifice or
-               appear after death.
-            5. Every plot-relevant entity is in entity_registry with one canonical identity, aliases, contextual class and
-               exact source-field evidence. Evidence coordinates must be real; uncertainty preserves the Qwen proposal and
-               every transition. Python checks evidence/reference integrity, not semantic type from names.
-            6. Scene 10 enacts the irreversible choice, Scene 11 shows its distinct consequence, and Scene 12 completes the
-               outcome and lasting cost. These must be different events.
+            FINAL SELF-CHECK:
+            1. The premise-specific skill/setting drive the solution; stakes remain earned and at the premise's scale.
+               A sealed place, mystery or storm does not by itself make the profession indispensable; do not invent project/protocol codenames.
+            2. All 12 scene beats are distinct and causal; each NEXT_CAUSE leads to the next EVENT.
+            3. CAST, entity_registry, physical presence, fate and state_events agree; remote voices/systems are not visible cast.
+               If CAST says survives, the EVENT/RESOLUTION must show how they survive.
+            4. Every setup/payoff plant is actually established in its declared plant-scene EVENT; every payoff endpoint
+               matches its actual scene EVENT. Scene 10 EVENT must enact the selected final
+               irreversible choice itself; Scene 11 shows a distinct immediate physical consequence; Scene 12 completes the resolution.
             Return one valid JSON object and stop.
         """).strip()
 
