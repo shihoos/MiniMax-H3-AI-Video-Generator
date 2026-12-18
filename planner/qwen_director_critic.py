@@ -1,309 +1,201 @@
 from __future__ import annotations
 
+import json
 import re
 
-import json
-
 from planner.config import DIRECTOR_N_CTX, director_critic_enabled
-from planner.entity_resolver import EntityResolver
 from planner.qwen_director_runtime import _with_faulthandler_watchdog
+
+CRITIC_QUALITY_DIMENSIONS = (
+    "identity_continuity",
+    "lifecycle",
+    "visual_presence",
+    "object_custody",
+    "story_fidelity",
+    "setup_payoff",
+)
+CRITIC_FINDING_CODES = (
+    "ROSTER_IDENTITY",
+    "STORY_FIDELITY",
+    "VISUAL_MATCH",
+    "CONTINUITY",
+    "FRAMING_DIVERSITY",
+    "ACTION_REDUNDANCY",
+    "DIALOGUE_MISMATCH",
+    "SETUP_PAYOFF",
+    "OTHER",
+    "CRITIC_SELF_INCONSISTENCY",
+)
 
 
 class QwenDirectorCriticMixin:
     @_with_faulthandler_watchdog
     def _reconcile_critique(self, critique: dict, plan: dict) -> dict:
-        """Make the critic's verdict self-consistent and add deterministic checks the 14B critic misses.
+        """Validate critic findings structurally; never overrule Qwen's semantic judgement.
 
-        Trace evidence: the critic returned score 10 for a plan with a sign spoken as dialogue and
-        contradictory lighting, and score 1 / status "review" with ZERO findings elsewhere. An
-        unexplained score is not actionable, so the verdict is derived from findings that can be pointed to.
+        Qwen returns typed findings with stable scene/shot IDs and explicit story/plan
+        evidence. Python checks only that IDs exist and quotations are real substrings.
+        It does not parse finding prose with regexes or decide that a finding is a
+        semantic false positive.
         """
         if not isinstance(critique, dict):
             return critique
-        findings = [str(f).strip() for f in (critique.get("findings") or []) if str(f).strip()]
-        model_findings = list(findings)
-        shot_findings = [
-            f for f in (critique.get("shot_findings") or [])
-            if isinstance(f, dict) and str(f.get("finding", "")).strip()
-        ]
-        model_shot_findings = list(shot_findings)
-
         shots = [s for s in (plan.get("shots") or []) if isinstance(s, dict)]
-        by_scene: dict[str, list[dict]] = {}
-        for shot in shots:
-            by_scene.setdefault(str(shot.get("scene_id", "") or ""), []).append(shot)
+        scenes = [sc for sc in (plan.get("scenes") or []) if isinstance(sc, dict)]
+        valid_scene_ids = {
+            str(scene.get("scene_id", "") or "").strip()
+            for scene in scenes if str(scene.get("scene_id", "") or "").strip()
+        }
+        valid_shot_ids = {
+            str(shot.get("shot_id", "") or "").strip()
+            for shot in shots if str(shot.get("shot_id", "") or "").strip()
+        }
+        story_text = str(plan.get("story", "") or "")
+        plan_evidence_text = json.dumps(
+            {
+                "characters": plan.get("characters", []) or [],
+                "scenes": scenes,
+                "shots": shots,
+            },
+            ensure_ascii=False,
+            sort_keys=True,
+        )
+
+        def _norm(value: str) -> str:
+            return " ".join(str(value or "").split()).casefold()
+
+        def _contains(haystack: str, needle: str) -> bool:
+            key = _norm(needle)
+            return bool(key and key in _norm(haystack))
+
+        def _validate_typed_finding(raw, *, shot_scoped: bool = False):
+            # Untyped prose findings have no stable IDs or verifiable evidence and
+            # are rejected; Qwen must use the typed finding schema.
+            if not isinstance(raw, dict):
+                return None
+            code = str(raw.get("finding_code", "OTHER") or "OTHER").strip()
+            if code not in CRITIC_FINDING_CODES:
+                return None
+            severity = str(raw.get("severity", "warning") or "warning").strip().lower()
+            if severity not in {"info", "warning", "critical"}:
+                severity = "warning"
+            scene_ids = [str(v).strip() for v in (raw.get("scene_ids", []) or []) if str(v or "").strip()]
+            shot_ids = [str(v).strip() for v in (raw.get("shot_ids", []) or []) if str(v or "").strip()]
+            if shot_scoped:
+                shot_id = str(raw.get("shot_id", "") or "").strip()
+                if not shot_id or shot_id not in valid_shot_ids:
+                    return None
+                if shot_id not in shot_ids:
+                    shot_ids = [shot_id, *shot_ids]
+            if any(sid not in valid_scene_ids for sid in scene_ids):
+                return None
+            if any(sid not in valid_shot_ids for sid in shot_ids):
+                return None
+            story_evidence = str(raw.get("story_evidence", "") or "").strip()
+            plan_evidence = str(raw.get("plan_evidence", "") or "").strip()
+            if story_evidence and not _contains(story_text, story_evidence):
+                return None
+            if plan_evidence and not _contains(plan_evidence_text, plan_evidence):
+                return None
+            explanation = str(raw.get("explanation", raw.get("finding", "")) or "").strip()
+            if not explanation:
+                return None
+            result = {
+                "finding_code": code,
+                "severity": severity,
+                "scene_ids": scene_ids,
+                "shot_ids": shot_ids,
+                "story_evidence": story_evidence,
+                "plan_evidence": plan_evidence,
+                "explanation": explanation,
+            }
+            if shot_scoped:
+                result["shot_id"] = str(raw.get("shot_id", "") or "").strip()
+                result["finding"] = str(raw.get("finding", explanation) or explanation)
+            return result
+
+        raw_findings = critique.get("findings") or []
+        raw_shot_findings = critique.get("shot_findings") or []
+        verified_findings = []
+        verified_shot_findings = []
+        dropped_count = 0
+        for item in raw_findings if isinstance(raw_findings, list) else []:
+            normalized = _validate_typed_finding(item, shot_scoped=False)
+            if normalized is None:
+                dropped_count += 1
+            else:
+                verified_findings.append(normalized)
+        for item in raw_shot_findings if isinstance(raw_shot_findings, list) else []:
+            normalized = _validate_typed_finding(item, shot_scoped=True)
+            if normalized is None:
+                dropped_count += 1
+            else:
+                verified_shot_findings.append(normalized)
+
+        # Deterministic structural continuity checks derived from structured plan fields
+        # (not semantic prose regexes). These are reported as typed findings too.
         seen_dialogue: dict[str, str] = {}
+        deterministic_shot_findings: list[dict] = []
         for shot in shots:
             sid = str(shot.get("shot_id", "") or "")
             for event in shot.get("dialogue_events") or []:
                 if not isinstance(event, dict):
                     continue
-                key = self._normalize_dialogue_text(event.get("text", ""))
+                key = _norm(event.get("text", ""))
                 if key and key in seen_dialogue and not event.get("continues_from_previous_shot"):
-                    shot_findings.append({"shot_id": sid, "severity": "warning",
-                                          "finding": f"Dialogue line repeats {seen_dialogue[key]}."})
+                    deterministic_shot_findings.append({
+                        "shot_id": sid, "finding_code": "DIALOGUE_MISMATCH", "severity": "warning",
+                        "story_evidence": "", "plan_evidence": str(event.get("text", "") or ""),
+                        "finding": f"Dialogue line repeats a line already assigned to {seen_dialogue[key]}.",
+                        "explanation": f"Dialogue line repeats a line already assigned to {seen_dialogue[key]}.",
+                    })
                 elif key:
                     seen_dialogue[key] = sid
+        by_scene: dict[str, list[dict]] = {}
+        for shot in shots:
+            by_scene.setdefault(str(shot.get("scene_id", "") or ""), []).append(shot)
         for scene_id, group in by_scene.items():
             lights = {str(s.get("lighting", "") or "").strip().lower() for s in group}
             lights.discard("")
             if len(lights) > 1:
-                shot_findings.append({"shot_id": str(group[0].get("shot_id", "") or scene_id), "severity": "warning",
-                                      "finding": f"Scene {scene_id} changes lighting between shots."})
+                deterministic_shot_findings.append({
+                    "shot_id": str(group[0].get("shot_id", "") or scene_id),
+                    "finding_code": "CONTINUITY", "severity": "warning",
+                    "story_evidence": "", "plan_evidence": "",
+                    "finding": f"Scene {scene_id} changes lighting between shots.",
+                    "explanation": f"Scene {scene_id} changes lighting between shots.",
+                })
             places = {str(s.get("location", "") or "").strip().lower() for s in group}
             places.discard("")
             if len(places) > 1:
-                shot_findings.append({"shot_id": str(group[0].get("shot_id", "") or scene_id), "severity": "warning",
-                                      "finding": f"Scene {scene_id} changes location between shots."})
-            pairs = [(str(s.get("camera_shot", "")).strip().lower(), str(s.get("camera_movement", "")).strip().lower()) for s in group]
-            if len(pairs) > 1 and len(set(pairs)) == 1:
-                shot_findings.append({"shot_id": str(group[0].get("shot_id", "") or scene_id), "severity": "warning",
-                                      "finding": f"Scene {scene_id} repeats the same framing and movement."})
-
-        def _is_case_only_roster_false_positive(finding: str) -> bool:
-            lowered = str(finding or "").casefold()
-            if "roster" not in lowered or not re.search(r"\b(mismatch|different|missing|not in)\b", lowered):
-                return False
-            quoted = re.findall(r"['\"]([^'\"]{1,80})['\"]", str(finding or ""))
-            if len(quoted) < 2:
-                return False
-            return EntityResolver.normalize(quoted[0]) == EntityResolver.normalize(quoted[1])
-
-        def _is_cross_scene_coverage_false_positive(finding: str) -> bool:
-            lowered = str(finding or "").casefold()
-            if not re.search(r"\b(framing|action|distinct|similar|repeat|repeated|coverage)\b", lowered):
-                return False
-            scene_ids = re.findall(r"\b(scene_\d+)_shot_\d+\b", lowered)
-            return len(scene_ids) >= 2 and len(set(scene_ids)) > 1
-
-        def _is_unsupported_finding(finding: str) -> bool:
-            return _is_case_only_roster_false_positive(finding) or _is_cross_scene_coverage_false_positive(finding)
-
-        story_evidence = str(plan.get("story", "") or "")
-        story_paragraphs = [
-            part.strip() for part in re.split(r"\n\s*\n+", story_evidence) if part.strip()
-        ]
-        scene_by_id = {
-            str(scene.get("scene_id", "") or "").strip(): scene
-            for scene in (plan.get("scenes", []) or []) if isinstance(scene, dict)
-        }
-
-        def _scene_number(scene_id: str) -> int | None:
-            match = re.search(r"(\d+)$", str(scene_id or "").strip())
-            return int(match.group(1)) if match else None
-
-        def _story_for_scene_numbers(numbers: set[int]) -> str:
-            if not numbers:
-                return story_evidence
-            selected = [
-                story_paragraphs[number - 1]
-                for number in sorted(numbers)
-                if 1 <= number <= len(story_paragraphs)
+                deterministic_shot_findings.append({
+                    "shot_id": str(group[0].get("shot_id", "") or scene_id),
+                    "finding_code": "CONTINUITY", "severity": "warning",
+                    "story_evidence": "", "plan_evidence": "",
+                    "finding": f"Scene {scene_id} changes location between shots.",
+                    "explanation": f"Scene {scene_id} changes location between shots.",
+                })
+            pairs = [
+                (str(s.get("camera_shot", "")).strip().lower(), str(s.get("camera_movement", "")).strip().lower())
+                for s in group
             ]
-            # If the source is not paragraph-aligned with scene IDs, do not silently
-            # discard the evidence; retain the full text and let the quote/target checks decide.
-            return "\n\n".join(selected) if selected else story_evidence
-
-        def _normalized_evidence(value: str) -> str:
-            return re.sub(r"\s+", " ", str(value or "")).strip().casefold()
-
-        def _quoted_spans(finding: str) -> list[tuple[str, str]]:
-            spans = []
-            pattern = r"""[“"]([^”"]{8,})[”"]|[‘']([^’']{8,})[’']"""
-            for match in re.finditer(pattern, str(finding or "")):
-                span = str(match.group(1) or match.group(2) or "").strip()
-                if len(span.split()) < 2:
-                    continue
-                clause_start = max(
-                    str(finding or "").rfind(";", 0, match.start()),
-                    str(finding or "").rfind(".", 0, match.start()),
-                    str(finding or "").rfind("\n", 0, match.start()),
-                ) + 1
-                prefix = str(finding or "")[clause_start:match.start()]
-                role = "target" if re.search(
-                    r"\b(?:current|plan/current|plan-side|existing)\b",
-                    prefix, re.I,
-                ) else "story"
-                spans.append((span, role))
-            return spans
-
-        def _finding_has_source_quote(finding: str, *, shot_id: str = "") -> bool:
-            spans = _quoted_spans(finding)
-            if not spans:
-                return False
-            shot = next((item for item in shots if str(item.get("shot_id", "") or "").strip() == shot_id), None)
-            target_parts = []
-            relevant_story = story_evidence
-            if shot is not None:
-                shot_scene_id = str(shot.get("scene_id", "") or "").strip()
-                shot_scene_number = _scene_number(shot_scene_id)
-                relevant_story = _story_for_scene_numbers({shot_scene_number} if shot_scene_number else set())
-                target_parts.extend(str(shot.get(field, "") or "") for field in (
-                    "action", "visual_prompt", "location", "lighting", "color_temperature", "mood",
-                ))
-                target_parts.extend(str(value) for value in (shot.get("characters", []) or []))
-                target_parts.extend(
-                    str(event.get("text", "") or "") for event in (shot.get("dialogue_events", []) or [])
-                    if isinstance(event, dict)
-                )
-                scene = scene_by_id.get(str(shot.get("scene_id", "") or "").strip())
-                if scene:
-                    target_parts.extend(str(scene.get(field, "") or "") for field in (
-                        "description", "scene_objective", "location",
-                    ))
-                    target_parts.extend(str(value) for value in (scene.get("characters", []) or []))
-            else:
-                # Scope a scene-level finding to the named scene; a quote copied from a
-                # different scene must not validate a false omission/mismatch claim.
-                scene_numbers = {
-                    int(value) for value in re.findall(r"\bscene[_\s-]*0*(\d+)\b", str(finding or ""), re.I)
-                }
-                if scene_numbers:
-                    relevant_story = _story_for_scene_numbers(scene_numbers)
-                all_scenes = [
-                    scene for scene in (plan.get("scenes", []) or []) if isinstance(scene, dict)
-                ]
-                if scene_numbers:
-                    target_scenes = []
-                    for scene in all_scenes:
-                        scene_match = re.search(r"(\d+)$", str(scene.get("scene_id", "")))
-                        if scene_match and int(scene_match.group(1)) in scene_numbers:
-                            target_scenes.append(scene)
-                else:
-                    target_scenes = all_scenes
-                target_scene_ids = {str(scene.get("scene_id", "") or "").strip() for scene in target_scenes}
-                target_parts.extend(
-                    str(scene.get(field, "") or "")
-                    for scene in target_scenes
-                    for field in ("description", "scene_objective", "location")
-                )
-                target_parts.extend(
-                    str(shot_item.get(field, "") or "")
-                    for shot_item in shots
-                    if (
-                        str(shot_item.get("scene_id", "") or "").strip() in target_scene_ids
-                        if scene_numbers else True
-                    )
-                    for field in ("action", "visual_prompt", "location")
-                )
-            normalized_story = _normalized_evidence(relevant_story)
-            normalized_targets = [_normalized_evidence(part) for part in target_parts if part]
-            story_hit = any(
-                _normalized_evidence(span) in normalized_story
-                for span, role in spans if role == "story"
-            )
-            target_hit = any(
-                _normalized_evidence(span) in target
-                for span, role in spans if role == "target"
-                for target in normalized_targets
-            )
-            needs_both_sides = bool(re.search(
-                r"\b(?:omits?|omitted|missing|absent|not present|not in|does not|doesn't|never|"
-                r"contradicts?|inconsistent|inconsistency|mismatch(?:ed)?|differs?|conflict(?:s|ing)?|"
-                r"invented|unsupported|not grounded|not supported|unfaithful)\b",
-                str(finding or ""), re.I,
-            ))
-            # The critic's own contract says a mismatch needs evidence from both sides.
-            # A story quote alone must not be used to support a false claim that the story omits it.
-            if needs_both_sides:
-                return story_hit and target_hit
-            return story_hit or target_hit
-
-        def _roster_claim_is_supported(finding: str, shot_id: str = "") -> bool:
-            lowered = str(finding or "").casefold()
-            if not any(marker in lowered for marker in (
-                "roster", "characters list", "shot characters", "scene characters",
-                "character list", "character binding", "visible character",
-            )):
-                return True
-            identifiers = [shot_id] if shot_id else re.findall(r"scene_\d+_shot_\d+", str(finding or ""), re.I)
-            if not identifiers:
-                return False
-            by_id = {str(item.get("shot_id", "") or "").strip(): item for item in shots}
-            roster_values = plan.get("roster", plan.get("characters", [])) or []
-            alias_to_canonical = {}
-            for character in roster_values:
-                if not isinstance(character, dict):
-                    continue
-                canonical = EntityResolver.normalize(str(character.get("name", "")) or str(character.get("character_id", "")))
-                if not canonical:
-                    continue
-                alias_to_canonical[canonical] = canonical
-                cid = str(character.get("character_id", "") or "").strip()
-                if cid:
-                    alias_to_canonical[cid] = canonical
-                    alias_to_canonical[EntityResolver.normalize(cid)] = canonical
-                for alias in (character.get("aliases", []) or []) + (character.get("semantic_aliases", []) or []):
-                    alias_key = EntityResolver.normalize(str(alias))
-                    if alias_key:
-                        alias_to_canonical[alias_key] = canonical
-            normalize_name = lambda value: alias_to_canonical.get(
-                EntityResolver.normalize(str(value)),
-                EntityResolver.normalize(str(value)),
-            )
-            def normalize_names(values):
-                names = set()
-                for value in values or []:
-                    surfaces = [value.get("name", ""), *(value.get("aliases", []) or [])] if isinstance(value, dict) else [value]
-                    names.update(normalize_name(surface) for surface in surfaces if str(surface).strip())
-                return names
-            roster = normalize_names(roster_values)
-            for identifier in identifiers:
-                shot = by_id.get(identifier)
-                scene = scene_by_id.get(str((shot or {}).get("scene_id", "") or "").strip())
-                if not shot or not scene:
-                    continue
-                shot_names = normalize_names(shot.get("characters", []))
-                scene_names = normalize_names(scene.get("characters", []))
-                if shot_names - scene_names or scene_names - roster:
-                    return True
-                # Roster membership is checked from explicit structured arrays only;
-                # never infer physical presence from action prose.
-                if scene_names - shot_names:
-                    return True
-            return False
-
-        valid_shot_ids = {
-            str(item.get("shot_id", "") or "").strip() for item in shots
-            if str(item.get("shot_id", "") or "").strip()
-        }
-        verified_model_shot_findings = [
-            item for item in model_shot_findings
-            if str(item.get("shot_id", "") or "").strip() in valid_shot_ids
-            and not _is_unsupported_finding(str(item.get("finding", "") or ""))
-            and _roster_claim_is_supported(str(item.get("finding", "") or ""), str(item.get("shot_id", "") or "").strip())
-            and _finding_has_source_quote(
-                str(item.get("finding", "") or ""),
-                shot_id=str(item.get("shot_id", "") or "").strip(),
-            )
-        ]
-        shot_ids_with_findings = {
-            str(item.get("shot_id", "") or "").strip() for item in verified_model_shot_findings
-        }
-        verified_findings = [
-            item for item in model_findings
-            if not _is_unsupported_finding(item)
-            and _finding_has_source_quote(item)
-            and _roster_claim_is_supported(item)
-            and not any(identifier in item for identifier in shot_ids_with_findings)
-        ]
-        filtered_finding_count = (
-            len(model_findings) + len(model_shot_findings)
-            - len(verified_findings) - len(verified_model_shot_findings)
-        )
-        # Keep only exact-source-backed model findings. Deterministic checks added above remain
-        # because they are generated from plan fields directly, not unsupported model claims.
-        deterministic_shot_findings = shot_findings[len(model_shot_findings):]
-        findings = verified_findings
-        shot_findings = verified_model_shot_findings + deterministic_shot_findings
-        if filtered_finding_count:
+            if len(pairs) > 1 and len(set(pairs)) == 1:
+                deterministic_shot_findings.append({
+                    "shot_id": str(group[0].get("shot_id", "") or scene_id),
+                    "finding_code": "FRAMING_DIVERSITY", "severity": "warning",
+                    "story_evidence": "", "plan_evidence": "",
+                    "finding": f"Scene {scene_id} repeats the same framing and movement.",
+                    "explanation": f"Scene {scene_id} repeats the same framing and movement.",
+                })
+        shot_findings = verified_shot_findings + deterministic_shot_findings
+        if dropped_count:
             print(
-                f"[DIRECTOR] critic post-filter removed {filtered_finding_count} finding(s) without a valid exact source quote or target id",
+                f"[DIRECTOR] critic structural validation removed {dropped_count} finding(s) with unknown IDs or invented quotations",
                 flush=True,
             )
 
-        # Reject no-op and out-of-vocabulary camera patches before the orchestrator
-        # sees them. Valid aliases are canonicalized; unknown labels are not applied.
+        # Validate patches against typed findings; patches are allowed only for shot-specific
+        # findings and known patchable fields. No prose-based false-positive overrides.
         from planner.qwen_director_prompts import (
             CAMERA_MOVEMENT_OPTIONS, CAMERA_SHOT_OPTIONS,
             normalize_camera_movement, normalize_camera_shot,
@@ -314,9 +206,11 @@ class QwenDirectorCriticMixin:
             "action", "camera_shot", "camera_movement", "lens_and_depth_of_field",
             "composition_notes", "mood", "visual_prompt", "overall_soundscape", "non_diegetic_music",
         }
-        patchable_shot_ids = {
-            str(item.get("shot_id", "") or "").strip() for item in verified_model_shot_findings
-            if str(item.get("shot_id", "") or "").strip()
+        referenced_patch_shots = {
+            sid
+            for item in [*verified_findings, *verified_shot_findings]
+            for sid in (item.get("shot_ids", []) or [])
+            if sid in valid_shot_ids
         }
         filtered_patches = []
         for patch_item in critique.get("shot_patches", []) or []:
@@ -325,7 +219,7 @@ class QwenDirectorCriticMixin:
             shot_id = str(patch_item.get("shot_id", "") or "").strip()
             current_shot = shot_by_id.get(shot_id)
             patch = patch_item.get("patch", {})
-            if current_shot is None or shot_id not in patchable_shot_ids or not isinstance(patch, dict):
+            if current_shot is None or shot_id not in referenced_patch_shots or not isinstance(patch, dict):
                 continue
             changed = {}
             for field, raw_value in patch.items():
@@ -345,7 +239,7 @@ class QwenDirectorCriticMixin:
             if changed:
                 filtered_patches.append({"shot_id": shot_id, "patch": changed})
         critique["shot_patches"] = filtered_patches
-
+        findings = verified_findings
         critique["shot_findings"] = shot_findings
         has_findings = bool(findings or shot_findings)
         try:
@@ -353,12 +247,14 @@ class QwenDirectorCriticMixin:
         except (TypeError, ValueError):
             score = 0.0
         if not has_findings:
-            # Never manufacture a score. An unexplained low critic score is itself an actionable
-            # defect in the critic output, so surface that inconsistency without rewriting the score.
             if 0.0 < score < 8.0:
-                findings.append(
-                    f"Critic returned a low overall score ({score:g}) without an actionable finding."
-                )
+                findings.append({
+                    "finding_code": "CRITIC_SELF_INCONSISTENCY",
+                    "severity": "warning",
+                    "scene_ids": [], "shot_ids": [],
+                    "story_evidence": "", "plan_evidence": "",
+                    "explanation": f"Critic returned a low overall score ({score:g}) without an actionable finding.",
+                })
                 critique["findings"] = findings
                 critique["status"] = "review"
             else:
@@ -384,58 +280,44 @@ class QwenDirectorCriticMixin:
                 "Director critique is mandatory production verification, but the runtime feature is disabled."
             )
         system_prompt = """
-    You audit a film production plan against its story. Check each item and report only defects you
-    can point to.
+    You audit a film production plan against its story. Report only defects you can prove from the
+    supplied story, roster, scenes, shots and dialogue.
 
-    EVIDENCE RULES
-    - Every finding must include short verbatim evidence. For a story/shot mismatch, format both sides explicitly:
-      `story/source: "<exact story words>"; plan/current: "<exact action or visual_prompt words>"`.
-      Quote the field that is actually wrong; do not attribute visual_prompt wording to action or vice versa.
-      For action distinctness, quote both complete action fragments and identify both shot_ids. If exact support is unavailable, omit it.
-    - Compare character names case-insensitively for identity after trimming whitespace. Capitalization alone
-      is not a roster defect; preserve canonical roster spelling in any patch.
-    - A person mentioned only as a radio/intercom/recording voice is not necessarily visible in the shot.
-      Do not report the remote speaker as missing from the visible-character list unless the story places them there.
-    - Do not claim an event or object transition is absent when the story states it explicitly. Read the whole
-      relevant sentence before reporting a continuity defect.
+    TYPED OUTPUT
+    - `findings` items are typed objects: finding_code, severity, scene_ids, shot_ids, story_evidence,
+      plan_evidence, explanation. `shot_findings` items are typed objects: shot_id, finding_code,
+      severity, story_evidence, plan_evidence, finding.
+    - Use ONLY supplied scene_id/shot_id values. `story_evidence` must be an exact verbatim substring of
+      the supplied story; `plan_evidence` must be an exact substring of a supplied plan field. Empty evidence
+      is allowed only for structural framing/continuity findings that have no story quotation.
+    - Python verifies IDs and quotations only. You own all semantic judgements, including whether an action
+      is repeated, whether a line is a false roster claim, or whether framing/action coverage is meaningful.
 
     CHECKS
-    1. ROSTER: compare the structured `roster`, scene `character_ids`/`characters`, and shot `character_ids`/`characters`
-       arrays directly. character_ids are authoritative identity keys; display names are presentation only.
-       A scene character may appear in only the shots where they are visible; do not require every scene character in every shot.
-       A remote/off-screen speaker is not a visible character. Never report a roster mismatch unless the actual arrays show it.
-    2. FIDELITY: each shot `action` and `visual_prompt` must depict events that happen in the story
-       for that scene. Report invented events, objects, or people.
-    3. MATCH: `visual_prompt` must describe the same moment as `action`. Report contradictions.
-    4. CONTINUITY: check lighting, location, and who is present between consecutive shots, AND track
-       story-established key objects across the full story. Once a character pockets, hands over, drops,
-       breaks, seals, or destroys an object, later shots must respect that state unless an intervening
-       event explains the change. Do not show an object back at an earlier location after it was moved.
-    5. FRAMING: shots of one scene must not repeat the same camera_shot and camera_movement.
-    6. ACTION DISTINCTNESS: paired shots in one scene must use complementary actions, not two
-       paraphrases of the same observable action. Same character, goal or recovery sequence is not a duplicate:
-       assessing an injury, treating it and helping the person stand are distinct state-changing beats. Report only
-       when the same physical action is repeated; identify both shot_ids and quote both action fields. A patch may refine the later shot only by selecting another
-       reaction, evidence detail, or state change already supported by the story/scene; never invent an event.
+    1. ROSTER / LIMIT: character_ids are authoritative stable identities; character names are display only.
+       A shot may show only character IDs present in its scene's Qwen-authored character_ids; an empty shot
+       is valid (environment, object detail, or remote-audio-only). A remote/off-screen speaker is not
+       automatically visible. Report only concrete contradictions.
+    2. FIDELITY / SETUP-PAYOFF: scenes and shots must depict the story events and consequences for their scene.
+    3. VISUAL MATCH: visual_prompt must describe the same moment as action.
+    4. CONTINUITY / OBJECT CUSTODY / LIFECYCLE: lighting, location, visible presence, character fate and tracked
+       object state must remain consistent across shots and story chronology.
+    5. FRAMING DIVERSITY: shots of one scene must not repeat the same camera_shot and camera_movement pair.
+    6. ACTION REDUNDANCY: report ACTION_REDUNDANCY only when two shots repeat the same observable beat. Do not
+       call a continuation or consequence a duplicate. Quote both actions in plan_evidence and list both shot_ids.
+    7. DIALOGUE: dialogue is restored from exact source spans; report mismatch only with exact evidence.
 
     COVERAGE CONTRACT
-    - `critique_assignment` names the exact scene_ids and shot_ids assigned to this critique window.
-    - `coverage.scene_ids` must equal the assigned scene_ids and `coverage.shot_ids` must equal the assigned shot_ids.
-      Never omit an assigned item or claim an item assigned to another window.
-    - An incomplete or mismatched coverage object is an invalid critique.
+    - `critique_assignment` names the exact scene_ids, shot_ids and quality_dimensions for this window.
+    - `coverage.scene_ids`, `coverage.shot_ids` and `coverage.quality_dimensions` must exactly equal the
+      assignment. Incomplete or mismatched coverage is invalid and fails closed.
 
-    OUTPUT RULES
-    - overall_score is 1 (unusable) to 10 (no defects).
-    - status is "review" if there is at least one finding, otherwise "pass".
-    - Use `findings` for story/scene-level defects and `shot_findings` for shot-specific defects; never duplicate
-      one shot defect in both arrays. Merge repeats of the same defect into ONE finding. Keep each finding concise.
-      Never return a patch identical to the current field.
-    - Every finding names a shot_id or scene_id and states one actionable defect concisely; include only the short evidence quote needed to prove it.
-    - Add a shot_patch only for a defect in checks 2, 3, 5, or 6. Patch only `action`, `camera_shot`,
-      `camera_movement`, `lens_and_depth_of_field`, `composition_notes`, `mood`, `visual_prompt`,
-      `overall_soundscape`, or `non_diegetic_music`, using the same style and length. Never patch
-      ids, characters, timing, lighting, color_temperature, or continuity. If no concrete defect exists,
-      return empty arrays.
+    SCORING AND PATCHES
+    - overall_score is 1 (unusable) to 10 (no defects). status is "review" iff any typed finding exists.
+    - Add a shot_patch only for a typed finding referencing that shot_id. Patch only action, camera_shot,
+      camera_movement, lens_and_depth_of_field, composition_notes, mood, visual_prompt, overall_soundscape,
+      or non_diegetic_music. Never patch ids, characters, timing, lighting, color_temperature or continuity.
+      Never return an identical patch. Return empty arrays when no concrete defect exists.
     """.strip()
 
         def _slim_shot(shot: dict) -> dict:
@@ -509,10 +391,14 @@ class QwenDirectorCriticMixin:
 
         def _critic_schema(expected_scene_ids: list[str], expected_shot_ids: list[str]) -> dict:
             from planner.qwen_director_prompts import CAMERA_MOVEMENT_OPTIONS, CAMERA_SHOT_OPTIONS
-            def coverage_array(values: list[str]) -> dict:
+            def id_item(values: list[str]) -> dict:
                 item = {"type": "string"}
                 if values:
                     item["enum"] = list(values)
+                return item
+
+            def coverage_array(values: list[str]) -> dict:
+                item = id_item(values)
                 return {
                     "type": "array",
                     "minItems": len(values),
@@ -529,23 +415,54 @@ class QwenDirectorCriticMixin:
                         "properties": {
                             "scene_ids": coverage_array(expected_scene_ids),
                             "shot_ids": coverage_array(expected_shot_ids),
+                            "quality_dimensions": {
+                                "type": "array",
+                                "minItems": len(CRITIC_QUALITY_DIMENSIONS),
+                                "maxItems": len(CRITIC_QUALITY_DIMENSIONS),
+                                "items": {"type": "string", "enum": list(CRITIC_QUALITY_DIMENSIONS)},
+                            },
                         },
-                        "required": ["scene_ids", "shot_ids"],
+                        "required": ["scene_ids", "shot_ids", "quality_dimensions"],
                     },
                     "overall_score": {"type": "number"},
                     "status": {"type": "string", "enum": ["pass", "review"]},
-                    "findings": {"type": "array", "items": {"type": "string"}},
+                    "findings": {
+                        "type": "array",
+                        "items": {
+                            "type": "object",
+                            "additionalProperties": False,
+                            "properties": {
+                                "finding_code": {"type": "string", "enum": list(CRITIC_FINDING_CODES)},
+                                "severity": {"type": "string", "enum": ["info", "warning", "critical"]},
+                                "scene_ids": {"type": "array", "items": id_item(expected_scene_ids)},
+                                "shot_ids": {"type": "array", "items": id_item(expected_shot_ids)},
+                                "story_evidence": {"type": "string"},
+                                "plan_evidence": {"type": "string"},
+                                "explanation": {"type": "string", "minLength": 1},
+                            },
+                            "required": [
+                                "finding_code", "severity", "scene_ids", "shot_ids",
+                                "story_evidence", "plan_evidence", "explanation",
+                            ],
+                        },
+                    },
                     "shot_findings": {
                         "type": "array",
                         "items": {
                             "type": "object",
                             "additionalProperties": False,
                             "properties": {
-                                "shot_id": {"type": "string"},
+                                "shot_id": id_item(expected_shot_ids),
+                                "finding_code": {"type": "string", "enum": list(CRITIC_FINDING_CODES)},
                                 "severity": {"type": "string", "enum": ["info", "warning", "critical"]},
-                                "finding": {"type": "string"},
+                                "story_evidence": {"type": "string"},
+                                "plan_evidence": {"type": "string"},
+                                "finding": {"type": "string", "minLength": 1},
                             },
-                            "required": ["shot_id", "severity", "finding"],
+                            "required": [
+                                "shot_id", "finding_code", "severity", "story_evidence",
+                                "plan_evidence", "finding",
+                            ],
                         },
                     },
                     "recommended_focus": {"type": "array", "items": {"type": "string"}},
@@ -585,7 +502,12 @@ class QwenDirectorCriticMixin:
                 raise RuntimeError("critic response is missing its mandatory coverage manifest")
             raw_scenes = coverage.get("scene_ids")
             raw_shots = coverage.get("shot_ids")
-            if not isinstance(raw_scenes, list) or not isinstance(raw_shots, list):
+            raw_dimensions = coverage.get("quality_dimensions")
+            if (
+                not isinstance(raw_scenes, list)
+                or not isinstance(raw_shots, list)
+                or not isinstance(raw_dimensions, list)
+            ):
                 raise RuntimeError("critic coverage manifest has an invalid shape")
             if sorted(str(v) for v in raw_scenes) != sorted(expected_scene_ids):
                 raise RuntimeError(
@@ -594,6 +516,11 @@ class QwenDirectorCriticMixin:
             if sorted(str(v) for v in raw_shots) != sorted(expected_shot_ids):
                 raise RuntimeError(
                     f"critic coverage shot_ids {raw_shots!r} do not equal assigned {expected_shot_ids!r}"
+                )
+            if sorted(str(v) for v in raw_dimensions) != sorted(CRITIC_QUALITY_DIMENSIONS):
+                raise RuntimeError(
+                    f"critic coverage quality_dimensions {raw_dimensions!r} do not equal required "
+                    f"{list(CRITIC_QUALITY_DIMENSIONS)!r}"
                 )
 
         windows: list[dict] = []
@@ -613,6 +540,7 @@ class QwenDirectorCriticMixin:
                     "parts": parts_total,
                     "scene_ids": scene_ids,
                     "shot_ids": expected_shot_ids,
+                    "quality_dimensions": list(CRITIC_QUALITY_DIMENSIONS),
                 },
                 "scenes": [_slim_scene(scene) for scene in scenes if str(scene.get("scene_id", "") or "").strip() in set(scene_ids)],
                 "shots": [_slim_shot(shot) for shot in window_shots],
@@ -652,11 +580,23 @@ class QwenDirectorCriticMixin:
             if not isinstance(result, dict):
                 raise RuntimeError("Director critic did not return a JSON object.")
             _validate_coverage(result, scene_ids, expected_shot_ids)
+            window_scene_set = set(scene_ids)
+            window_shot_set = set(expected_shot_ids)
+            for finding in result.get("findings", []) or []:
+                if isinstance(finding, dict):
+                    if any(sid not in window_scene_set for sid in (finding.get("scene_ids", []) or [])):
+                        raise RuntimeError("critic finding references a scene_id outside its assigned window")
+                    if any(sid not in window_shot_set for sid in (finding.get("shot_ids", []) or [])):
+                        raise RuntimeError("critic finding references a shot_id outside its assigned window")
+            for finding in result.get("shot_findings", []) or []:
+                if isinstance(finding, dict) and str(finding.get("shot_id", "") or "").strip() not in window_shot_set:
+                    raise RuntimeError("critic shot finding references a shot_id outside its assigned window")
             windows.append({
                 "part": part_number,
                 "parts": parts_total,
                 "scene_ids": list(scene_ids),
                 "shot_ids": list(expected_shot_ids),
+                "quality_dimensions": list(CRITIC_QUALITY_DIMENSIONS),
                 "mode": "full" if parts_total == 1 else "scene_window",
             })
             return result
@@ -696,7 +636,11 @@ class QwenDirectorCriticMixin:
                 "shot_patches": [],
             }
             for part in parts:
-                merged["findings"].extend(str(item) for item in (part.get("findings", []) or []) if str(item).strip())
+                merged["findings"].extend(
+                    dict(item) if isinstance(item, dict) else str(item)
+                    for item in (part.get("findings", []) or [])
+                    if (isinstance(item, dict) and item) or str(item).strip()
+                )
                 merged["shot_findings"].extend(
                     dict(item) for item in (part.get("shot_findings", []) or []) if isinstance(item, dict)
                 )
@@ -716,6 +660,7 @@ class QwenDirectorCriticMixin:
                 "coverage_verified": True,
                 "scene_ids": covered_scenes,
                 "shot_ids": covered_shots,
+                "quality_dimensions": list(CRITIC_QUALITY_DIMENSIONS),
                 "windows": list(windows),
             }
             return self._reconcile_critique(merged, plan)

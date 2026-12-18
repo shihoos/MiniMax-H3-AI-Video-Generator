@@ -32,6 +32,15 @@ from planner.qwen_director_prompts import (
 # vocabulary list. Deterministic code only reconciles Qwen's semantic spans to
 # the final canonical character roster.
 
+class ShotCharacterBindingError(RuntimeError):
+    """Unresolved or out-of-scene shot character bindings that require bounded Qwen repair."""
+
+    def __init__(self, message: str, *, scene_id: str = "", issues: list[dict] | None = None):
+        super().__init__(message)
+        self.scene_id = str(scene_id or "")
+        self.issues = list(issues or [])
+
+
 class QwenDirectorSanitizeMixin:
     def _valid_character_name(
         self,
@@ -658,6 +667,8 @@ class QwenDirectorSanitizeMixin:
         )
 
         result: list[dict] = []
+        binding_error_records: list[dict] = []
+        binding_error_messages: list[str] = []
 
         for value in (
             shots
@@ -787,11 +798,69 @@ class QwenDirectorSanitizeMixin:
                 selected_characters.append(resolved)
                 if resolved_id:
                     selected_character_ids.append(resolved_id)
-            if unresolved_characters:
-                raise RuntimeError(
-                    f"Shot character binding(s) in scene {scene_id or 'unknown'} could not be resolved against the "
-                    f"approved Qwen roster: {', '.join(unresolved_characters)}; original bindings were preserved, not dropped."
+            # Scene-specific presence contract: a shot may contain only IDs that Qwen
+            # authored as physically present in that scene. Empty scene presence means
+            # an environment/detail/remote-audio shot (empty shot binding required).
+            scene_presence_declared = ("character_ids" in scene) or ("characters" in scene)
+            allowed_scene_ids: set[str] = set()
+            allowed_scene_names: set[str] = set()
+            for scene_cid in self._coerce_list(scene.get("character_ids", [])):
+                scene_item = EntityResolver.resolve_character_item(scene_cid, payload_roster) if payload_roster else None
+                if isinstance(scene_item, dict):
+                    scene_id_value = str(scene_item.get("character_id", "") or "").strip()
+                    scene_name = str(scene_item.get("name", "") or "").strip()
+                    if scene_id_value:
+                        allowed_scene_ids.add(scene_id_value)
+                    if scene_name:
+                        allowed_scene_names.add(EntityResolver.normalize(scene_name))
+            for scene_name in self._coerce_list(scene.get("characters", [])):
+                resolved_scene_name = EntityResolver.resolve_character_name(
+                    scene_name, character_names, alias_map=alias_map,
                 )
+                if resolved_scene_name:
+                    allowed_scene_names.add(EntityResolver.normalize(resolved_scene_name))
+                scene_item = (
+                    EntityResolver.resolve_character_item(resolved_scene_name, payload_roster)
+                    if payload_roster and resolved_scene_name else None
+                )
+                if isinstance(scene_item, dict):
+                    scene_id_value = str(scene_item.get("character_id", "") or "").strip()
+                    if scene_id_value:
+                        allowed_scene_ids.add(scene_id_value)
+            out_of_scene = [
+                cid for cid in selected_character_ids
+                if scene_presence_declared and cid not in allowed_scene_ids
+            ]
+            binding_issues: list[dict] = []
+            shot_id = str(candidate.get("shot_id", "") or "").strip()
+            if unresolved_characters:
+                binding_issues.append({
+                    "shot_id": shot_id,
+                    "reason": "unresolved_character_binding",
+                    "invalid_values": list(unresolved_characters),
+                })
+            if out_of_scene:
+                binding_issues.append({
+                    "shot_id": shot_id,
+                    "reason": "not_present_in_scene",
+                    "invalid_values": list(out_of_scene),
+                })
+            if binding_issues:
+                issue = binding_issues[0]
+                if issue["reason"] == "unresolved_character_binding":
+                    detail = (
+                        f"Shot character binding(s) in scene {scene_id or 'unknown'} could not be resolved against the "
+                        f"approved Qwen roster: {', '.join(issue['invalid_values'])}; original bindings were preserved, not dropped."
+                    )
+                else:
+                    detail = (
+                        f"Shot {shot_id or 'unknown'} references character_id(s) not present in scene "
+                        f"{scene_id or 'unknown'} Qwen presence list: {', '.join(issue['invalid_values'])}."
+                    )
+                binding_error_messages.append(detail)
+                binding_error_records.extend(binding_issues)
+                # Keep the partially resolved candidate so all affected shots can be
+                # collected for one bounded Qwen repair; fail closed before return.
             candidate["characters"] = selected_characters
             candidate["character_ids"] = selected_character_ids
 
@@ -820,18 +889,16 @@ class QwenDirectorSanitizeMixin:
                     else:
                         normalized_event.pop("delivery", None)
                 normalized_dialogue.append(normalized_event)
-            if not normalized_dialogue:
+            if not normalized_dialogue and (candidate.get("speaking_characters") or str(candidate.get("speech_text", "") or "").strip()):
                 legacy_speakers = candidate.get("speaking_characters", []) or []
                 legacy_text = str(candidate.get("speech_text", "") or "").strip()
-                if legacy_text and legacy_speakers:
-                    # Compatibility bridge for legacy payloads that predate
-                    # dialogue_events. Preserve Qwen's declared speaker and text.
-                    normalized_dialogue = [{
-                        "speaker": str(legacy_speakers[0]).strip(),
-                        "text": legacy_text,
-                        "continues_from_previous_shot": False,
-                        "continues_to_next_shot": False,
-                    }]
+                if legacy_speakers or legacy_text:
+                    recorder = getattr(self, "_record_recovery", None)
+                    if callable(recorder):
+                        recorder(
+                            "unanchored_legacy_dialogue_rejected",
+                            f"shot={candidate.get('shot_id', '')!r}; legacy speaking_characters/speech_text without source_dialogue_id rejected",
+                        )
             candidate["dialogue_events"] = normalized_dialogue
             candidate["speaking_characters"] = list(dict.fromkeys(
                 str(event.get("speaker", "") or "").strip()
@@ -904,6 +971,13 @@ class QwenDirectorSanitizeMixin:
 
             result.append(
                 candidate
+            )
+
+        if binding_error_records:
+            raise ShotCharacterBindingError(
+                "; ".join(binding_error_messages),
+                scene_id=scene_id,
+                issues=binding_error_records,
             )
 
         # Canonicalize dialogue continuation across adjacent shots in the same
@@ -1185,38 +1259,81 @@ class QwenDirectorSanitizeMixin:
         self,
         shots: list[dict],
         characters: list[dict],
+        scenes: list[dict] | None = None,
     ) -> None:
-        """Check only that Qwen-supplied visible character bindings are rostered.
+        """Check rostered identity AND scene-specific Qwen presence for every shot.
 
-        Dialogue speakers, delivery modes and visibility relationships are Qwen
-        semantic decisions and are not gated here.
+        Every shot character_id must exist in the canonical roster and in the
+        Qwen-authored presence list of the scene that owns the shot. Dialogue
+        speakers and delivery never authorize visibility.
         """
         if not characters:
             return
+        payloads = [value for value in characters if isinstance(value, dict)]
+        alias_map = EntityResolver.character_display_alias_map(payloads)
         allowed = {
             str(value.get("name", "")).strip().casefold()
-            for value in characters
-            if isinstance(value, dict)
-            and str(value.get("name", "")).strip()
+            for value in payloads
+            if str(value.get("name", "")).strip()
         }
         allowed_ids = {
             str(value.get("character_id", "")).strip()
-            for value in characters
-            if isinstance(value, dict)
-            and str(value.get("character_id", "")).strip()
+            for value in payloads
+            if str(value.get("character_id", "")).strip()
         }
+        scene_map: dict[str, dict] = {}
+        for scene in scenes or []:
+            if isinstance(scene, dict):
+                sid = str(scene.get("scene_id", "") or "").strip()
+                if sid:
+                    scene_map[sid] = scene
         for shot in shots:
             if not isinstance(shot, dict):
                 continue
+            shot_scene_id = str(shot.get("scene_id", "") or "").strip()
+            scene = scene_map.get(shot_scene_id)
+            scene_allowed_ids = set(allowed_ids)
+            scene_allowed_names = set(allowed)
+            if scene is not None:
+                scene_allowed_ids = set()
+                scene_allowed_names = set()
+                for cid in self._coerce_list(scene.get("character_ids", [])):
+                    item = EntityResolver.resolve_character_item(cid, payloads)
+                    if isinstance(item, dict):
+                        resolved_cid = str(item.get("character_id", "") or "").strip()
+                        resolved_name = str(item.get("name", "") or "").strip()
+                        if resolved_cid:
+                            scene_allowed_ids.add(resolved_cid)
+                        if resolved_name:
+                            scene_allowed_names.add(resolved_name.casefold())
+                for cid in list(scene_allowed_ids):
+                    item = EntityResolver.resolve_character_item(cid, payloads)
+                    if isinstance(item, dict) and str(item.get("name", "") or "").strip():
+                        scene_allowed_names.add(str(item.get("name", "")).strip().casefold())
+                for name in self._coerce_list(scene.get("characters", [])):
+                    resolved_name = EntityResolver.resolve_character_name(name, payloads, alias_map=alias_map)
+                    if resolved_name:
+                        scene_allowed_names.add(resolved_name.casefold())
+                        item = EntityResolver.resolve_character_item(resolved_name, payloads)
+                        if isinstance(item, dict) and str(item.get("character_id", "") or "").strip():
+                            scene_allowed_ids.add(str(item.get("character_id", "")).strip())
             for name in (shot.get("characters", []) or []):
                 if str(name).strip().casefold() not in allowed:
                     raise RuntimeError(
                         f"Shot {shot.get('shot_id', '')} contains unknown character '{name}'."
                     )
+                if scene is not None and str(name).strip().casefold() not in scene_allowed_names:
+                    raise RuntimeError(
+                        f"Shot {shot.get('shot_id', '')} contains character '{name}' not present in scene {shot_scene_id} presence."
+                    )
             for cid in (shot.get("character_ids", []) or []):
                 if str(cid).strip() not in allowed_ids:
                     raise RuntimeError(
                         f"Shot {shot.get('shot_id', '')} contains unknown character_id '{cid}'."
+                    )
+                if scene is not None and str(cid).strip() not in scene_allowed_ids:
+                    raise RuntimeError(
+                        f"Shot {shot.get('shot_id', '')} contains character_id '{cid}' not present in scene {shot_scene_id} presence."
                     )
 
     @staticmethod

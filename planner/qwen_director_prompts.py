@@ -165,8 +165,8 @@ For each `scene_shots` item, return one `scene_metadata` object that is the cano
 The parent `scene_metadata.location` is the one physical setting for every shot. Never combine outside and interior locations. Do not emit a per-shot location field. Keep shots there unless the source establishes a scene change; prose that moves between places does not imply simultaneous presence in both.
 
 The scenes are part of one coherent film. Use ONLY the supplied roster characters. Do not create new characters or invent character IDs.
-In `character_ids` use the EXACT stable `character_id` from the supplied roster and scene `character_ids`; the canonical display name is presentation only. Never use a shortened copy, guessed name, surname or title as an identity key.
-Dialogue whitelist entries carry `speaker_id` when the speaker is a rostered character; never change that ID or reassign the line.
+In `character_ids` use the EXACT stable `character_id` from the supplied roster AND the scene's Qwen-authored `character_ids`. A shot may use an empty array (environment, detail, or remote-audio-only). Never include a character absent from that scene's presence list. The canonical display name is presentation only; never use a shortened copy, guessed name, surname or title as an identity key.
+Dialogue whitelist entries carry `speaker_id`; never change that ID or reassign the line. An audible speaker is not automatically visible.
 List only physically visible characters; story mentions and audio alone do not prove visibility. A terminal/intercom/radio voice does not put its speaker in the room; depict the source only when the story establishes a visible hologram/projection or physical entrance. Distinguish sentient devices from humans.
 Keep action 10–30 words, visual_prompt 15–40 words, composition_notes <=18 words, lens_and_depth_of_field <=10 words, mood <=5 words, camera_shot <=5 words, and camera_movement <=5 words. Use the canonical scene-metadata location; never output a separate per-shot location field.
 `action` describes only physical/narrative events; never describe camera behavior there.
@@ -184,7 +184,7 @@ DIALOGUE CONTRACT:
 - `dialogue_assignments` is a keyed object: each source ID is a key, so a key must never be copied to another shot or another scene. Use only the exact keys supplied for that specific scene. The schema rejects foreign IDs.
 - Do not emit `dialogue_events`, `speaker`, `text`, `speaking_characters`, or `speech_text` inside shot objects. Those are reconstructed by the caller from `dialogue_assignments` and the source whitelist.
 - Never invent generic speakers or use noncanonical name spellings. Source identities are authoritative; never use a role label unless it is a supplied canonical identity.
-- Assign in-person lines to a shot whose `character_ids` include the in-person speaker_id. For remote lines, show the receiver/channel or listener reaction; keep the source out of visible `character_ids` unless a projection/hologram or physical entrance is established. Long-line timing is handled downstream; never duplicate an ID. Spread a scene's source lines across DIFFERENT shots (at most one line per shot) so each line can fit its shot; preserve each line and its speaker together, preserve source order, and never move an in-person line to a shot where its speaker is not visible. Leave remote/off-screen lines on a shot that establishes the live channel or listener reaction; the remote speaker must not be added to visible characters.
+- Assign each source ID to a shot; an in-person speaker may be off-camera, so never make a speaker visible just because their line is in-person. Prefer a shot where the speaker is already in Qwen-authored `character_ids`; otherwise keep the existing visible binding and convey the line as off-camera audio. For remote lines, show the receiver/channel or listener reaction unless the scene establishes a visible projection/hologram. Long-line timing is handled downstream; never duplicate an ID. Spread source lines across DIFFERENT shots (at most one per shot), preserve order and speaker, and never change visible characters for dialogue.
 - JSON validity: never type a raw double-quote character inside any string value. In action, description, and visual_prompt text, refer to speech indirectly (for example, she whispers a warning) or use single quotes; spoken words are attached only through dialogue_assignments.
 - Treat shot duration as a hard production constraint: when dialogue is present, leave timing headroom; the compiler finalizes legal duration. Do not put timestamps in the response.
 
@@ -520,15 +520,12 @@ class QwenDirectorPromptMixin:
               dead/terminated/destroyed. Qwen owns these semantic decisions; Python validates only structure,
               IDs, ranges and cross-record consistency.
             - Required plot strings: logline, protagonist_goal, opposition, pressure, story_engine, reversal, climax_choice,
-              resolution, relationships, named_entities and key_objects. Use `none` only for empty relationships,
-              named_entities or key_objects. Every key_object must appear in a scene EVENT/state_event and affect action or state;
+              resolution, relationships, named_entities and key_objects. Use `none` only for empty relationships/named_entities/key_objects. Every key_object must appear in a scene EVENT/state_event and affect action or state;
               do not infer a physical object from a pressure/resource phrase (limited oxygen supply is not an oxygen tank).
             - Do NOT emit `continuity_ledger`; the application derives it after decoding.
             - `setup_payoff_map`: each pair has a unique stable `pair_id`, plus plant_scene, plant, payoff_scene, payoff.
-              The array may be empty when the story has no distinct setup/payoff pair. The plant must be observable in its
-              declared scene; the payoff must use it in a consequential action.
-              `payoff_scene` is where that action actually occurs, not a later consequence/death scene. If the payoff is a
-              realization/decision, use the scene where it is reached, not the later execution scene. Verify both endpoints
+              The array may be empty when the story has no distinct setup/payoff pair. Plant must be observable in its scene; payoff must use it in a consequential action.
+              `payoff_scene` is where that action actually occurs, not a later consequence/death scene. If payoff is a realization/decision, use the scene where reached, not later execution. Verify both endpoints
               against their scene EVENTs. A mention, warning or repeated topic alone is not a payoff.
             - `protagonist`: exact canonical CAST name.
             - `entity_registry`: one canonical record with a unique stable `entity_id` for each plot-relevant
@@ -540,11 +537,11 @@ class QwenDirectorPromptMixin:
               type; `unresolved` is only for genuine ambiguity. Preserve every entity, alias and state even when evidence is uncertain.
               Evidence must be an exact contiguous substring from ONE source field/item: CAST/opening/plot_field use scene=0;
               scene numbers are ONE-BASED (scene=1 is the first scene, scene={n} is the last); never use zero-based list indices.
-              Presence fields quote one character_id item; event/purpose/next_cause/scene_location/state_event quote the same numbered scene and field.
+              Presence fields quote one character_id; other evidence quotes its numbered scene and field.
               Never combine fields/items, paraphrase or cite another scene. Case/whitespace differences are immaterial;
               invalid evidence means `unverified`, not an invalid semantic class.
             - `state_events`: every plot-critical transition; there is no fixed cap. Each has a unique stable
-              `state_event_id` and scene, kind, entity, actor, from_state, to_state, cause. Preserve IDs on repair. Typical kinds: object_custody, object_condition,
+              `state_event_id`, `entity_id` (registry ID), `actor_id` (CAST character_id or registry ID, or empty), scene, kind, entity, actor, from_state, to_state, cause. Preserve IDs on repair. Typical kinds: object_custody, object_condition,
               knowledge_acquisition, character_location, character_fate, system_status, location_condition, entity_state.
               Use character_fate/location for physical characters, system_status for non-embodied systems, location_condition
               for places; use entity_state or another clearly named kind if genuinely unresolved. The scene is where the
@@ -1091,6 +1088,10 @@ class QwenDirectorPromptMixin:
             story,
             self._semantic_spoken_dialogue,
         )
+        if isinstance(result, dict):
+            # The verified spoken dialogue is the anchored set only; unmatched
+            # semantics are rejected from production results as well as state.
+            result["spoken_dialogue"] = [dict(item) for item in self._semantic_spoken_dialogue]
 
         return result
 
@@ -1099,12 +1100,11 @@ class QwenDirectorPromptMixin:
         story: str,
         items: list[dict],
     ) -> list[dict]:
-        """Record source-anchor status without dropping Qwen-attributed dialogue.
+        """Keep only dialogue that has a verified exact source anchor.
 
         Items restored from a numbered quote inventory are anchored by construction.
-        Legacy text-only items are checked against the full source and its dialogue
-        spans. An unanchored item is surfaced as a diagnostic warning rather than
-        silently deleted or rewritten; Qwen remains the semantic dialogue authority.
+        Text-only items must match an exact source quote/span. Unanchored items are
+        rejected from verified production (never retained as ordinary warnings).
         """
         text = str(story or "")
         quote_pattern = re.compile(
@@ -1125,25 +1125,29 @@ class QwenDirectorPromptMixin:
             if key:
                 anchors.add(key)
         retained: list[dict] = []
-        unanchored = 0
+        rejected: list[dict] = []
         for item in (items or []):
             if not isinstance(item, dict):
                 continue
             key = self._dialogue_anchor_key(str(item.get("text", "") or ""))
-            if item.get("quote_id") is not None or (key and (key in anchors or key in self._dialogue_anchor_key(text))):
+            if key and (key in anchors or key in self._dialogue_anchor_key(text)):
                 retained.append(item)
                 continue
-            # Keep Qwen's semantic dialogue and record the discrepancy for repair/review.
-            unanchored += 1
-            retained.append(item)
-        if unanchored:
+            rejected.append(item)
+        if rejected:
             warnings = list(getattr(self, "_last_story_quality_warnings", []) or [])
             warnings.append(
-                f"{unanchored} semantic dialogue item(s) could not be matched to an exact source span; retained for review"
+                f"{len(rejected)} semantic dialogue item(s) rejected: exact source span could not be verified"
             )
             self._last_story_quality_warnings = list(dict.fromkeys(warnings))
+            recorder = getattr(self, "_record_recovery", None)
+            if callable(recorder):
+                recorder(
+                    "unanchored_semantic_dialogue_rejected",
+                    f"count={len(rejected)}; unverified dialogue excluded from production",
+                )
             print(
-                f"[DIRECTOR] dialogue anchor warning: {unanchored} item(s) not matched to exact source span; retained",
+                f"[DIRECTOR] dialogue anchor rejection: {len(rejected)} item(s) had no verified exact source span; rejected",
                 flush=True,
             )
         return retained

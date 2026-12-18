@@ -649,12 +649,10 @@ class QwenDirectorDialogueMixin:
                 key = cls._dialogue_anchor_key(display)
                 span = find_span(item, key)
                 if span is None:
-                    # Keep Qwen's semantic dialogue even without an exact source span;
-                    # it may have paraphrased a source line after a revision.
-                    start = end = -1
-                    source_display = display
-                else:
-                    start, end, source_display = span
+                    # Unverified semantic dialogue is rejected from production; it may not
+                    # survive as an unanchored line after source verification.
+                    continue
+                start, end, source_display = span
                 canonical_speaker = canonicalize_speaker(speaker)
                 delivery = str(item.get("delivery", "in_person") or "in_person").strip() or "in_person"
                 segments.append({
@@ -1003,11 +1001,12 @@ class QwenDirectorDialogueMixin:
         return result
 
     def _h3_balance_scene_dialogue(self, shots, source_dialogue_index):
-        """Assign every whitelisted source utterance exactly once, repairing duplicate/omitted IDs locally.
+        """Assign every whitelisted source utterance exactly once without altering shot visibility.
 
-        In-person lines are assigned only to shots showing their speaker (the speaker is bound
-        visibly when necessary because source delivery establishes physical presence). Remote
-        lines remain audio-only and prefer a shot with a visible listener. No text is rewritten.
+        Dialogue delivery and audible speakers never decide visible presence. Qwen-authored
+        shot ``character_ids``/``characters`` remain untouched; in-person lines prefer a shot
+        where the speaker is already visible, and remote lines prefer a shot with an established
+        listener, but neither mode adds or removes any visible character.
         """
         out = [dict(s) if isinstance(s, dict) else s for s in (shots or [])]
         if not isinstance(source_dialogue_index, dict) or not source_dialogue_index:
@@ -1053,24 +1052,9 @@ class QwenDirectorDialogueMixin:
                 for item in local_index.values()
                 if str(item.get("delivery", "in_person") or "in_person").strip().lower() != "remote"
             }
-            remote_only_speakers = {
-                str(item.get("speaker", "") or "").strip().casefold()
-                for item in local_index.values()
-                if str(item.get("delivery", "in_person") or "in_person").strip().lower() == "remote"
-            } - in_person_speakers
-            # Remote-only sources are audio, never physical shot bindings. Strip model
-            # hallucinations before distributing the authoritative source dialogue IDs.
-            for shot in scene_shots:
-                if remote_only_speakers:
-                    shot["characters"] = [
-                        str(value).strip() for value in (shot.get("characters") or [])
-                        if str(value).strip().casefold() not in remote_only_speakers
-                    ]
-                    if isinstance(shot.get("speaking_characters"), list):
-                        shot["speaking_characters"] = [
-                            str(value).strip() for value in shot["speaking_characters"]
-                            if str(value).strip().casefold() not in remote_only_speakers
-                        ]
+            # Visibility is Qwen-authored. A remote voice may be visible as a projection,
+            # recording or hologram, and an in-person off-camera voice need not be visible.
+            # The balancer therefore never mutates characters/character_ids from delivery.
             current_assignments: dict[str, int] = {}
             seen: set[str] = set()
             duplicate_ids: set[str] = set()
@@ -1109,11 +1093,6 @@ class QwenDirectorDialogueMixin:
                     visible = [str(v).strip() for v in (shot.get("characters") or []) if str(v).strip()]
                     visible_norm = {v.casefold() for v in visible}
                     is_visible = speaker.casefold() in visible_norm
-                    # A remote source is never made visible; an in-person speaker must be.
-                    if not remote and visible and not is_visible:
-                        # It is safe to add the physically present speaker to the shot because
-                        # the source dialogue classifier has already marked this utterance in-person.
-                        pass
                     same_model_slot = current_assignments.get(did) == slot
                     # For normal one/two-line scenes, prefer distinct shots. When source scenes
                     # contain more lines than shots, share the least-loaded shot deterministically.
@@ -1129,12 +1108,7 @@ class QwenDirectorDialogueMixin:
                         slot,
                     )
                     candidates.append((score, slot, is_visible))
-                _, chosen, is_visible = min(candidates, key=lambda x: x[0])
-                shot = scene_shots[chosen]
-                visible = [str(v).strip() for v in (shot.get("characters") or []) if str(v).strip()]
-                if not remote and not any(v.casefold() == speaker.casefold() for v in visible):
-                    visible.append(speaker)
-                    shot["characters"] = list(dict.fromkeys(visible))
+                _, chosen, _is_visible = min(candidates, key=lambda x: x[0])
                 assigned[chosen].append(did)
                 loads[chosen] += duration
                 used_slots.add(chosen)
@@ -1150,14 +1124,6 @@ class QwenDirectorDialogueMixin:
                 raise RuntimeError(
                     f"Dialogue assignment contract failed for {scene}: every source ID must appear exactly once."
                 )
-            # A remote-only speaker must not remain in any visible shot binding.
-            for shot in scene_shots:
-                visible = {str(v).strip().casefold() for v in (shot.get("characters") or [])}
-                leak = visible & remote_only_speakers
-                if leak:
-                    raise RuntimeError(
-                        f"Remote-only dialogue speaker leaked into visible bindings for {scene}: {sorted(leak)}"
-                    )
             if duplicate_ids:
                 _record("duplicate_shot_dialogue_reference_rebalanced", f"scene={scene} ids={','.join(sorted(duplicate_ids))}")
             if foreign_ids:
@@ -1179,10 +1145,30 @@ class QwenDirectorDialogueMixin:
     ) -> list[dict]:
         """Restore compact dialogue-ID references to exact source text and speakers.
 
-        One source ID may be assigned to at most one shot in its scene. Legacy
-        speaker/text events are retained only for backwards compatibility and are
-        still subjected to the normal source-anchor reconciliation pipeline.
+        One source ID may be assigned to at most one shot in its scene. Every
+        production dialogue event must reference an exact source whitelist ID;
+        unanchored legacy speaker/text events are rejected, never retained.
         """
+        # Reject legacy unanchored dialogue events before balancing/restoration.
+        for raw_shot in shots or []:
+            if not isinstance(raw_shot, dict):
+                continue
+            events = raw_shot.get("dialogue_events")
+            if not isinstance(events, list):
+                continue
+            kept = []
+            for event in events:
+                if not isinstance(event, dict):
+                    continue
+                if not str(event.get("source_dialogue_id", "") or "").strip():
+                    if str(event.get("speaker", "") or "").strip() or str(event.get("text", "") or "").strip():
+                        self._record_recovery(
+                            "unanchored_shot_dialogue_rejected",
+                            f"shot={raw_shot.get('shot_id', '')!r}; dialogue event without source_dialogue_id rejected",
+                        )
+                    continue
+                kept.append(event)
+            raw_shot["dialogue_events"] = kept
         # Rebalance eligible in-person lines before expanding IDs to source text.
         # This is deterministic, scene-local, preserves source order and never calls a model.
         shots = self._h3_balance_scene_dialogue(shots, source_dialogue_index)
@@ -1201,10 +1187,12 @@ class QwenDirectorDialogueMixin:
                     continue
                 dialogue_id = str(raw_event.get("source_dialogue_id", "") or "").strip()
                 if not dialogue_id:
-                    # Backwards compatibility with older cached/nonconforming responses;
-                    # the later source-anchor reconciler remains authoritative.
-                    if str(raw_event.get("speaker", "") or "").strip() and str(raw_event.get("text", "") or "").strip():
-                        expanded_events.append(dict(raw_event))
+                    # Legacy unanchored dialogue bypass is closed: production dialogue must
+                    # reference an exact source_dialogue_id from the Qwen source whitelist.
+                    self._record_recovery(
+                        "unanchored_shot_dialogue_rejected",
+                        f"shot={shot.get('shot_id', '')!r}; dialogue event without source_dialogue_id rejected",
+                    )
                     continue
                 source = source_dialogue_index.get(dialogue_id)
                 if source is None:

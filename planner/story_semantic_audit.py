@@ -28,6 +28,9 @@ AUDIT_CODES = {
     # Story-vs-story (ConStory-style): a later scene contradicts a fact the story itself established earlier
     # (time, duration, appearance, name, quantity, ability). Needs two exact quotes; no plan evidence.
     "STORY_CONTRADICTION",
+    "DUPLICATE_SCENE",
+    "REPEATED_DIALOGUE",
+    "REPEATED_ACTION",
 }
 BLOCKING_CODES = set(AUDIT_CODES)
 SEVERITIES = {"critical", "error", "warning"}
@@ -57,19 +60,22 @@ def story_audit_schema(scene_count: int = 12) -> dict[str, Any]:
     entity_assessment = {
         "type": "object",
         "properties": {
+            "entity_id": {"type": "string", "minLength": 1},
             "canonical_name": {"type": "string", "minLength": 1},
             "aliases": {"type": "array", "items": {"type": "string", "minLength": 1}},
             "entity_class": {"type": "string", "minLength": 1},
             "semantic_type": {"type": "string", "minLength": 1},
             "embodiment": {"type": "string", "minLength": 1},
             "classification_status": {"type": "string", "minLength": 1},
+            "material": {"type": "boolean"},
             "scene_number": {"type": "integer", "minimum": 1, "maximum": scene_count},
             "story_quote": {"type": "string", "minLength": 1},
             "explanation": {"type": "string", "minLength": 1},
         },
         "required": [
-            "canonical_name", "aliases", "entity_class", "semantic_type", "embodiment",
-            "classification_status", "scene_number", "story_quote", "explanation",
+            "entity_id", "canonical_name", "aliases", "entity_class", "semantic_type",
+            "embodiment", "classification_status", "material", "scene_number",
+            "story_quote", "explanation",
         ],
         "additionalProperties": False,
     }
@@ -153,9 +159,17 @@ CHECK:
    contradiction.
 9. Unseeded entities: a newly invented named person, organization, facility or protocol materially enters
    the story without source/plan support. Do not flag ordinary nouns, generic roles or incidental mentions.
+9a. Duplication/repetition: report DUPLICATE_SCENE when two scene blocks repeat the same dramatized beat or
+   substantially duplicate each other; report REPEATED_DIALOGUE when a substantial spoken line is repeated
+   without a story purpose; report REPEATED_ACTION when shots/actions repeat the same observable action.
+   These are semantic judgements; Python does not compute text similarity.
 10. Entity identity/type review: inspect the canonical entity registry. For each entry marked uncertain/unresolved,
     each material entity whose registry class conflicts with its story role, and each newly introduced plot-relevant
-    named entity, provide an entity_assessment. Classify from the complete story context, not from its name.
+    named entity, provide an entity_assessment. Use the assigned registry `entity_id` verbatim for existing entries.
+    For a newly discovered entity absent from the registry, author a new unique stable id beginning `ent_` and report
+    `material: true` if it materially affects the plot; the run remains unverified/materially rejected until Qwen
+    resolves it through registry repair. Non-material incidental discoveries must set `material: false`. Never match
+    entities to registry records by name. Classify from the complete story context, not from its name.
     `entity_class` is the broad category; `semantic_type` is open-vocabulary detail. A location is a place, area,
     building or room; weather/forces such as a storm are not locations (`other` if plot-relevant). Distinguish a
     physical person, animal or embodied machine from a remote/non-embodied system, a non-present person, a location, object,
@@ -233,6 +247,8 @@ def validate_entity_assessments(
     story: str,
     plan_data: dict[str, Any],
     scene_count: int = 12,
+    *,
+    assigned_entity_ids: list[str] | None = None,
 ) -> tuple[list[dict[str, Any]], list[str]]:
     """Preserve Qwen's supplemental entity judgements; Python checks only shape and evidence anchors.
 
@@ -247,14 +263,22 @@ def validate_entity_assessments(
     from planner.story_contracts import story_scene_blocks
     paragraphs, _boundary_errors = story_scene_blocks(str(story or ""), scene_count)
     registry = plan_data.get("entity_registry", []) if isinstance(plan_data, dict) else []
+    registry_by_id = {
+        str(item.get("entity_id", "") or "").strip(): item
+        for item in registry
+        if isinstance(item, dict) and str(item.get("entity_id", "") or "").strip()
+    }
+    assigned_set = set(assigned_entity_ids) if assigned_entity_ids is not None else None
     for index, raw in enumerate(raw_items, 1):
         if not isinstance(raw, dict):
             diagnostics.append(f"entity assessment {index}: malformed record preserved as diagnostic")
             continue
+        entity_id = str(raw.get("entity_id", "") or "").strip()
         name = str(raw.get("canonical_name", "") or "").strip()
-        if not name:
-            diagnostics.append(f"entity assessment {index}: missing name; assessment not applied")
+        if not entity_id or not name:
+            diagnostics.append(f"entity assessment {index}: missing stable entity_id or name; assessment rejected")
             continue
+        material = bool(raw.get("material", False))
         declared_class = str(raw.get("entity_class", "unresolved") or "unresolved").strip().casefold()
         semantic_type = str(raw.get("semantic_type", "unclassified entity") or "unclassified entity").strip()
         embodiment = str(raw.get("embodiment", "uncertain") or "uncertain").strip().casefold()
@@ -295,29 +319,47 @@ def validate_entity_assessments(
             diagnostics.append(
                 f"entity assessment {index} {name!r}: scene quote not verified; Qwen classification retained separately"
             )
-        registry_match = resolve_entity(name, registry)
+        registry_match = registry_by_id.get(entity_id)
+        outside_assignment = False
+        if registry_match is not None and assigned_set is not None and entity_id not in assigned_set:
+            outside_assignment = True
+            diagnostics.append(
+                f"ENTITY_AUDIT_OUTSIDE_ASSIGNMENT: {entity_id!r} was not assigned to this audit part; "
+                "assessment rejected from this part"
+            )
         registry_class = str(registry_match.get("entity_class", "unresolved")) if registry_match else "unregistered"
         assessment_class = declared_class if class_supported else "unresolved"
         conflict = bool(registry_match and registry_class not in {"unresolved", assessment_class})
-        if not registry_match:
+        discovered_material = bool(registry_match is None and material)
+        if registry_match is None:
             diagnostics.append(
-                f"ENTITY_AUDIT_DISCOVERED: {name!r} is material in the completed story but absent from the Architect registry; "
-                "Qwen's evidence-grounded assessment is preserved for review"
+                f"ENTITY_AUDIT_DISCOVERED: {entity_id!r} {name!r} is absent from the Architect registry; "
+                f"material={str(material).lower()} assessment preserved for review"
             )
+            if discovered_material:
+                diagnostics.append(
+                    f"ENTITY_AUDIT_DISCOVERED_MATERIAL: {entity_id!r} {name!r} materially affects the story "
+                    "but is absent from the canonical registry; registry repair or non-material reclassification is required"
+                )
         if conflict:
             diagnostics.append(
                 f"ENTITY_CLASS_REVIEW_CONFLICT: {name!r} registry={registry_class!r} audit={assessment_class!r}; "
                 "both Qwen judgements retained without Python selecting a winner"
             )
-        effective = assessment_class if classification_confirmed and not conflict else "unresolved"
+        finalized_confirmed = bool(classification_confirmed and not conflict and not discovered_material)
+        effective = assessment_class if finalized_confirmed else "unresolved"
         accepted.append({
+            "entity_id": entity_id,
             "canonical_name": name,
             "aliases": aliases,
             "entity_class": declared_class,
             "semantic_type": semantic_type,
             "embodiment": embodiment,
-            "classification_status": "confirmed" if classification_confirmed and not conflict else "uncertain",
+            "classification_status": "confirmed" if finalized_confirmed else "uncertain",
             "effective_class": effective,
+            "material": material,
+            "discovered_material": discovered_material,
+            "outside_assignment": outside_assignment,
             "scene_number": scene if scene_supported else None,
             "story_quote": quote,
             "evidence_verified": evidence_verified,

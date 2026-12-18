@@ -516,6 +516,18 @@ class ProductionOrchestrator:
                         names.append(character.name)
                         selected_ids.append(character.character_id)
 
+            if "character_ids" in scene and selected_ids:
+                scene_allowed_ids = {
+                    str(value or "").strip()
+                    for value in (scene.get("character_ids", []) or [])
+                    if str(value or "").strip()
+                }
+                outside_scene = [cid for cid in selected_ids if cid not in scene_allowed_ids]
+                if outside_scene:
+                    raise RuntimeError(
+                        f"Shot {raw.get('shot_id', index)} references character_id(s) "
+                        f"{outside_scene} absent from scene {scene_id} Qwen presence."
+                    )
             selected = [by_id[cid] for cid in selected_ids if cid in by_id]
 
             images = []
@@ -1610,6 +1622,13 @@ class ProductionOrchestrator:
                     raise RuntimeError("Director critique returned no result.")
                 if not isinstance(critique.get("critique_coverage"), dict) or not critique["critique_coverage"].get("coverage_verified"):
                     raise RuntimeError("Director critique is missing its verified coverage manifest.")
+                from planner.qwen_director_critic import CRITIC_QUALITY_DIMENSIONS
+                covered_dimensions = set(critique["critique_coverage"].get("quality_dimensions", []) or [])
+                if not set(CRITIC_QUALITY_DIMENSIONS).issubset(covered_dimensions):
+                    raise RuntimeError(
+                        "Director critique coverage manifest is missing required quality dimensions: "
+                        + ", ".join(sorted(set(CRITIC_QUALITY_DIMENSIONS) - covered_dimensions))
+                    )
                 plan["director_critique"] = critique
                 pre_critic_shots = deepcopy(plan.get("shots", []) or [])
                 plan = self._apply_director_critic_patches(plan, critique)

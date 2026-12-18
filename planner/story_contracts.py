@@ -10,7 +10,6 @@ import hashlib
 import json
 import re
 from dataclasses import dataclass
-from difflib import SequenceMatcher
 from types import MappingProxyType
 from typing import Any, Mapping
 
@@ -378,7 +377,7 @@ def build_plan(
     for index, item in enumerate(data.get("setup_payoff_map") or [], 1):
         if not isinstance(item, dict):
             raise RuntimeError(f"setup_payoff_map item {index} must be an object.")
-        pair_id = _clean(item.get("pair_id")) or f"pair_{index:03d}"
+        pair_id = _clean(item.get("pair_id"))
         record = {
             "pair_id": pair_id,
             "plant_scene": int(item.get("plant_scene", 0) or 0),
@@ -403,22 +402,44 @@ def build_plan(
         if normalize_surface(surface)
     }
     seen_events = set()
+    cast_id_by_surface = {
+        normalize_surface(surface): record["character_id"]
+        for record in cast
+        for surface in [record.get("character_id"), record["name"], *record.get("aliases", [])]
+        if normalize_surface(surface)
+    }
     for index, item in enumerate(data.get("state_events") or [], 1):
         if not isinstance(item, dict):
             raise RuntimeError(f"state_events item {index} must be an object.")
         event = {
-            "state_event_id": _clean(item.get("state_event_id")) or f"evt_{index:03d}",
+            "state_event_id": _clean(item.get("state_event_id")),
             "scene": int(item.get("scene", 0) or 0),
             "kind": _clean(item.get("kind")).casefold(),
             "entity": _clean(item.get("entity")),
+            "entity_id": _clean(item.get("entity_id")),
             "actor": _clean(item.get("actor")),
+            "actor_id": _clean(item.get("actor_id")),
             "from_state": _clean(item.get("from_state")),
             "to_state": _clean(item.get("to_state")),
             "cause": _clean(item.get("cause")),
         }
         declared_kind = _clean(item.get("declared_kind")).casefold()
-        registry_record = resolve_entity(event["entity"], entity_registry)
+        # Stable references own identity resolution; display names are fallback only for legacy data.
+        registry_record = (
+            resolve_entity(event["entity_id"], entity_registry)
+            if event["entity_id"] else None
+        ) or resolve_entity(event["entity"], entity_registry)
         registry_class = effective_entity_class(registry_record)
+        if not event["entity_id"] and isinstance(registry_record, Mapping):
+            event["entity_id"] = str(registry_record.get("entity_id", "") or "").strip()
+        if not event["entity_id"]:
+            event["entity_id"] = cast_id_by_surface.get(normalize_surface(event["entity"]), "")
+        if not event["actor_id"] and event["actor"]:
+            event["actor_id"] = cast_id_by_surface.get(normalize_surface(event["actor"]), "")
+        if not event["actor_id"] and event["actor"]:
+            actor_record_for_id = resolve_entity(event["actor"], entity_registry)
+            if isinstance(actor_record_for_id, Mapping):
+                event["actor_id"] = str(actor_record_for_id.get("entity_id", "") or "").strip()
         if registry_record:
             event["entity"] = str(registry_record.get("canonical_name", event["entity"]))
             if registry_class == "unresolved":
@@ -478,7 +499,10 @@ def build_plan(
             raise RuntimeError(f"state_events item {index} has no kind.")
         if not (1 <= event["scene"] <= scene_count) or not event["entity"] or not event["to_state"] or not event["cause"]:
             raise RuntimeError(f"state_events item {index} is missing a valid scene, entity, resulting state or cause.")
-        actor_record = resolve_entity(event["actor"], entity_registry) if event["actor"] else None
+        actor_record = (
+            resolve_entity(event["actor_id"], entity_registry)
+            if event["actor_id"] else None
+        ) or (resolve_entity(event["actor"], entity_registry) if event["actor"] else None)
         if actor_record:
             actor_surface = str(actor_record.get("canonical_name", event["actor"]))
             actor_class = effective_entity_class(actor_record)
@@ -768,6 +792,29 @@ def validate_blueprint_state_contract(blueprint: StoryPlan, expected_scenes: int
     previous_custody: dict[str, tuple[int, str]] = {}
     state_events = list(getattr(blueprint, "state_events", ()) or ())
     seen_event_ids: set[str] = set()
+    registry_by_id_ref = {
+        str(record.get("entity_id", "") or "").strip(): record
+        for record in (getattr(blueprint, "entity_registry", ()) or [])
+        if isinstance(record, Mapping) and str(record.get("entity_id", "") or "").strip()
+    }
+    cast_by_id_ref = {
+        str(member.get("character_id", "") or "").strip(): member
+        for member in cast
+        if isinstance(member, Mapping) and str(member.get("character_id", "") or "").strip()
+    }
+    def _stable_ref_matches(ref: str, display: str) -> bool:
+        key = normalize_surface(display)
+        if not key:
+            return True
+        if ref in cast_by_id_ref:
+            member = cast_by_id_ref[ref]
+            surfaces = [member.get("character_id"), member.get("name"), *(member.get("aliases", []) or [])]
+        elif ref in registry_by_id_ref:
+            record = registry_by_id_ref[ref]
+            surfaces = [record.get("entity_id"), record.get("canonical_name"), *(record.get("aliases", []) or [])]
+        else:
+            return True
+        return key in {normalize_surface(surface) for surface in surfaces if normalize_surface(surface)}
     for event_index, event in enumerate(state_events):
         event_id = str(event.get("state_event_id", "") or "").strip()
         if not event_id:
@@ -782,6 +829,53 @@ def validate_blueprint_state_contract(blueprint: StoryPlan, expected_scenes: int
         if not kind or not (1 <= scene_number <= expected_scenes) or not entity:
             add(f"STATE_EVENT_INVALID: invalid kind, scene or entity in {dict(event)!r}", "state_event", scenes=(scene_number,), event_ids=(event_id,) if event_id else ())
             continue
+        # Stable state-event references: entity_id -> registry entity_id (or CAST id for legacy),
+        # actor_id -> CAST character_id or registry entity_id. Python never guesses from names here.
+        registry_ids_for_ref = {
+            str(record.get("entity_id", "") or "").strip()
+            for record in (getattr(blueprint, "entity_registry", ()) or [])
+            if isinstance(record, Mapping) and str(record.get("entity_id", "") or "").strip()
+        }
+        cast_ids_for_ref = {
+            str(member.get("character_id", "") or "").strip()
+            for member in cast
+            if isinstance(member, Mapping) and str(member.get("character_id", "") or "").strip()
+        }
+        entity_ref = str(event.get("entity_id", "") or "").strip()
+        actor_ref = str(event.get("actor_id", "") or "").strip()
+        event_refs = (event_id,) if event_id else ()
+        if not entity_ref:
+            add(
+                f"STATE_EVENT_INVALID: state_events[{event_index}] is missing its stable entity_id",
+                "state_event", scenes=(scene_number,), event_ids=event_refs, fields_=("entity_id",),
+            )
+        elif entity_ref not in registry_ids_for_ref and entity_ref not in cast_ids_for_ref:
+            add(
+                f"STATE_EVENT_INVALID: state_events[{event_index}] entity_id {entity_ref!r} is absent from the entity registry and CAST",
+                "state_event", scenes=(scene_number,), event_ids=event_refs, entity_ids=(entity_ref,), fields_=("entity_id",),
+            )
+        actor_name = str(event.get("actor", "") or "").strip()
+        if "actor_id" not in event or (actor_name and not actor_ref):
+            add(
+                f"STATE_EVENT_INVALID: state_events[{event_index}] is missing its stable actor_id",
+                "state_event", scenes=(scene_number,), event_ids=event_refs, fields_=("actor_id",),
+            )
+        elif actor_ref and actor_ref not in registry_ids_for_ref and actor_ref not in cast_ids_for_ref:
+            add(
+                f"STATE_EVENT_INVALID: state_events[{event_index}] actor_id {actor_ref!r} is absent from the entity registry and CAST",
+                "state_event", scenes=(scene_number,), event_ids=event_refs, entity_ids=(actor_ref,), fields_=("actor_id",),
+            )
+        if entity_ref and not _stable_ref_matches(entity_ref, entity):
+            add(
+                f"STATE_EVENT_INVALID: state_events[{event_index}] entity_id {entity_ref!r} does not match display entity {entity!r}",
+                "state_event", scenes=(scene_number,), event_ids=event_refs, entity_ids=(entity_ref,), fields_=("entity_id", "entity"),
+            )
+        actor_display = str(event.get("actor", "") or "").strip()
+        if actor_ref and actor_display and not _stable_ref_matches(actor_ref, actor_display):
+            add(
+                f"STATE_EVENT_INVALID: state_events[{event_index}] actor_id {actor_ref!r} does not match display actor {actor_display!r}",
+                "state_event", scenes=(scene_number,), event_ids=event_refs, entity_ids=(actor_ref,), fields_=("actor_id", "actor"),
+            )
         if kind in {"character_fate", "system_status"} or str(event.get("declared_kind", "")).casefold() in {"character_fate", "system_status"}:
             cause = str(event.get("cause", "") or "").strip()
             scene_event = parse_scene_state(beats[scene_number]).get("EVENT", "") if scene_number in beats else ""
@@ -801,7 +895,7 @@ def validate_blueprint_state_contract(blueprint: StoryPlan, expected_scenes: int
                     event_ids=(event_id,) if event_id else (),
                 )
         if kind == "object_custody":
-            key = entity.casefold()
+            key = (entity_ref or entity).casefold()
             from_state = str(event.get("from_state", "") or "").strip().casefold()
             to_state = str(event.get("to_state", "") or "").strip().casefold()
             prior = previous_custody.get(key)
@@ -850,6 +944,18 @@ def validate_blueprint_state_contract(blueprint: StoryPlan, expected_scenes: int
     for item in cast:
         for key in _cast_identity_keys(item):
             cast_by_identity.setdefault(key, item)
+    registry_id_to_cast_id: dict[str, str] = {}
+    for record in (getattr(blueprint, "entity_registry", ()) or []):
+        if not isinstance(record, Mapping):
+            continue
+        entity_ref = str(record.get("entity_id", "") or "").strip()
+        if not entity_ref:
+            continue
+        for surface in [record.get("canonical_name"), *(record.get("aliases", []) or [])]:
+            member = cast_by_identity.get(normalize_surface(surface))
+            if member is not None:
+                registry_id_to_cast_id[entity_ref] = str(member.get("character_id", "") or "").strip()
+                break
     terminal_events: dict[str, list[int]] = {}
     terminal_event_ids: dict[str, list[str]] = {}
     for event in state_events:
@@ -857,12 +963,18 @@ def validate_blueprint_state_contract(blueprint: StoryPlan, expected_scenes: int
         declared_kind = str(event.get("declared_kind", "") or "").casefold()
         if kind != "character_fate" and declared_kind != "character_fate":
             continue
+        target_ref = str(event.get("entity_id", "") or "").strip()
         target = str(event.get("entity", "") or "").strip()
-        member = cast_by_identity.get(normalize_surface(target))
+        member = cast_by_identity.get(normalize_surface(target_ref)) if target_ref else None
+        if member is None and target_ref in registry_id_to_cast_id:
+            member = cast_by_id_ref.get(registry_id_to_cast_id[target_ref])
+        if member is None and not target_ref:
+            # Legacy plans without stable refs may still use exact authored identity keys.
+            member = cast_by_identity.get(normalize_surface(target))
         scene_number = int(event.get("scene", 0) or 0)
         event_id = str(event.get("state_event_id", "") or "").strip()
         if member is None:
-            add(f"CHARACTER_FATE_ALIGNMENT: character_fate event targets unknown CAST identity {target!r}", "character_fate", scenes=(scene_number,), event_ids=(event_id,) if event_id else ())
+            add(f"CHARACTER_FATE_ALIGNMENT: character_fate event targets unknown CAST identity {target_ref or target!r}", "character_fate", scenes=(scene_number,), event_ids=(event_id,) if event_id else ())
             continue
         cid = str(member.get("character_id", "") or "").strip()
         terminal_events.setdefault(normalize_surface(cid), []).append(scene_number)
@@ -1081,15 +1193,12 @@ def ensure_cinematic_coverage(shots: list[dict], scene_id: str = "") -> tuple[li
 
 
 def validate_cinematic_coverage(shots: list[dict], scene_id: str = "") -> list[str]:
-    """Hard-check framing diversity; report rather than rewrite near-duplicate actions."""
+    """Hard-check structural framing diversity only; action distinctness belongs to Qwen."""
     errors: list[str] = []
     valid = [s for s in shots if isinstance(s, dict)]
     frames = [str(s.get("camera_shot", "") or "").casefold() for s in valid]
     if len(valid) >= 3 and len(set(frames)) < 3:
         errors.append(f"{scene_id}: fewer than three distinct framings")
-    actions = [re.sub(r"\W+", " ", str(s.get("action", "") or "").casefold()).strip() for s in valid]
-    for i in range(len(actions)):
-        for j in range(i + 1, len(actions)):
-            if len(actions[i].split()) >= 8 and SequenceMatcher(None, actions[i], actions[j]).ratio() >= 0.88:
-                errors.append(f"{scene_id}: shots {i + 1} and {j + 1} describe near-duplicate actions")
+    # Action/beat distinctness is a semantic judgement owned by the Qwen critic's
+    # typed findings; Python validates only the structural framing contract here.
     return errors

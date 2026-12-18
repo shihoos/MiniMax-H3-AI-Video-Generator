@@ -192,6 +192,8 @@ class CinematicCompiler:
         self,
         values: Any,
         scene_characters: list[str],
+        *,
+        inherit_scene: bool = True,
     ) -> list[str]:
 
         canonical_names = [
@@ -237,7 +239,7 @@ class CinematicCompiler:
                 else canonical
             )
 
-        if not result:
+        if not result and inherit_scene:
             for value in (
                 scene_characters
                 or []
@@ -770,10 +772,15 @@ class CinematicCompiler:
                 if cid in self._character_names_by_id
             ]
 
+        # An explicitly authored empty shot binding (environment/detail/remote-audio
+        # shot) must stay empty. Only legacy payloads that omit BOTH character fields
+        # may fall back to scene-level display names.
+        explicit_shot_binding = ("characters" in shot) or ("character_ids" in shot)
         characters = (
             self._canonical_characters(
                 shot_characters,
                 scene_characters,
+                inherit_scene=not explicit_shot_binding,
             )
         )
 

@@ -1,6 +1,5 @@
 from __future__ import annotations
 
-from difflib import SequenceMatcher
 import hashlib
 import json
 from pathlib import Path
@@ -797,6 +796,29 @@ class QwenDirectorStoryMixin:
         all_cast_ids = [str(item.get("character_id", "") or "").strip() for item in cast_records_data if str(item.get("character_id", "") or "").strip()]
         all_entity_ids = [str(item.get("entity_id", "") or "").strip() for item in registry_records_data if str(item.get("entity_id", "") or "").strip()]
 
+        cast_id_by_surface = {}
+        for item in cast_records_data:
+            cid = str(item.get("character_id", "") or "").strip()
+            if not cid:
+                continue
+            for surface in [cid, item.get("name"), *(item.get("aliases", []) or [])]:
+                key = normalize_surface(surface)
+                if key:
+                    cast_id_by_surface.setdefault(key, set()).add(cid)
+        registry_id_by_cast_id: dict[str, set[str]] = {}
+        for record in registry_records_data:
+            entity_id = str(record.get("entity_id", "") or "").strip()
+            if not entity_id:
+                continue
+            record_surfaces = {
+                normalize_surface(surface)
+                for surface in [record.get("canonical_name"), *(record.get("aliases", []) or [])]
+                if normalize_surface(surface)
+            }
+            for key in record_surfaces:
+                for cid in cast_id_by_surface.get(key, set()):
+                    registry_id_by_cast_id.setdefault(entity_id, set()).add(cid)
+
         def assignment_for(assigned: list[int]) -> dict:
             assigned_set = set(assigned)
             event_indices = [
@@ -808,63 +830,70 @@ class QwenDirectorStoryMixin:
                 if int(pair.get("plant_scene", 0) or 0) in assigned_set
                 or int(pair.get("payoff_scene", 0) or 0) in assigned_set
             ]
-            assigned_event_surfaces = set()
+            assigned_event_entity_ids: set[str] = set()
+            assigned_event_actor_ids: set[str] = set()
             for index in event_indices:
                 event = state_events_data[index]
-                for key in ("entity", "actor"):
-                    value = normalize_surface(event.get(key))
-                    if value:
-                        assigned_event_surfaces.add(value)
+                entity_ref = str(event.get("entity_id", "") or "").strip()
+                actor_ref = str(event.get("actor_id", "") or "").strip()
+                if entity_ref:
+                    assigned_event_entity_ids.add(entity_ref)
+                if actor_ref:
+                    assigned_event_actor_ids.add(actor_ref)
+            assigned_event_cast_ids = {
+                cid for ref in (assigned_event_actor_ids | assigned_event_entity_ids)
+                for cid in registry_id_by_cast_id.get(ref, set())
+            }
+            assigned_event_cast_ids |= {
+                ref for ref in (assigned_event_actor_ids | assigned_event_entity_ids)
+                if ref in {str(item.get("character_id", "") or "").strip() for item in cast_records_data}
+            }
             character_ids: list[str] = []
             for item in cast_records_data:
                 cid = str(item.get("character_id", "") or "").strip()
                 if not cid:
                     continue
-                surfaces = {
-                    normalize_surface(surface)
-                    for surface in [cid, item.get("name"), *(item.get("aliases", []) or [])]
-                    if normalize_surface(surface)
-                }
                 scene_numbers = {
                     int(v) for v in (item.get("on_screen_scenes", []) or [])
                     if isinstance(v, int) and not isinstance(v, bool)
                 }
                 if (
                     scene_numbers & assigned_set
-                    or bool(surfaces & assigned_event_surfaces)
+                    or cid in assigned_event_cast_ids
                     or (not scene_numbers and 1 in assigned_set)
                 ):
                     character_ids.append(cid)
-            # A character with no on-screen scene and no event reference still needs coverage in one part.
+            # A character with no on-screen scene and no stable event reference still needs coverage in one part.
             if 1 in assigned_set:
                 for cid in all_cast_ids:
-                    if cid not in character_ids:
-                        item = next(
-                            (entry for entry in cast_records_data if str(entry.get("character_id", "") or "").strip() == cid),
-                            {},
-                        )
-                        scene_numbers = {
-                            int(v) for v in (item.get("on_screen_scenes", []) or [])
-                            if isinstance(v, int) and not isinstance(v, bool)
-                        }
-                        if not scene_numbers:
-                            character_ids.append(cid)
+                    if cid in character_ids:
+                        continue
+                    item = next(
+                        (entry for entry in cast_records_data if str(entry.get("character_id", "") or "").strip() == cid),
+                        {},
+                    )
+                    scene_numbers = {
+                        int(v) for v in (item.get("on_screen_scenes", []) or [])
+                        if isinstance(v, int) and not isinstance(v, bool)
+                    }
+                    if not scene_numbers:
+                        character_ids.append(cid)
             entity_ids: list[str] = []
             for item in registry_records_data:
                 entity_id = str(item.get("entity_id", "") or "").strip()
                 if not entity_id:
                     continue
-                surfaces = {
-                    normalize_surface(surface)
-                    for surface in [entity_id, item.get("canonical_name"), *(item.get("aliases", []) or [])]
-                    if normalize_surface(surface)
-                }
                 evidence_scenes = {
                     int(entry.get("scene", 0) or 0)
                     for entry in (item.get("evidence", []) or [])
                     if isinstance(entry, dict)
                 }
-                if evidence_scenes & assigned_set or bool(surfaces & assigned_event_surfaces):
+                if (
+                    evidence_scenes & assigned_set
+                    or entity_id in assigned_event_entity_ids
+                    or entity_id in assigned_event_actor_ids
+                    or bool(registry_id_by_cast_id.get(entity_id, set()) & assigned_event_cast_ids)
+                ):
                     entity_ids.append(entity_id)
             if 1 in assigned_set:
                 for entity_id in all_entity_ids:
@@ -942,7 +971,23 @@ class QwenDirectorStoryMixin:
                 raise RuntimeError("Qwen semantic audit coverage invalid: " + "; ".join(coverage_issues))
             entity_assessments, entity_review_notes = validate_entity_assessments(
                 result, story, plan_data, DIRECTOR_STORY_SCENES,
+                assigned_entity_ids=assignment["entity_ids"],
             )
+            for note in entity_review_notes:
+                if "assessment rejected" in note:
+                    rejected.append(note)
+            for assessment in entity_assessments:
+                if assessment.get("discovered_material"):
+                    rejected.append(
+                        f"ENTITY_AUDIT_DISCOVERED_MATERIAL: {assessment.get('entity_id')!r} "
+                        f"{assessment.get('canonical_name')!r} requires canonical registry repair or "
+                        "a non-material Qwen reclassification"
+                    )
+                if assessment.get("outside_assignment"):
+                    rejected.append(
+                        f"ENTITY_AUDIT_OUTSIDE_ASSIGNMENT: {assessment.get('entity_id')!r} "
+                        "was assessed outside this part's assignment"
+                    )
             raw_verdict = str(result.get("verdict", "review") if isinstance(result, dict) else "review")
             return {
                 "findings": in_scope,
@@ -1017,8 +1062,8 @@ class QwenDirectorStoryMixin:
                     findings.append(finding)
             for assessment in part["entity_assessments"]:
                 key = (
-                    assessment.get("canonical_name"), assessment.get("scene_number"),
-                    assessment.get("story_quote"),
+                    assessment.get("entity_id"), assessment.get("canonical_name"),
+                    assessment.get("scene_number"), assessment.get("story_quote"),
                 )
                 if key not in seen_assessments:
                     seen_assessments.add(key)
@@ -1303,42 +1348,6 @@ class QwenDirectorStoryMixin:
         advisories: list[str] = []
         if block_error:
             return [structural_finding(str(block_error), code="scene_topology")]
-
-        scene_norms = [re.sub(r"[^a-z0-9]+", " ", p.casefold()).strip() for p in paragraphs]
-        scene_counts = [len(re.findall(r"\b[\w'’-]+\b", p)) for p in paragraphs]
-        for left in range(len(scene_norms)):
-            for right in range(left + 1, len(scene_norms)):
-                if min(scene_counts[left], scene_counts[right]) < 60:
-                    continue
-                similarity = SequenceMatcher(None, scene_norms[left], scene_norms[right]).ratio()
-                if similarity >= 0.90:
-                    errors.append(structural_finding(
-                        f"scenes {left + 1:02d} and {right + 1:02d} are near-duplicate scene blocks "
-                        f"({similarity:.0%} similarity); each scene must dramatize its own planned event",
-                        code="duplicate_scene", scenes=(left + 1, right + 1),
-                    ))
-
-        quote_pattern_for_repetition = re.compile(r'"([^"\n]+)"|“([^”\n]+)”')
-        quoted_lines = []
-        for scene_index, paragraph in enumerate(paragraphs, 1):
-            for match in quote_pattern_for_repetition.finditer(paragraph):
-                quote = next((group for group in match.groups() if group is not None), "")
-                tokens = re.findall(r"[a-z0-9']+", quote.casefold())
-                if len(tokens) >= 5:
-                    quoted_lines.append((scene_index, " ".join(tokens)))
-        repeated_dialogue_pairs = set()
-        for i, (left_scene, left_quote) in enumerate(quoted_lines):
-            for right_scene, right_quote in quoted_lines[i + 1:]:
-                if left_scene == right_scene:
-                    continue
-                if SequenceMatcher(None, left_quote, right_quote).ratio() >= 0.92:
-                    repeated_dialogue_pairs.add((left_scene, right_scene))
-        for left_scene, right_scene in sorted(repeated_dialogue_pairs):
-            errors.append(advisory_finding(
-                f"substantial dialogue is repeated across scenes {left_scene:02d} and {right_scene:02d}; "
-                "each warning or instruction must advance or change rather than repeat",
-                code="repeated_dialogue", scenes=(left_scene, right_scene),
-            ))
 
         quote_pattern = re.compile(r'"([^"\n]+)"|“([^”\n]+)”')
         for scene_index, paragraph in enumerate(paragraphs, 1):

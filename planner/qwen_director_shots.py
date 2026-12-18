@@ -15,9 +15,207 @@ from planner.config import (
     PRESERVE_USER_STORY_MODE,
 )
 from planner.story_contracts import ensure_cinematic_coverage, validate_cinematic_coverage
+from planner.qwen_director_sanitize import ShotCharacterBindingError
+from planner.entity_resolver import EntityResolver
 
 
 class QwenDirectorShotMixin:
+    @staticmethod
+    def _build_grounded_fallback_shot(
+        *,
+        scene: dict,
+        sid: str,
+        scene_text: str,
+        action: str,
+        fallback_index: int,
+        assigned_dialogue: list[dict],
+    ) -> dict:
+        """Build a deterministic fallback shot using only Qwen-authored scene presence."""
+        fallback_character_ids = [
+            str(value).strip()
+            for value in (scene.get("character_ids", []) or [])
+            if str(value or "").strip()
+        ]
+        fallback_characters = [
+            str(value).strip()
+            for value in (scene.get("characters", []) or [])
+            if str(value or "").strip()
+        ]
+        return {
+            "scene_id": sid,
+            "shot_id": f"{sid}_shot_fallback_{fallback_index + 1}",
+            "duration_seconds": float(H3_FRAMES_PER_SHOT) / float(H3_FPS),
+            "characters": list(fallback_characters),
+            "character_ids": list(fallback_character_ids),
+            "action": action,
+            "camera_shot": ("wide", "medium", "close-up")[fallback_index % 3],
+            "camera_movement": "static",
+            "lens_and_depth_of_field": "normal lens, moderate depth of field",
+            "composition_notes": "Clear subject separation and readable spatial depth.",
+            "mood": str(scene.get("mood", "") or "grounded").strip(),
+            "visual_prompt": (scene_text or action) + " The visible action stays consistent with the established scene and its motivated lighting.",
+            "dialogue_events": [
+                {
+                    "speaker": str(item.get("speaker", "")).strip(),
+                    "text": str(item.get("text", "")).strip(),
+                    "delivery": str(item.get("delivery", "in_person") or "in_person").strip().lower(),
+                    "continues_from_previous_shot": False,
+                    "continues_to_next_shot": False,
+                }
+                for item in assigned_dialogue
+            ],
+        }
+
+    def _repair_shot_character_bindings(
+        self,
+        *,
+        mode: str,
+        scene: dict,
+        shots: list[dict],
+        characters: list[dict],
+        binding_error: ShotCharacterBindingError,
+    ) -> list[dict]:
+        """One bounded Qwen request to repair unresolved/out-of-scene shot character IDs."""
+        scene_id = str(scene.get("scene_id", "") or "").strip()
+        payloads = [item for item in (characters or []) if isinstance(item, dict)]
+        allowed_scene_ids: list[str] = []
+        for raw_id in (scene.get("character_ids", []) or []):
+            item = EntityResolver.resolve_character_item(raw_id, payloads)
+            if isinstance(item, dict):
+                cid = str(item.get("character_id", "") or "").strip()
+                if cid and cid not in allowed_scene_ids:
+                    allowed_scene_ids.append(cid)
+        alias_map = EntityResolver.character_display_alias_map(payloads)
+        for raw_name in (scene.get("characters", []) or []):
+            resolved = EntityResolver.resolve_character_name(raw_name, payloads, alias_map=alias_map)
+            item = EntityResolver.resolve_character_item(resolved, payloads) if resolved else None
+            if isinstance(item, dict):
+                cid = str(item.get("character_id", "") or "").strip()
+                if cid and cid not in allowed_scene_ids:
+                    allowed_scene_ids.append(cid)
+        issue_shot_ids = [
+            str(issue.get("shot_id", "") or "").strip()
+            for issue in (binding_error.issues or [])
+            if str(issue.get("shot_id", "") or "").strip()
+        ]
+        shot_by_id = {
+            str(item.get("shot_id", "") or "").strip(): item
+            for item in (shots or []) if isinstance(item, dict)
+        }
+        affected_ids = [sid for sid in issue_shot_ids if sid in shot_by_id] or list(shot_by_id)
+        if not affected_ids:
+            raise RuntimeError(f"No editable shot IDs available for character-binding repair in scene {scene_id}.")
+        current_plan = []
+        for shot_id in affected_ids:
+            shot = shot_by_id[shot_id]
+            current_plan.append({
+                "shot_id": shot_id,
+                "character_ids": list(shot.get("character_ids", []) or []),
+                "characters": list(shot.get("characters", []) or []),
+                "action": str(shot.get("action", "") or "")[:220],
+                "visual_prompt": str(shot.get("visual_prompt", "") or "")[:220],
+                "dialogue_speakers": [
+                    str(event.get("speaker", "") or "").strip()
+                    for event in (shot.get("dialogue_events", []) or [])
+                    if isinstance(event, dict) and str(event.get("speaker", "") or "").strip()
+                ][:4],
+            })
+        character_array = {"type": "array", "items": {"type": "string"}}
+        if allowed_scene_ids:
+            character_array["items"] = {"type": "string", "enum": list(allowed_scene_ids)}
+            character_array["maxItems"] = len(allowed_scene_ids)
+        else:
+            character_array["maxItems"] = 0
+        schema = {
+            "type": "object",
+            "properties": {
+                "shots": {
+                    "type": "array",
+                    "minItems": len(affected_ids),
+                    "maxItems": len(affected_ids),
+                    "items": {
+                        "type": "object",
+                        "properties": {
+                            "shot_id": {"type": "string", "enum": list(affected_ids)},
+                            "character_ids": character_array,
+                        },
+                        "required": ["shot_id", "character_ids"],
+                        "additionalProperties": False,
+                    },
+                },
+            },
+            "required": ["shots"],
+            "additionalProperties": False,
+        }
+        payload = {
+            "scene_id": scene_id,
+            "repair_issue": str(binding_error),
+            "allowed_scene_character_ids": list(allowed_scene_ids),
+            "roster": [
+                {"character_id": str(item.get("character_id", "") or "").strip(),
+                 "name": str(item.get("name", "") or "").strip()}
+                for item in payloads if str(item.get("character_id", "") or "").strip()
+            ],
+            "current_shots": current_plan,
+            "rules": [
+                "Return corrected character_ids for every listed shot_id.",
+                "Use only allowed_scene_character_ids. An empty array is valid for environment/detail/remote-audio shots.",
+                "An audible dialogue speaker is not automatically visible; never infer visible presence from dialogue.",
+            ],
+        }
+        result = self._chat_json(
+            "You repair shot-level visible character bindings for MiniMax H3. Return JSON only. "
+            "Use only the supplied stable character_id values for the scene. Never invent identities or "
+            "infer visual presence from dialogue speakers.",
+            json.dumps(payload, ensure_ascii=False, separators=(",", ":")),
+            minimum_completion=160,
+            temperature=0.10,
+            top_p=0.70,
+            call_name=f"shot_binding_repair:{scene_id}",
+            max_completion=900,
+            json_mode=True,
+            disable_thinking=True,
+            response_schema={"type": "json_schema", "json_schema": {"name": "shot_binding_repair", "strict": True, "schema": schema}},
+            seed=self._stage_seed(mode, "shot_binding_repair"),
+        )
+        returned = result.get("shots") if isinstance(result, dict) else None
+        if not isinstance(returned, list):
+            raise RuntimeError(f"Shot character binding repair returned no shots for scene {scene_id}.")
+        patched_by_id: dict[str, list[str]] = {}
+        for entry in returned:
+            if not isinstance(entry, dict):
+                raise RuntimeError("Shot character binding repair entry is not an object.")
+            shot_id = str(entry.get("shot_id", "") or "").strip()
+            if shot_id not in affected_ids or shot_id in patched_by_id:
+                raise RuntimeError(f"Shot character binding repair returned unknown/duplicate shot_id {shot_id!r}.")
+            raw_ids = entry.get("character_ids")
+            if not isinstance(raw_ids, list):
+                raise RuntimeError(f"Shot character binding repair omitted character_ids for shot {shot_id!r}.")
+            cid_list = []
+            for cid in raw_ids:
+                value = str(cid or "").strip()
+                if value not in allowed_scene_ids:
+                    raise RuntimeError(
+                        f"Shot character binding repair returned character_id {value!r} outside scene {scene_id} presence."
+                    )
+                if value not in cid_list:
+                    cid_list.append(value)
+            patched_by_id[shot_id] = cid_list
+        missing = [sid for sid in affected_ids if sid not in patched_by_id]
+        if missing:
+            raise RuntimeError(f"Shot character binding repair omitted shot_id(s) {missing}.")
+        repaired: list[dict] = []
+        for shot in shots or []:
+            if not isinstance(shot, dict):
+                continue
+            revised = deepcopy(shot)
+            sid = str(revised.get("shot_id", "") or "").strip()
+            if sid in patched_by_id:
+                revised["character_ids"] = list(patched_by_id[sid])
+                revised["characters"] = []
+            repaired.append(revised)
+        return repaired
+
     def _run_shot_pipeline(
         self,
         *,
@@ -91,6 +289,7 @@ class QwenDirectorShotMixin:
         # ----------------------------------------------------
 
         all_shots: list[dict] = []
+        repaired_binding_scenes: set[str] = set()
         shot_temperature, shot_top_p = self._shot_sampling()
 
         scene_id = ""
@@ -361,12 +560,41 @@ class QwenDirectorShotMixin:
                                 batch_map.get(target_id, []),
                                 batch_dialogue_index.get(target_id, {}),
                             )
-                            candidate = self._sanitize_shots(
-                                referenced_shots,
-                                target_scene,
-                                character_names,
-                                character_payloads=characters,
-                            )
+                            try:
+                                candidate = self._sanitize_shots(
+                                    referenced_shots,
+                                    target_scene,
+                                    character_names,
+                                    character_payloads=characters,
+                                )
+                            except ShotCharacterBindingError as binding_error:
+                                if target_id in repaired_binding_scenes:
+                                    raise RuntimeError(
+                                        f"Shot character binding repair failed closed for scene {target_id}: {binding_error}"
+                                    ) from binding_error
+                                repaired_binding_scenes.add(target_id)
+                                self._record_recovery(
+                                    "shot_character_binding_repair_requested",
+                                    f"scene={target_id} issue={binding_error}",
+                                )
+                                repaired_shots = self._repair_shot_character_bindings(
+                                    mode=mode,
+                                    scene=target_scene,
+                                    shots=referenced_shots,
+                                    characters=characters,
+                                    binding_error=binding_error,
+                                )
+                                try:
+                                    candidate = self._sanitize_shots(
+                                        repaired_shots,
+                                        target_scene,
+                                        character_names,
+                                        character_payloads=characters,
+                                    )
+                                except ShotCharacterBindingError as second_error:
+                                    raise RuntimeError(
+                                        f"Shot character binding repair remained invalid for scene {target_id}: {second_error}"
+                                    ) from second_error
 
                             if candidate:
                                 generated_by_scene[target_id] = candidate[
@@ -575,11 +803,41 @@ class QwenDirectorShotMixin:
             # the same sanitizer as Qwen-generated shots before compilation.
             # This prevents missing cinematography fields from reaching the
             # strict CinematicCompiler validator.
-            current = self._sanitize_shots(
-                current,
-                scene,
-                character_names,
-            )[: self.SHOTS_PER_SCENE]
+            try:
+                current = self._sanitize_shots(
+                    current,
+                    scene,
+                    character_names,
+                    character_payloads=characters,
+                )[: self.SHOTS_PER_SCENE]
+            except ShotCharacterBindingError as binding_error:
+                if sid in repaired_binding_scenes:
+                    raise RuntimeError(
+                        f"Shot character binding repair failed closed for scene {sid}: {binding_error}"
+                    ) from binding_error
+                repaired_binding_scenes.add(sid)
+                self._record_recovery(
+                    "shot_character_binding_repair_requested",
+                    f"scene={sid} issue={binding_error}",
+                )
+                repaired_current = self._repair_shot_character_bindings(
+                    mode=mode,
+                    scene=scene,
+                    shots=current,
+                    characters=characters,
+                    binding_error=binding_error,
+                )
+                try:
+                    current = self._sanitize_shots(
+                        repaired_current,
+                        scene,
+                        character_names,
+                        character_payloads=characters,
+                    )[: self.SHOTS_PER_SCENE]
+                except ShotCharacterBindingError as second_error:
+                    raise RuntimeError(
+                        f"Shot character binding repair remained invalid for scene {sid}: {second_error}"
+                    ) from second_error
 
             if len(current) < self.SHOTS_PER_SCENE:
                 # H3_STORY1300_GROUNDED_SHOT_FALLBACK: finish missing shot slots locally;
@@ -618,35 +876,14 @@ class QwenDirectorShotMixin:
                         item for item_index, item in enumerate(clean_dialogue)
                         if item_index % self.SHOTS_PER_SCENE == fallback_index
                     ]
-                    visible_characters = list(dict.fromkeys(
-                        str(item.get("speaker", "") or "").strip()
-                        for item in assigned_dialogue
-                        if str(item.get("delivery", "in_person") or "in_person").strip().lower() != "remote"
-                        and str(item.get("speaker", "") or "").strip().lower() in character_names
-                    ))
-                    candidate = {
-                        "scene_id": sid,
-                        "shot_id": f"{sid}_shot_fallback_{fallback_index + 1}",
-                        "duration_seconds": float(H3_FRAMES_PER_SHOT) / float(H3_FPS),
-                        "characters": visible_characters,
-                        "action": action,
-                        "camera_shot": ("wide", "medium", "close-up")[fallback_index % 3],
-                        "camera_movement": "static",
-                        "lens_and_depth_of_field": "normal lens, moderate depth of field",
-                        "composition_notes": "Clear subject separation and readable spatial depth.",
-                        "mood": str(scene.get("mood", "") or "grounded").strip(),
-                        "visual_prompt": (scene_text or action) + " The visible action stays consistent with the established scene and its motivated lighting.",
-                        "dialogue_events": [
-                            {
-                                "speaker": str(item.get("speaker", "")).strip(),
-                                "text": str(item.get("text", "")).strip(),
-                                "delivery": str(item.get("delivery", "in_person") or "in_person").strip().lower(),
-                                "continues_from_previous_shot": False,
-                                "continues_to_next_shot": False,
-                            }
-                            for item in assigned_dialogue
-                        ],
-                    }
+                    candidate = self._build_grounded_fallback_shot(
+                        scene=scene,
+                        sid=sid,
+                        scene_text=scene_text,
+                        action=action,
+                        fallback_index=fallback_index,
+                        assigned_dialogue=assigned_dialogue,
+                    )
                     sanitized = self._sanitize_shots([candidate], scene, character_names, character_payloads=characters)
                     if not sanitized:
                         break
@@ -819,6 +1056,7 @@ class QwenDirectorShotMixin:
         self._validate_shot_character_contract(
             all_shots,
             characters,
+            scenes,
         )
         self._validate_dialogue_speaker_contract(
             all_shots,

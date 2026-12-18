@@ -16,7 +16,7 @@ import hashlib
 from collections import defaultdict
 from typing import Any, Mapping
 
-STORY_PLAN_SCHEMA_VERSION = "4.1"
+STORY_PLAN_SCHEMA_VERSION = "4.2"
 _EVIDENCE_FIELD_SEPARATOR = "\u241e"
 
 PLOT_TEXT_FIELDS = (
@@ -173,13 +173,18 @@ def blueprint_json_schema(scene_count: int) -> dict:
             "scene": {"type": "integer", "minimum": 1, "maximum": int(scene_count)},
             "kind": {"type": "string", "minLength": 1},
             "entity": text(),
+            "entity_id": text(),
             "actor": {"type": "string"},
+            "actor_id": {"type": "string"},
             "from_state": {"type": "string"},
             "to_state": text(),
             "cause": text(),
             "declared_kind": {"type": "string"},
         },
-        "required": ["state_event_id", "scene", "kind", "entity", "actor", "from_state", "to_state", "cause"],
+        "required": [
+            "state_event_id", "scene", "kind", "entity", "entity_id", "actor", "actor_id",
+            "from_state", "to_state", "cause",
+        ],
         "additionalProperties": False,
     }
     properties["state_events"] = {"type": "array", "items": state_event}
@@ -549,6 +554,12 @@ def render_blueprint_text(data: dict, scene_count: int, dropped: list[str] | Non
         for record in records
         for surface in [record["character_id"], record["name"], *record["aliases"]]
     }
+    cast_id_by_surface = {
+        normalize_surface(surface): record["character_id"]
+        for record in records
+        for surface in [record["character_id"], record["name"], *record["aliases"]]
+        if normalize_surface(surface)
+    }
     normalized_events = []
     for raw in data.get("state_events") or []:
         if not isinstance(raw, dict):
@@ -556,6 +567,11 @@ def render_blueprint_text(data: dict, scene_count: int, dropped: list[str] | Non
         kind = _clean(raw.get("kind")).casefold()
         entity = _clean(raw.get("entity"))
         registry_record = resolve_entity(entity, entity_registry)
+        entity_id = _clean(raw.get("entity_id"))
+        if not entity_id and registry_record:
+            entity_id = str(registry_record.get("entity_id", "") or "").strip()
+        if not entity_id:
+            entity_id = cast_id_by_surface.get(normalize_surface(entity), "")
         registry_class = effective_entity_class(registry_record)
         if registry_record:
             entity = str(registry_record.get("canonical_name", entity))
@@ -574,12 +590,17 @@ def render_blueprint_text(data: dict, scene_count: int, dropped: list[str] | Non
                 kind = "entity_state"
                 declared_kind = original_kind
         actor = _clean(raw.get("actor"))
+        actor_id = _clean(raw.get("actor_id"))
         actor_record = resolve_entity(actor, entity_registry) if actor else None
         if actor_record:
             actor_surface = str(actor_record.get("canonical_name", actor))
             actor = cast_canonical.get(normalize_surface(actor_surface), actor_surface) if effective_entity_class(actor_record) == "physical_character" else actor_surface
         else:
             actor = cast_canonical.get(normalize_surface(actor), actor)
+        if not actor_id and actor:
+            actor_id = cast_id_by_surface.get(normalize_surface(actor), "")
+        if not actor_id and actor_record:
+            actor_id = str(actor_record.get("entity_id", "") or "").strip()
         from_state = _clean(raw.get("from_state"))
         to_state = _clean(raw.get("to_state"))
         for state_value in (from_state, to_state):
@@ -591,7 +612,8 @@ def render_blueprint_text(data: dict, scene_count: int, dropped: list[str] | Non
                     to_state = str(state_record.get("canonical_name", to_state))
         normalized = {
             "scene": int(raw.get("scene", 0) or 0), "kind": kind, "entity": entity,
-            "actor": actor, "from_state": from_state, "to_state": to_state,
+            "entity_id": entity_id, "actor": actor, "actor_id": actor_id,
+            "from_state": from_state, "to_state": to_state,
             "cause": _clean(raw.get("cause")),
         }
         if declared_kind:

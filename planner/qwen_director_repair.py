@@ -97,6 +97,9 @@ class QwenDirectorRepairMixin:
                     cast_by_identity[key] = member
         for problem in problems:
             code = self._finding_code(problem)
+            if code in {"state_event", "object_custody"} and not self._finding_event_ids(problem):
+                # No stable event ID means no safe scene/event repair target.
+                continue
             direct = self._finding_scenes(problem, total)
             affected.update(direct)
             if code in {"character_fate", "cast_presence", "appearance_context"}:
@@ -163,11 +166,16 @@ class QwenDirectorRepairMixin:
             elif code in {"character_fate", "appearance_context"}:
                 allowed.update({"on_screen_character_ids", "exit_present_ids"})
             elif code == "state_event":
+                # Only an explicit stable event target may authorize its scene EVENT edit.
+                if getattr(problem, "event_ids", ()):
+                    allowed.update({"event"})
+            elif code == "setup_payoff_map":
                 allowed.update({"event"})
             elif code in {"duplicate_scene", "scene_state_fields"}:
                 allowed.update({"purpose", "event", "exit_location", "on_screen_character_ids", "exit_present_ids", "next_cause"})
-            else:
-                allowed.update({"purpose", "event", "exit_location", "on_screen_character_ids", "exit_present_ids", "next_cause"})
+            elif code == "cast_identity":
+                allowed.update({"on_screen_character_ids", "exit_present_ids"})
+            # Unknown finding codes authorize no scene-field edits (fail closed).
         if not any_direct:
             return set()
         field_map = {
@@ -189,6 +197,7 @@ class QwenDirectorRepairMixin:
         extra_scenes: int = 0,
         target_pair_ids: list[str] | None = None,
         target_state_event_ids: list[str] | None = None,
+        target_entity_ids: list[str] | None = None,
     ) -> dict:
         text = {"type": "string", "minLength": 1}
         ids = {"type": "array", "items": text}
@@ -296,13 +305,18 @@ class QwenDirectorRepairMixin:
                     "scene": {"type": "integer", "minimum": 1, "maximum": int(DIRECTOR_STORY_SCENES)},
                     "kind": text,
                     "entity": text,
+                    "entity_id": text,
                     "actor": {"type": "string"},
+                    "actor_id": {"type": "string"},
                     "from_state": {"type": "string"},
                     "to_state": text,
                     "cause": text,
                     "declared_kind": {"type": "string"},
                 },
-                "required": ["state_event_id", "scene", "kind", "entity", "actor", "from_state", "to_state", "cause"],
+                "required": [
+                    "state_event_id", "scene", "kind", "entity", "entity_id", "actor", "actor_id",
+                    "from_state", "to_state", "cause",
+                ],
                 "additionalProperties": False,
             }
             if target_state_event_ids:
@@ -313,6 +327,8 @@ class QwenDirectorRepairMixin:
         if include_entity_registry:
             registry_item = entity_registry_schema(int(DIRECTOR_STORY_SCENES))["items"]
             count = max(1, int(entity_registry_count))
+            if target_entity_ids:
+                registry_item["properties"]["entity_id"]["enum"] = sorted(set(target_entity_ids))
             properties["entity_registry"] = {
                 "type": "array", "minItems": count, "maxItems": count, "items": registry_item,
             }
@@ -378,13 +394,8 @@ class QwenDirectorRepairMixin:
         total = int(DIRECTOR_STORY_SCENES)
         working = copy.deepcopy(data)
         problem_list = list(problems or [])
-        # Ensure every mutable record carries its stable ID before scoping/enforcement.
-        for index, event in enumerate(working.get("state_events") or [], 1):
-            if isinstance(event, dict) and not str(event.get("state_event_id", "") or "").strip():
-                event["state_event_id"] = f"evt_{index:03d}"
-        for index, pair in enumerate(working.get("setup_payoff_map") or [], 1):
-            if isinstance(pair, dict) and not str(pair.get("pair_id", "") or "").strip():
-                pair["pair_id"] = f"pair_{index:03d}"
+        # Stable IDs are Qwen-authored contract fields. Python never invents fallback IDs here:
+        # an unidentifiable record is not targetable and remains fail-closed/preserved verbatim.
         affected = sorted({int(v) for v in (scope if scope is not None else self._patch_affected_scenes(problem_list, working)) if int(v) > 0})
         plot_fields = self._patch_affected_plot_fields(problem_list)
         map_needed = self._lifecycle_map_needs_patch(working, problem_list)
@@ -412,13 +423,16 @@ class QwenDirectorRepairMixin:
                 if code in {"appearance_context", "cast_presence"}:
                     mapped = {"appearances", "on_screen_scenes"}
                 elif code == "character_fate":
-                    mapped = {"fate_status", "death_scene", "appearances", "on_screen_scenes"}
+                    # Fate repair may change fate/death only; name/aliases/appearances require
+                    # explicit typed fields from the finding.
+                    mapped = {"fate_status", "death_scene"}
                 elif code == "cast_no_scenes":
                     mapped = {"on_screen_scenes", "appearances"}
                 elif code in {"cast_identity", "cast_duplicate", "cast_line"}:
                     mapped = {"name", "aliases"}
+                # Unknown/unmapped finding codes authorize NO mutable CAST fields.
                 else:
-                    mapped = {"name", "aliases", "fate_status", "death_scene", "on_screen_scenes", "appearances"}
+                    mapped = set()
             for identity in self._finding_characters(finding):
                 allowed_cast_fields.setdefault(identity, set()).update(mapped)
         for identity in target_characters:
@@ -434,30 +448,8 @@ class QwenDirectorRepairMixin:
             for event_id in self._finding_event_ids(finding):
                 if event_id in event_by_id and event_id not in target_event_ids:
                     target_event_ids.append(event_id)
-        # Legacy/manual typed findings without explicit IDs: scope only matching scene/identity events.
-        if not target_event_ids and codes & {"state_event", "character_fate", "object_custody"}:
-            target_norm = {normalize_surface(value) for value in target_characters if normalize_surface(value)}
-            target_surfaces = {
-                normalize_surface(surface)
-                for item in working.get("cast") or []
-                if isinstance(item, dict) and target_norm & {
-                    normalize_surface(surface)
-                    for surface in [item.get("character_id"), item.get("name"), *(item.get("aliases") or [])]
-                    if normalize_surface(surface)
-                }
-                for surface in [item.get("character_id"), item.get("name"), *(item.get("aliases") or [])]
-                if normalize_surface(surface)
-            }
-            for event in old_events:
-                try:
-                    scene_match = int(event.get("scene", 0) or 0) in affected
-                except (TypeError, ValueError):
-                    scene_match = False
-                entity_actor = {normalize_surface(event.get("entity")), normalize_surface(event.get("actor"))}
-                if scene_match or bool(target_surfaces & entity_actor):
-                    event_id = str(event.get("state_event_id", "") or "").strip()
-                    if event_id and event_id not in target_event_ids:
-                        target_event_ids.append(event_id)
+        # Fail-closed: only explicit stable event IDs from typed findings authorize state-event
+        # edits. Never infer event targets from scene proximity or name/alias matches.
         include_events = bool(target_event_ids)
 
         old_pairs = [pair for pair in (working.get("setup_payoff_map") or []) if isinstance(pair, dict)]
@@ -470,39 +462,39 @@ class QwenDirectorRepairMixin:
             for pair_id in self._finding_pair_ids(finding):
                 if pair_id in pair_by_id and pair_id not in target_pair_ids:
                     target_pair_ids.append(pair_id)
-        if map_needed and not target_pair_ids:
-            direct_scenes = {
-                int(number) for finding in problem_list
-                if self._finding_code(finding) == "setup_payoff_map"
-                for number in self._finding_scenes(finding, total)
-            }
-            for pair in old_pairs:
-                try:
-                    endpoints = {int(pair.get("plant_scene", 0) or 0), int(pair.get("payoff_scene", 0) or 0)}
-                except (TypeError, ValueError):
-                    continue
-                if endpoints & direct_scenes:
-                    pair_id = str(pair.get("pair_id", "") or "").strip()
-                    if pair_id and pair_id not in target_pair_ids:
-                        target_pair_ids.append(pair_id)
+        # Only stable pair_id targets authorize setup/payoff edits; never infer from endpoints.
         map_needed = bool(target_pair_ids)
 
         old_registry = [item for item in (working.get("entity_registry") or []) if isinstance(item, dict)]
+        registry_by_id = {
+            str(item.get("entity_id", "") or "").strip(): item
+            for item in old_registry if str(item.get("entity_id", "") or "").strip()
+        }
         target_entity_ids: list[str] = []
+        allowed_entity_fields: dict[str, set[str]] = {}
+        entity_field_map = {
+            "description": "description", "semantic_type": "semantic_type",
+            "entity_class": "entity_class", "embodiment": "embodiment",
+            "classification_status": "classification_status", "evidence": "evidence",
+            "canonical_name": "canonical_name", "aliases": "aliases",
+        }
         for finding in problem_list:
+            code = self._finding_code(finding)
+            explicit_fields = {
+                entity_field_map.get(str(name).strip().lower(), str(name).strip().lower())
+                for name in self._finding_fields(finding)
+                if str(name or "").strip()
+            } & set(entity_field_map.values())
+            # Entity repair is field-scoped strictly by the finding's explicit fields.
+            # No code-wide defaults and no whole-record replacement are allowed.
+            explicit_fields = explicit_fields or set()
             for entity_id in self._finding_entity_ids(finding):
-                if entity_id not in target_entity_ids:
+                if entity_id in registry_by_id and entity_id not in target_entity_ids:
                     target_entity_ids.append(entity_id)
-        include_registry = bool(any("entity" in code for code in codes) or target_entity_ids)
-        if include_registry and not target_entity_ids:
-            # Legacy diagnostic-triggered registry repair: target explicit IDs only when present.
-            target_entity_ids = [
-                str(item.get("entity_id", "") or "").strip()
-                for item in old_registry if str(item.get("entity_id", "") or "").strip()
-            ]
-        if include_registry and not target_entity_ids:
-            include_registry = False
-        registry_count = max(1, len(target_entity_ids)) if include_registry else 1
+                if entity_id in registry_by_id:
+                    allowed_entity_fields.setdefault(entity_id, set()).update(explicit_fields)
+        include_registry = bool(target_entity_ids)
+        registry_count = len(target_entity_ids) if include_registry else 1
 
         response_format = self._patch_response_format(
             affected,
@@ -513,6 +505,7 @@ class QwenDirectorRepairMixin:
             entity_registry_count=registry_count,
             target_pair_ids=target_pair_ids,
             target_state_event_ids=target_event_ids,
+            target_entity_ids=target_entity_ids,
         )
         typed_request = {
             "issues": [str(item) for item in problem_list],
@@ -525,6 +518,7 @@ class QwenDirectorRepairMixin:
             "affected_setup_payoff_ids": target_pair_ids,
             "affected_entity_ids": target_entity_ids,
             "allowed_cast_fields": {key: sorted(value) for key, value in sorted(allowed_cast_fields.items()) if value},
+            "allowed_entity_fields": {key: sorted(value) for key, value in sorted(allowed_entity_fields.items())},
             "rules": [
                 "Change only the listed stable IDs and their allowed fields; preserve every unrelated record verbatim.",
                 "Change only the listed scenes, plot fields, character IDs, state events and setup/payoff records.",
@@ -617,6 +611,8 @@ class QwenDirectorRepairMixin:
                 working[key] = str(value or "").strip()
 
         # --- Setup/payoff map by stable pair_id -----------------------------------------
+        if "setup_payoff_map" in patch and not map_needed:
+            raise RuntimeError("Repair returned setup_payoff_map without any targeted stable pair_id.")
         if map_needed:
             new_map = patch.get("setup_payoff_map")
             if not isinstance(new_map, list) or not new_map:
@@ -728,7 +724,9 @@ class QwenDirectorRepairMixin:
                     "scene": int(event.get("scene", 0) or 0),
                     "kind": str(event.get("kind", "") or "").strip().casefold(),
                     "entity": str(event.get("entity", "") or "").strip(),
+                    "entity_id": str(event.get("entity_id", "") or "").strip(),
                     "actor": str(event.get("actor", "") or "").strip(),
+                    "actor_id": str(event.get("actor_id", "") or "").strip(),
                     "from_state": str(event.get("from_state", "") or "").strip(),
                     "to_state": str(event.get("to_state", "") or "").strip(),
                     "cause": str(event.get("cause", "") or "").strip(),
@@ -761,7 +759,9 @@ class QwenDirectorRepairMixin:
             working["state_events"] = old_events
 
         # --- Entity registry merge by stable entity_id ---------------------------------
-        if include_registry or "entity_registry" in patch:
+        if "entity_registry" in patch and not include_registry:
+            raise RuntimeError("Repair returned entity_registry without any targeted stable entity_id.")
+        if include_registry:
             returned_registry = patch.get("entity_registry")
             if not isinstance(returned_registry, list):
                 raise RuntimeError("Repair omitted the required entity_registry array.")
@@ -784,7 +784,24 @@ class QwenDirectorRepairMixin:
                 seen_returned.add(entity_id)
                 for index, old_item in enumerate(old_registry):
                     if str(old_item.get("entity_id", "") or "").strip() == entity_id:
-                        revised = dict(item)
+                        allowed = allowed_entity_fields.get(entity_id, set())
+                        revised = dict(old_item)
+                        for field_name in (
+                            "canonical_name", "semantic_type", "aliases", "entity_class",
+                            "embodiment", "classification_status", "description", "evidence",
+                        ):
+                            if field_name not in item:
+                                continue
+                            new_value = copy.deepcopy(item.get(field_name))
+                            old_value = copy.deepcopy(old_item.get(field_name))
+                            if new_value == old_value:
+                                continue
+                            if field_name not in allowed:
+                                raise RuntimeError(
+                                    f"Repair changed entity field {field_name!r} for entity_id {entity_id!r}, "
+                                    "outside the typed field scope."
+                                )
+                            revised[field_name] = new_value
                         revised["entity_id"] = entity_id
                         old_registry[index] = revised
                         break
