@@ -73,16 +73,31 @@ def story_audit_schema(scene_count: int = 12) -> dict[str, Any]:
         ],
         "additionalProperties": False,
     }
+    coverage = {
+        "type": "object",
+        "properties": {
+            "scene_numbers": {
+                "type": "array",
+                "items": {"type": "integer", "minimum": 1, "maximum": int(scene_count)},
+            },
+            "character_ids": {"type": "array", "items": {"type": "string", "minLength": 1}},
+            "state_event_indices": {"type": "array", "items": {"type": "integer", "minimum": 0}},
+            "setup_payoff_indices": {"type": "array", "items": {"type": "integer", "minimum": 0}},
+        },
+        "required": ["scene_numbers", "character_ids", "state_event_indices", "setup_payoff_indices"],
+        "additionalProperties": False,
+    }
     return {
         "type": "object",
         "properties": {
+            "coverage": coverage,
             "verdict": {"type": "string", "enum": ["pass", "review"]},
             "findings": {"type": "array", "items": finding},
             # Reassess only unresolved/ambiguous registry entries and material named entities
             # introduced in the finished prose. This is part of the same audit request.
             "entity_assessments": {"type": "array", "items": entity_assessment},
         },
-        "required": ["verdict", "findings", "entity_assessments"],
+        "required": ["coverage", "verdict", "findings", "entity_assessments"],
         "additionalProperties": False,
     }
 
@@ -147,6 +162,16 @@ CHECK:
     insufficient, preserve the best-supported candidate as `uncertain`, or use `unresolved`; do not guess.
     Quote an exact sentence from the scene that demonstrates the entity's role. Do not change the canonical plan;
     assessments are supplemental findings for diagnostics/review, not a second plan generator.
+
+COVERAGE CONTRACT:
+- `audit_assignment` names the scene numbers assigned to this audit part. `completed_story` contains those
+  assigned scene blocks. Review every assigned scene and every entity, state event and setup/payoff pair
+  in the canonical plan before deciding the verdict.
+- `coverage.scene_numbers` must list every assigned scene number exactly once.
+- `coverage.character_ids` must list every CAST character_id in the canonical plan.
+- `coverage.state_event_indices` must list every index of the plan's state_events array ([] when empty).
+- `coverage.setup_payoff_indices` must list every index of the plan's setup_payoff_map array ([] when empty).
+- An incomplete coverage object is an invalid audit; the story is unverified and cannot pass production.
 
 EVIDENCE REQUIREMENTS:
 - Report only a defect you can prove by comparing exact source text with the canonical plan.
@@ -303,6 +328,54 @@ def validate_entity_assessments(
             "source": "qwen_semantic_audit",
         })
     return accepted, diagnostics
+
+
+def validate_story_audit_coverage(
+    result: Any,
+    plan_data: dict[str, Any],
+    scene_count: int = 12,
+    assigned_scenes: list[int] | None = None,
+) -> tuple[bool, list[str], dict[str, Any]]:
+    """Validate that Qwen explicitly covered every required scene, identity, event and payoff."""
+    issues: list[str] = []
+    if not isinstance(result, dict) or not isinstance(result.get("coverage"), dict):
+        return False, ["semantic auditor response is missing its mandatory coverage object"], {}
+    raw = result["coverage"]
+    expected_scenes = sorted(int(v) for v in (assigned_scenes if assigned_scenes is not None else range(1, int(scene_count) + 1)))
+    raw_scenes = raw.get("scene_numbers")
+    scenes = sorted(int(v) for v in raw_scenes) if isinstance(raw_scenes, list) and all(isinstance(v, int) and not isinstance(v, bool) for v in raw_scenes) else None
+    if scenes != expected_scenes:
+        issues.append(f"coverage.scene_numbers must equal assigned scenes {expected_scenes}; got {raw_scenes!r}")
+    if scenes is not None and len(scenes) != len(set(scenes)):
+        issues.append("coverage.scene_numbers contains duplicates")
+    cast_ids = [
+        str(item.get("character_id", "") or "").strip()
+        for item in (plan_data.get("cast", []) or [])
+        if isinstance(item, dict) and str(item.get("character_id", "") or "").strip()
+    ]
+    raw_chars = raw.get("character_ids")
+    chars = [str(v) for v in raw_chars] if isinstance(raw_chars, list) and all(isinstance(v, str) and v.strip() for v in raw_chars) else None
+    if chars is None or set(chars) != set(cast_ids):
+        issues.append(f"coverage.character_ids must equal the canonical cast IDs {sorted(cast_ids)!r}; got {raw_chars!r}")
+    if chars is not None and len(chars) != len(set(chars)):
+        issues.append("coverage.character_ids contains duplicates")
+    expected_events = list(range(len(plan_data.get("state_events", []) or [])))
+    raw_events = raw.get("state_event_indices")
+    events = list(raw_events) if isinstance(raw_events, list) and all(isinstance(v, int) and not isinstance(v, bool) for v in raw_events) else None
+    if events is None or sorted(events) != expected_events or len(events) != len(set(events)):
+        issues.append(f"coverage.state_event_indices must equal {expected_events!r}; got {raw_events!r}")
+    expected_payoffs = list(range(len(plan_data.get("setup_payoff_map", []) or [])))
+    raw_payoffs = raw.get("setup_payoff_indices")
+    payoffs = list(raw_payoffs) if isinstance(raw_payoffs, list) and all(isinstance(v, int) and not isinstance(v, bool) for v in raw_payoffs) else None
+    if payoffs is None or sorted(payoffs) != expected_payoffs or len(payoffs) != len(set(payoffs)):
+        issues.append(f"coverage.setup_payoff_indices must equal {expected_payoffs!r}; got {raw_payoffs!r}")
+    normalized = {
+        "scene_numbers": expected_scenes if scenes is None else scenes,
+        "character_ids": list(cast_ids) if chars is None else chars,
+        "state_event_indices": expected_events if events is None else events,
+        "setup_payoff_indices": expected_payoffs if payoffs is None else payoffs,
+    }
+    return not issues, issues, normalized
 
 
 def validate_story_audit_result(

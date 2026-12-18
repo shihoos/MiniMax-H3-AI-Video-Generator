@@ -562,10 +562,6 @@ class QwenDirectorDialogueMixin:
             for value in (allowed_speakers or [])
             if str(value or "").strip()
         }
-        allowed_titleless_map = {
-            EntityResolver.normalize(EntityResolver.strip_honorific(normalized)): display
-            for normalized, display in allowed_surface_map.items()
-        }
         display_alias_map: dict[str, str] = {}
         for key, value in (speaker_aliases or {}).items():
             raw_key = EntityResolver.normalize(str(key))
@@ -575,23 +571,18 @@ class QwenDirectorDialogueMixin:
             canonical = EntityResolver.normalize(raw_value)
             display = (
                 allowed_surface_map.get(canonical)
-                or allowed_titleless_map.get(EntityResolver.normalize(EntityResolver.strip_honorific(canonical)))
                 or allowed_surface_map.get(raw_key)
                 or raw_value
             )
             display_alias_map[raw_key] = display
+            display_alias_map[EntityResolver.normalize(display)] = display
 
         def canonicalize_speaker(surface: str) -> str:
             normalized = EntityResolver.normalize(surface)
             if normalized in allowed_surface_map:
                 return allowed_surface_map[normalized]
-            titleless = EntityResolver.normalize(EntityResolver.strip_honorific(normalized))
-            if titleless in allowed_titleless_map:
-                return allowed_titleless_map[titleless]
             if normalized in display_alias_map:
                 return display_alias_map[normalized]
-            if titleless in display_alias_map:
-                return display_alias_map[titleless]
             return str(surface or "").strip()
 
         quote_pattern = re.compile(

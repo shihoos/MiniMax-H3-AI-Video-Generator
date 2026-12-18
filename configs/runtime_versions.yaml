@@ -79,7 +79,7 @@ director:
   speculative_tokens: 2
   generation_config: vllm
   story_architecture:
-    max_tokens: 5400
+    max_tokens: 3600
     thinking_token_budget: 1280
     beat_words_min: 55
     beat_words_max: 120
@@ -116,7 +116,7 @@ director:
     # qualifying quality/continuity findings. Under-minimum word count alone is NOT revision-eligible.
     # Sufficient first-pass length is the responsibility of the Author prompt and normal completion budget.
     # Transport failures and token truncation never trigger a content revision.
-    author_revision_retries: 1
+    author_revision_retries: 0
   prompt_limits:
     story_context_chars: 12000
     # Critic evidence must preserve the complete generated story (usually ~12k chars).

@@ -225,12 +225,21 @@ class QwenDirectorCriticMixin:
             for character in roster_values:
                 if not isinstance(character, dict):
                     continue
-                canonical = EntityResolver.strip_honorific(EntityResolver.normalize(str(character.get("name", ""))))
+                canonical = EntityResolver.normalize(str(character.get("name", "")) or str(character.get("character_id", "")))
+                if not canonical:
+                    continue
+                alias_to_canonical[canonical] = canonical
+                cid = str(character.get("character_id", "") or "").strip()
+                if cid:
+                    alias_to_canonical[cid] = canonical
+                    alias_to_canonical[EntityResolver.normalize(cid)] = canonical
                 for alias in (character.get("aliases", []) or []) + (character.get("semantic_aliases", []) or []):
-                    alias_to_canonical[EntityResolver.strip_honorific(EntityResolver.normalize(str(alias)))] = canonical
+                    alias_key = EntityResolver.normalize(str(alias))
+                    if alias_key:
+                        alias_to_canonical[alias_key] = canonical
             normalize_name = lambda value: alias_to_canonical.get(
-                EntityResolver.strip_honorific(EntityResolver.normalize(str(value))),
-                EntityResolver.strip_honorific(EntityResolver.normalize(str(value))),
+                EntityResolver.normalize(str(value)),
+                EntityResolver.normalize(str(value)),
             )
             def normalize_names(values):
                 names = set()
@@ -248,14 +257,10 @@ class QwenDirectorCriticMixin:
                 scene_names = normalize_names(scene.get("characters", []))
                 if shot_names - scene_names or scene_names - roster:
                     return True
-                for character in scene.get("characters", []) or []:
-                    name = character.get("name", "") if isinstance(character, dict) else str(character)
-                    aliases = character.get("aliases", []) if isinstance(character, dict) else []
-                    aliases = list(aliases) + [alias for alias, canonical in alias_to_canonical.items() if canonical == normalize_name(name)]
-                    if normalize_name(name) in shot_names or any(normalize_name(alias) in shot_names for alias in aliases):
-                        continue
-                    if _shot_has_physical_anchor(name, shot, aliases):
-                        return True
+                # Roster membership is checked from explicit structured arrays only;
+                # never infer physical presence from action prose.
+                if scene_names - shot_names:
+                    return True
             return False
 
         valid_shot_ids = {

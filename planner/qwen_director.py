@@ -29,32 +29,9 @@ from planner.qwen_director_critic import QwenDirectorCriticMixin
 from planner.qwen_director_shots import QwenDirectorShotMixin
 from planner.qwen_director_repair import QwenDirectorRepairMixin
 from planner.qwen_director_diagnostics import QwenDirectorDiagnosticsMixin
-from planner.qwen_director_story import QwenDirectorStoryMixin, _story_audit_required
+from planner.qwen_director_story import QwenDirectorStoryMixin, _story_audit_required  # re-exported for validators
 
 
-_PHYSICAL_SHOT_ACTION_RE = re.compile(
-    r"\b(?:appears?|arrives?|enters?|stands?|standing|steps?|stepping|walks?|walking|emerges?|emerging|"
-    r"holds?|holding|reaches?|reaching|sits?|sitting|kneels?|kneeling|leans?|leaning|moves?|moving|"
-    r"blocks?|blocking|touches?|touching|crosses?|crossing|climbs?|climbing|follows?|following|"
-    r"turns?|turning|pushes?|pushing|pulls?|pulling|grabs?|grabbing|runs?|running)\b", re.I,
-)
-_REMOTE_VISUAL_MEDIUM_RE = re.compile(
-    r"\b(?:on|through|via|from|inside|within|across)\s+(?:the\s+)?(?:screen|monitor|display|terminal|radio|intercom|speakers?|recording|projection|hologram)\b|\b(?:recording|projection|hologram)\b",
-    re.I,
-)
-
-
-def _shot_has_physical_anchor(name: str, shot: dict, aliases: list[str] | None = None) -> bool:
-    text = str(shot.get("action", "") or "")
-    for surface in [name, *(aliases or [])]:
-        surface = str(surface or "").strip()
-        if not surface:
-            continue
-        for match in re.finditer(r"(?<!\w)" + re.escape(surface) + r"(?!\w)", text, re.I):
-            window = text[max(0, match.start() - 100):min(len(text), match.end() + 100)]
-            if _PHYSICAL_SHOT_ACTION_RE.search(window) and not _REMOTE_VISUAL_MEDIUM_RE.search(window):
-                return True
-    return False
 
 
 class QwenDirector(
@@ -552,6 +529,7 @@ class QwenDirector(
                     user_input,
                     story,
                     source_character_names=source_character_names,
+                    story_blueprint=story_blueprint,
                 )
 
         metadata_source = (
@@ -619,26 +597,40 @@ class QwenDirector(
                     "_semantic_spoken_dialogue was not persisted. Restart from the narrative stage."
                 )
         else:
-            if mode in (AI_STORY_MODE, EXPAND_USER_STORY_MODE):
-                # Every creative story gets exactly one Qwen semantic character pass.
-                # Never bypass it because a deterministic scan appears "named-only".
-                canonical_characters = planner.create_characters(
-                    canonical_source_story,
-                    qwen_character_extractor=self.extract_character_entities,
+            def qwen_character_extractor(story_text, hints):
+                result = self.extract_character_entities(story_text, deterministic_candidates=hints)
+                if story_blueprint is not None:
+                    blueprint_cast = []
+                    for member in parse_cast(story_blueprint):
+                        blueprint_cast.append({
+                            "character_id": str(member.get("character_id", "") or "").strip(),
+                            "name": str(member.get("name", "") or "").strip(),
+                            "aliases": list(member.get("aliases", []) or []),
+                            "is_character": True,
+                            "entity_type": str(member.get("kind", "") or "").strip(),
+                            "identity_type": "named_character",
+                            "kind": str(member.get("kind", "") or "").strip(),
+                            "embodiment": str(member.get("embodiment", "uncertain") or "uncertain"),
+                            "role": str(member.get("role", "") or "").strip(),
+                            "description": str(member.get("role", "") or "").strip(),
+                            "fate_status": str(member.get("fate_status", "unknown") or "unknown"),
+                            "death_scene": member.get("death_scene"),
+                            "on_screen_scenes": list(member.get("on_screen_scenes", []) or []),
+                            "appearances": [dict(item) for item in (member.get("appearances", []) or []) if isinstance(item, dict)],
+                        })
+                    result = dict(result or {})
+                    result["candidates"] = blueprint_cast
+                return result
+
+            canonical_characters = planner.create_characters(
+                canonical_source_story,
+                qwen_character_extractor=qwen_character_extractor,
+            )
+            if mode == PRESERVE_USER_STORY_MODE and self._story_has_explicit_dialogue_surface(story) and not self._semantic_spoken_dialogue:
+                self._record_recovery(
+                    "preserve_semantic_dialogue_empty",
+                    "Preserve Story contains an explicit dialogue surface, but the semantic extraction returned no anchored speech items.",
                 )
-            else:
-                # Preserve Story uses one semantic extraction pass for BOTH the complete
-                # cast and dialogue, even when the source has no quote marks. Deterministic
-                # name discovery is not authoritative and can miss aliases or late entrants.
-                canonical_characters = planner.create_characters(
-                    canonical_source_story,
-                    qwen_character_extractor=self.extract_character_entities,
-                )
-                if self._story_has_explicit_dialogue_surface(story) and not self._semantic_spoken_dialogue:
-                    self._record_recovery(
-                        "preserve_semantic_dialogue_empty",
-                        "Preserve Story contains an explicit dialogue surface, but the semantic extraction returned no anchored speech items.",
-                    )
 
         character_payloads = []
         for character in canonical_characters:
@@ -665,10 +657,29 @@ class QwenDirector(
             and str(character.get("name", "")).strip()
         }
 
+        scene_character_names = None
+        if story_blueprint is not None:
+            cast_name_by_id = {
+                str(member.get("character_id", "") or "").strip(): str(member.get("name", "") or "").strip()
+                for member in parse_cast(story_blueprint)
+            }
+            scene_character_names = []
+            for number in range(1, DIRECTOR_STORY_SCENES + 1):
+                record = story_blueprint.scenes.get(number)
+                state = dict(record.state) if record is not None else {}
+                ids = [part.strip() for part in str(state.get("ON_SCREEN_PRESENT", "") or "").split(",") if part.strip() and part.strip().lower() != "none"]
+                missing_ids = [cid for cid in ids if cid not in cast_name_by_id]
+                if missing_ids:
+                    raise RuntimeError(
+                        f"Architect scene {number:02d} references CAST character_id(s) absent from the Qwen roster: "
+                        + ", ".join(missing_ids)
+                    )
+                scene_character_names.append([cast_name_by_id[cid] for cid in ids])
         canonical_scenes = planner.create_scenes(
             canonical_source_story,
             canonical_characters,
             minimum_scenes=(1 if mode == PRESERVE_USER_STORY_MODE else 4),
+            scene_character_names=scene_character_names,
         )
 
         raw_scene_dicts = [
@@ -692,7 +703,7 @@ class QwenDirector(
 
         scenes = self._sanitize_scenes(
             raw_scene_dicts,
-            character_names,
+            characters,
         )
 
         if not scenes:
@@ -806,24 +817,6 @@ class QwenDirector(
     def _blueprint_cast_names(story_blueprint: StoryPlan | None) -> list[str]:
         """The embodied story characters of the plan."""
         return [item["name"] for item in parse_cast(story_blueprint)] if story_blueprint is not None else []
-
-    @staticmethod
-    def _name_surfaces(name: str) -> list[str]:
-        """Safe full/titleless/given-name surfaces; surname-only matches are avoided."""
-        value = re.sub(r"\s+", " ", str(name or "").strip())
-        if not value:
-            return []
-        titleless = EntityResolver.strip_honorific(value)
-        surfaces = [value]
-        tokens = titleless.split()
-        if len(tokens) >= 2:
-            surfaces.append(titleless)
-            if len(tokens[0]) >= 3:
-                surfaces.append(tokens[0])
-        elif len(tokens) == 1 and value.casefold() == titleless.casefold():
-            surfaces.append(titleless)
-        # Do not accept the bare surname of a titled/canonical full name as an alias.
-        return list(dict.fromkeys(x for x in surfaces if x))
 
     @staticmethod
     def _strip_story_markdown_emphasis(raw: str) -> str:

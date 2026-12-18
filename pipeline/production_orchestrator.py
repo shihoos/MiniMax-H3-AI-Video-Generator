@@ -474,21 +474,6 @@ class ProductionOrchestrator:
                     name, character_payloads, alias_map=aliases
                 )
                 resolved = EntityResolver.normalize(resolved_name) if resolved_name else None
-                if not resolved:
-                    scene = scenes_by_id.get(scene_id, {})
-                    scene_bound_names = {
-                        str(value).strip()
-                        for value in (scene.get("characters", []) or [])
-                        if str(value).strip()
-                    }
-                    contextual = EntityResolver.contextual_generic_alias(
-                        name,
-                        character_payloads,
-                        bound_names=scene_bound_names,
-                        story=str(plan.get("story", "") or ""),
-                    )
-                    if contextual:
-                        resolved = EntityResolver.normalize(contextual)
 
                 if (
                     resolved

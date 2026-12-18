@@ -33,7 +33,7 @@ from planner.config import (
 )
 from planner.entity_resolver import EntityResolver
 from planner.story_contracts import (
-    StoryPlan, _fields_and_beats, parse_scene_state,
+    StoryPlan, _fields_and_beats, parse_cast, parse_scene_state,
 )
 
 
@@ -330,8 +330,10 @@ class QwenDirectorPromptMixin:
               Do not infer an entity's type from its name. Do not turn a non-embodied system into a physical character or
               an embodied agent into a voice-only system. For uncertain entries, preserve the plan's stated facts without
               inventing an embodiment or silently deleting the entity.
-            - Respect every scene's location, ON_SCREEN_PRESENT, ENTRY_PRESENT and EXIT_PRESENT. A scene begins with the
-              previous scene's exit state. Show a physical arrival or departure when the presence fields require one.
+            - Respect every scene's location, ON_SCREEN_PRESENT, ENTRY_PRESENT and EXIT_PRESENT. Each presence value names
+              a canonical CAST member, and the CAST list binds each name to its stable character_id; use the canonical
+              name in prose, never the internal ID. A scene begins with the previous scene's exit state. Show a physical
+              arrival or departure when the presence fields require one.
               A remote voice, recording, written message or screen is not a physical entrance. A system may act through
               its declared interface; show a body only when the plan explicitly gives it one.
             - Track each character's knowledge, injuries, fate and location; track each important object's identity,
@@ -421,11 +423,14 @@ class QwenDirectorPromptMixin:
               no interchangeable/filler roles. Qwen selects identities, kinds and plot roles. You may include
               people, animals, embodied agents, sentient systems/AI voices or other participating identities;
               Python applies no name- or type-based cast filter.
-            - Presence arrays list only physical beings visible in a present scene. A remote voice, recording,
-              institution or non-embodied system is not physically present and must not appear in a physical
-              presence array unless the story explicitly gives it a visible body there. A non-embodied system
-              may still be included in `cast` when it is a production identity; if Qwen decides it has no visual
-              presence, keep it out of `on_screen_present` and let its actions live in EVENT/dialogue.
+            - Every character has a Qwen-authored stable `character_id` (for example `char_001`) and explicit
+              `aliases`. Python never derives aliases or matches name fragments. Presence is authored only as
+              those character IDs. `on_screen_scenes` lists the exact scenes where the character is physically
+              visible; `appearances` records the scene and explicit context (`physical`, `flashback`, `recording`,
+              `hologram`, `memory`, `remote_voice`). A remote voice, recording, institution or non-embodied system
+              is not physically present unless Qwen marks a visible body appearance. A non-embodied system may
+              still be included in `cast` when it is a production identity; if it has no physical presence,
+              keep it out of `on_screen_scenes` and let its actions live in EVENT/dialogue.
             - Do not let a system voice repeat generic warnings; any announcement must change information or
               consequences. You decide whether it has a body, avatar, interface or audio-only presence.
             - The protagonist drives events through consequential decisions, not just arrivals, accidents, warnings or
@@ -481,30 +486,38 @@ class QwenDirectorPromptMixin:
               premise's natural dramatic rhythm. The ending must close the central question on screen.
 
             STATE / CONTINUITY RULES:
-            - The JSON `opening` is the state at the start of Scene 01. Each later scene starts from the preceding
-              scene's exit_location and exit_present; entry state is inherited, not authored.
-            - `on_screen_present` is the complete list of physical beings visible at any point in that scene.
-              `exit_present` lists only those still physically present at the end. A remote voice, recording, discussed
-              person, screen image or off-screen communicator is not physically present. If an embodied agent is listed,
-              EVENT must describe its visible physical manifestation.
+            - The JSON `opening` is the state at the start of Scene 01, including `present_character_ids`.
+              Each later scene starts from the preceding scene's exit_location and exit_present_ids; entry
+              state is inherited mechanically, not authored.
+            - `on_screen_character_ids` is the complete list of Qwen character IDs physically visible at any
+              point in that scene. `exit_present_ids` lists only those still physically present at the end.
+              A remote voice, recording, discussed person, screen image or off-screen communicator is not
+              physically present. If an embodied agent is listed, EVENT must describe its visible physical manifestation.
             - If exit_location differs from the inherited starting location, EVENT must name the character who moves,
               make any plot-relevant movement understandable from the event and state transition. Do not force a
               particular movement verb or sentence pattern. Finding, locating, approaching, opening or unlocking a door
               alone does not prove entry. If no physical move occurs, keep exit_location unchanged. A storm or object
               moving does not move a character.
-            - Fate is authoritative. A death must occur visibly in its declared scene; the dead character cannot remain
-              in exit_present or appear later. A survivor who causes or witnesses a death is not thereby dead. Injuries,
+            - Fate is authoritative and typed. `fate_status` is one of alive/dead/unknown/terminated/destroyed;
+              `death_scene` is the death scene when dead/terminated/destroyed, otherwise null. A death must occur
+              visibly in its declared scene; later physical appearances are invalid, while a later flashback,
+              recording, hologram or memory appearance is valid only when explicitly listed in `appearances`
+              with that context. A survivor who causes or witnesses a death is not thereby dead. Injuries,
               damage, access restrictions, depleted resources and irreversible actions persist unless EVENT shows a
-              plausible recovery, repair, replenishment or reversal. Any countdown/timestamp/resource threshold must keep
-              its starting value, units and arithmetic consistent; do not invent, reset or skip elapsed time.
+              plausible recovery, repair, replenishment or reversal. Keep countdown/timestamp/resource arithmetic consistent.
 
             OUTPUT CONTRACT — JSON only, exactly matching the supplied schema:
-            - `cast`: identities Qwen decides need production representation. Each item has name, kind, role, wants,
-              pressure, voice, aliases, fate and death_scene. `kind` and `fate` are Qwen-authored descriptive strings
-              (for example kind `person`, `animal`, `embodied agent`, `system`; fate `survives`, `dies`, or another
-              grounded outcome). Set `death_scene` to 0 when there is no on-screen death, otherwise the death scene.
-              Presence arrays still include only physical beings visible in that scene. Qwen owns these semantic
-              decisions; Python will not reject an unfamiliar kind/fate or reclassify an identity by name.
+            - `cast`: identities Qwen decides need production representation. Each item has character_id, name,
+              kind, embodiment, role, wants, pressure, voice, aliases, fate_status, death_scene, on_screen_scenes
+              and appearances. `character_id` is a stable ID chosen by Qwen and reused in every scene presence
+              field and every repair/audit record. `kind` is the entity kind and `embodiment` is one of
+              embodied/non_embodied/uncertain. `aliases` contains only explicitly authored alternate names; never
+              rely on first-name, surname, title or substring matching. `on_screen_scenes` must exactly match the
+              scenes where this character_id appears in on_screen_character_ids. `appearances` must include every
+              physical appearance (context=`physical`) plus any explicit non-physical appearance (flashback,
+              recording, hologram, memory, remote_voice). `death_scene` must be null unless fate_status is
+              dead/terminated/destroyed. Qwen owns these semantic decisions; Python validates only structure,
+              IDs, ranges and cross-record consistency.
             - Required plot strings: logline, protagonist_goal, opposition, pressure, story_engine, reversal, climax_choice,
               resolution, relationships, named_entities and key_objects. Use `none` only for empty relationships,
               named_entities or key_objects. Every key_object must appear in a scene EVENT/state_event and affect action or state;
@@ -525,7 +538,7 @@ class QwenDirectorPromptMixin:
               type; `unresolved` is only for genuine ambiguity. Preserve every entity, alias and state even when evidence is uncertain.
               Evidence must be an exact contiguous substring from ONE source field/item: CAST/opening/plot_field use scene=0;
               scene numbers are ONE-BASED (scene=1 is the first scene, scene={n} is the last); never use zero-based list indices.
-              Presence arrays quote one item; event/purpose/next_cause/scene_location/state_event quote the same numbered scene and field.
+              Presence fields quote one character_id item; event/purpose/next_cause/scene_location/state_event quote the same numbered scene and field.
               Never combine fields/items, paraphrase or cite another scene. Case/whitespace differences are immaterial;
               invalid evidence means `unverified`, not an invalid semantic class.
             - `state_events`: include every plot-critical transition needed for continuity; there is no fixed cap. Use scene,
@@ -537,19 +550,19 @@ class QwenDirectorPromptMixin:
               itself must express the from_state→to_state change, not merely mention the entity. Do not move an event to a
               scene where it is only discussed, infer room entry from a doorway appearance, or open an object before the
               scene that opens it. A system shutdown is not a death.
-            - `opening`: location and present array. `scenes`: exactly {n} ordered objects with purpose, on_screen_present,
-              event, exit_location, exit_present and next_cause. PURPOSE states the unique situation change; EVENT is a
-              concrete causal mini-sequence with actor, action, resistance and observable result; NEXT_CAUSE is the actual
-              condition forcing the next scene. Keep presence/location snapshots complete. No extra properties, scenes or prose;
-              no semicolons or pipes in strings.
+            - `opening`: location and present_character_ids. `scenes`: exactly {n} ordered objects with purpose,
+              on_screen_character_ids, event, exit_location, exit_present_ids and next_cause. PURPOSE states the unique
+              situation change; EVENT is a concrete causal mini-sequence with actor, action, resistance and observable
+              result; NEXT_CAUSE is the actual condition forcing the next scene. Keep presence/location snapshots complete.
+              No extra properties, scenes or prose; no semicolons or pipes in strings.
 
             FINAL SELF-CHECK:
             1. The premise-specific skill/setting drive the solution; stakes remain earned and at the premise's scale.
                A sealed place, mystery or storm does not by itself make the profession indispensable; do not invent project/protocol codenames.
             2. All {n} scene beats are distinct and causal; each NEXT_CAUSE leads to the next EVENT.
-            3. CAST, entity_registry, physical presence, fate and state_events agree; a remote/non-embodied identity is
-               never listed in physical presence unless Qwen explicitly gives it a visible body there.
-               If CAST says survives, the EVENT/RESOLUTION must show how they survive.
+            3. CAST character_ids, on_screen_scenes, appearances, entity_registry, typed fate and state_events agree;
+               a remote/non-embodied identity is never listed in physical presence unless Qwen explicitly gives it a
+               visible body there. If fate_status is alive, the EVENT/RESOLUTION must show how they survive.
             4. Every setup/payoff plant is actually established in its declared plant-scene EVENT; every payoff endpoint
                matches its actual scene EVENT. The final choice scene (Scene {n-2:02d}) EVENT must enact the selected final
                irreversible choice itself; Scene {n-1:02d} shows a distinct immediate physical consequence; Scene {n:02d} completes the resolution.
@@ -595,14 +608,19 @@ class QwenDirectorPromptMixin:
         """
         lines: list[str] = []
         _, beats, _ = _fields_and_beats(plan)
+        cast_by_id = {
+            str(member.get("character_id", "") or "").strip(): str(member.get("name", "") or "").strip()
+            for member in parse_cast(plan)
+        }
         split = lambda text: [n.strip() for n in text.split(",") if n.strip() and n.strip().lower() != "none"]
+        display = lambda values: [cast_by_id.get(value, value) for value in values]
         for number in sorted(beats):
             state = parse_scene_state(beats[number])
             if "ENTRY_PRESENT" not in state or "EXIT_PRESENT" not in state:
                 continue
             before, after = split(state["ENTRY_PRESENT"]), split(state["EXIT_PRESENT"])
-            left = [n for n in before if n.casefold() not in {a.casefold() for a in after}]
-            joined = [n for n in after if n.casefold() not in {b.casefold() for b in before}]
+            left = display([n for n in before if n.casefold() not in {a.casefold() for a in after}])
+            joined = display([n for n in after if n.casefold() not in {b.casefold() for b in before}])
             parts = []
             if left:
                 parts.append(", ".join(left) + " leaves or dies during the scene")
@@ -736,6 +754,7 @@ class QwenDirectorPromptMixin:
                     "items": {
                         "type": "object",
                         "properties": {
+                            "character_id": {"type": "string", "minLength": 1},
                             "name": {"type": "string", "minLength": 1},
                             "entity_type": {"type": "string"},
                             "is_character": {"type": "boolean"},
@@ -748,7 +767,7 @@ class QwenDirectorPromptMixin:
                             "relationship": {"type": "string"},
                             "description": {"type": "string"},
                         },
-                        "required": ["name", "entity_type", "is_character", "identity_type"],
+                        "required": ["character_id", "name", "entity_type", "is_character", "identity_type"],
                         "additionalProperties": False,
                     },
                 },
@@ -826,86 +845,6 @@ class QwenDirectorPromptMixin:
         return result
 
     @staticmethod
-    def _source_name_surface_index(story: str, max_surfaces: int | None = None) -> list[str]:
-        """Build a recall-only index of source name-like surfaces; it never decides cast membership."""
-        text = str(story or "")
-        stop = {
-            "the", "this", "that", "these", "those", "then", "than", "when", "where", "while",
-            "inside", "outside", "after", "before", "during", "later", "earlier", "finally", "suddenly",
-            "however", "meanwhile", "instead", "because", "although", "once", "now", "there", "here",
-            "she", "he", "they", "we", "you", "his", "her", "their", "our", "your", "someone",
-            "everybody", "everywhere", "nothing", "something", "anyone", "everyone", "nobody",
-        }
-        pattern = re.compile(
-            r"\b(?:(?:Dr|Mr|Mrs|Ms|Prof|Capt|Cmdr|Lt|Sgt|Rev|Hon)\.\s+)?"
-            r"[A-Z][a-z]+(?:[-'][A-Z]?[a-z]+)?(?:\s+[A-Z][a-z]+(?:[-'][A-Z]?[a-z]+)?){0,3}\b"
-        )
-        counts: dict[str, int] = {}
-        surfaces: dict[str, str] = {}
-        first_order: list[str] = []
-        for match in pattern.finditer(text):
-            surface = re.sub(r"\s+", " ", match.group(0)).strip()
-            words = surface.replace(".", "").split()
-            base = words[0].rstrip(".").casefold() if words else ""
-            if len(words) == 1 and (base in stop or len(base) < 3):
-                continue
-            key = surface.casefold()
-            if key not in surfaces:
-                surfaces[key] = surface
-                first_order.append(key)
-                counts[key] = 0
-            counts[key] += 1
-        # Prefer multi-token/title-bearing names, then repeated single-token surfaces.
-        order_index = {key: index for index, key in enumerate(first_order)}
-        ordered = sorted(first_order, key=lambda key: (
-            not (len(surfaces[key].replace(".", "").split()) > 1),
-            -counts[key],
-            order_index[key],
-        ))
-        chosen = ordered if max_surfaces is None else ordered[:max_surfaces]
-        return [surfaces[key] for key in chosen]
-
-    @staticmethod
-    def _source_name_surface_evidence(
-        story: str,
-        surfaces: list[str],
-        max_items: int | None = None,
-        max_chars: int | None = None,
-    ) -> list[dict]:
-        """Carry source-grounded contexts for name-like surfaces omitted by long-text compaction."""
-        text = str(story or "")
-        indexed = []
-        seen = set()
-        for surface in surfaces:
-            value = str(surface or "").strip()
-            key = value.casefold()
-            if not value or key in seen:
-                continue
-            seen.add(key)
-            match = re.search(r"(?<!\w)" + re.escape(value) + r"(?!\w)", text, re.IGNORECASE)
-            if match:
-                indexed.append((match.start(), value, match.start(), match.end()))
-        indexed.sort(key=lambda item: item[0])
-        if max_items is not None and len(indexed) > max_items:
-            half = max_items // 2
-            indexed = indexed[:half] + indexed[-(max_items - half):]
-        evidence = []
-        used_chars = 0
-        for _, surface, start, end in indexed:
-            before = text[max(0, start - 72):start]
-            after = text[end:min(len(text), end + 72)]
-            context = re.sub(r"\s+", " ", (before + surface + after)).strip()
-            if len(context) > 160:
-                context = context[:159].rstrip() + "…"
-            item = {"surface": surface, "source_context": context}
-            item_size = len(json.dumps(item, ensure_ascii=False, separators=(",", ":")))
-            if max_chars is not None and used_chars + item_size > max_chars:
-                break
-            evidence.append(item)
-            used_chars += item_size
-        return evidence
-
-    @staticmethod
     def _semantic_extraction_evidence(story: str, quote_inventory: list[dict]) -> dict:
         """Build evidence without silently dropping or capping source spans.
 
@@ -922,16 +861,11 @@ class QwenDirectorPromptMixin:
             # Exact quote text and stable IDs take precedence over redundant context.
             quotes = [{"quote_id": int(item["quote_id"]), "text": str(item["text"])} for item in quote_inventory]
             quote_json = json.dumps(quotes, ensure_ascii=False, separators=(",", ":"))
-        name_surface_index = QwenDirectorPromptMixin._source_name_surface_index(story)
-        name_surface_evidence = QwenDirectorPromptMixin._source_name_surface_evidence(story, name_surface_index)
-        name_evidence_json = json.dumps(name_surface_evidence, ensure_ascii=False, separators=(",", ":"))
-        story_budget = max(2500, 11500 - min(len(quote_json), 8000) - min(len(name_evidence_json), 3000))
+        story_budget = max(2500, 11500 - min(len(quote_json), 8000))
         story_evidence = QwenDirectorPromptMixin._compact_story_context(story, story_budget)
         return {
             "story_evidence": story_evidence,
             "quotes": quotes,
-            "name_surface_index": name_surface_index,
-            "name_surface_evidence": name_surface_evidence,
         }
 
     def extract_character_entities(
@@ -953,18 +887,18 @@ class QwenDirectorPromptMixin:
         if self._character_semantic_calls > 1:
             raise RuntimeError("Character semantic Qwen call budget exceeded (max 1).")
 
-        # Keep deterministic_candidates for caller compatibility only. The recall-only
-        # name_surface_index is extracted from the source text itself; it is not a cast
-        # recommendation and never adds a character to Qwen's result.
+        # Keep deterministic_candidates for caller compatibility only. The payload supplies
+        # bounded story evidence and a numbered quote inventory, not a Python-authored name
+        # index; no hint can add a character to Qwen's result.
         _ = deterministic_candidates
         system_prompt = textwrap.dedent("""
     You are Qwen's character and dialogue extractor for a film-production planner. Return JSON only.
 
     Read all supplied `story_evidence` and inspect every item in the numbered `quotes` inventory. The evidence text may be compacted for a long source, but the quote inventory retains every source dialogue span, including quote-delimited speech, screenplay speaker labels, and em-dash dialogue; use its local context for speaker attribution and speech-vs-writing decisions. Determine the production cast from the story evidence itself. Qwen owns semantic membership: include every person, animal, embodied agent, sentient system/AI voice, or other identity that materially participates in the story and needs production representation. A remote or non-embodied voice may be a candidate when Qwen judges it a production identity; it may also be represented only in dialogue if it has no visual identity. `candidates` may be empty when the story has no such identities. There is no numeric quota and no Python-side type or name filter.
 
-    Review the beginning, middle and ending evidence for distinct identities and merge aliases for the same identity. Do not add identities merely because a planning outline suggested them. Qwen alone decides which names are people or systems, how aliases resolve, and who belongs in `candidates`. The `candidates` array is the final cast decision; no downstream step will add names from these indexes, a planned cast, or dialogue speakers.
+    Review the beginning, middle and ending evidence for distinct identities and merge aliases for the same identity. Do not add identities merely because a planning outline suggested them. Qwen alone decides which names are people or systems, how aliases resolve, and who belongs in `candidates`. The `candidates` array is the final cast decision; no downstream step will add names from a planned cast or dialogue speakers.
 
-    Use grounded canonical names and aliases from the story. Never invent names, relationships, or identities. `name_surface_index` and `name_surface_evidence` are recall aids generated from source text; they can contain places, objects, sentence-initial words, or other false positives. They are NOT a cast list. Use them to check the source, then make your own semantic decision.
+    Author a stable `character_id` for every accepted candidate (for example `char_001`) and preserve it for the same identity. Use grounded canonical names and aliases from the story; aliases are explicit alternate names only. Never invent names, relationships, or identities. Read the complete story evidence and quote inventory yourself; no source name index is supplied.
 
     The payload includes a numbered `quotes` inventory. Return exactly one `quote_classifications` item for EVERY supplied `quote_id`, with the same ID, one classification, and a speaker. Use `in_person_spoken` for direct speech from a speaker physically present in the current scene; use `remote_or_offscreen_spoken` for an explicitly attributed, live, diegetic voice over radio/intercom/phone/terminal/loudspeaker or another in-world channel when the source remains off-screen; use `written_or_displayed` for notes, journals, signs, screens, labels, messages or documents; use `remembered_or_recalled` for remembered or archival speech; use `inner_monologue` for thoughts; and `other` when no listed category applies. Do not promote narration, generic voice-over, written text, or a recording merely being read to spoken dialogue. For both spoken classifications, provide the speaker exactly as the source grounds it. The speaker may be a cast member, a remote-only identity, or a system voice; do not silently reassign the line to a different character. Resolve consecutive dialogue turns from grammar: when a quote is followed by an attribution such as “she shouted” and the next quote follows without a new named-speaker attribution, carry the same speaker forward unless source text clearly signals a speaker change. Do not reassign a continuing multi-quote turn merely because another character is mentioned or reacts between lines. A remote speaker is audible but is not thereby a visible shot character. Do not return quote text: the application restores it exactly from the source.
 
@@ -983,7 +917,7 @@ class QwenDirectorPromptMixin:
             temperature=0.05,
             top_p=0.70,
             call_name="character_entity_extraction",
-            max_completion=max(2048, 800 + 7 * len(quote_inventory) + 2 * len(evidence_payload.get("name_surface_index", []))),
+            max_completion=max(2048, 900 + 7 * len(quote_inventory)),
             json_mode=True,
             disable_thinking=True,
             response_schema=extraction_schema,
@@ -1015,14 +949,12 @@ class QwenDirectorPromptMixin:
         accepted_aliases = EntityResolver.build_character_alias_map(accepted_candidates)
 
         def resolve_roster_speaker(surface: str) -> str | None:
-            raw_key = EntityResolver.normalize(surface)
-            titleless_key = EntityResolver.normalize(EntityResolver.strip_honorific(surface))
-            for key in (raw_key, titleless_key):
-                if not key:
-                    continue
-                canonical_key = accepted_aliases.get(key, key)
-                if canonical_key in canonical_names:
-                    return canonical_names[canonical_key]
+            key = EntityResolver.normalize(surface)
+            if not key:
+                return None
+            canonical_key = accepted_aliases.get(key, key)
+            if canonical_key in canonical_names:
+                return canonical_names[canonical_key]
             return None
 
         quote_by_id = {int(item["quote_id"]): item for item in quote_inventory}
@@ -1953,21 +1885,13 @@ class QwenDirectorPromptMixin:
             _alias_map = EntityResolver.build_character_alias_map(characters)
             _remote_only_speaker_by_norm = {}
             _known_speaker_surfaces = set(_canonical_by_norm) | set(_alias_map)
-            _known_speaker_surfaces |= {
-                EntityResolver.normalize(EntityResolver.strip_honorific(name))
-                for name in _canonical_by_norm.values()
-                if str(name).strip()
-            }
             for _semantic_item in (getattr(self, "_semantic_spoken_dialogue", []) or []):
                 if not isinstance(_semantic_item, dict) or str(_semantic_item.get("delivery", "in_person")).strip().lower() != "remote":
                     continue
                 _surface = str(_semantic_item.get("speaker", "") or "").strip()
                 _surface_key = EntityResolver.normalize(_surface)
-                _titleless_key = EntityResolver.normalize(EntityResolver.strip_honorific(_surface))
-                if _surface and _surface_key not in _known_speaker_surfaces and _titleless_key not in _known_speaker_surfaces:
+                if _surface and _surface_key not in _known_speaker_surfaces:
                     _remote_only_speaker_by_norm.setdefault(_surface_key, _surface)
-                    if _titleless_key:
-                        _remote_only_speaker_by_norm.setdefault(_titleless_key, _surface)
 
             # Do not leave stale source_dialogue entries on reused scene dictionaries.
             for _scene_payload in scene_payloads:
@@ -2008,10 +1932,6 @@ class QwenDirectorPromptMixin:
                         _canonical_speaker = _canonical_by_norm.get(EntityResolver.normalize(_alias_target))
                 if _canonical_speaker is None and str(_segment.get("delivery", "in_person")).strip().lower() == "remote":
                     _canonical_speaker = _remote_only_speaker_by_norm.get(_speaker_key)
-                    if _canonical_speaker is None:
-                        _canonical_speaker = _remote_only_speaker_by_norm.get(
-                            EntityResolver.normalize(EntityResolver.strip_honorific(_speakers[0]))
-                        )
                 if _canonical_speaker is None:
                     _unmapped_speakers.add(_speakers[0])
                     continue

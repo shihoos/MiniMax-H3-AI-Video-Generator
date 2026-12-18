@@ -15,6 +15,9 @@ from types import MappingProxyType
 from typing import Any, Mapping
 
 from planner.story_blueprint_schema import (
+    APPEARANCE_CONTEXTS,
+    CAST_EMBODIMENTS,
+    FATE_STATUSES,
     PLOT_FIELD_LABELS,
     SCENE_ORDER,
     cast_metadata,
@@ -24,6 +27,7 @@ from planner.story_blueprint_schema import (
     resolve_scenes,
     scene_state,
     setup_payoff_text,
+    resolve_cast_member,
     STORY_PLAN_SCHEMA_VERSION,
     _clean,
 )
@@ -44,7 +48,7 @@ SCENE_STATE_KEYS = (
 
 
 # Printed in the diagnostic artifacts so the code version that ran is unambiguous.
-CONTRACTS_REVISION = "2026-12-17.1.0"
+CONTRACTS_REVISION = "2026-12-18.1.0"
 
 # Findings are typed contract results rather than lexical marker matches. A structural
 # finding is fatal; an advisory finding is recorded for review. Plain-string findings from
@@ -61,6 +65,7 @@ class ContractFinding(str):
     code: str
     scenes: tuple[int, ...]
     fields: tuple[str, ...]
+    characters: tuple[str, ...]
 
     def __new__(
         cls,
@@ -70,6 +75,7 @@ class ContractFinding(str):
         code: str = "",
         scenes: tuple[int, ...] | list[int] | None = None,
         fields: tuple[str, ...] | list[str] | None = None,
+        characters: tuple[str, ...] | list[str] | None = None,
     ):
         obj = super().__new__(cls, str(message))
         obj.hard = bool(hard)
@@ -84,6 +90,12 @@ class ContractFinding(str):
                 cleaned_scenes.append(number)
         obj.scenes = tuple(sorted(cleaned_scenes))
         obj.fields = tuple(str(item) for item in (fields or ()) if str(item or "").strip())
+        cleaned_chars: list[str] = []
+        for value in characters or ():
+            text = str(value or "").strip()
+            if text and text not in cleaned_chars:
+                cleaned_chars.append(text)
+        obj.characters = tuple(cleaned_chars)
         return obj
 
 
@@ -93,8 +105,9 @@ def structural_finding(
     code: str = "",
     scenes: tuple[int, ...] | list[int] | None = None,
     fields: tuple[str, ...] | list[str] | None = None,
+    characters: tuple[str, ...] | list[str] | None = None,
 ) -> ContractFinding:
-    return ContractFinding(message, hard=True, code=code, scenes=scenes, fields=fields)
+    return ContractFinding(message, hard=True, code=code, scenes=scenes, fields=fields, characters=characters)
 
 
 def advisory_finding(
@@ -103,8 +116,9 @@ def advisory_finding(
     code: str = "",
     scenes: tuple[int, ...] | list[int] | None = None,
     fields: tuple[str, ...] | list[str] | None = None,
+    characters: tuple[str, ...] | list[str] | None = None,
 ) -> ContractFinding:
-    return ContractFinding(message, hard=False, code=code, scenes=scenes, fields=fields)
+    return ContractFinding(message, hard=False, code=code, scenes=scenes, fields=fields, characters=characters)
 
 
 def split_contract_findings(findings: list[str], *_args, **_kwargs) -> tuple[list[str], list[str]]:
@@ -118,23 +132,6 @@ def split_contract_findings(findings: list[str], *_args, **_kwargs) -> tuple[lis
 
 
 
-
-
-
-
-
-
-
-
-def _strip_cast_surfaces(text: str, cast: list[dict[str, Any]]) -> str:
-    value = str(text or "")
-    surfaces: list[str] = []
-    for item in cast:
-        surfaces.extend(_name_surfaces(item.get("name", ""), item.get("aliases", [])))
-    for surface in sorted(set(surfaces), key=len, reverse=True):
-        if surface:
-            value = re.sub(r"(?<!\w)" + re.escape(surface) + r"(?!\w)", " ", value, flags=re.I)
-    return value
 
 
 
@@ -281,37 +278,28 @@ def _fields_and_beats(plan: StoryPlan) -> tuple[dict[str, str], dict[int, SceneR
 def parse_scene_state(record: SceneRecord) -> dict[str, str]:
     """A scene's canonical state as a plain dict.
 
-    Mid-scene transitions are derived from presence deltas between ON_SCREEN_PRESENT and the ENTRY/EXIT boundary
-    fields (entry = ON_SCREEN_PRESENT - ENTRY_PRESENT; exit = ON_SCREEN_PRESENT - EXIT_PRESENT), so a stale
-    duplicate list can never drift out of sync with the ledger.
+    Presence values contain the Qwen-authored character_ids exactly as resolved by ``resolve_scenes``:
+    Python inherits entry state from the previous exit state but never infers or unions presence.
     """
     if not isinstance(record, SceneRecord):
         raise TypeError(f"a canonical SceneRecord is required, not {type(record).__name__}")
     return dict(record.state)
 
 
-def declared_death_scene(item: Mapping[str, Any]) -> int | None:
-    """Return the character's declared death scene from typed or legacy fate metadata."""
-    death = item.get("death")
-    if isinstance(death, bool):
-        death = None
-    if isinstance(death, int) and death > 0:
-        return death
-    match = re.search(r"\bdies in scene\s*0*(\d+)\b", str(item.get("fate", "") or ""), re.I)
-    if match:
-        value = int(match.group(1))
-        return value if value > 0 else None
-    return None
-
-
 def parse_cast(plan: StoryPlan) -> list[dict[str, Any]]:
-    """The physical cast of the plan (non-person opposition forces were already excluded when it was built)."""
-    return [dict(item, aliases=list(item["aliases"]), scenes=list(item["scenes"])) for item in _require_plan(plan).cast]
+    """The Qwen-authored cast records of the plan, including typed identity and lifecycle fields."""
+    return [
+        {
+            **dict(item),
+            "aliases": list(item.get("aliases", ()) or ()),
+            "scenes": list(item.get("scenes", ()) or ()),
+            "on_screen_scenes": list(item.get("on_screen_scenes", ()) or ()),
+            "appearances": [dict(entry) for entry in (item.get("appearances", ()) or ()) if isinstance(entry, Mapping)],
+        }
+        for item in _require_plan(plan).cast
+    ]
 
 
-_TITLE_PREFIX_RE = re.compile(
-    r"^(?:dr|doctor|mr|mrs|ms|prof|professor|captain|capt|colonel|col|sir|lady|sergeant|sgt)\.?\s+", re.IGNORECASE
-)
 _NONE_LIKE_RE = re.compile(
     r"^[\s*_`\"'(\[]*(?:none|n/?a|nil|not applicable|"
     r"no (?:material |significant |relevant |personal |family |named |key |physical |specific )*"
@@ -324,139 +312,50 @@ def build_plan(
     data: dict, scene_count: int, beat_min_words: int, dropped: list[str] | None = None,
     event_diagnostics: list[str] | None = None,
 ) -> StoryPlan:
-    """Normalise the Architect's JSON into the canonical plan; nothing is serialised and re-parsed.
+    """Normalise the Qwen-authored JSON into the canonical plan without semantic inference.
 
-    This is the single place that enforces the plan's hard shape: the scene count, a named person in the cast with a
-    specific goal and no duplicates, developed plot fields and scene records, and a last scene with no next cause.
-    A declared death contributes its scene to the CAST's expected appearance range, but the function does not invent
-    scene-presence entries: the state contract reports any mismatch for the bounded Architect repair. Everything the
-    Author and the audit read is rendered from the result once, and the parsers read the structure directly.
+    Presence, on-screen scene lists, fate status, death scene and appearance contexts are
+    copied from Qwen's typed records. Cross-record contradictions are reported by
+    ``validate_blueprint_state_contract`` for bounded repair; this function never derives
+    character identity, scene membership or fate from names or prose.
     """
     scenes = resolve_scenes(data)
     if len(scenes) != scene_count:
         raise RuntimeError(f"Story Architect returned {len(scenes)} scenes; exactly {scene_count} are required.")
-    scenes[-1]["next_cause"] = "none"  # the last scene has no next scene, whatever the model wrote
+    scenes[-1]["next_cause"] = "none"
     entity_registry, entity_warnings = normalize_entity_registry(data, scene_count)
     plan_entity_diagnostics = list(entity_warnings)
     if event_diagnostics is not None:
         event_diagnostics.extend(entity_warnings)
-    records, gone = cast_records(data, scenes, scene_count)
     if dropped is not None:
-        dropped.extend(gone)
+        dropped.extend([])
+    records, _gone = cast_records(data, scenes, scene_count)
     relationships_value = _clean(data.get("relationships"))
-    if gone:
-        prefix = "" if not relationships_value or relationships_value.casefold() == "none" else relationships_value + ". "
-        relationships_value = prefix + "Named but never on screen: " + ", ".join(gone)
-
     fields: dict[str, str] = {}
     for label, key in PLOT_FIELD_LABELS:
         value = relationships_value if key == "relationships" else _clean(data.get(key))
         value = re.sub(r"\s+", " ", value or "none").strip()
         optional = label in {"RELATIONSHIPS", "NAMED_ENTITIES", "KEY_OBJECTS"}
         if optional and _NONE_LIKE_RE.match(value):
-            value = "none"  # "None.", "N/A", "No named entities" all mean none
+            value = "none"
         fields[label] = value
-    fields["SETUP_PAYOFF_MAP"] = setup_payoff_text(data)
+    fields["SETUP_PAYOFF_MAP"] = setup_payoff_text(data) or "none"
     fields["CONTINUITY_LEDGER"] = derive_continuity_ledger(data, scenes)
 
     cast: list[dict[str, Any]] = []
-    names: list[str] = []
     for record in records:
-        name = record["name"]
-        title = _TITLE_PREFIX_RE.match(name)
-        if title:
-            # Deterministic repair of a formatting slip: the honorific moves into the role,
-            # while the authored spelling survives verbatim as an alias.
-            honorific = title.group(0).strip()
-            original_name = name
-            name = name[title.end():].strip()
-            if not name:
-                raise RuntimeError(f"CAST name {record['name']!r} is only a title; give a name.")
-            normalized_aliases: list[str] = []
-            seen_aliases: set[str] = set()
-            for alias in record.get("aliases", []):
-                alias_text = re.sub(r"\s+", " ", str(alias or "")).strip()
-                alias_key = alias_text.casefold()
-                if alias_text and alias_key not in seen_aliases:
-                    normalized_aliases.append(alias_text)
-                    seen_aliases.add(alias_key)
-            original_key = re.sub(r"\s+", " ", original_name).strip().casefold()
-            if original_key and original_key not in seen_aliases:
-                normalized_aliases.append(original_name)
-            record["aliases"] = normalized_aliases
-            record["role"] = (
-                f"{record['role']}, addressed as {honorific}" if record["role"] else f"addressed as {honorific}"
-            )
-            record["name"] = name
-        if record["death"]:
-            record["fate"] = f"dies in scene {record['death']}"
+        record = dict(record)
         record["metadata"] = cast_metadata(record)
-        key = re.sub(r"\s+", " ", name).casefold()
-        if key in {n.casefold() for n in names}:
-            raise RuntimeError(f"Story Architect CAST line contains duplicate name {name!r}.")
-        names.append(name)
         cast.append(record)
 
-    # Do not synthesize scene presence from CAST fate. A death declaration without
-    # a matching physical presence is a cross-record defect that the bounded
-    # Architect patch must repair; silently inserting the name hides the defect.
-    for record in cast:
-        shown = {
-            n for n, scene in enumerate(scenes, 1)
-            if _name_is_present(scene.get("on_screen_present", []), record)
-        }
-        death_scene = declared_death_scene(record)
-        if death_scene and 1 <= death_scene <= scene_count:
-            # A declared death is itself a claimed physical appearance; preserve it in the
-            # derived on-screen list even when the scene snapshot omitted the name, so the
-            # state contract reports the cross-record mismatch for the bounded repair.
-            shown.add(death_scene)
-        if shown:
-            record["scenes"] = sorted(shown)
-        record["metadata"] = cast_metadata(record)
-
     states = {number: scene_state(scene) for number, scene in enumerate(scenes, 1)}
-    # Presence entries without a confident physical-character registration are not rejected by Python.
-    # The canonical registry retains them and the Author/auditor can interpret them in narrative context.
-    cast_surface_keys = {
-        normalize_surface(surface)
-        for record in cast for surface in (record["name"], *record.get("aliases", []))
-        if normalize_surface(surface)
-    }
-    for number, scene in enumerate(scenes, 1):
-        for field_name in ("entry_present", "on_screen_present", "exit_present"):
-            for surface in (scene.get(field_name) or []):
-                surface = _clean(surface)
-                if not surface or surface.casefold() in {"none", "nobody", "no one", "empty"}:
-                    continue
-                registry_record = resolve_entity(surface, entity_registry)
-                if normalize_surface(surface) not in cast_surface_keys and (
-                    not registry_record or effective_entity_class(registry_record) != "physical_character"
-                ):
-                    diagnostic = (
-                        f"ENTITY_PRESENCE_REVIEW: scene {number:02d} {field_name.upper()} contains {surface!r}; "
-                        "not confirmed as a physical CAST identity; preserved without Python reclassification"
-                    )
-                    plan_entity_diagnostics.append(diagnostic)
-                    if event_diagnostics is not None:
-                        event_diagnostics.append(diagnostic)
-    declared_raw = re.sub(r"\s+", " ", str(data.get("protagonist") or "")).strip()
-    # Canonicalize an honorific-only formatting variant to the same underlying CAST identity.
-    declared = _TITLE_PREFIX_RE.sub("", declared_raw).strip().casefold()
-    protagonist = ""
-    if declared:
-        # Exact name/alias first; then a unique token match ("Elena" -> "Elena Voss"). Never fatal:
-        # an unresolved value leaves the protagonist empty and the continuity summary uses the first person present.
-        tokens = set(re.findall(r"[\w'’-]+", declared))
-        exact = [r["name"] for r in cast if declared in {r["name"].casefold(), *(a.casefold() for a in r["aliases"])}]
-        loose = [
-            r["name"] for r in cast
-            if tokens and any(
-                tokens <= set(re.findall(r"[\w'’-]+", label.casefold())) or set(re.findall(r"[\w'’-]+", label.casefold())) <= tokens
-                for label in (r["name"], *r["aliases"])
-            )
-        ]
-        protagonist = exact[0] if exact else (loose[0] if len(loose) == 1 else "")
+    declared_raw = _clean(data.get("protagonist"))
+    declared_member = resolve_cast_member(data, declared_raw) if declared_raw else None
+    protagonist = str(declared_member.get("name", "") or "") if declared_member else ""
+    if declared_raw and not protagonist and cast:
+        plan_entity_diagnostics.append(
+            f"PROTAGONIST_UNRESOLVED: {declared_raw!r} does not exactly match a Qwen character_id, name or explicit alias; no identity was guessed."
+        )
 
     setup_payoff_map = []
     for index, item in enumerate(data.get("setup_payoff_map") or [], 1):
@@ -479,8 +378,10 @@ def build_plan(
 
     state_events = []
     cast_canonical = {
-        normalize_surface(alias): record["name"]
-        for record in cast for alias in [record["name"], *record.get("aliases", [])]
+        normalize_surface(surface): record["name"]
+        for record in cast
+        for surface in [record.get("character_id"), record["name"], *record.get("aliases", [])]
+        if normalize_surface(surface)
     }
     seen_events = set()
     for index, item in enumerate(data.get("state_events") or [], 1):
@@ -539,9 +440,6 @@ def build_plan(
                     if event_diagnostics is not None:
                         event_diagnostics.append(diagnostic)
             elif registry_class == "non_present_person":
-                # A person can have a fate or known-location transition without physically
-                # appearing in the story. Keep the character event type, but never promote
-                # this entity into the physical CAST.
                 event["entity"] = str(registry_record.get("canonical_name", event["entity"]))
             else:
                 event["kind"] = "entity_state"
@@ -577,13 +475,17 @@ def build_plan(
                 if event_diagnostics is not None:
                     event_diagnostics.append(diagnostic)
         elif event["actor"]:
-            diagnostic = (
-                f"ENTITY_ACTOR_UNRESOLVED: scene {event['scene']:02d} state_events[{index - 1}].actor="
-                f"{event['actor']!r}; attribution preserved verbatim"
-            )
-            plan_entity_diagnostics.append(diagnostic)
-            if event_diagnostics is not None:
-                event_diagnostics.append(diagnostic)
+            cast_actor = cast_canonical.get(normalize_surface(event["actor"]))
+            if cast_actor:
+                event["actor"] = cast_actor
+            else:
+                diagnostic = (
+                    f"ENTITY_ACTOR_UNRESOLVED: scene {event['scene']:02d} state_events[{index - 1}].actor="
+                    f"{event['actor']!r}; attribution preserved verbatim"
+                )
+                plan_entity_diagnostics.append(diagnostic)
+                if event_diagnostics is not None:
+                    event_diagnostics.append(diagnostic)
         for state_key in ("from_state", "to_state"):
             state_record = resolve_entity(event[state_key], entity_registry)
             if state_record:
@@ -594,7 +496,6 @@ def build_plan(
         seen_events.add(fingerprint)
         state_events.append(event)
 
-    # Object custody is a chain: each declared transfer must start from the previous recorded holder.
     custody_by_object: dict[str, list[dict[str, Any]]] = {}
     for event in state_events:
         if event["kind"] == "object_custody":
@@ -614,8 +515,10 @@ def build_plan(
     return _assemble_plan(
         [{
             **r,
-            "aliases": list(r["aliases"]),
-            "scenes": list(r["scenes"]),
+            "aliases": list(r.get("aliases", ()) or ()),
+            "scenes": list(r.get("scenes", ()) or ()),
+            "on_screen_scenes": list(r.get("on_screen_scenes", ()) or ()),
+            "appearances": [dict(item) for item in (r.get("appearances", ()) or ())],
         } for r in cast],
         fields, states, protagonist, setup_payoff_map, state_events, entity_registry, plan_entity_diagnostics,
     )
@@ -650,62 +553,34 @@ def _assemble_plan(
     )
 
 
-def _name_surfaces(name: str, aliases: list[str] | None = None) -> list[str]:
-    """Return only Qwen-authored canonical identity and explicit aliases.
-
-    Do not infer first names, surnames, call-sign fragments, or other lexical variants.
-    Identity expansion belongs to the Architect/entity resolver, not Python heuristics.
-    """
-    values = [str(name or "").strip(), *(str(value).strip() for value in (aliases or []))]
-    result: list[str] = []
-    seen: set[str] = set()
-    for value in values:
-        key = normalize_surface(value)
-        if key and key not in seen:
-            result.append(value)
-            seen.add(key)
-    return result
+def _state_id_tokens(value: str) -> list[str]:
+    return [part.strip() for part in str(value or "").split(",") if part.strip() and part.strip().casefold() != "none"]
 
 
-def _name_is_present(value: str | list[str] | tuple[str, ...], item: dict[str, Any]) -> bool:
-    """Match a CAST identity only against a complete presence-list entry.
-
-    Presence fields are structured lists in the blueprint. The parser's serialized form
-    is comma-delimited, so accept that representation too. No substring/regex name
-    guessing is performed.
-    """
-    if isinstance(value, (list, tuple)):
-        entries = [str(part or "").strip() for part in value]
-    else:
-        entries = [part.strip() for part in str(value or "").split(",")]
-    name = str(item.get("name", "") or "")
-    parts = [part for part in re.split(r"\s+", name) if len(part) > 2]
-    identity_keys = {
+def _cast_identity_keys(item: Mapping[str, Any]) -> set[str]:
+    return {
         normalize_surface(surface)
-        for surface in [*_name_surfaces(name, item.get("aliases", [])), *parts]
+        for surface in [item.get("character_id"), item.get("name"), *(item.get("aliases", ()) or ())]
         if normalize_surface(surface)
     }
-    return any(normalize_surface(entry) in identity_keys for entry in entries if entry)
 
 
 def validate_blueprint_state_contract(blueprint: StoryPlan, expected_scenes: int = 12) -> list[str]:
-    """Check the plan's structured state: topology, cast roster, fates, presence, setup/payoff references.
+    """Validate Qwen-authored IDs, presence, fate and cross-record references structurally.
 
-    Only facts that can be read directly from the typed plan are checked. Whether prose or an EVENT sentence
-    "shows" a move, a plant or a payoff is judged by the Qwen semantic audit, never by wording rules here.
-    Every finding is a typed ``ContractFinding`` carrying the defect code, affected scenes and field names.
+    Python never infers identity from name parts, aliases not authored by Qwen, or prose.
     """
     fields, beats, cast_line = _fields_and_beats(blueprint)
     findings: list[ContractFinding] = []
     seen: set[tuple[str, str]] = set()
 
-    def add(message: str, code: str, *, scenes: tuple[int, ...] | list[int] = (), fields_: tuple[str, ...] | list[str] = (), hard: bool = True) -> None:
+    def add(message: str, code: str, *, scenes: tuple[int, ...] | list[int] = (), fields_: tuple[str, ...] | list[str] = (), characters: tuple[str, ...] | list[str] = (), hard: bool = True) -> None:
         key = (code, message)
         if key in seen:
             return
         seen.add(key)
         factory = structural_finding if hard else advisory_finding
-        findings.append(factory(message, code=code, scenes=scenes, fields=fields_))
+        findings.append(factory(message, code=code, scenes=scenes, fields=fields_, characters=characters))
 
     required_fields = {
         "LOGLINE", "PROTAGONIST_GOAL", "OPPOSITION", "PRESSURE", "STORY_ENGINE", "REVERSAL",
@@ -714,8 +589,7 @@ def validate_blueprint_state_contract(blueprint: StoryPlan, expected_scenes: int
     }
     missing = sorted(name for name in required_fields if not fields.get(name))
     if missing:
-        add("missing structured plot/continuity fields: " + ", ".join(missing),
-            "missing_plot_fields", fields_=missing)
+        add("missing structured plot/continuity fields: " + ", ".join(missing), "missing_plot_fields", fields_=missing)
     if not cast_line:
         add("missing canonical CAST line", "cast_line")
     if set(beats) != set(range(1, expected_scenes + 1)):
@@ -723,6 +597,105 @@ def validate_blueprint_state_contract(blueprint: StoryPlan, expected_scenes: int
         return findings
 
     cast = parse_cast(blueprint)
+    # --- CAST identity and typed lifecycle records -----------------------------------------
+    # Qwen owns cast membership and count; an empty cast is valid when the story has no characters.
+    id_seen: dict[str, str] = {}
+    name_seen: dict[str, str] = {}
+    for item in cast:
+        cid = str(item.get("character_id", "") or "").strip()
+        name = str(item.get("name", "") or "").strip()
+        if not cid:
+            add(f"CAST character {name!r} has no Qwen-authored character_id", "cast_identity", characters=(name,))
+        elif normalize_surface(cid) in id_seen:
+            add(f"CAST contains duplicate character_id {cid!r}", "cast_duplicate", characters=(cid,))
+        else:
+            id_seen[normalize_surface(cid)] = name
+        if not name:
+            add(f"CAST character {cid!r} has no canonical name", "cast_identity", characters=(cid,))
+        elif normalize_surface(name) in name_seen:
+            add(f"CAST contains duplicate canonical name {name!r}", "cast_duplicate", characters=(cid,))
+        else:
+            name_seen[normalize_surface(name)] = cid
+        aliases = [str(a).strip() for a in (item.get("aliases", ()) or ()) if str(a).strip()]
+        alias_keys: set[str] = set()
+        for alias in aliases:
+            key = normalize_surface(alias)
+            if key == normalize_surface(name) or key == normalize_surface(cid):
+                add(f"CAST alias {alias!r} for {name!r} duplicates its own identity", "cast_duplicate", characters=(cid,))
+            elif key in name_seen:
+                add(f"CAST alias {alias!r} for {name!r} collides with canonical name of {name_seen[key]!r}", "cast_duplicate", characters=(cid, name_seen[key]))
+            elif key in alias_keys:
+                add(f"CAST repeats alias {alias!r} for {name!r}", "cast_duplicate", characters=(cid,))
+            alias_keys.add(key)
+        kind = str(item.get("kind", "") or "").strip()
+        embodiment = str(item.get("embodiment", "") or "").strip().casefold()
+        if not kind:
+            add(f"CAST character {name!r} has no entity kind", "cast_identity", characters=(cid,))
+        if embodiment not in CAST_EMBODIMENTS:
+            add(f"CAST character {name!r} has invalid embodiment {embodiment!r}", "cast_identity", characters=(cid,), fields_=("embodiment",))
+        fate_status = str(item.get("fate_status", "") or "").strip().casefold()
+        if fate_status not in FATE_STATUSES:
+            add(f"CAST character {name!r} has invalid fate_status {fate_status!r}", "character_fate", characters=(cid,), fields_=("fate_status",))
+        death_scene = item.get("death_scene")
+        if isinstance(death_scene, bool) or (death_scene is not None and not isinstance(death_scene, int)):
+            add(f"CAST character {name!r} death_scene must be an integer or null", "character_fate", characters=(cid,), fields_=("death_scene",))
+            death_scene = None
+        if death_scene is not None and not (1 <= death_scene <= expected_scenes):
+            add(f"CAST character {name!r} has out-of-range death_scene {death_scene!r}", "character_fate", scenes=(death_scene,), characters=(cid,), fields_=("death_scene",))
+        if embodiment == "non_embodied" and fate_status == "dead":
+            add(
+                f"CAST character {name!r} is non_embodied and cannot have fate_status 'dead'; use terminated/destroyed",
+                "character_fate", characters=(cid,), fields_=("fate_status", "embodiment"),
+            )
+        if fate_status in {"dead", "terminated", "destroyed"}:
+            if not isinstance(death_scene, int):
+                add(f"CAST character {name!r} fate_status={fate_status!r} requires a typed death_scene", "character_fate", characters=(cid,), fields_=("death_scene",))
+        elif isinstance(death_scene, int):
+            add(f"CAST character {name!r} fate_status={fate_status!r} must have death_scene=null", "character_fate", characters=(cid,), fields_=("death_scene",))
+
+        on_screen_scenes = list(item.get("on_screen_scenes", ()) or item.get("scenes", ()) or ())
+        if not on_screen_scenes:
+            add(f"CAST character {name!r} has no planned on-screen scenes", "cast_no_scenes", characters=(cid,), hard=False)
+        if any(not isinstance(v, int) or isinstance(v, bool) or not 1 <= v <= expected_scenes for v in on_screen_scenes):
+            add(f"CAST character {name!r} has an out-of-range on-screen scene", "cast_presence", characters=(cid,), fields_=("on_screen_scenes",))
+        if len(on_screen_scenes) != len(set(on_screen_scenes)):
+            add(f"CAST character {name!r} repeats an on-screen scene", "cast_presence", characters=(cid,), fields_=("on_screen_scenes",))
+
+        appearances = list(item.get("appearances", ()) or ())
+        physical_scenes: list[int] = []
+        for entry in appearances:
+            if not isinstance(entry, Mapping):
+                add(f"CAST character {name!r} has a malformed appearances entry", "appearance_context", characters=(cid,), fields_=("appearances",))
+                continue
+            scene_no = entry.get("scene")
+            context = str(entry.get("context", "") or "").strip().casefold()
+            if isinstance(scene_no, bool) or not isinstance(scene_no, int) or not 1 <= scene_no <= expected_scenes:
+                add(f"CAST character {name!r} appearance scene {scene_no!r} is out of range", "appearance_context", characters=(cid,), fields_=("appearances",))
+                continue
+            if context not in APPEARANCE_CONTEXTS:
+                add(f"CAST character {name!r} appearance scene {scene_no:02d} has invalid context {context!r}", "appearance_context", scenes=(scene_no,), characters=(cid,), fields_=("appearances",))
+                continue
+            if context == "physical":
+                if scene_no in physical_scenes:
+                    add(f"CAST character {name!r} repeats physical appearance in scene {scene_no:02d}", "appearance_context", scenes=(scene_no,), characters=(cid,), fields_=("appearances",))
+                physical_scenes.append(scene_no)
+        if sorted(physical_scenes) != sorted(v for v in on_screen_scenes if isinstance(v, int) and not isinstance(v, bool)):
+            add(
+                f"CAST character {name!r} on_screen_scenes {sorted(on_screen_scenes)!r} does not match its physical appearance contexts {sorted(physical_scenes)!r}",
+                "appearance_context", characters=(cid,), fields_=("appearances", "on_screen_scenes"),
+            )
+        if isinstance(death_scene, int):
+            for entry in appearances:
+                if isinstance(entry, Mapping) and entry.get("scene") == death_scene and str(entry.get("context", "")).casefold() == "physical":
+                    pass
+            for scene_no in physical_scenes:
+                if scene_no > death_scene:
+                    add(
+                        f"scene {scene_no:02d} CAST character {name!r}: physical appearance after declared death scene {death_scene:02d}",
+                        "character_fate", scenes=(scene_no,), characters=(cid,), fields_=("appearances", "on_screen_scenes"),
+                    )
+
+    # --- Typed setup/payoff map -------------------------------------------------------------
     payoff_pairs = list(getattr(blueprint, "setup_payoff_map", ()) or ())
     for pair in payoff_pairs:
         plant_scene = int(pair.get("plant_scene", 0) or 0)
@@ -730,17 +703,14 @@ def validate_blueprint_state_contract(blueprint: StoryPlan, expected_scenes: int
         plant_detail = str(pair.get("plant", "") or "")
         payoff_detail = str(pair.get("payoff", "") or "")
         if not plant_detail.strip() or not payoff_detail.strip():
-            add("SETUP_PAYOFF_MAP plant and payoff details must both be concrete",
-                "setup_payoff_map", scenes=(plant_scene, payoff_scene))
+            add("SETUP_PAYOFF_MAP plant and payoff details must both be concrete", "setup_payoff_map", scenes=(plant_scene, payoff_scene))
         if not (1 <= plant_scene < payoff_scene <= expected_scenes):
             add(
                 f"SETUP_PAYOFF_MAP has invalid ordering/range: plant scene {plant_scene:02d}, payoff scene {payoff_scene:02d}",
                 "setup_payoff_map", scenes=(plant_scene, payoff_scene),
             )
-            continue
 
-    # Typed sparse state ledger: deterministic checks enforce references and monotonic custody;
-    # semantic realization in prose is checked separately by the Qwen evidence auditor.
+    # --- State events and object custody ----------------------------------------------------
     previous_custody: dict[str, tuple[int, str]] = {}
     state_events = list(getattr(blueprint, "state_events", ()) or ())
     for event_index, event in enumerate(state_events):
@@ -748,8 +718,7 @@ def validate_blueprint_state_contract(blueprint: StoryPlan, expected_scenes: int
         scene_number = int(event.get("scene", 0) or 0)
         entity = str(event.get("entity", "") or "").strip()
         if not kind or not (1 <= scene_number <= expected_scenes) or not entity:
-            add(f"STATE_EVENT_INVALID: invalid kind, scene or entity in {dict(event)!r}",
-                "state_event", scenes=(scene_number,))
+            add(f"STATE_EVENT_INVALID: invalid kind, scene or entity in {dict(event)!r}", "state_event", scenes=(scene_number,))
             continue
         if kind in {"character_fate", "system_status"} or str(event.get("declared_kind", "")).casefold() in {"character_fate", "system_status"}:
             cause = str(event.get("cause", "") or "").strip()
@@ -781,85 +750,72 @@ def validate_blueprint_state_contract(blueprint: StoryPlan, expected_scenes: int
                 )
             previous_custody[key] = (scene_number, to_state)
 
-    cast_names = [c["name"].casefold() for c in cast]
-    if len(cast_names) != len(set(cast_names)):
-        add("CAST contains duplicate canonical character identities", "cast_duplicate")
+    # --- Typed CAST <-> state-event fate alignment ------------------------------------------
+    cast_by_identity: dict[str, dict[str, Any]] = {}
     for item in cast:
-        if not item["scenes"]:
-            add(f"CAST character {item['name']!r} has no planned on-screen scenes", "cast_no_scenes")
-        if any(scene < 1 or scene > expected_scenes for scene in item["scenes"]):
-            add(f"CAST character {item['name']!r} has an out-of-range on-screen scene",
-                "cast_presence", scenes=tuple(v for v in item["scenes"] if 1 <= v <= expected_scenes))
-        if len(item["scenes"]) != len(set(item["scenes"])):
-            add(f"CAST character {item['name']!r} repeats an on-screen scene",
-                "cast_presence", scenes=tuple(item["scenes"]))
-        if item["fate"].casefold() != "unspecified":
-            fate = item["fate"].casefold()
-            death_scene = declared_death_scene(item)
-            if fate.startswith("dies"):
-                if death_scene is None or death_scene not in item["scenes"]:
-                    add(f"CAST character {item['name']!r} death scene must be included in on-screen scenes",
-                        "character_fate", scenes=tuple(item["scenes"]))
-                else:
-                    for later_scene in item["scenes"]:
-                        if later_scene > death_scene:
-                            add(
-                                f"scene {later_scene:02d} CAST character {item['name']!r}: physical appearances "
-                                "after their planned death",
-                                "character_fate", scenes=(later_scene,),
-                            )
-
-    cast_by_surface = {
-        surface.casefold(): item
-        for item in cast
-        for surface in _name_surfaces(item["name"], item.get("aliases", []))
-    }
-    terminal_fates: dict[str, list[int]] = {}
-    unresolved_fates: dict[str, list[int]] = {}
-    for event in getattr(blueprint, "state_events", ()) or ():
-        kind = str(event.get("kind", "")).casefold()
+        for key in _cast_identity_keys(item):
+            cast_by_identity.setdefault(key, item)
+    terminal_events: dict[str, list[int]] = {}
+    for event in state_events:
+        kind = str(event.get("kind", "") or "").casefold()
+        declared_kind = str(event.get("declared_kind", "") or "").casefold()
+        if kind != "character_fate" and declared_kind != "character_fate":
+            continue
         target = str(event.get("entity", "") or "").strip()
-        state = re.sub(r"[^a-z]+", " ", str(event.get("to_state", "") or "").casefold()).strip()
-        is_terminal = state in {"dead", "deceased", "killed", "dies", "destroyed", "terminated", "non functional"}
-        if kind == "character_fate" and is_terminal:
-            canonical = cast_by_surface.get(target.casefold())
-            if canonical is None:
-                unresolved_fates.setdefault(target.casefold(), []).append(int(event.get("scene", 0) or 0))
-                continue
-            terminal_fates.setdefault(canonical["name"].casefold(), []).append(int(event.get("scene", 0) or 0))
-        elif kind == "entity_state" and str(event.get("declared_kind", "")).casefold() == "character_fate" and is_terminal:
-            canonical = cast_by_surface.get(target.casefold())
-            unresolved_fates.setdefault((canonical["name"] if canonical else target).casefold(), []).append(
-                int(event.get("scene", 0) or 0)
-            )
+        member = cast_by_identity.get(normalize_surface(target))
+        scene_number = int(event.get("scene", 0) or 0)
+        if member is None:
+            add(f"CHARACTER_FATE_ALIGNMENT: character_fate event targets unknown CAST identity {target!r}", "character_fate", scenes=(scene_number,))
+            continue
+        cid = str(member.get("character_id", "") or "").strip()
+        terminal_events.setdefault(normalize_surface(cid), []).append(scene_number)
     for item in cast:
-        fate = item["fate"].casefold()
-        key = item["name"].casefold()
-        event_scenes = terminal_fates.get(key, [])
-        uncertain_scenes = unresolved_fates.get(key, [])
-        if fate.startswith("dies in scene"):
-            death_scene = declared_death_scene(item) or 0
-            if len(event_scenes) != 1 or event_scenes[0] != death_scene:
-                if not uncertain_scenes:
-                    add(
-                        f"CHARACTER_FATE_ALIGNMENT: CAST death scene {death_scene:02d} for {item['name']!r} "
-                        f"does not match exactly one terminal character_fate event; event scenes={event_scenes}",
-                        "character_fate", scenes=(death_scene, *event_scenes),
-                    )
-        elif event_scenes and not uncertain_scenes:
+        cid = str(item.get("character_id", "") or "").strip()
+        name = str(item.get("name", "") or "").strip()
+        fate_status = str(item.get("fate_status", "") or "").strip().casefold()
+        death_scene = item.get("death_scene")
+        events_for_char = terminal_events.get(normalize_surface(cid), [])
+        if fate_status in {"dead", "terminated", "destroyed"} and isinstance(death_scene, int):
+            if len(events_for_char) != 1 or events_for_char[0] != death_scene:
+                add(
+                    f"CHARACTER_FATE_ALIGNMENT: CAST death scene {death_scene:02d} for {name!r} does not match exactly one terminal character_fate event; event scenes={events_for_char}",
+                    "character_fate", scenes=(death_scene, *events_for_char), characters=(cid,),
+                )
+        elif fate_status not in {"dead", "terminated", "destroyed"} and events_for_char:
             add(
-                f"CHARACTER_FATE_ALIGNMENT: CAST says {item['name']!r} survives but a terminal "
-                f"character_fate event marks them dead in scene(s) {event_scenes}",
-                "character_fate", scenes=tuple(event_scenes),
+                f"CHARACTER_FATE_ALIGNMENT: CAST says {name!r} is {fate_status!r} but a character_fate event exists in scene(s) {events_for_char}",
+                "character_fate", scenes=tuple(events_for_char), characters=(cid,),
             )
 
+    # --- Per-scene presence must agree bidirectionally by character ID ----------------------
+    cast_ids = {str(item.get("character_id", "") or "").strip() for item in cast}
+    scene_presence: dict[int, set[str]] = {}
     for number in range(1, expected_scenes + 1):
         state = parse_scene_state(beats[number])
         missing_state = [k for k in SCENE_STATE_KEYS if not state.get(k)]
         if missing_state:
-            add(f"scene {number:02d} missing state fields: {', '.join(missing_state)}",
-                "scene_state_fields", scenes=(number,), fields_=missing_state)
+            add(f"scene {number:02d} missing state fields: {', '.join(missing_state)}", "scene_state_fields", scenes=(number,), fields_=missing_state)
             continue
+        on_screen_ids = _state_id_tokens(state["ON_SCREEN_PRESENT"])
+        entry_ids = _state_id_tokens(state["ENTRY_PRESENT"])
+        exit_ids = _state_id_tokens(state["EXIT_PRESENT"])
+        scene_presence[number] = set(on_screen_ids)
+        for field_name, values in (
+            ("ON_SCREEN_PRESENT", on_screen_ids), ("ENTRY_PRESENT", entry_ids), ("EXIT_PRESENT", exit_ids),
+        ):
+            for value in values:
+                if value not in cast_ids:
+                    add(
+                        f"scene {number:02d} {field_name} references unknown character_id {value!r}",
+                        "cast_presence", scenes=(number,), characters=(value,), fields_=(field_name,),
+                    )
+        for field_name, values in (("ENTRY_PRESENT", entry_ids), ("EXIT_PRESENT", exit_ids)):
+            for value in values:
+                if value not in on_screen_ids:
+                    add(
+                        f"scene {number:02d} {field_name} includes {value!r}, but ON_SCREEN_PRESENT omits it",
+                        "cast_presence", scenes=(number,), characters=(value,), fields_=("ON_SCREEN_PRESENT", field_name),
+                    )
         normalized_cause = re.sub(r"[\W_]+", " ", state["NEXT_CAUSE"].casefold()).strip()
         if number < expected_scenes and normalized_cause in {
             "none", "n a", "na", "resolved", "complete", "no next cause", "no next scene", "-",
@@ -870,31 +826,21 @@ def validate_blueprint_state_contract(blueprint: StoryPlan, expected_scenes: int
                 f"scene {expected_scenes:02d} NEXT_CAUSE must be none/resolved; the final beat must not promise another episode",
                 "next_cause", scenes=(expected_scenes,), fields_=("NEXT_CAUSE",),
             )
-
-        for item in cast:
-            on_screen = _name_is_present(state["ON_SCREEN_PRESENT"], item)
-            at_entry = _name_is_present(state["ENTRY_PRESENT"], item)
-            at_exit = _name_is_present(state["EXIT_PRESENT"], item)
-            if (at_entry or at_exit) and not on_screen:
+    for item in cast:
+        cid = str(item.get("character_id", "") or "").strip()
+        name = str(item.get("name", "") or "").strip()
+        planned = {int(v) for v in item.get("on_screen_scenes", ()) or () if isinstance(v, int) and not isinstance(v, bool)}
+        for number in range(1, expected_scenes + 1):
+            present = cid in scene_presence.get(number, set())
+            if number in planned and not present:
                 add(
-                    f"scene {number:02d} boundary presence for {item['name']!r} is missing from ON_SCREEN_PRESENT",
-                    "cast_presence", scenes=(number,), fields_=("ON_SCREEN_PRESENT",),
+                    f"scene {number:02d} CAST appearance for {name!r} ({cid}) is absent from ON_SCREEN_PRESENT",
+                    "cast_presence", scenes=(number,), characters=(cid,), fields_=("ON_SCREEN_PRESENT",),
                 )
-            if number in item["scenes"] and not on_screen:
+            if present and number not in planned:
                 add(
-                    f"scene {number:02d} CAST appearance for {item['name']!r} is absent from ON_SCREEN_PRESENT",
-                    "cast_presence", scenes=(number,), fields_=("ON_SCREEN_PRESENT",),
-                )
-            if on_screen and number not in item["scenes"]:
-                add(
-                    f"scene {number:02d} ON_SCREEN_PRESENT includes {item['name']!r}, but the CAST on-screen scene list omits it",
-                    "cast_presence", scenes=(number,), fields_=("ON_SCREEN_PRESENT",),
-                )
-            death_scene = declared_death_scene(item) or 0
-            if item["fate"].casefold().startswith("dies in scene ") and death_scene == number and at_exit:
-                add(
-                    f"scene {number:02d} CAST fate says {item['name']!r} dies here but EXIT_PRESENT still includes them",
-                    "character_fate", scenes=(number,), fields_=("EXIT_PRESENT",),
+                    f"scene {number:02d} ON_SCREEN_PRESENT includes {name!r} ({cid}), but the CAST on_screen_scenes omits it",
+                    "cast_presence", scenes=(number,), characters=(cid,), fields_=("on_screen_scenes",),
                 )
     return findings
 
@@ -905,48 +851,16 @@ def audit_story_against_blueprint(
     source_story: str = "",
     expected_scenes: int = 12,
 ) -> list[str]:
-    """Roster facts only: every planned character is named in each scene the plan lists them.
+    """Structural scene-boundary contract only.
 
-    Invented people, relationships, setups and payoffs, travel, arrivals and whether a scene realizes its planned
-    event are meaning judgements, made by the Qwen semantic audit against exact evidence, not by wording rules.
+    Whether a planned character actually appears in prose is a semantic decision owned by
+    the Qwen semantic audit; Python never regex-matches names in prose.
     """
-    cast = parse_cast(blueprint)
-    paragraphs, boundary_errors = story_scene_blocks(story, expected_scenes)
+    _require_plan(blueprint)
+    _paragraphs, boundary_errors = story_scene_blocks(story, expected_scenes)
     if boundary_errors:
-        return [structural_finding(item) for item in boundary_errors]
-    findings: list[ContractFinding] = []
-
-    for item in cast:
-        if not item["scenes"]:
-            findings.append(advisory_finding(
-                f"CAST character {item['name']!r} has no planned on-screen scenes",
-                code="cast_no_scenes",
-            ))
-            continue
-        surfaces = _name_surfaces(item["name"], item["aliases"])
-        for scene_number in item["scenes"]:
-            if not 1 <= scene_number <= len(paragraphs):
-                findings.append(structural_finding(
-                    f"CAST character {item['name']!r} has out-of-range appearance scene {scene_number}",
-                    code="cast_presence",
-                    scenes=(scene_number,),
-                ))
-                continue
-            if not any(re.search(r"(?<!\w)" + re.escape(surface) + r"(?!\w)", paragraphs[scene_number - 1], re.I) for surface in surfaces):
-                findings.append(advisory_finding(
-                    f"planned character {item['name']!r} is missing from physical scene {scene_number:02d}",
-                    code="cast_presence",
-                    scenes=(scene_number,),
-                ))
-
-    deduped: list[ContractFinding] = []
-    seen: set[tuple[bool, str]] = set()
-    for item in findings:
-        key = (item.hard, str(item))
-        if key not in seen:
-            seen.add(key)
-            deduped.append(item)
-    return deduped
+        return [structural_finding(item, code="scene_topology") for item in boundary_errors]
+    return []
 
 
 def story_scene_blocks(story: str, expected_scenes: int) -> tuple[list[str], list[str]]:

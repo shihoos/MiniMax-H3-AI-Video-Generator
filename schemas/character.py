@@ -75,6 +75,12 @@ class Character:
     identity_type: str = "named_character"
     relationship_to: Optional[str] = None
     relationship: Optional[str] = None
+    kind: str = ""
+    embodiment: str = "uncertain"
+    fate_status: str = "unknown"
+    death_scene: Optional[int] = None
+    on_screen_scenes: list[int] = field(default_factory=list)
+    appearances: list[dict] = field(default_factory=list)
 
     reference_mode: str = "missing"
 
@@ -129,6 +135,24 @@ class Character:
             "character_state",
         )
 
+        self.kind = str(self.kind or "").strip()
+        self.embodiment = str(self.embodiment or "uncertain").strip().lower() or "uncertain"
+        self.fate_status = str(self.fate_status or "unknown").strip().lower() or "unknown"
+        if isinstance(self.death_scene, bool):
+            self.death_scene = None
+        elif isinstance(self.death_scene, int) and self.death_scene > 0:
+            self.death_scene = int(self.death_scene)
+        else:
+            self.death_scene = None
+        self.on_screen_scenes = sorted({
+            int(value) for value in (self.on_screen_scenes or [])
+            if not isinstance(value, bool) and str(value).isdigit() and int(value) > 0
+        })
+        self.appearances = [
+            {"scene": int(item.get("scene")), "context": str(item.get("context", "") or "").strip().lower()}
+            for item in (self.appearances or [])
+            if isinstance(item, dict) and str(item.get("scene", "")).isdigit()
+        ]
         self.distinctive_features = _as_string_list(
             self.distinctive_features,
             "distinctive_features",
@@ -314,7 +338,14 @@ class Character:
         appearance = self.appearance or {}
 
         self.identity_profile = {
+            "character_id": self.character_id,
             "name": self.name,
+            "kind": self.kind,
+            "embodiment": self.embodiment,
+            "fate_status": self.fate_status,
+            "death_scene": self.death_scene,
+            "on_screen_scenes": list(self.on_screen_scenes),
+            "appearances": [dict(item) for item in self.appearances],
             "facial_features": appearance.get(
                 "facial_features",
                 "",
@@ -462,6 +493,12 @@ class Character:
             "identity_type": self.identity_type,
             "relationship_to": self.relationship_to,
             "relationship": self.relationship,
+            "kind": self.kind,
+            "embodiment": self.embodiment,
+            "fate_status": self.fate_status,
+            "death_scene": self.death_scene,
+            "on_screen_scenes": list(self.on_screen_scenes),
+            "appearances": [dict(item) for item in self.appearances],
             "reference_mode": self.reference_mode,
             "reference_paths": images,
             "reference_video_paths": videos,

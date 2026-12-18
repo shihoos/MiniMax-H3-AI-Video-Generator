@@ -52,24 +52,6 @@ class QwenDirectorSanitizeMixin:
         return True
 
     @staticmethod
-    def _slug(
-        value: str,
-    ) -> str:
-
-        cleaned = re.sub(
-            r"[^a-z0-9]+",
-            "_",
-            str(
-                value or ""
-            ).lower(),
-        ).strip("_")
-
-        return (
-            cleaned
-            or "character"
-        )
-
-    @staticmethod
     def _coerce_mapping(
         value,
     ) -> dict:
@@ -125,6 +107,7 @@ class QwenDirectorSanitizeMixin:
 
         result: list[dict] = []
         seen: set[str] = set()
+        seen_ids: set[str] = set()
 
         for value in (
             characters or []
@@ -154,16 +137,13 @@ class QwenDirectorSanitizeMixin:
                 name,
                 identity_type=identity_type,
             ):
-                continue
+                raise RuntimeError(f"Qwen character name {name!r} is structurally invalid.")
 
             key = EntityResolver.normalize(name)
 
             if key in seen:
-                continue
-
-            seen.add(
-                key
-            )
+                raise RuntimeError(f"Duplicate Qwen canonical character name {name!r} in character roster.")
+            seen.add(key)
 
             character_id = str(
                 value.get(
@@ -172,12 +152,13 @@ class QwenDirectorSanitizeMixin:
                 )
                 or ""
             ).strip()
-
             if not character_id:
-
-                character_id = (
-                    f"char_{self._slug(name)}"
+                raise RuntimeError(
+                    f"Qwen character {name!r} is missing its required stable character_id."
                 )
+            if character_id in seen_ids:
+                raise RuntimeError(f"Duplicate Qwen character_id {character_id!r} in character roster.")
+            seen_ids.add(character_id)
 
             relationship_to = str(
                 value.get("relationship_to", profile.get("relationship_to", "")) or ""
@@ -284,9 +265,16 @@ class QwenDirectorSanitizeMixin:
                             )
                         ),
                     "semantic_aliases": list(aliases),
+                    "aliases": list(aliases),
                     "identity_type": identity_type,
                     "relationship_to": relationship_to,
                     "relationship": relationship,
+                    "kind": str(value.get("kind", "") or "").strip(),
+                    "embodiment": str(value.get("embodiment", "uncertain") or "uncertain"),
+                    "fate_status": str(value.get("fate_status", "unknown") or "unknown"),
+                    "death_scene": value.get("death_scene"),
+                    "on_screen_scenes": self._coerce_list(value.get("on_screen_scenes", [])),
+                    "appearances": self._coerce_list(value.get("appearances", [])),
                     "identity_profile": normalized_profile,
                 }
             )
@@ -370,12 +358,7 @@ class QwenDirectorSanitizeMixin:
             EntityResolver.normalize(name): name
             for name in names
         }
-        aliases: dict[str, str] = {}
-        for alias, canonical in EntityResolver.build_alias_map(names).items():
-            aliases[alias] = display_by_norm.get(canonical, canonical)
-        for key, display in display_by_norm.items():
-            aliases[key] = display
-        return aliases
+        return dict(display_by_norm)
 
     def _sanitize_scenes(
         self,
@@ -421,6 +404,7 @@ class QwenDirectorSanitizeMixin:
 
             selected: list[str] = []
             seen_selected: set[str] = set()
+            unresolved_scene_characters = []
             for name in self._coerce_list(value.get("characters", [])):
                 resolved = EntityResolver.resolve_character_name(
                     name,
@@ -428,12 +412,17 @@ class QwenDirectorSanitizeMixin:
                     alias_map=alias_map,
                 )
                 if not resolved:
+                    unresolved_scene_characters.append(str(name))
                     continue
                 key = EntityResolver.normalize(resolved)
                 if key in seen_selected:
                     continue
                 seen_selected.add(key)
                 selected.append(resolved)
+            if unresolved_scene_characters:
+                raise RuntimeError(
+                    f"Scene {index} contains unresolved character reference(s): {', '.join(unresolved_scene_characters)}."
+                )
 
             scene_id = str(
                 value.get(
@@ -626,6 +615,7 @@ class QwenDirectorSanitizeMixin:
         shots,
         scene: dict,
         character_names,
+        character_payloads=None,
     ) -> list[dict]:
 
         scene_id = str(
@@ -635,7 +625,11 @@ class QwenDirectorSanitizeMixin:
             )
             or ""
         ).strip()
-        alias_map = self._character_alias_map(character_names)
+        alias_map = (
+            EntityResolver.character_display_alias_map(character_payloads)
+            if character_payloads
+            else self._character_alias_map(character_names)
+        )
 
         result: list[dict] = []
 
@@ -723,6 +717,7 @@ class QwenDirectorSanitizeMixin:
                 raw_characters = [raw_characters]
             if not isinstance(raw_characters, (list, tuple, set)):
                 raw_characters = []
+            unresolved_characters = []
             for name in raw_characters:
                 resolved = EntityResolver.resolve_character_name(
                     name,
@@ -730,12 +725,18 @@ class QwenDirectorSanitizeMixin:
                     alias_map=alias_map,
                 )
                 if not resolved:
+                    unresolved_characters.append(str(name))
                     continue
                 key = EntityResolver.normalize(resolved)
                 if key in seen_characters:
                     continue
                 seen_characters.add(key)
                 selected_characters.append(resolved)
+            if unresolved_characters:
+                raise RuntimeError(
+                    f"Shot character binding(s) in scene {scene_id or 'unknown'} could not be resolved against the "
+                    f"approved Qwen roster: {', '.join(unresolved_characters)}; original bindings were preserved, not dropped."
+                )
             candidate["characters"] = selected_characters
 
             dialogue = candidate.get("dialogue_events", [])

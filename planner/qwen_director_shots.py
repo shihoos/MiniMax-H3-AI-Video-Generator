@@ -365,6 +365,7 @@ class QwenDirectorShotMixin:
                                 referenced_shots,
                                 target_scene,
                                 character_names,
+                                character_payloads=characters,
                             )
 
                             if candidate:
@@ -646,7 +647,7 @@ class QwenDirectorShotMixin:
                             for item in assigned_dialogue
                         ],
                     }
-                    sanitized = self._sanitize_shots([candidate], scene, character_names)
+                    sanitized = self._sanitize_shots([candidate], scene, character_names, character_payloads=characters)
                     if not sanitized:
                         break
                     current.append(sanitized[0])

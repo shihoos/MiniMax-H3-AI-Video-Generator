@@ -178,18 +178,10 @@ class CinematicCompiler:
             if key
         ]
 
-        alias_map = EntityResolver.build_alias_map(
-            canonical_names
-        )
-
         allowed = {
             EntityResolver.normalize(name): name
             for name in canonical_names
         }
-
-        for alias, canonical in alias_map.items():
-            if canonical in allowed.values():
-                allowed[EntityResolver.normalize(alias)] = canonical
 
         result: list[str] = []
         seen: set[str] = set()
@@ -201,11 +193,6 @@ class CinematicCompiler:
             key = EntityResolver.normalize(value)
 
             canonical = allowed.get(key)
-            if canonical is None:
-                canonical = allowed.get(
-                    EntityResolver.strip_honorific(key)
-                )
-
             if canonical is None:
                 continue
 
@@ -235,10 +222,6 @@ class CinematicCompiler:
             ):
                 key = EntityResolver.normalize(value)
                 canonical = allowed.get(key)
-                if canonical is None:
-                    canonical = allowed.get(
-                        EntityResolver.strip_honorific(key)
-                    )
                 if canonical is None:
                     continue
                 canonical_key = EntityResolver.normalize(canonical)

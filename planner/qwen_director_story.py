@@ -3,21 +3,27 @@ from __future__ import annotations
 from difflib import SequenceMatcher
 import hashlib
 import json
-import os
 from pathlib import Path
 import re
-import shutil
 
-from planner.config import AI_STORY_MODE, STORY_PLAN_BEAT_MIN_WORDS, DIRECTOR_STORY_MAX_TOKENS, DIRECTOR_STORY_PLAN_MAX_TOKENS, DIRECTOR_STORY_PLAN_THINKING_BUDGET, DIRECTOR_STORY_SCENES, DIRECTOR_STORY_THINKING_TEMPERATURE, DIRECTOR_STORY_THINKING_TOP_P, DIRECTOR_STORY_WRITER_MAX_TOKENS, DIRECTOR_STORY_WRITER_MIN_OUTPUT_TOKENS, EXPAND_USER_STORY_MODE, STORY_ACCEPT_MIN_WORDS, STORY_ARCHITECT_REVISION_RETRIES, STORY_AUTHOR_REVISION_RETRIES, STORY_SCENE_HARD_FLOOR_WORDS, STORY_TARGET_WORDS, STORY_WORDS_PER_SCENE, STORY_WRITER_WORDS_PER_SCENE
+from planner.config import (
+    AI_STORY_MODE, STORY_PLAN_BEAT_MIN_WORDS, DIRECTOR_STORY_MAX_TOKENS,
+    DIRECTOR_STORY_PLAN_MAX_TOKENS, DIRECTOR_STORY_PLAN_THINKING_BUDGET,
+    DIRECTOR_STORY_SCENES, DIRECTOR_STORY_THINKING_TEMPERATURE,
+    DIRECTOR_STORY_THINKING_TOP_P, DIRECTOR_STORY_WRITER_MAX_TOKENS,
+    DIRECTOR_STORY_WRITER_MIN_OUTPUT_TOKENS, EXPAND_USER_STORY_MODE,
+    STORY_ARCHITECT_REVISION_RETRIES, STORY_AUTHOR_REVISION_RETRIES,
+    STORY_TARGET_WORDS, STORY_WORDS_PER_SCENE, STORY_WRITER_WORDS_PER_SCENE,
+)
 from planner.entity_resolver import EntityResolver
 from planner.story_blueprint_schema import PLOT_FIELD_LABELS, blueprint_response_format, parse_blueprint_json
-from planner.story_contracts import CONTRACTS_REVISION, StoryPlan, _fields_and_beats, audit_story_against_blueprint, build_plan, parse_cast, parse_scene_state, split_contract_findings, structural_finding, advisory_finding, validate_blueprint_state_contract
-from planner.story_semantic_audit import format_story_audit_feedback, story_audit_schema, story_audit_system_prompt, validate_entity_assessments, validate_story_audit_result
+from planner.story_contracts import CONTRACTS_REVISION, StoryPlan, _fields_and_beats, audit_story_against_blueprint, build_plan, parse_cast, parse_scene_state, split_contract_findings, structural_finding, advisory_finding, validate_blueprint_state_contract, story_scene_blocks
+from planner.story_semantic_audit import format_story_audit_feedback, story_audit_schema, story_audit_system_prompt, validate_entity_assessments, validate_story_audit_result, validate_story_audit_coverage
 
 
 def _story_audit_required() -> bool:
-    """H3_DIRECTOR_STORY_AUDIT_REQUIRED: unset, empty, 0, false, no or off keep the audit advisory; anything else makes it strict."""
-    return str(os.environ.get("H3_DIRECTOR_STORY_AUDIT_REQUIRED", "") or "").strip().casefold() not in {"", "0", "false", "no", "off"}
+    """The Qwen semantic audit is a mandatory production quality gate."""
+    return True
 
 
 class QwenDirectorStoryMixin:
@@ -33,9 +39,8 @@ class QwenDirectorStoryMixin:
         """Validate the current story without rewriting its topology.
 
         Raw model output is authoritative. Each strict validation attempt checks the current
-        completion without rewriting it. A hard rejection may trigger the one conditional
-        Author revision in the outer generation wrapper; this validator itself makes no calls,
-        repairs, or paragraph reshaping.
+        completion without rewriting it. A hard rejection fails that Author call; this validator
+        itself makes no calls, repairs, or paragraph reshaping.
         Paragraph topology is validated after explicit scene markers are normalized.
         """
         working = self._normalize_story(story)
@@ -83,28 +88,30 @@ class QwenDirectorStoryMixin:
         source_story: str,
         generated_story: str,
         source_character_names: list[str] | None = None,
+        *,
+        story_blueprint: StoryPlan | None = None,
     ) -> None:
-        """Compatibility check: established source anchors must survive Expand.
-
-        New character identity is intentionally NOT restricted here. Qwen semantic
-        extraction owns the final cast; this helper only checks source-anchor continuity.
-        """
+        """Validate Expand Story source anchors from the typed Qwen CAST ledger, never prose heuristics."""
         required = [
             str(name).strip()
             for name in (source_character_names or [])
             if str(name).strip()
         ]
-        if not required:
+        if not required or story_blueprint is None:
             return
-        planner = self._planner()
+        known: set[str] = set()
+        for member in parse_cast(story_blueprint):
+            for surface in [member.get("character_id"), member.get("name"), *(member.get("aliases", []) or [])]:
+                key = EntityResolver.normalize(surface)
+                if key:
+                    known.add(key)
         missing = [
-            name
-            for name in required
-            if planner.identity_presence(generated_story, name) == "absent"
+            name for name in required
+            if EntityResolver.normalize(name) not in known
         ]
         if missing:
             raise RuntimeError(
-                "Expand Story omitted established source character(s): "
+                "Expand Story dropped established source character(s) from the Qwen-authored CAST: "
                 + ", ".join(missing)
             )
 
@@ -340,31 +347,8 @@ class QwenDirectorStoryMixin:
             raise RuntimeError(f"Story Architect did not return the required JSON plan. Output started with: {preview!r}")
         return QwenDirectorStoryMixin._build_plan(data)
 
-    @staticmethod
-    def _revision_feedback(problems: list[str], subject: str, *, previous_plan_context: str = "") -> str:
-        """A compact revision note: the findings to fix, then the output rule."""
-        cleaned: list[str] = []
-        for item in problems:
-            value = re.sub(r"\s+", " ", str(item or "")).strip()
-            value = re.sub(r"^(?:AI|Expand) Story generation failed validation:\s*", "", value)
-            for part in re.split(r"\s+\|\s+", value):
-                if part and part not in cleaned:
-                    cleaned.append(part[:240])
-        if not cleaned:
-            return ""
-        feedback = f"\n\nREVISION: the previous {subject} failed these checks:\n" + "\n".join(f"- {item}" for item in cleaned[:10])
-        if previous_plan_context:
-            feedback += "\n\n" + previous_plan_context
-            feedback += (
-                "\nREVISION OUTPUT RULE: return the complete required JSON object, but copy the locked CAST and all "
-                "unaffected values exactly. Change only the named fields in the affected scenes. Do not change a "
-                "character's kind/role/identity, do not delete a cast member, do not renumber/reorder scenes, and do "
-                "not move the climax earlier."
-            )
-        feedback += f"\nReturn the complete revised {subject} in the required JSON schema only."
-        return feedback
 
-    _PATCH_SCENE_FIELDS = ("purpose", "event", "exit_location", "on_screen_present", "exit_present", "next_cause")
+    _PATCH_SCENE_FIELDS = ("purpose", "event", "exit_location", "on_screen_character_ids", "exit_present_ids", "next_cause")
 
 
 
@@ -609,16 +593,16 @@ class QwenDirectorStoryMixin:
                             message, code="duplicate_scene", scenes=(index + 1,),
                         ))
 
-        cast_names = self._blueprint_cast_names(blueprint)
         if mode == EXPAND_USER_STORY_MODE:
             known = set()
-            for name in cast_names:
-                known.add(EntityResolver.normalize(name))
-                known.add(EntityResolver.normalize(EntityResolver.strip_honorific(name)))
+            for member in parse_cast(blueprint):
+                for surface in [member.get("character_id"), member.get("name"), *(member.get("aliases", []) or [])]:
+                    key = EntityResolver.normalize(surface)
+                    if key:
+                        known.add(key)
             missing_sources = [
                 name for name in (source_character_names or [])
                 if EntityResolver.normalize(name) not in known
-                and EntityResolver.normalize(EntityResolver.strip_honorific(name)) not in known
             ]
             if missing_sources:
                 errors.append(structural_finding(
@@ -655,7 +639,7 @@ class QwenDirectorStoryMixin:
         source_character_names: list[str],
         story_blueprint: StoryPlan | None = None,
     ) -> tuple[str, bool]:
-        """Run one primary Author pass, with one conditional hard-gate revision and draft preservation."""
+        """Run the single primary Author pass and preserve a rejected draft for diagnosis."""
         self._last_story_raw_output = ""
         self._last_story_draft = ""
         self._last_story_quality_errors = []
@@ -713,424 +697,24 @@ class QwenDirectorStoryMixin:
 
     def _is_structural_story_finding(self, finding) -> bool:
         if hasattr(finding, "hard"):
-            code = str(getattr(finding, "code", "") or "")
-            if code == "semantic_audit":
-                return _story_audit_required()
             return bool(getattr(finding, "hard"))
-        text = str(finding)
-        if "SEMANTIC_AUDIT [" in text:
-            return _story_audit_required()
         return True
 
-    @staticmethod
-    def _author_revision_eligible(problems) -> bool:
-        for problem in problems:
-            code = str(getattr(problem, "code", "") or "")
-            if code in {"cast_continuity", "repeated_dialogue", "semantic_audit"}:
-                return True
-            text = str(problem)
-            if (
-                ("CAST continuity:" in text
-                 and ("disappears from planned scenes" in text or "never appears in the story" in text))
-                or "substantial dialogue is repeated across scenes" in text
-                or "SEMANTIC_AUDIT [" in text
-            ):
-                return True
-        return False
 
     def _run_author_with_one_revision(self, mode, user_input, story_system, story_user, **kwargs):
-        """One primary Author pass; allow one revision only for the existing qualifying quality/continuity findings.
-
-        Under-minimum word count by itself is a hard rejection, not a revision trigger. The first-pass prompt
-        and ordinary completion budget are responsible for producing sufficient prose. Infrastructure failures (HTTP
-        errors, a hit token ceiling, no draft at all) are never retried, because a revision would not change them.
-        """
-        from planner.qwen_director_runtime import StoryTruncated
-
-        # Never let stale state from an earlier run turn an infrastructure/format failure into a content revision.
+        """Single Author request only; Author prose revisions are disabled by contract."""
         self._last_story_draft = ""
         self._last_story_raw_output = ""
         self._last_story_quality_errors = []
         self._last_story_quality_warnings = []
         self._author_revision_spent = False
         self._author_needs_review = []
-        try:
-            return self._generate_story_once_impl(mode, user_input, story_system, story_user, **kwargs)
-        except RuntimeError as first:
-            draft = str(getattr(self, "_last_story_draft", "") or "").strip()
-            problems = list(getattr(self, "_last_story_quality_errors", None) or []) or [str(first)]
-            revision_eligible = self._author_revision_eligible(problems)
-            if (
-                int(STORY_AUTHOR_REVISION_RETRIES) < 1
-                or not draft
-                or not revision_eligible
-                or isinstance(first, StoryTruncated)
-                or "vLLM request failed" in str(first)
-            ):
-                raise
-            self._save_failed_story_draft(
-                str(getattr(self, "_last_story_raw_output", "") or draft),
-                raw_story=str(getattr(self, "_last_story_raw_output", "") or draft),
-                processed_story=draft,
-                reason=f"first draft rejected, one revision follows: {first}",
-                word_count=len(re.findall(r"\b[\w'’-]+\b", draft)),
-                stage="author_first_draft_rejected",
-            )
-            # The revision's own rejection overwrites story_author_last_failed.txt; keep the first draft too.
-            try:
-                first_copy = Path(getattr(self, "project_root", Path.cwd())) / "story_author_last_failed.txt"
-                if first_copy.exists():
-                    shutil.copyfile(first_copy, first_copy.with_name("story_author_first_failed.txt"))
-            except OSError:
-                pass
-            if isinstance(getattr(self, "_qwen_telemetry", None), dict):
-                self._qwen_telemetry["author_revision_cycles"] = int(
-                    self._qwen_telemetry.get("author_revision_cycles", 0) or 0
-                ) + 1
-            self._emit_progress("Author", "conditional quality revision 1/1")
-            locked_prefix = ""
-            revision_user = ""
-            continuation = self._story_continuation_plan(draft, problems, base_user=story_user)
-            if continuation:
-                revision_user, locked_prefix = continuation
-                print(
-                    "[QWEN] story_author revision=1/1 mode=continue_second_half "
-                    f"locked_scenes={DIRECTOR_STORY_SCENES // 2}; first half kept verbatim, no repair call",
-                    flush=True,
-                )
-            else:
-                revision_user = self._story_expansion_user(draft, base_user=story_user)
-            if continuation:
-                pass
-            elif revision_user:
-                # Rebuild from the validated Architect plan. Do not lock the revision to a defective draft's
-                # duplicated/unfinished events; use the failed prose only to target thin or repeated scenes.
-                print("[QWEN] story_author revision=1/1 mode=rebuild_from_validated_architecture", flush=True)
-            elif (scene_plan := self._story_scene_patch_plan(draft, problems, base_user=story_user)):
-                revision_user, patch_scenes = scene_plan
-                kwargs = {**kwargs, "scene_patch": {"draft": draft, "scenes": patch_scenes}}
-                print(
-                    f"[QWEN] story_author revision=1/1 mode=rewrite_flagged_scenes scenes={patch_scenes}; "
-                    "all other scenes kept verbatim, no repair call",
-                    flush=True,
-                )
-            else:
-                revision_user = story_user + self._revision_feedback(problems, "story")
-                revision_user = revision_user.replace("Return the complete revised story in the required JSON schema only.", "")
-                found = [int(m) for m in re.findall(r"(?im)^[ \t]*\[\[SCENE_(\d{2})\]\]", draft)]
-                if found and found != list(range(1, DIRECTOR_STORY_SCENES + 1)):
-                    spent = len(re.findall(r"\b[\w'’-]+\b", draft)) // max(1, len(found))
-                    per_scene = int(STORY_WORDS_PER_SCENE)
-                    revision_user += (
-                        f"\nPACING: the previous draft contained only {len(found)} complete scene markers and averaged "
-                        f"about {spent} words per scene. Return all {DIRECTOR_STORY_SCENES} scenes at about "
-                        f"{per_scene} words each, with a complete final resolution."
-                    )
-                prev_words = len(re.findall(r"\b[\w'’-]+\b", draft))
-                revision_user += (
-                    f"\nLENGTH GUARD: the previous draft had {prev_words} words. Fix ONLY the findings above; keep every "
-                    f"other scene's events and detail, and do not shorten or summarize. The corrected story must again "
-                    f"have all {DIRECTOR_STORY_SCENES} scenes at about {int(STORY_WORDS_PER_SCENE)} words each and at least "
-                    f"{int(STORY_ACCEPT_MIN_WORDS) + 100} words in total. Do not mention any wife, husband, child, parent "
-                    f"or other relative unless the Architect's RELATIONSHIPS field lists it, and do not let a character who "
-                    f"has died act or speak after their death scene."
-                )
-                print(f"[QWEN] story_author revision=1/1 mode=rewrite reason_count={len(problems)}", flush=True)
-            self._last_story_raw_output = ""
-            self._last_story_draft = ""
-            self._last_story_quality_errors = []
-            self._last_story_quality_warnings = []
-            self._author_needs_review = []
-            self._last_story_scene_word_counts = {}
-            if locked_prefix:
-                kwargs = {**kwargs, "locked_prefix": locked_prefix}
-            self._author_revision_spent = True
-            return self._generate_story_once_impl(
-                mode, user_input, story_system, revision_user, **kwargs,
-            )
+        return self._generate_story_once_impl(mode, user_input, story_system, story_user, **kwargs)
 
-    @staticmethod
-    def _splice_scene_patch(draft: str, model_text: str, scenes: list[int]) -> str:
-        """Re-attach every approved scene of the first draft verbatim and take only the requested scenes from the model."""
-        marker = re.compile(r"(?im)^[ \t]*\[\[SCENE_(\d{2})\]\][ \t]*(?:\n|[ \t]+|$)")
-        old = [re.sub(r"^\s*\[\[SCENE_\d{2}\]\]\s*", "", part.strip()) for part in re.split(r"\n\s*\n+", str(draft or "")) if part.strip()]
-        wanted = sorted(set(int(n) for n in scenes))
-        hits = list(marker.finditer(model_text))
-        found = [int(m.group(1)) for m in hits]
-        if len(old) != int(DIRECTOR_STORY_SCENES) or found != wanted:
-            raise ValueError(
-                f"Scene revision must contain exactly scene markers {wanted} (found {found}). "
-                "The approved scenes were not changed and nothing was repaired locally."
-            )
-        new_text: dict[int, str] = {}
-        for index, hit in enumerate(hits):
-            end = hits[index + 1].start() if index + 1 < len(hits) else len(model_text)
-            body = re.sub(r"\s*\n\s*", " ", model_text[hit.end():end].strip())
-            if not body:
-                raise ValueError(f"Scene revision returned an empty SCENE_{found[index]:02d}.")
-            new_text[found[index]] = body
-        return "\n\n".join(
-            f"[[SCENE_{number:02d}]] {new_text.get(number, old[number - 1])}"
-            for number in range(1, int(DIRECTOR_STORY_SCENES) + 1)
-        )
 
-    @staticmethod
-    def _story_scene_patch_plan(draft: str, problems: list[str], *, base_user: str) -> tuple[str, list[int]] | None:
-        """Plan an Author revision that rewrites only the scenes the hard gate named (one request, local splice).
 
-        A full re-ask makes Qwen summarize: the last run shrank from 1,660 to 1,036 words and died on the 1,400 floor.
-        Returns (revision_user, scene_numbers) or None when any finding cannot be tied to specific scenes.
-        """
-        if not base_user.strip():
-            return None
-        paragraphs = [
-            re.sub(r"^\s*\[\[SCENE_\d{2}\]\]\s*", "", part.strip())
-            for part in re.split(r"\n\s*\n+", str(draft or "")) if part.strip()
-        ]
-        total = int(DIRECTOR_STORY_SCENES)
-        if len(paragraphs) != total:
-            return None
-        targets: set[int] = set()
-        for problem in problems:
-            text = str(problem)
-            found = False
-            semantic = re.search(r"SEMANTIC_AUDIT \[[A-Z_]+\] scene\s+0*(\d+)", text)
-            if semantic:
-                scope_match = re.search(r"Repair scope:\s*(scene|adjacent_scenes|whole_story)", text, re.I)
-                scope = scope_match.group(1).casefold() if scope_match else "whole_story"
-                if scope == "whole_story":
-                    return None
-                scene_number = int(semantic.group(1))
-                if scope == "adjacent_scenes":
-                    targets.update({scene_number - 1, scene_number, scene_number + 1})
-                else:
-                    targets.add(scene_number)
-                found = True
-            if found:
-                continue
-            for pattern in (
-                r"Author (?:payoff|plant) in scene\s+0*(\d+)",
-                r"^Scene\s+0*(\d+)\s+does not (?:show|enact)",
-                r"scene\s+0*(\d+)\s+climax choice",
-                r"scene\s+0*(\d+)\s+does not enact",
-            ):
-                match = re.search(pattern, text, re.I)
-                if match:
-                    targets.add(int(match.group(1)))
-                    found = True
-                    break
-            if found:
-                continue
-            term = re.search(r"unseeded[^:]*(?:relationship|relative)[^:]*:\s*([A-Za-z' -]+?)\s*$", text, re.I)
-            if term:
-                word = term.group(1).strip().split()[-1]
-                hit = [i for i, para in enumerate(paragraphs, 1) if re.search(rf"\b{re.escape(word)}s?\b", para, re.I)]
-                if not hit:
-                    return None
-                targets.update(hit)
-                continue
-            cast = re.search(r"CAST continuity: '[^']+' disappears from planned scenes? ([\d,\- and]+?) and reappears in scene\s+0*(\d+)", text, re.I)
-            if cast:
-                span = [int(v) for v in re.findall(r"\d+", cast.group(1))]
-                hit = list(range(min(span), max(span) + 1)) if span else []
-                if not hit or len(hit) > 3:
-                    return None
-                targets.update(hit)
-                continue
-            dead = re.search(r"dead character '([^']+)' physically acts/speaks after scene\s+0*(\d+)", text, re.I)
-            if dead:
-                names = [n for n in re.split(r"\s+", dead.group(1)) if len(n) >= 3]
-                after = int(dead.group(2))
-                hit = [
-                    i for i, para in enumerate(paragraphs, 1)
-                    if i > after and any(re.search(rf"\b{re.escape(n)}\b", para) for n in names)
-                ]
-                if not hit:
-                    return None
-                targets.update(hit)
-                continue
-            return None
-        targets = {n for n in targets if 1 <= n <= total}
-        if not targets or len(targets) > 5:
-            return None
-        order = sorted(targets)
-        findings = "\n".join("- " + " ".join(str(p).split())[:300] for p in problems)
-        current = []
-        for n in order:
-            current.append(f"CURRENT SCENE {n:02d} ({len(paragraphs[n - 1].split())} words):\n{paragraphs[n - 1]}")
-        context = []
-        for n in order:
-            if n > 1 and (n - 1) not in targets:
-                context.append(f"Scene {n - 1:02d} ends: ...{' '.join(paragraphs[n - 2].split()[-45:])}")
-            if n < total and (n + 1) not in targets:
-                context.append(f"Scene {n + 1:02d} begins: {' '.join(paragraphs[n].split()[:45])}...")
-        wanted_words = max(int(STORY_WORDS_PER_SCENE), max(len(paragraphs[n - 1].split()) for n in order))
-        wanted_words = min(wanted_words, int(STORY_WRITER_WORDS_PER_SCENE))
-        revision_user = (
-            base_user.rstrip()
-            + "\n\nAUTHOR SCENE REVISION — THIS OVERRIDES THE EARLIER INSTRUCTION TO WRITE ALL "
-            + f"{total} BLOCKS. The draft is approved except for the scenes named below; every other scene is kept "
-            + "word for word by the application. These hard checks failed:\n"
-            + findings
-            + "\n\nREWRITE ONLY SCENE " + ", ".join(f"{n:02d}" for n in order) + ".\n\n"
-            + "\n\n".join(current)
-            + ("\n\nCONTEXT (do not rewrite):\n" + "\n".join(context) if context else "")
-            + f"\n\nFor each rewritten scene follow the VALIDATED PLOT ARCHITECTURE for that scene. Show the named "
-            + "character physically doing the required action inside the scene itself, with its visible consequence "
-            + "(an intention or a later claim does not count). Keep what already works in the current text. "
-            + f"Write about {wanted_words} words per scene (firm ceiling {int(STORY_WRITER_WORDS_PER_SCENE)}), one "
-            + "paragraph each. Do not mention a wife, husband, child, parent or other relative unless the "
-            + "architecture's RELATIONSHIPS lists it, and never let a dead character act or speak after their "
-            + "death scene. Return ONLY the rewritten scene blocks, each starting with its [[SCENE_NN]] marker, in order."
-        )
-        return revision_user, order
 
-    @staticmethod
-    def _splice_locked_prefix(locked_text: str, model_text: str) -> str:
-        """Combine locked scenes with the model's continuation, guaranteeing the locked scenes are untouched.
 
-        The model must return exactly the continuation markers. If it ignores the instruction and returns
-        every scene, its versions of the locked scenes are discarded; only the continuation scenes are kept.
-        """
-        marker = re.compile(r"(?im)^[ \t]*\[\[SCENE_(\d{2})\]\][ \t]*(?:\n|[ \t]+|$)")
-        total = int(DIRECTOR_STORY_SCENES)
-        locked_count = len(marker.findall(locked_text))
-        wanted = list(range(locked_count + 1, total + 1))
-        found = [int(m.group(1)) for m in marker.finditer(model_text)]
-        if found == list(range(1, total + 1)):
-            cut = list(marker.finditer(model_text))[locked_count].start()
-            model_text = model_text[cut:]
-        elif found != wanted:
-            raise ValueError(
-                f"Continuation must contain exactly scene markers {wanted[0]:02d}-{wanted[-1]:02d} "
-                f"(found {found}). The locked scenes were not changed and nothing was repaired locally."
-            )
-        return locked_text.strip() + "\n\n" + model_text.lstrip()
-
-    @staticmethod
-    def _story_continuation_plan(
-        draft: str, problems: list[str], *, base_user: str, force: bool = False,
-    ) -> tuple[str, str] | None:
-        """Plan a revision that keeps a healthy first half and rewrites only the collapsed second half.
-
-        Observed failure: a single non-thinking completion degrades in its second half (copied scenes,
-        looping countdowns, 75-word endings). Re-asking for all twelve scenes repeats the same collapse.
-        This still costs exactly one model request: the revision writes only scenes 07-12, with scenes
-        01-06 supplied verbatim as locked context, and the first half is re-attached locally.
-        Returns (revision_user, locked_prefix) or None when a full rebuild is the safer choice.
-        """
-        if not base_user.strip():
-            return None
-        # Only length/duplication failures are safe to carry a locked first half through.
-        if not force and (not problems or not all(
-            re.search(r"below the (?:configured )?minimum|minimum accepted length|near-duplicate", str(p), re.I)
-            for p in problems
-        )):
-            return None
-        paragraphs = [part.strip() for part in re.split(r"\n\s*\n+", str(draft or "")) if part.strip()]
-        total_scenes = int(DIRECTOR_STORY_SCENES)
-        if len(paragraphs) != total_scenes or total_scenes < 4:
-            return None
-        split = total_scenes // 2
-        counts = [len(re.findall(r"\b[\w'’-]+\b", part)) for part in paragraphs]
-        if min(counts[:split]) < max(70, int(STORY_SCENE_HARD_FLOOR_WORDS)):
-            return None
-        norm = [re.sub(r"[^a-z0-9]+", " ", part.casefold()).strip() for part in paragraphs]
-        for left in range(split):
-            for right in range(left + 1, split):
-                if SequenceMatcher(None, norm[left], norm[right]).ratio() >= 0.90:
-                    return None
-        locked_words = sum(counts[:split])
-        remaining = total_scenes - split
-        # Ask for the configured allocation, kept close to the locked half's own pace (so the tail is not
-        # starved) and large enough to clear the floor with margin for under-delivery. The writer soft
-        # maximum caps the request; it is not a mandatory per-scene target.
-        head_avg = locked_words / split
-        per_scene = max(int(STORY_WORDS_PER_SCENE), int(0.85 * head_avg + 0.999))
-        needed = int(STORY_ACCEPT_MIN_WORDS) + 250 - locked_words
-        per_scene = max(per_scene, -(-needed // remaining))
-        per_scene = min(per_scene, max(int(STORY_WRITER_WORDS_PER_SCENE), -(-needed // remaining)))
-        locked_blocks = "\n\n".join(
-            f"[[SCENE_{index:02d}]] {text}" for index, text in enumerate(paragraphs[:split], 1)
-        )
-        last_marker = f"[[SCENE_{total_scenes:02d}]]"
-        revision_user = (
-            base_user.rstrip()
-            + "\n\nAUTHOR CONTINUATION — THIS OVERRIDES THE EARLIER INSTRUCTION TO WRITE ALL "
-            + f"{total_scenes} BLOCKS. Scenes 01-{split:02d} below are approved and locked; do not repeat, "
-            + "summarize or rewrite them. The previous draft's second half failed (too short, copied scenes or "
-            + "looping beats).\n\nLOCKED SCENES:\n"
-            + locked_blocks
-            + f"\n\nWrite ONLY [[SCENE_{split + 1:02d}]] through {last_marker} ({remaining} blocks). Continue "
-            + f"directly from the final situation of Scene {split:02d} and follow the VALIDATED PLOT ARCHITECTURE "
-            + f"for scenes {split + 1:02d}-{total_scenes:02d} as the authority for events, order, locations, object "
-            + f"states, climax and resolution. Write about {per_scene} words per scene "
-            + f"(up to {int(STORY_WRITER_WORDS_PER_SCENE)} when a scene needs more room). Every scene dramatizes its "
-            + "own planned event with new action, evidence and consequence; never reuse a sentence, action, "
-            + "countdown reading or setup from any earlier scene, and keep any timer, count or damage state "
-            + f"moving in one consistent direction. Give Scenes {total_scenes - 4:02d}-{total_scenes:02d} the same "
-            + f"depth as the locked scenes and finish the full resolution and aftermath in {last_marker}. Do not add "
-            + "characters outside the validated CAST. Return only the "
-            + f"{remaining} scene blocks, each starting with its [[SCENE_NN]] marker."
-        )
-        return revision_user, locked_blocks
-
-    @staticmethod
-    def _story_expansion_user(draft: str, *, base_user: str = "") -> str:
-        """Build one targeted revision from the validated architecture, not from defective prose."""
-        source = str(draft or "").strip()
-        marker_matches = list(re.finditer(r"(?im)^[ \t]*\[\[SCENE_(\d{2})\]\][ \t]*(?:\n|$)", source))
-        markers = [int(match.group(1)) for match in marker_matches]
-        if markers:
-            if markers != list(range(1, DIRECTOR_STORY_SCENES + 1)):
-                return ""
-            paragraphs = [
-                source[match.end():(marker_matches[index + 1].start() if index + 1 < len(marker_matches) else len(source))].strip()
-                for index, match in enumerate(marker_matches)
-            ]
-        else:
-            paragraphs = [part.strip() for part in re.split(r"\n\s*\n+", source) if part.strip()]
-        if len(paragraphs) != DIRECTOR_STORY_SCENES or not base_user.strip():
-            return ""
-        counts = [len(re.findall(r"\b[\w'’-]+\b", part)) for part in paragraphs]
-        normalized = [re.sub(r"[^a-z0-9]+", " ", part.casefold()).strip() for part in paragraphs]
-        duplicate_pairs = []
-        for left in range(len(normalized)):
-            for right in range(left + 1, len(normalized)):
-                if min(counts[left], counts[right]) < 45:
-                    continue
-                similarity = SequenceMatcher(None, normalized[left], normalized[right]).ratio()
-                if similarity >= 0.90:
-                    duplicate_pairs.append((left + 1, right + 1, similarity))
-        if (sum(counts) >= STORY_ACCEPT_MIN_WORDS
-                and min(counts) >= STORY_SCENE_HARD_FLOOR_WORDS
-                and not duplicate_pairs):
-            return ""
-        thin = [f"Scene {i:02d}: {count} words" for i, count in enumerate(counts, 1) if count < 115]
-        listing = "; ".join(f"{i:02d}={count}" for i, count in enumerate(counts, 1))
-        duplicates = (
-            "; ".join(f"Scenes {a:02d} and {b:02d} are near-duplicates ({ratio:.0%} similarity)"
-                       for a, b, ratio in duplicate_pairs)
-            if duplicate_pairs else "none detected"
-        )
-        thin_text = "; ".join(thin) if thin else "none"
-        return (
-            base_user.rstrip()
-            + "\n\nAUTHOR REVISION — REBUILD FROM THE VALIDATED ARCHITECTURE. The previous prose draft failed its "
-            + f"length/scene-depth contract: {sum(counts)} words after normalization; the required floor is "
-            + f"{STORY_ACCEPT_MIN_WORDS}. Scene lengths (01-12): {listing}. Underdeveloped scenes: {thin_text}. "
-            + f"Repeated-scene check: {duplicates}.\n"
-            + f"Return a complete new version of all {DIRECTOR_STORY_SCENES} scenes using the VALIDATED PLOT ARCHITECTURE "
-            + "above as the authority for cast, events, scene order, locations, key objects, climax, and resolution. "
-            + f"Target {STORY_TARGET_WORDS} words overall, roughly {STORY_WORDS_PER_SCENE} per scene on average "
-            + f"(up to {STORY_WRITER_WORDS_PER_SCENE} when a scene needs more room); never fall "
-            + f"below {STORY_ACCEPT_MIN_WORDS} words overall. Give every scene enough room for its full event and handoff; "
-            + "prioritize the underdeveloped scenes and rewrite any repeated scene as its own distinct planned event. "
-            + "Do not pad, duplicate paragraphs, repeat the same unresolved action, or compress Scenes 08-12. Preserve "
-            + "every Architect-approved cast member and give each visible character a concrete action or reaction in "
-            + "their listed scenes. Do not add new characters beyond the validated CAST. Keep the source's defining "
-            + "facts and outcome. Return only the twelve scene markers and finished prose."
-        )
 
     def _author_write_part(
         self, system: str, user: str, *, mode: str, call_name: str, failure_prefix: str, budget: int,
@@ -1150,7 +734,7 @@ class QwenDirectorStoryMixin:
                 call_name=call_name,
                 max_completion=budget,
                 disable_thinking=True,
-                seed=self._stage_seed(mode, "author_revision" if getattr(self, "_author_revision_spent", False) else "author"),
+                seed=self._stage_seed(mode, "author"),
                 creative=True,
             )
         except StoryTruncated as exc:
@@ -1173,86 +757,246 @@ class QwenDirectorStoryMixin:
         return str(raw or ""), str(raw or "")
 
     def _audit_story_semantics(self, story: str, story_blueprint: StoryPlan, source_story: str = "") -> list[str]:
-        """One batched Qwen semantic audit, grounded against the canonical plan and exact evidence."""
+        """Mandatory evidence-grounded Qwen semantic audit with explicit coverage.
+
+        The full-story audit is attempted first. If the structured response is truncated,
+        bounded scene parts are audited separately and merged only when every part reports
+        complete scene/character/state-event/setup-payoff coverage. Unavailability,
+        truncation or incomplete coverage fails closed; the story cannot be reported as
+        semantically verified.
+        """
+        from planner.qwen_director_runtime import QwenJsonTruncated, StoryTruncated
+
         if not isinstance(story_blueprint, StoryPlan):
             self._last_story_semantic_audit = {
-                "status": "skipped", "findings": [], "rejected_findings": ["no canonical StoryPlan supplied"],
+                "status": "unavailable",
+                "verification_status": "UNVERIFIED",
+                "findings": [],
+                "rejected_findings": ["no canonical StoryPlan supplied"],
+                "coverage_verified": False,
             }
-            return []
-        # Unit-level contract tests may exercise the local validator without loading vLLM.
-        # Production generate() checks the model session before reaching this stage.
+            raise RuntimeError("Qwen semantic story audit requires a canonical StoryPlan.")
         if getattr(self, "_vllm_session", None) is None:
             self._last_story_semantic_audit = {
-                "status": "skipped", "findings": [], "rejected_findings": ["Qwen runtime is not loaded in this test context"],
+                "status": "unavailable",
+                "verification_status": "UNVERIFIED",
+                "findings": [],
+                "rejected_findings": ["Qwen runtime is not loaded in this test context"],
+                "coverage_verified": False,
                 "plan_fingerprint": story_blueprint.fingerprint,
             }
-            return []
+            raise RuntimeError("Qwen semantic story audit requires the loaded Qwen runtime.")
         plan_data = story_blueprint.to_dict()
-        payload = {
-            "source_premise": self._compact_story_context(str(source_story or ""), max_chars=3000),
-            "canonical_story_plan": plan_data,
-            "completed_story": str(story or ""),
+        paragraphs, boundary_errors = story_scene_blocks(story, DIRECTOR_STORY_SCENES)
+        if boundary_errors:
+            raise RuntimeError("Qwen semantic story audit could not map story scene blocks: " + "; ".join(boundary_errors))
+
+        def audit_part(assigned_scenes: list[int], part_index: int, parts_total: int):
+            assigned = sorted(int(v) for v in assigned_scenes)
+            story_assigned = "\n\n".join(
+                f"[[SCENE_{number:02d}]] {paragraphs[number - 1]}" for number in assigned
+            )
+            payload = {
+                "source_premise": self._compact_story_context(str(source_story or ""), max_chars=3000),
+                "canonical_story_plan": plan_data,
+                "audit_assignment": {
+                    "part": part_index,
+                    "parts": parts_total,
+                    "scenes": assigned,
+                },
+                "completed_story": story_assigned,
+            }
+            user_payload = json.dumps(payload, ensure_ascii=False, separators=(",", ":"))
+            result = self._chat_json(
+                story_audit_system_prompt(),
+                user_payload,
+                minimum_completion=512,
+                temperature=0.10,
+                top_p=0.70,
+                call_name="story_semantic_audit" if parts_total == 1 else f"story_semantic_audit_part_{part_index}_of_{parts_total}",
+                max_completion=2400 if parts_total == 1 else 1600,
+                json_mode=True,
+                disable_thinking=True,
+                response_schema=story_audit_schema(DIRECTOR_STORY_SCENES),
+                seed=self._stage_seed(self._story_mode, "story_semantic_audit"),
+            )
+            findings, rejected = validate_story_audit_result(result, story, plan_data, DIRECTOR_STORY_SCENES)
+            in_scope = []
+            for finding in findings:
+                if int(finding.get("scene_number", 0) or 0) not in assigned:
+                    rejected.append(
+                        f"finding for scene {finding.get('scene_number')} returned outside assigned scenes {assigned}"
+                    )
+                else:
+                    in_scope.append(finding)
+            coverage_ok, coverage_issues, coverage = validate_story_audit_coverage(
+                result, plan_data, DIRECTOR_STORY_SCENES, assigned,
+            )
+            if not coverage_ok:
+                raise RuntimeError("Qwen semantic audit coverage invalid: " + "; ".join(coverage_issues))
+            entity_assessments, entity_review_notes = validate_entity_assessments(
+                result, story, plan_data, DIRECTOR_STORY_SCENES,
+            )
+            raw_verdict = str(result.get("verdict", "review") if isinstance(result, dict) else "review")
+            return {
+                "findings": in_scope,
+                "rejected": rejected,
+                "entity_assessments": entity_assessments,
+                "entity_review_notes": entity_review_notes,
+                "coverage": coverage,
+                "verdict": raw_verdict,
+            }
+
+        def is_truncation_error(exc: Exception) -> bool:
+            if isinstance(exc, (QwenJsonTruncated, StoryTruncated)):
+                return True
+            text = str(exc).casefold()
+            return any(marker in text for marker in (
+                "truncat", "finish_reason=length", "finish reason: length", "completion hit its",
+                "output ceiling", "schema violation",
+            ))
+
+        part_counter = [0]
+        def run_bounded(assigned_scenes: list[int], parts_total: int):
+            if assigned_scenes:
+                part_counter[0] += 1
+                part_index = part_counter[0]
+                try:
+                    return [audit_part(assigned_scenes, part_index, parts_total)]
+                except Exception as exc:
+                    if not is_truncation_error(exc) or len(assigned_scenes) <= 1:
+                        raise
+                    middle = len(assigned_scenes) // 2
+                    left = assigned_scenes[:middle]
+                    right = assigned_scenes[middle:]
+                    return (
+                        run_bounded(left, parts_total + 1)
+                        + run_bounded(right, parts_total + 1)
+                    )
+            return []
+
+        if getattr(self, "_vllm_session", None) is None:
+            part_counter[0] += 1
+        all_scenes = list(range(1, DIRECTOR_STORY_SCENES + 1))
+        try:
+            parts = run_bounded(all_scenes, 1)
+        except Exception as exc:
+            self._last_story_semantic_audit = {
+                "status": "unavailable",
+                "verification_status": "UNVERIFIED",
+                "findings": [],
+                "rejected_findings": [f"{type(exc).__name__}: {exc}"],
+                "coverage_verified": False,
+                "plan_fingerprint": story_blueprint.fingerprint,
+            }
+            raise RuntimeError(
+                f"Required Qwen semantic story audit could not complete: {type(exc).__name__}: {exc}"
+            ) from exc
+
+        findings = []
+        rejected = []
+        assessments = []
+        notes = []
+        seen_findings = set()
+        seen_assessments = set()
+        for part in parts:
+            rejected.extend(part["rejected"])
+            for finding in part["findings"]:
+                key = (
+                    finding.get("code"), finding.get("scene_number"),
+                    finding.get("story_quote"), finding.get("earlier_quote"),
+                )
+                if key not in seen_findings:
+                    seen_findings.add(key)
+                    findings.append(finding)
+            for assessment in part["entity_assessments"]:
+                key = (
+                    assessment.get("canonical_name"), assessment.get("scene_number"),
+                    assessment.get("story_quote"),
+                )
+                if key not in seen_assessments:
+                    seen_assessments.add(key)
+                    assessments.append(assessment)
+            for note in part["entity_review_notes"]:
+                if note not in notes:
+                    notes.append(note)
+        merged_coverage = {
+            "scene_numbers": sorted({n for part in parts for n in part["coverage"]["scene_numbers"]}),
+            "character_ids": sorted({c for part in parts for c in part["coverage"]["character_ids"]}),
+            "state_event_indices": sorted({i for part in parts for i in part["coverage"]["state_event_indices"]}),
+            "setup_payoff_indices": sorted({i for part in parts for i in part["coverage"]["setup_payoff_indices"]}),
         }
-        user_payload = json.dumps(payload, ensure_ascii=False, separators=(",", ":"))
-        result = self._chat_json(
-            story_audit_system_prompt(),
-            user_payload,
-            minimum_completion=512,
-            temperature=0.10,
-            top_p=0.70,
-            call_name="story_semantic_audit",
-            max_completion=1600,
-            json_mode=True,
-            disable_thinking=True,
-            response_schema=story_audit_schema(DIRECTOR_STORY_SCENES),
-            seed=self._stage_seed(
-                self._story_mode,
-                "story_semantic_audit_revision" if getattr(self, "_author_revision_spent", False)
-                else "story_semantic_audit",
-            ),
+        merged_result = {"coverage": merged_coverage}
+        coverage_ok, coverage_issues, _coverage = validate_story_audit_coverage(
+            merged_result, plan_data, DIRECTOR_STORY_SCENES, all_scenes,
         )
-        findings, rejected = validate_story_audit_result(
-            result, story, plan_data, DIRECTOR_STORY_SCENES,
-        )
-        entity_assessments, entity_review_notes = validate_entity_assessments(
-            result, story, plan_data, DIRECTOR_STORY_SCENES,
-        )
+        if not coverage_ok:
+            self._last_story_semantic_audit = {
+                "status": "unavailable",
+                "verification_status": "UNVERIFIED",
+                "findings": findings,
+                "rejected_findings": rejected + coverage_issues,
+                "coverage": merged_coverage,
+                "coverage_verified": False,
+                "plan_fingerprint": story_blueprint.fingerprint,
+            }
+            raise RuntimeError("Qwen semantic audit merged coverage is incomplete: " + "; ".join(coverage_issues))
         feedback = format_story_audit_feedback(findings)
-        raw_verdict = str(result.get("verdict", "review") if isinstance(result, dict) else "review")
-        audit_status = "review" if findings else (
-            "pass" if raw_verdict == "pass" and not rejected else "unverified_findings"
+        raw_verdict = "pass" if all(part["verdict"] == "pass" for part in parts) else "review"
+        if rejected:
+            audit_status = "unverified_findings"
+        elif findings:
+            audit_status = "review"
+        elif raw_verdict == "pass":
+            audit_status = "pass"
+        else:
+            audit_status = "review"
+        verification_status = (
+            "VERIFIED" if audit_status == "pass"
+            else "REJECTED" if audit_status == "review" or audit_status == "unverified_findings"
+            else "UNVERIFIED"
         )
         self._last_story_semantic_audit = {
             "status": audit_status,
+            "verification_status": verification_status,
             "verdict": raw_verdict,
             "findings": findings,
             "rejected_findings": rejected,
+            "coverage": merged_coverage,
+            "coverage_verified": True,
             "verified_finding_count": len(findings),
             "blocking_finding_count": len(feedback),
-            "entity_assessments": entity_assessments,
-            "entity_review_notes": entity_review_notes,
-            "entity_assessment_count": len(entity_assessments),
+            "entity_assessments": assessments,
+            "entity_review_notes": notes,
+            "entity_assessment_count": len(assessments),
             "entity_review_count": sum(
-                1 for item in entity_assessments
+                1 for item in assessments
                 if item.get("classification_status") != "confirmed" or item.get("classification_conflict")
             ),
             "plan_fingerprint": story_blueprint.fingerprint,
         }
-        if entity_review_notes:
+        if notes:
             self._last_story_quality_warnings.extend(
-                f"Entity classification review: {note}" for note in entity_review_notes
+                f"Entity classification review: {note}" for note in notes
             )
         print(
             f"[QWEN] story_semantic_audit status={self._last_story_semantic_audit['status']} "
+            f"verification={self._last_story_semantic_audit['verification_status']} "
             f"verified_findings={len(findings)} blocking={len(feedback)} rejected_unverified={len(rejected)} "
-            f"entity_assessments={len(entity_assessments)} entity_review="
-            f"{self._last_story_semantic_audit['entity_review_count']}",
+            f"coverage_scenes={len(merged_coverage['scene_numbers'])} entity_assessments={len(assessments)}",
             flush=True,
         )
-        return [
-            advisory_finding(item, code="semantic_audit")
-            for item in feedback
-        ]
+        if audit_status != "pass":
+            detail = "; ".join(str(item) for item in feedback[:8]) or "; ".join(rejected[:8]) or "audit did not verify the story"
+            return [structural_finding(
+                f"SEMANTIC_AUDIT [{audit_status}]: {detail}",
+                code="semantic_audit",
+                scenes=tuple(sorted({
+                    int(item.get("scene_number", 0) or 0)
+                    for item in findings if isinstance(item, dict) and item.get("scene_number")
+                })),
+            )]
+        return []
 
     def _generate_story_once_impl(
         self,
@@ -1265,8 +1009,6 @@ class QwenDirectorStoryMixin:
         top_p: float,
         source_character_names: list[str],
         story_blueprint: StoryPlan | None = None,
-        locked_prefix: str = "",
-        scene_patch: dict | None = None,
     ) -> tuple[str, bool]:
         """Write one complete story completion in non-thinking mode from the causal blueprint.
 
@@ -1297,44 +1039,22 @@ class QwenDirectorStoryMixin:
             f"[QWEN] story_writer=nonthinking max_tokens={story_budget} temperature={temperature:.2f} "
             f"top_p={top_p:.2f} min_tokens={story_min_output_tokens} "
             f"request_mode=single_completion author_revision_limit={STORY_AUTHOR_REVISION_RETRIES} "
-            "revision=conditional_on_returned_draft_rejection infrastructure_retries=0 repairs=0",
+            "revision=disabled infrastructure_retries=0 repairs=0",
             flush=True,
         )
         part_kwargs = dict(
             mode=mode, call_name=call_name, failure_prefix=failure_prefix, budget=story_budget,
             min_tokens=story_min_output_tokens, temperature=temperature, top_p=top_p,
         )
-        self._emit_progress(
-            "Author",
-            "conditional quality revision" if "AUTHOR REVISION" in str(story_user or "") else "writing 12 scene blocks",
-        )
+        self._emit_progress("Author", "writing 12 scene blocks")
         raw, original = self._author_write_part(story_system, story_user, **part_kwargs)
         self._last_story_raw_output = original
 
-        locked_text = str(locked_prefix or "").strip()
-        if locked_text:
-            self._last_story_raw_output = locked_text + "\n\n" + str(original or "")
         raw = self._strip_story_markdown_emphasis(raw)
         raw, cleanup_reason = self._strip_story_nonprose_tail(raw)
         if cleanup_reason:
             self._last_story_cleanup_events.append(cleanup_reason)
             print(f"[QWEN] story_cleanup={cleanup_reason}", flush=True)
-        if locked_text:
-            # Continuation revision: accept ONLY the continuation scenes from the model and re-attach the
-            # approved first half verbatim, locally (no model call).
-            try:
-                raw = self._splice_locked_prefix(locked_text, str(raw or ""))
-            except ValueError as exc:
-                self._last_story_draft = str(raw or "")
-                raise RuntimeError(failure_prefix + str(exc)) from exc
-        if scene_patch:
-            # Scene revision: accept ONLY the rewritten scenes from the model; every other scene of the first draft
-            # is re-attached verbatim, locally (no model call). A rejected scene cannot shrink the whole story.
-            try:
-                raw = self._splice_scene_patch(str(scene_patch.get("draft") or ""), str(raw or ""), list(scene_patch.get("scenes") or []))
-            except ValueError as exc:
-                self._last_story_draft = str(raw or "")
-                raise RuntimeError(failure_prefix + str(exc)) from exc
         self._last_story_draft = str(raw or "")
         try:
             raw = self._coerce_story_to_scene_paragraphs(raw)
@@ -1396,7 +1116,7 @@ class QwenDirectorStoryMixin:
                 raise RuntimeError(
                     failure_prefix + "The cleaned story ends mid-sentence and cannot be safely trimmed "
                     "without a safe complete-sentence boundary. No local retry or repair was attempted; "
-                    "the outer Author revision policy may issue one conditional revision."
+                    "no Author prose revision is performed."
                 )
             candidate = trimmed
             self._last_story_draft = str(candidate or "")
@@ -1421,74 +1141,43 @@ class QwenDirectorStoryMixin:
                 failure_prefix
                 + f"Final story topology must contain exactly {DIRECTOR_STORY_SCENES} scene blocks "
                 f"(got {len(final_blocks)}). No local paragraph reshaping was attempted; "
-                "the outer Author revision policy may issue one conditional revision."
+                "no Author prose revision is performed."
             )
         # Run the completion contract again after deterministic quote/stock cleanup.
         # It is local validation only; no repair request is ever sent.
         self._validate_story_completion_contract(mode, candidate)
         blocking = self._story_hard_quality_errors(candidate, story_blueprint, user_input)
-        audit_ran = False
         if not blocking and story_blueprint is not None and mode in (AI_STORY_MODE, EXPAND_USER_STORY_MODE):
             try:
                 blocking.extend(self._audit_story_semantics(candidate, story_blueprint, user_input))
-                audit_ran = True
             except Exception as audit_exc:
                 self._last_story_semantic_audit = {
                     "status": "unavailable",
+                    "verification_status": "UNVERIFIED",
                     "findings": [],
                     "rejected_findings": [f"{type(audit_exc).__name__}: {audit_exc}"],
+                    "coverage_verified": False,
                     "plan_fingerprint": story_blueprint.fingerprint,
                 }
-                if _story_audit_required():
-                    raise RuntimeError(
-                        "Required Qwen semantic story audit could not complete (H3_DIRECTOR_STORY_AUDIT_REQUIRED=1): "
-                        f"{type(audit_exc).__name__}: {audit_exc}"
-                    ) from audit_exc
-                note = "Qwen semantic story audit unavailable; story was not semantically verified."
-                self._last_story_quality_warnings.append(note)
-                self._author_needs_review = list(dict.fromkeys([
-                    *(getattr(self, "_author_needs_review", []) or []), note,
-                ]))
-        if audit_ran:
+                self._last_story_quality_errors = [str(audit_exc)]
+                raise RuntimeError(
+                    f"Required Qwen semantic story audit could not complete: {type(audit_exc).__name__}: {audit_exc}"
+                ) from audit_exc
+        if story_blueprint is not None and mode in (AI_STORY_MODE, EXPAND_USER_STORY_MODE):
             audit = getattr(self, "_last_story_semantic_audit", {}) or {}
-            audit_status = str(audit.get("status", "") or "")
-            if audit_status in {"review", "unverified_findings"}:
+            if str(audit.get("status", "") or "") != "pass" or not audit.get("coverage_verified"):
                 note = (
-                    "Qwen semantic story audit found evidence-grounded issues; review the recorded findings."
-                    if audit_status == "review" else
-                    "Qwen semantic story audit returned findings that failed validation; story was not semantically verified."
+                    "Qwen semantic story audit did not verify the story: "
+                    f"status={audit.get('status')}; rejected={list(audit.get('rejected_findings', []) or [])[:6]}"
                 )
-                if audit_status == "unverified_findings" and _story_audit_required():
-                    raise RuntimeError(failure_prefix + note + " (H3_DIRECTOR_STORY_AUDIT_REQUIRED=1)")
-                self._last_story_quality_warnings.append(note)
-                self._author_needs_review = list(dict.fromkeys([
-                    *(getattr(self, "_author_needs_review", []) or []), note,
-                    *(str(item) for item in audit.get("rejected_findings", []) if str(item).strip()),
-                ]))
+                self._last_story_quality_errors = list(blocking) + [note]
+                raise RuntimeError(failure_prefix + note)
         self._last_story_quality_errors = list(blocking)
-        if blocking and not any(self._is_structural_story_finding(b) for b in blocking) and (
-            getattr(self, "_author_revision_spent", False)
-            or int(STORY_AUTHOR_REVISION_RETRIES) < 1
-            or not self._author_revision_eligible(blocking)
-        ):
-            print(
-                f"[QWEN] story_author needs_review unresolved_findings={len(blocking)} "
-                "(non-structural; the one revision is spent or not applicable, the story is kept and findings are recorded)",
-                flush=True,
-            )
-            for item in blocking:
-                print(f"[QWEN]   unresolved: {item[:220]}", flush=True)
-            self._author_needs_review = list(dict.fromkeys([*getattr(self, "_author_needs_review", []), *blocking]))
-            self._last_story_quality_warnings = list(dict.fromkeys([
-                *(getattr(self, "_last_story_quality_warnings", []) or []), *blocking,
-            ]))
-            self._last_story_quality_errors = []
-            blocking = []
         if blocking:
             raise RuntimeError(
                 failure_prefix + "hard story-quality gate rejected the single Author draft: "
-                + "; ".join(blocking[:12])
-                + ". No local repair was attempted; the outer Author revision policy may issue one conditional revision."
+                + "; ".join(str(item) for item in blocking[:12])
+                + ". No local repair or Author prose revision is performed."
             )
         return candidate, True
 
@@ -1499,6 +1188,7 @@ class QwenDirectorStoryMixin:
         source_story: str = "",
     ) -> list[str]:
         """Deterministic hard gates for duplication, dialogue fit and grounding."""
+        self._last_story_contract_warnings = list(getattr(self, "_last_story_contract_warnings", None) or [])
         paragraphs, block_error = self._story_scene_blocks_for_validation(story)
         errors: list[str] = []
         advisories: list[str] = []
@@ -1562,32 +1252,6 @@ class QwenDirectorStoryMixin:
             prose_fatal, prose_soft = split_contract_findings(prose_findings)
             errors.extend(prose_fatal)
             advisories = list(prose_soft) + advisories
-
-        cast = parse_cast(story_blueprint) if story_blueprint is not None else []
-        for item in cast:
-            name = str(item.get("name", "") or "").strip()
-            planned = sorted({int(v) for v in (item.get("scenes", []) or []) if str(v).isdigit()})
-            surfaces = list(self._name_surfaces(name)) + [
-                str(alias).strip() for alias in (item.get("aliases", []) or []) if str(alias).strip()
-            ]
-            surfaces = list(dict.fromkeys(surface for surface in surfaces if len(surface) >= 2))
-            if not planned:
-                continue
-            appearances = [
-                scene_number for scene_number in planned
-                if 1 <= scene_number <= len(paragraphs)
-                and any(
-                    re.search(r"(?<!\w)" + re.escape(surface) + r"(?!\w)", paragraphs[scene_number - 1], re.I)
-                    for surface in surfaces
-                )
-            ]
-            if not appearances:
-                errors.append(advisory_finding(
-                    f"CAST continuity: planned on-screen character {name!r} never appears in the story under any "
-                    "canonical, first-name or declared alias form",
-                    code="cast_continuity", scenes=tuple(planned),
-                ))
-                continue
 
         if advisories:
             self._last_story_contract_warnings = list(dict.fromkeys(advisories))

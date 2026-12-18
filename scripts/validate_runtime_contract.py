@@ -519,8 +519,8 @@ def _validate_single_pass_story_writer(runtime: dict) -> None:
     architecture = dict(director.get("story_architecture", {}) or {})
     if int(director.get("story_max_tokens", 0) or 0) != 6500:
         raise RuntimeError("Global Director story ceiling must remain 6,500 tokens.")
-    if int(architecture.get("max_tokens", 0) or 0) != 5400:
-        raise RuntimeError("Story Architect ceiling must remain 5,400 tokens.")
+    if int(architecture.get("max_tokens", 0) or 0) != 3600:
+        raise RuntimeError("Story Architect ceiling must remain 3,600 tokens.")
     if int(writing.get("max_tokens", 0) or 0) != 3000:
         raise RuntimeError("Single-pass Story Author ceiling must be 3,000 tokens.")
     if int(contract.get("minimum_words", 0) or 0) < 1400 or int(contract.get("accept_min_words", 0) or 0) != int(contract.get("minimum_words", 0) or 0):
@@ -529,6 +529,8 @@ def _validate_single_pass_story_writer(runtime: dict) -> None:
         raise RuntimeError("Story topology must remain exactly 12 scenes x 3 shots.")
     if int(contract.get("target_words", 0) or 0) != int(contract.get("scene_count", 0) or 0) * int(contract.get("words_per_scene", 0) or 0):
         raise RuntimeError("Story target must equal scene count multiplied by per-scene guidance.")
+    if int(contract.get("author_revision_retries", 0) or 0) != 0:
+        raise RuntimeError("Author prose revision retries must remain 0 (single story-writing call).")
 
     director_paths = sorted((ROOT / "planner").glob("qwen_director*.py"))
     trees = []
