@@ -1629,6 +1629,17 @@ class ProductionOrchestrator:
                         "Director critique coverage manifest is missing required quality dimensions: "
                         + ", ".join(sorted(set(CRITIC_QUALITY_DIMENSIONS) - covered_dimensions))
                     )
+                if isinstance(plan, dict):
+                    plan["_director_run_seed"] = int(
+                        getattr(self.director, "_run_seed", 0)
+                        or plan.get("_director_run_seed", 0)
+                        or 0
+                    )
+                    plan["_director_stage_seeds"] = dict(
+                        getattr(self.director, "_stage_seeds", {})
+                        or plan.get("_director_stage_seeds", {})
+                        or {}
+                    )
                 plan["director_critique"] = critique
                 pre_critic_shots = deepcopy(plan.get("shots", []) or [])
                 plan = self._apply_director_critic_patches(plan, critique)

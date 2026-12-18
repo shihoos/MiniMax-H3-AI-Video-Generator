@@ -72,12 +72,36 @@ class ProductionCheckpoint:
         ).encode("utf-8")
         return hashlib.sha256(encoded).hexdigest()
 
+    SHOT_RUNTIME_FIELDS = (
+        "gpu_id",
+        "observed_visual_state",
+        "observed_previous_shot_state",
+        "h3_context_ir",
+        "h3_effective_prompt",
+        "h3_prompt",
+        "visual_feedback",
+        "visual_feedback_after_retake",
+        "quality_gate",
+        "quality_gate_after_retake",
+        "retake_recommended",
+        "retake_executed",
+        "retake_execution",
+        "retake_execution_warning",
+        "retake_execution_error",
+        "retake_attempts",
+        "max_auto_retries",
+        "audio_duration_seconds",
+        "audio_duration_source",
+        "av_sync_validated",
+    )
+
     @classmethod
     def plan_digest(cls, plan: dict[str, Any]) -> str:
         """Hash semantic plan content while excluding volatile metadata.
 
         This prevents a changed/foreign plan from reusing old completed shot
-        outputs while allowing harmless metadata such as timestamps to differ.
+        outputs while allowing harmless metadata such as timestamps, queue
+        bookkeeping and per-shot render telemetry to differ.
         """
         if not isinstance(plan, dict):
             raise TypeError("Production plan must be a dictionary.")
@@ -94,6 +118,7 @@ class ProductionCheckpoint:
             "production_manifest",
             "production_manifest_path",
             "approval",
+            "_qwen_story_metrics",
             # Queue bookkeeping is operational metadata, not semantic plan content.
             # The persistent job can legitimately add/change these fields after
             # the render plan has been fingerprinted.
@@ -112,8 +137,16 @@ class ProductionCheckpoint:
             "shot_outputs",
             "job_result",
             "completed_shot_ids",
+            "completed_scene_ids",
         ):
             normalized.pop(key, None)
+        shots = normalized.get("shots")
+        if isinstance(shots, list):
+            for shot in shots:
+                if not isinstance(shot, dict):
+                    continue
+                for key in cls.SHOT_RUNTIME_FIELDS:
+                    shot.pop(key, None)
         return cls.digest_object(normalized)
 
     DIRECTOR_FINGERPRINT_FILES = (
@@ -122,6 +155,12 @@ class ProductionCheckpoint:
         "planner/qwen_director_prompts.py",
         "planner/qwen_director_scene.py",
         "planner/qwen_director_sanitize.py",
+        "planner/qwen_director_dialogue.py",
+        "planner/qwen_director_critic.py",
+        "planner/qwen_director_shots.py",
+        "planner/qwen_director_repair.py",
+        "planner/qwen_director_diagnostics.py",
+        "planner/qwen_director_story.py",
         "planner/story_contracts.py",
         "planner/story_blueprint_schema.py",
         "planner/story_semantic_audit.py",
@@ -131,8 +170,13 @@ class ProductionCheckpoint:
         "planner/config.py",
         "configs/runtime_versions.yaml",
         "pipeline/dialogue_timeline.py",
+        "pipeline/continuity_ledger.py",
+        "pipeline/context_ir.py",
         "execution/h3_workflow_builder.py",
         "schemas/character.py",
+        "schemas/scene.py",
+        "schemas/shot.py",
+        "schemas/dialogue.py",
     )
 
     @classmethod

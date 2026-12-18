@@ -220,24 +220,20 @@ class ReferenceManager:
                         path
                     )
 
+        # Return every discovered reference. Limits are enforced by validate()
+        # so excess media fails loudly instead of being silently truncated.
         return {
             "reference_paths": [
                 str(path)
-                for path in images[
-                    : self.MAX_IMAGES
-                ]
+                for path in images
             ],
             "reference_video_paths": [
                 str(path)
-                for path in videos[
-                    : self.MAX_VIDEOS
-                ]
+                for path in videos
             ],
             "reference_audio_paths": [
                 str(path)
-                for path in audio[
-                    : self.MAX_AUDIO
-                ]
+                for path in audio
             ],
         }
 
@@ -423,12 +419,16 @@ class ReferenceManager:
                 + videos
                 + audio
             ):
-                if not Path(
-                    path
-                ).is_file():
+                media_path = Path(path)
+                if not media_path.is_file():
                     errors.append(
                         f"{character.name}: "
                         f"missing media {path}"
+                    )
+                elif media_path.stat().st_size <= 0:
+                    errors.append(
+                        f"{character.name}: "
+                        f"empty media {path}"
                     )
 
         if errors:

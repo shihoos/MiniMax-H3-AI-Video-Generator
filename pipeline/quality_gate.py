@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import math
 from typing import Any
 
 
@@ -7,10 +8,15 @@ class ProductionQualityGate:
     """Deterministic quality/retake decision layer.
 
     Semantic observations are evidence; this class owns the production decision.
+    Structured VLM findings carry their own class/severity. Legacy free-text
+    findings are never keyword-classified by Python.
     """
 
     RETAKE_THRESHOLDS = {"identity": 70.0, "continuity": 65.0, "technical": 80.0}
     SEVERITY_RANK = {"none": 0, "low": 1, "medium": 2, "high": 3, "critical": 4}
+    FINDING_CLASSES = {"identity", "continuity", "audio", "technical", "semantic"}
+    STATUS_RANK = {"accept": 0, "review": 1, "retake": 2}
+    CLASS_PRIORITY = {"identity": 4, "continuity": 3, "technical": 2, "audio": 2, "semantic": 1}
 
     def __init__(self, *, accept_score: float = 90.0, review_score: float = 75.0, semantic_required: bool = False):
         self.accept_score = float(accept_score)
@@ -20,36 +26,43 @@ class ProductionQualityGate:
     @staticmethod
     def _score(value: Any, default: float | None = None) -> float | None:
         try:
-            return max(0.0, min(100.0, float(value)))
+            number = float(value)
         except (TypeError, ValueError):
             return default
-
-    @staticmethod
-    def _classify_finding(text: str) -> str:
-        value = str(text or "").lower()
-        if any(k in value for k in ("identity", "face", "character", "wardrobe", "appearance")):
-            return "identity"
-        if any(k in value for k in ("continuity", "boundary", "previous", "next", "state")):
-            return "continuity"
-        if any(k in value for k in ("audio", "dialogue", "sound")):
-            return "audio"
-        if any(k in value for k in ("technical", "decode", "codec", "frame", "resolution", "corrupt")):
-            return "technical"
-        return "semantic"
+        if not math.isfinite(number):
+            return default
+        return max(0.0, min(100.0, number))
 
     @classmethod
-    def _severity(cls, value: Any, finding: str) -> str:
-        explicit = str(value or "").strip().lower()
-        if explicit in cls.SEVERITY_RANK:
-            return explicit
-        text = str(finding or "").lower()
-        if any(k in text for k in ("critical", "missing character", "wrong person", "completely different")):
-            return "critical"
-        if any(k in text for k in ("severe", "major", "identity drift", "continuity break")):
-            return "high"
-        if any(k in text for k in ("mismatch", "inconsistent", "drift", "missing")):
-            return "medium"
-        return "low"
+    def _finding_details(cls, finding: Any) -> tuple[str, str, str]:
+        """Return (class, severity, description) from a typed finding.
+
+        Free-text findings have no trusted structured metadata and therefore
+        stay neutral ('semantic', 'low'); they are never scanned for keywords.
+        """
+        if isinstance(finding, dict):
+            raw_class = str(
+                finding.get("category")
+                or finding.get("class")
+                or finding.get("type")
+                or "semantic"
+            ).strip().lower()
+            category = raw_class if raw_class in cls.FINDING_CLASSES else "semantic"
+            raw_severity = str(finding.get("severity", "") or "").strip().lower()
+            severity = raw_severity if raw_severity in cls.SEVERITY_RANK and raw_severity != "none" else "low"
+            description = str(
+                finding.get("description")
+                or finding.get("message")
+                or finding.get("text")
+                or ""
+            ).strip()
+            return category, severity, description
+        return "semantic", "low", str(finding or "")
+
+    @classmethod
+    def _most_severe_status(cls, *statuses: str) -> str:
+        valid = [value for value in statuses if value in cls.STATUS_RANK]
+        return max(valid, key=lambda value: cls.STATUS_RANK[value]) if valid else "accept"
 
     def evaluate(self, feedback: dict[str, Any], *, technical_ok: bool = True) -> dict[str, Any]:
         feedback = dict(feedback or {})
@@ -60,6 +73,9 @@ class ProductionQualityGate:
 
         findings = list(vlm.get("findings", []) or []) if isinstance(vlm.get("findings"), list) else []
         requested_action = str(vlm.get("recommended_action", "") or "").strip().lower()
+        if requested_action not in {"accept", "review", "retake"}:
+            requested_action = ""
+        vlm_status = str(vlm.get("status", "") or "").strip().lower()
 
         if self.semantic_required and not semantic_available:
             return {
@@ -72,33 +88,59 @@ class ProductionQualityGate:
                 "prompt_compliance_score": None,
                 "semantic_score": None,
                 "findings": findings + ["Semantic VLM QA is required but unavailable."],
+                "finding_classes": ["semantic"],
+                "finding_severities": ["high"],
                 "recommended_action": "review",
                 "decision_reason": "vlm_unavailable",
                 "retake_class": "semantic",
                 "retake_severity": "high",
             }
 
-        identity = self._score(vlm.get("identity_score"), None if self.semantic_required else 100.0)
-        continuity = self._score(vlm.get("continuity_score"), None if self.semantic_required else 100.0)
-        prompt = self._score(vlm.get("prompt_compliance_score"), None if self.semantic_required else 100.0)
+        default_score = None if (self.semantic_required or semantic_available) else 100.0
+        identity = self._score(vlm.get("identity_score"), default_score)
+        continuity = self._score(vlm.get("continuity_score"), default_score)
+        prompt = self._score(vlm.get("prompt_compliance_score"), default_score)
         semantic_values = [v for v in (identity, continuity, prompt) if v is not None]
         semantic_score = sum(semantic_values) / len(semantic_values) if semantic_values else None
-        overall = round(
-            technical_score * 0.25 + float(identity or 0.0) * 0.30 +
-            float(continuity or 0.0) * 0.25 + float(prompt or 0.0) * 0.20, 2
+        semantic_evidence_incomplete = bool(
+            semantic_available and any(value is None for value in (identity, continuity, prompt))
         )
 
-        classes = []
-        severities = []
+        weighted_fields = [
+            (technical_score, 0.25),
+            (identity, 0.30),
+            (continuity, 0.25),
+            (prompt, 0.20),
+        ]
+        available_weights = [(value, weight) for value, weight in weighted_fields if value is not None]
+        overall_weight = sum(weight for _value, weight in available_weights)
+        overall = round(
+            sum(float(value) * weight for value, weight in available_weights) / overall_weight,
+            2,
+        ) if overall_weight > 0 else 0.0
+
+        classes: list[str] = []
+        severities: list[str] = []
         for finding in findings:
-            classes.append(self._classify_finding(finding))
-            severities.append(self._severity(None, finding))
+            category, severity, _description = self._finding_details(finding)
+            classes.append(category)
+            severities.append(severity)
 
-        reason_class = max(classes, key=lambda c: {"identity": 4, "continuity": 3, "technical": 2, "audio": 2, "semantic": 1}.get(c, 0)) if classes else "none"
-        max_severity = max(severities, key=lambda s: self.SEVERITY_RANK[s]) if severities else "none"
+        reason_class = (
+            max(classes, key=lambda c: self.CLASS_PRIORITY.get(c, 0))
+            if classes else "none"
+        )
+        max_severity = (
+            max(severities, key=lambda s: self.SEVERITY_RANK[s])
+            if severities else "none"
+        )
 
-        status = "accept" if overall >= self.accept_score else "review" if overall >= self.review_score else "retake"
-        decision_reason = requested_action or reason_class or "score_threshold"
+        status = (
+            "accept" if overall >= self.accept_score
+            else "review" if overall >= self.review_score
+            else "retake"
+        )
+        decision_reason = "score_threshold"
 
         # Hard safety rules override aggregate score.
         if not technical_ok or technical_score < self.RETAKE_THRESHOLDS["technical"]:
@@ -116,9 +158,22 @@ class ProductionQualityGate:
         elif max_severity == "high" and reason_class in {"identity", "continuity", "technical"}:
             status = "retake"
             decision_reason = f"{reason_class}_high_severity"
-        elif requested_action == "retake" and status == "accept":
-            status = "review"
-            decision_reason = "vlm_requested_retake_but_score_is_accept"
+        else:
+            if semantic_evidence_incomplete:
+                status = self._most_severe_status(status, "review")
+                decision_reason = "semantic_evidence_incomplete"
+            if vlm_status == "fail":
+                status = self._most_severe_status(status, "retake")
+                if decision_reason == "score_threshold":
+                    decision_reason = "vlm_status_fail"
+            elif vlm_status == "warning":
+                status = self._most_severe_status(status, "review")
+                if decision_reason == "score_threshold":
+                    decision_reason = "vlm_status_warning"
+            if requested_action:
+                status = self._most_severe_status(status, requested_action)
+                if requested_action != "accept" and decision_reason == "score_threshold":
+                    decision_reason = f"vlm_requested_{requested_action}"
 
         return {
             "evidence_level": "semantic_vlm" if semantic_available else "technical_only",
@@ -131,6 +186,7 @@ class ProductionQualityGate:
             "semantic_score": None if semantic_score is None else round(semantic_score, 2),
             "findings": findings,
             "finding_classes": classes,
+            "finding_severities": severities,
             "retake_severity": max_severity,
             "recommended_action": "retake" if status == "retake" else "review" if status == "review" else "accept",
             "decision_reason": decision_reason,

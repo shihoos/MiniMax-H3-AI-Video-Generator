@@ -50,8 +50,13 @@ class VisualStateObserver:
             duration = max(0.01, float(probe.stdout.strip()))
         except Exception:
             return []
-        positions = [0.05, 0.50, 0.95] if count >= 3 else [0.5]
-        positions = positions[:count]
+        if count == 1:
+            positions = [0.5]
+        else:
+            positions = [
+                0.05 + (0.90 * index / (count - 1))
+                for index in range(count)
+            ]
         frames: list[Path] = []
         for index, ratio in enumerate(positions, start=1):
             path = output_dir / f"review_{index:02d}.jpg"

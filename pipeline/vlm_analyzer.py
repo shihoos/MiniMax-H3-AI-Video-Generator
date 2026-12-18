@@ -305,14 +305,22 @@ class VLMAnalyzer:
             for key in numeric
         }
         findings = []
+        seen_findings = set()
         for result in results:
-            findings.extend(str(v) for v in (result.get("findings", []) or []))
+            for item in (result.get("findings", []) or []):
+                key = (
+                    json.dumps(item, ensure_ascii=False, sort_keys=True)
+                    if isinstance(item, dict) else str(item)
+                )
+                if key not in seen_findings:
+                    seen_findings.add(key)
+                    findings.append(item)
         actions = [str(r.get("recommended_action", "accept") or "accept") for r in results]
         status = "fail" if any(r.get("status") == "fail" for r in results) else "warning" if any(r.get("status") == "warning" for r in results) else "pass"
         return {
             "status": status,
             **aggregate,
-            "findings": list(dict.fromkeys(findings)),
+            "findings": findings,
             "recommended_action": "retake" if "retake" in actions else "review" if "review" in actions else "accept",
             "frames": [str(p.resolve()) for p in valid],
         }
@@ -356,7 +364,19 @@ class VLMAnalyzer:
                     "identity_score": {"type": "number"},
                     "continuity_score": {"type": "number"},
                     "prompt_compliance_score": {"type": "number"},
-                    "findings": {"type": "array", "items": {"type": "string"}},
+                    "findings": {
+                        "type": "array",
+                        "items": {
+                            "type": "object",
+                            "additionalProperties": False,
+                            "properties": {
+                                "category": {"type": "string", "enum": ["identity", "continuity", "audio", "technical", "semantic"]},
+                                "severity": {"type": "string", "enum": ["low", "medium", "high", "critical"]},
+                                "description": {"type": "string"},
+                            },
+                            "required": ["category", "severity", "description"],
+                        },
+                    },
                     "recommended_action": {"type": "string", "enum": ["accept", "review", "retake"]},
                 },
                 "required": ["status", "identity_score", "continuity_score", "prompt_compliance_score", "findings", "recommended_action"],

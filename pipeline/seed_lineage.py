@@ -19,6 +19,7 @@ def ensure_shot_uid(shot: dict[str, Any], production_id: str) -> str:
     semantic = {
         "scene_id": str(shot.get("scene_id", "") or ""),
         "characters": list(shot.get("characters", []) or []),
+        "character_ids": list(shot.get("character_ids", []) or []),
         "location": str(shot.get("location", "") or ""),
         "time_of_day": str(shot.get("time_of_day", "") or ""),
         "weather": str(shot.get("weather", "") or ""),
@@ -26,6 +27,10 @@ def ensure_shot_uid(shot: dict[str, Any], production_id: str) -> str:
         "camera_shot": str(shot.get("camera_shot", "") or ""),
         "camera_movement": str(shot.get("camera_movement", "") or ""),
         "visual_prompt": str(shot.get("visual_prompt", "") or ""),
+        "dialogue_events": list(shot.get("dialogue_events", []) or []),
+        "speech_text": str(shot.get("speech_text", "") or ""),
+        "continuity_start_state": shot.get("continuity_start_state", {}) or {},
+        "continuity_end_state": shot.get("continuity_end_state", {}) or {},
     }
     semantic_key = json.dumps(semantic, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
     uid = str(uuid.uuid5(uuid.NAMESPACE_URL, f"minimax-h3:{production_id}:legacy:{hashlib.sha256(semantic_key.encode('utf-8')).hexdigest()}:{shot_id}"))
@@ -35,9 +40,11 @@ def ensure_shot_uid(shot: dict[str, Any], production_id: str) -> str:
 
 def semantic_content_digest(shot: dict[str, Any]) -> str:
     payload = {key: shot.get(key) for key in (
-        "scene_id", "characters", "location", "time_of_day", "weather", "action", "camera_shot",
-        "camera_movement", "lens_and_depth_of_field", "composition_notes",
+        "scene_id", "characters", "character_ids", "location", "time_of_day", "weather", "action",
+        "camera_shot", "camera_movement", "lens_and_depth_of_field", "composition_notes",
         "lighting", "color_temperature", "mood", "visual_prompt",
+        "dialogue_events", "speech_text", "continuity_start_state", "continuity_end_state",
+        "is_scene_boundary", "continuity_mode",
     )}
     return hashlib.sha256(
         json.dumps(payload, ensure_ascii=False, sort_keys=True, separators=(",", ":")).encode("utf-8")

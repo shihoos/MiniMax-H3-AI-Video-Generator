@@ -784,6 +784,14 @@ class QwenDirector(
             "_canonical_character_roster_verified": True,
             "_character_semantic_calls_used": int(self._character_semantic_calls),
             "_semantic_spoken_dialogue": deepcopy(self._semantic_spoken_dialogue),
+            # Reproducibility/audit provenance must survive into the final
+            # plan and every checkpoint, not only intermediate Director state.
+            "_director_run_seed": int(getattr(self, "_run_seed", 0) or 0),
+            "_director_stage_seeds": dict(getattr(self, "_stage_seeds", {}) or {}),
+            "_director_plan_fingerprint": str(getattr(self, "_plan_fingerprint", "") or ""),
+            "_director_schema_version": STORY_PLAN_SCHEMA_VERSION,
+            "_canonical_story_plan": deepcopy(getattr(self, "_canonical_story_plan_snapshot", {}) or {}),
+            "_story_semantic_audit": deepcopy(getattr(self, "_last_story_semantic_audit", {}) or {}),
             "scenes": scenes,
             "shots": all_shots,
         }
@@ -1246,6 +1254,16 @@ class QwenDirector(
             merged["_semantic_spoken_dialogue"] = deepcopy(
                 creative.get("_semantic_spoken_dialogue", []) or []
             )
+        for provenance_key in (
+            "_director_run_seed",
+            "_director_stage_seeds",
+            "_director_plan_fingerprint",
+            "_director_schema_version",
+            "_canonical_story_plan",
+            "_story_semantic_audit",
+        ):
+            if provenance_key in creative:
+                merged[provenance_key] = deepcopy(creative.get(provenance_key))
 
         # Canonical scene topology defaults to the premise-derived base
         # plan, but a verified director pass (generate() succeeded and

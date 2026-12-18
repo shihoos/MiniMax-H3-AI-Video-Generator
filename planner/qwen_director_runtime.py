@@ -770,6 +770,7 @@ class QwenDirectorRuntimeMixin:
         json_mode: bool,
         disable_thinking: bool,
         thinking_token_budget: int | None = None,
+        seed: int | None = None,
     ) -> str:
         try:
             model_name = self._vllm_model_name()
@@ -797,7 +798,7 @@ class QwenDirectorRuntimeMixin:
                 "generation_config": str(DIRECTOR_VLLM_GENERATION_CONFIG),
                 "tensor_parallel": int(DIRECTOR_VLLM_TENSOR_PARALLEL_SIZE),
                 "max_model_len": int(DIRECTOR_VLLM_MAX_MODEL_LEN),
-                "seed": int(DIRECTOR_VLLM_SEED),
+                "seed": int(DIRECTOR_VLLM_SEED if seed is None else seed),
                 "speculative_method": str(DIRECTOR_VLLM_SPECULATIVE_METHOD),
                 "speculative_model_path": str(DIRECTOR_VLLM_SPECULATIVE_MODEL_PATH),
                 "speculative_tokens": int(DIRECTOR_VLLM_SPECULATIVE_TOKENS),
@@ -2262,6 +2263,7 @@ class QwenDirectorRuntimeMixin:
             flush=True,
         )
 
+        effective_seed = int(DIRECTOR_VLLM_SEED if seed is None else seed)
         cache_key = None
         if self._cache_dir is not None:
             cache_key = self._cache_key(
@@ -2274,6 +2276,7 @@ class QwenDirectorRuntimeMixin:
                 max_tokens=max_tokens,
                 json_mode=json_mode,
                 disable_thinking=disable_thinking,
+                seed=effective_seed,
             )
             cached = self._cache_read(cache_key)
             if cached is not None:
@@ -2337,7 +2340,7 @@ class QwenDirectorRuntimeMixin:
                 max_tokens=max_tokens,
                 response_format=kwargs.get("response_format"),
                 enable_thinking=not disable_thinking,
-                seed=seed,
+                seed=effective_seed,
                 thinking_token_budget=thinking_token_budget,
             )
         except Exception as exc:

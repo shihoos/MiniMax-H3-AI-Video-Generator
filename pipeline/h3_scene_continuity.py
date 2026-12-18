@@ -105,19 +105,47 @@ class H3SceneContinuity:
             exist_ok=True,
         )
 
-        command = [
-            "ffmpeg",
-            "-y",
-            "-sseof",
-            "-0.05",
-            "-i",
-            str(video_path),
-            "-frames:v",
-            "1",
-            "-update",
-            "1",
-            str(destination),
-        ]
+        duration = None
+        try:
+            from pipeline.dialogue_duration import FFProbeMediaDurationProvider
+            duration = FFProbeMediaDurationProvider().duration_seconds(
+                video_path,
+                stream_selector="v:0",
+            )
+        except Exception:
+            duration = None
+
+        if duration and duration > 0:
+            # Output seeking decodes accurately to the final frame instead of
+            # snapping to the preceding keyframe as input `-sseof` can do.
+            timestamp = max(0.0, float(duration) - 1.0 / 24.0)
+            command = [
+                "ffmpeg",
+                "-y",
+                "-i",
+                str(video_path),
+                "-ss",
+                f"{timestamp:.6f}",
+                "-frames:v",
+                "1",
+                "-update",
+                "1",
+                str(destination),
+            ]
+        else:
+            command = [
+                "ffmpeg",
+                "-y",
+                "-sseof",
+                "-0.05",
+                "-i",
+                str(video_path),
+                "-frames:v",
+                "1",
+                "-update",
+                "1",
+                str(destination),
+            ]
 
         try:
             result = subprocess.run(
@@ -126,7 +154,7 @@ class H3SceneContinuity:
                 stderr=subprocess.PIPE,
                 text=True,
                 check=False,
-                timeout=30.0,
+                timeout=60.0,
             )
         except subprocess.TimeoutExpired as exc:
             raise RuntimeError(

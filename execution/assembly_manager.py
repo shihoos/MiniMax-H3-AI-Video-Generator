@@ -315,6 +315,21 @@ class AssemblyManager:
                     f"Final output resolution mismatch: expected {width}x{height}, "
                     f"got {final_video.get('width')}x{final_video.get('height')}"
                 )
+            from pipeline.dialogue_duration import FFProbeMediaDurationProvider
+            final_media = FFProbeMediaDurationProvider().validate_video_audio_sync(
+                temp_output,
+                tolerance_seconds=0.30,
+            )
+            if not final_media.get("video_stream_present"):
+                raise RuntimeError("Final output contains no readable video stream.")
+            if require_audio and not final_media.get("audio_stream_present"):
+                raise RuntimeError("Final output contains no readable audio stream.")
+            if final_media.get("within_tolerance") is False:
+                raise RuntimeError(
+                    "Final output A/V duration mismatch: "
+                    f"video={final_media.get('video_duration_seconds')}s "
+                    f"audio={final_media.get('audio_duration_seconds')}s."
+                )
             os.replace(temp_output, destination)
             return destination
         finally:

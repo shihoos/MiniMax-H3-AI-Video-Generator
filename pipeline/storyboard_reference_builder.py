@@ -93,10 +93,16 @@ class StoryboardReferenceBuilder:
                 "character_ids": list(shot.get("character_ids", []) or []),
                 "location": str(shot.get("location", "")),
                 "action": str(shot.get("action", "")),
+                "visual_prompt": str(shot.get("visual_prompt", "")),
                 "camera_shot": str(shot.get("camera_shot", "")),
                 "camera_movement": str(shot.get("camera_movement", "")),
+                "lens_and_depth_of_field": str(shot.get("lens_and_depth_of_field", "")),
                 "composition_notes": str(shot.get("composition_notes", "")),
                 "lighting": str(shot.get("lighting", "")),
+                "time_of_day": str(shot.get("time_of_day", "")),
+                "weather": str(shot.get("weather", "")),
+                "mood": str(shot.get("mood", "")),
+                "color_temperature": str(shot.get("color_temperature", "")),
             })
         payload = {
             "characters": [

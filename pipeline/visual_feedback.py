@@ -10,10 +10,15 @@ from planner.config import H3_QA_ENABLED, H3_VLM_VISUAL_QA
 class VisualFeedbackEngine:
     """Turn deterministic frame observations and optional VLM evidence into QA data."""
 
-    def __init__(self, observer, vision_analyzer: VLMAnalyzer | None = None):
+    def __init__(
+        self,
+        observer,
+        vision_analyzer: VLMAnalyzer | None = None,
+        quality_gate: ProductionQualityGate | None = None,
+    ):
         self.observer = observer
         self.vision_analyzer = vision_analyzer or VLMAnalyzer()
-        self.quality_gate = ProductionQualityGate()
+        self.quality_gate = quality_gate or ProductionQualityGate()
 
     def analyze(
         self,

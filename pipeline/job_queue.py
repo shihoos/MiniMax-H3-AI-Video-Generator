@@ -89,18 +89,32 @@ class ProductionJobQueue:
     def complete(self, job_id: str, result: dict[str, Any], worker_token: str | None = None) -> None:
         with self._connect() as conn:
             if worker_token:
-                cur = conn.execute("UPDATE jobs SET status='completed', result_json=?, updated_at=?, lease_expires_at=NULL WHERE job_id=? AND status='running' AND worker_token=?", (json.dumps(result, ensure_ascii=False), time.time(), job_id, worker_token))
+                cur = conn.execute(
+                    "UPDATE jobs SET status='completed', result_json=?, updated_at=?, lease_expires_at=NULL, error=NULL WHERE job_id=? AND status='running' AND worker_token=?",
+                    (json.dumps(result, ensure_ascii=False), time.time(), job_id, worker_token),
+                )
             else:
-                cur = conn.execute("UPDATE jobs SET status='completed', result_json=?, updated_at=?, lease_expires_at=NULL WHERE job_id=?", (json.dumps(result, ensure_ascii=False), time.time(), job_id))
+                # Legacy tokenless rows only; never let a tokenless caller
+                # overwrite a job owned by a leased worker.
+                cur = conn.execute(
+                    "UPDATE jobs SET status='completed', result_json=?, updated_at=?, lease_expires_at=NULL, error=NULL WHERE job_id=? AND status='running' AND worker_token IS NULL",
+                    (json.dumps(result, ensure_ascii=False), time.time(), job_id),
+                )
             if cur.rowcount != 1:
                 raise RuntimeError(f"Could not complete job {job_id}; lease ownership was lost.")
 
     def fail(self, job_id: str, error: str, worker_token: str | None = None) -> None:
         with self._connect() as conn:
             if worker_token:
-                cur = conn.execute("UPDATE jobs SET status='failed', error=?, updated_at=?, lease_expires_at=NULL WHERE job_id=? AND status='running' AND worker_token=?", (str(error), time.time(), job_id, worker_token))
+                cur = conn.execute(
+                    "UPDATE jobs SET status='failed', error=?, updated_at=?, lease_expires_at=NULL WHERE job_id=? AND status='running' AND worker_token=?",
+                    (str(error), time.time(), job_id, worker_token),
+                )
             else:
-                cur = conn.execute("UPDATE jobs SET status='failed', error=?, updated_at=?, lease_expires_at=NULL WHERE job_id=?", (str(error), time.time(), job_id))
+                cur = conn.execute(
+                    "UPDATE jobs SET status='failed', error=?, updated_at=?, lease_expires_at=NULL WHERE job_id=? AND status='running' AND worker_token IS NULL",
+                    (str(error), time.time(), job_id),
+                )
             if cur.rowcount != 1:
                 raise RuntimeError(f"Could not fail job {job_id}; lease ownership was lost.")
 
@@ -108,7 +122,11 @@ class ProductionJobQueue:
         now = time.time()
         cutoff = now - float(max_age_seconds)
         with self._connect() as conn:
-            cur = conn.execute("UPDATE jobs SET status='queued', updated_at=?, worker_token=NULL, lease_expires_at=NULL, heartbeat_at=NULL WHERE status='running' AND ((lease_expires_at IS NULL AND updated_at < ?) OR (lease_expires_at IS NOT NULL AND lease_expires_at < ?))", (now, cutoff, now))
+            cur = conn.execute(
+                "UPDATE jobs SET status='queued', updated_at=?, worker_token=NULL, lease_expires_at=NULL, heartbeat_at=NULL, error=NULL, result_json=NULL "
+                "WHERE status='running' AND ((lease_expires_at IS NULL AND updated_at < ?) OR (lease_expires_at IS NOT NULL AND lease_expires_at < ?))",
+                (now, cutoff, now),
+            )
             return int(cur.rowcount)
     def reconcile_plan_states(self, plan_store) -> int:
         """Materialize authoritative SQLite job state into plan JSON atomically.
@@ -130,7 +148,11 @@ class ProductionJobQueue:
                     before = plan_store.load_unlocked(plan_path)
                     result = {}
                     if row.get("result_json"):
-                        parsed = json.loads(row["result_json"])
+                        try:
+                            parsed = json.loads(row["result_json"])
+                        except (TypeError, ValueError) as exc:
+                            errors.append(f"{plan_path}: invalid result_json for job {row.get('job_id')}: {exc}")
+                            parsed = None
                         if isinstance(parsed, dict):
                             result = parsed
                     after = plan_store.set_job_state_unlocked(

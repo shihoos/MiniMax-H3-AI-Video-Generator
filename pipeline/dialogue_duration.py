@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import math
 import re
 import shutil
 import subprocess
@@ -118,14 +119,20 @@ class FFProbeMediaDurationProvider:
                 f"{result.stderr[-4000:]}"
             )
 
-        payload = json.loads(result.stdout or "{}")
+        try:
+            payload = json.loads(result.stdout or "{}")
+        except json.JSONDecodeError as exc:
+            raise RuntimeError(f"Invalid ffprobe stream-duration output for {path}.") from exc
         streams = payload.get("streams") or []
         if streams:
             stream = streams[0]
             value = stream.get("duration")
             if value not in (None, "", "N/A"):
-                seconds = float(value)
-                if seconds > 0:
+                try:
+                    seconds = float(value)
+                except (TypeError, ValueError):
+                    seconds = 0.0
+                if math.isfinite(seconds) and seconds > 0:
                     return seconds
 
         # Fallback to packet timestamps so a missing stream.duration does not
@@ -156,30 +163,49 @@ class FFProbeMediaDurationProvider:
                 f"{packet_result.stderr[-4000:]}"
             )
 
-        packets = json.loads(packet_result.stdout or "{}").get("packets") or []
-        timestamps: list[float] = []
-        final_end: float | None = None
+        try:
+            packet_payload = json.loads(packet_result.stdout or "{}")
+        except json.JSONDecodeError as exc:
+            raise RuntimeError(f"Invalid ffprobe packet-duration output for {path}.") from exc
+        packets = packet_payload.get("packets") or []
+        packet_rows: list[tuple[float, float]] = []
         for packet in packets:
             start_value = packet.get("pts_time", packet.get("dts_time"))
-            if start_value not in (None, "N/A", ""):
-                try:
-                    start = float(start_value)
-                except (TypeError, ValueError):
-                    start = None
-                if start is not None:
-                    timestamps.append(start)
-                    duration_value = packet.get("duration_time")
-                    try:
-                        packet_duration = float(duration_value) if duration_value not in (None, "N/A", "") else 0.0
-                    except (TypeError, ValueError):
-                        packet_duration = 0.0
-                    final_end = max(
-                        final_end or 0.0,
-                        start + max(packet_duration, 0.0),
-                    )
+            if start_value in (None, "N/A", ""):
+                continue
+            try:
+                start = float(start_value)
+            except (TypeError, ValueError):
+                continue
+            if not math.isfinite(start):
+                continue
+            duration_value = packet.get("duration_time")
+            try:
+                packet_duration = (
+                    float(duration_value)
+                    if duration_value not in (None, "N/A", "")
+                    else 0.0
+                )
+            except (TypeError, ValueError):
+                packet_duration = 0.0
+            if not math.isfinite(packet_duration) or packet_duration < 0:
+                packet_duration = 0.0
+            packet_rows.append((start, packet_duration))
 
-        if final_end is not None and timestamps:
-            start_time = min(timestamps)
+        if packet_rows:
+            packet_rows.sort(key=lambda item: item[0])
+            intervals = [max(0.0, packet_rows[index + 1][0] - packet_rows[index][0]) for index in range(len(packet_rows) - 1)]
+            fallback_interval = intervals[-1] if intervals else 0.0
+            final_end = 0.0
+            for index, (start, packet_duration) in enumerate(packet_rows):
+                duration = packet_duration
+                if duration <= 0.0:
+                    if index + 1 < len(packet_rows):
+                        duration = max(0.0, packet_rows[index + 1][0] - start)
+                    else:
+                        duration = fallback_interval
+                final_end = max(final_end, start + duration)
+            start_time = packet_rows[0][0]
             seconds = final_end - start_time
             if seconds > 0:
                 return seconds
@@ -219,6 +245,8 @@ class FFProbeMediaDurationProvider:
         tolerance_seconds: float = 0.30,
     ) -> dict[str, Any]:
         path = Path(media_path).resolve()
+        if not path.is_file():
+            raise FileNotFoundError(path)
         has_video = self.has_stream(path, "v:0")
         has_audio = self.has_stream(path, "a:0")
         result: dict[str, Any] = {
@@ -230,11 +258,11 @@ class FFProbeMediaDurationProvider:
             "duration_delta_seconds": None,
             "within_tolerance": None,
         }
-        if has_video:
-            result["video_duration_seconds"] = self.duration_seconds(path, stream_selector="v:0")
+        if not has_video:
+            raise RuntimeError(f"No video stream found in {path}.")
+        result["video_duration_seconds"] = self.duration_seconds(path, stream_selector="v:0")
         if has_audio:
             result["audio_duration_seconds"] = self.duration_seconds(path, stream_selector="a:0")
-        if result["video_duration_seconds"] is not None and result["audio_duration_seconds"] is not None:
             delta = abs(result["video_duration_seconds"] - result["audio_duration_seconds"])
             result["duration_delta_seconds"] = delta
             result["within_tolerance"] = delta <= float(tolerance_seconds)

@@ -59,14 +59,17 @@ class RetakeManager:
 
     @classmethod
     def _probe(cls, path: Path) -> dict[str, Any]:
-        result = subprocess.run(
-            ["ffprobe", "-v", "error", "-show_streams", "-show_format", "-of", "json", str(path)],
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
-            text=True,
-            check=False,
-            timeout=30.0,
-        )
+        try:
+            result = subprocess.run(
+                ["ffprobe", "-v", "error", "-show_streams", "-show_format", "-of", "json", str(path)],
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+                check=False,
+                timeout=30.0,
+            )
+        except subprocess.TimeoutExpired as exc:
+            raise RuntimeError(f"ffprobe timed out while inspecting media {path}.") from exc
         if result.returncode != 0:
             raise RuntimeError(f"Unable to inspect media {path}: {result.stderr[-3000:]}")
         try:
@@ -232,7 +235,8 @@ class RetakeManager:
         try:
             self._run([
                 "ffmpeg", "-hide_banner", "-loglevel", "error", "-y",
-                "-sseof", "-0.05", "-i", str(source),
+                "-i", str(source),
+                "-ss", f"{max(0.0, source_duration - 0.05):.6f}",
                 "-map", "0:v:0", "-frames:v", "1", "-update", "1",
                 str(frame_path),
             ])
@@ -240,14 +244,20 @@ class RetakeManager:
             if not frame_path.is_file() or frame_path.stat().st_size <= 0:
                 raise RuntimeError(f"Unable to extract final replacement frame: {source}")
             duration = min(source_duration, target)
+            normalize_video = (
+                f"fps={rate},"
+                f"scale={width}:{height}:force_original_aspect_ratio=decrease,"
+                f"pad={width}:{height}:(ow-iw)/2:(oh-ih)/2,"
+                "setsar=1"
+            )
             command = [
                 "ffmpeg", "-hide_banner", "-loglevel", "error", "-y",
                 "-i", str(source),
                 "-loop", "1", "-framerate", rate, "-i", str(frame_path),
                 "-filter_complex",
                 (
-                    f"[0:v:0]trim=duration={duration:.6f},setpts=PTS-STARTPTS[v0];"
-                    f"[1:v:0]trim=duration={pad_duration:.6f},setpts=PTS-STARTPTS[v1];"
+                    f"[0:v:0]{normalize_video},trim=duration={duration:.6f},setpts=PTS-STARTPTS[v0];"
+                    f"[1:v:0]{normalize_video},trim=duration={pad_duration:.6f},setpts=PTS-STARTPTS[v1];"
                     "[v0][v1]concat=n=2:v=1:a=0,"
                     "setpts=PTS-STARTPTS[outv]"
                 ),
@@ -432,6 +442,9 @@ class RetakeManager:
                 os.replace(stitched, output_video)
 
             final_probe = self._probe(output_video)
+            final_streams = final_probe.get("streams", []) or []
+            if not any(stream.get("codec_type") == "video" for stream in final_streams):
+                raise RuntimeError("Retake stitch produced output without a video stream.")
             final_duration = self._stream_duration(final_probe, "video")
             fps = self._fps(rate)
             tolerance = max(1.0 / fps, 0.02) + 0.02
@@ -439,6 +452,23 @@ class RetakeManager:
                 raise RuntimeError(
                     f"Retake stitch duration mismatch: base={base_duration:.6f}s output={final_duration:.6f}s"
                 )
+            expect_audio = bool(
+                (preserve_audio and any(stream.get("codec_type") == "audio" for stream in base_probe.get("streams", []) or []))
+                or not preserve_audio
+            )
+            final_audio = next(
+                (stream for stream in final_streams if stream.get("codec_type") == "audio"),
+                None,
+            )
+            if expect_audio and final_audio is None:
+                raise RuntimeError("Retake stitch produced output without the required audio stream.")
+            if final_audio is not None:
+                final_audio_duration = self._stream_duration(final_probe, "audio")
+                if abs(final_audio_duration - final_duration) > 0.30:
+                    raise RuntimeError(
+                        "Retake stitch A/V duration mismatch: "
+                        f"video={final_duration:.6f}s audio={final_audio_duration:.6f}s"
+                    )
             return output_video
         finally:
             for path in (head, middle, tail, concat, stitched):
@@ -455,6 +485,16 @@ class RetakeManager:
         payload["status"] = "completed"
         payload["stitched_video"] = str(Path(stitched_video).resolve())
         payload["replacement_video"] = str(Path(replacement_video).resolve())
+        payload.pop("error", None)
+        self._atomic_json_write(path, payload)
+
+    def mark_failed(self, request_path: Path, error: str) -> None:
+        path = Path(request_path).resolve()
+        payload = json.loads(path.read_text(encoding="utf-8"))
+        if not isinstance(payload, dict):
+            raise RuntimeError(f"Retake request is not a JSON object: {path}")
+        payload["status"] = "failed"
+        payload["error"] = str(error or "Retake execution failed.").strip()
         self._atomic_json_write(path, payload)
 
     _run_ffmpeg = _run

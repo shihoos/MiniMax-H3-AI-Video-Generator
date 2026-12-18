@@ -90,15 +90,19 @@ class ProductionRunner:
         self._manifest_lock = threading.RLock()
         self.visual_observer = VisualStateObserver(self.project_root)
         self.vlm_analyzer = VLMAnalyzer()
-        self.visual_feedback = VisualFeedbackEngine(self.visual_observer, self.vlm_analyzer)
-        self.context_ir = H3ContextIRCompiler()
-        self.production_manifest = ProductionManifest(self.project_root)
-        self.retake_executor = RetakeExecutor(self.project_root)
         self.quality_gate = ProductionQualityGate(
             accept_score=float(os.getenv("H3_QA_ACCEPT_SCORE", "90")),
             review_score=float(os.getenv("H3_QA_REVIEW_SCORE", "75")),
             semantic_required=bool(H3_QA_ENABLED and H3_VLM_ENABLED and H3_VLM_VISUAL_QA),
         )
+        self.visual_feedback = VisualFeedbackEngine(
+            self.visual_observer,
+            self.vlm_analyzer,
+            quality_gate=self.quality_gate,
+        )
+        self.context_ir = H3ContextIRCompiler()
+        self.production_manifest = ProductionManifest(self.project_root)
+        self.retake_executor = RetakeExecutor(self.project_root)
 
         self.production_input_root = (
             self.input_root
@@ -626,6 +630,25 @@ class ProductionRunner:
         return path
 
     @staticmethod
+    def _valid_resumed_output(output: Path, shot: dict | None = None) -> bool:
+        """A durable completed-shot record is reusable only if its media is valid."""
+        try:
+            media = FFProbeMediaDurationProvider().validate_video_audio_sync(
+                output,
+                tolerance_seconds=0.30,
+            )
+        except Exception:
+            return False
+        if not media.get("video_stream_present"):
+            return False
+        if media.get("within_tolerance") is False:
+            return False
+        require_audio = os.getenv("H3_FFMPEG_REQUIRE_AUDIO", "1").strip().lower() in {"1", "true", "yes", "on"}
+        if (require_audio or (isinstance(shot, dict) and shot.get("dialogue_events"))) and not media.get("audio_stream_present"):
+            return False
+        return True
+
+    @staticmethod
     def _existing_shot_output(
         output: Path,
         shot_id: str | None = None,
@@ -835,6 +858,16 @@ class ProductionRunner:
                             shot_id,
                         )
                     )
+
+                if existing is not None and not self._valid_resumed_output(existing, shot):
+                    print(
+                        "[H3 RESUME] completed shot output failed media validation; re-rendering",
+                        shot_id,
+                        "->",
+                        existing,
+                        flush=True,
+                    )
+                    existing = None
 
                 if existing is not None:
 
@@ -1057,17 +1090,29 @@ class ProductionRunner:
                     result,
                     tolerance_seconds=0.30,
                 )
-                if av_result.get("audio_stream_present"):
-                    shot["audio_duration_seconds"] = av_result.get("audio_duration_seconds")
-                    shot["audio_duration_source"] = "ffprobe_rendered_output"
-                elif shot.get("dialogue_events"):
-                    raise RuntimeError(
-                        f"Rendered shot {shot_id} contains dialogue events but no audio stream was detected."
-                    )
-            except RuntimeError:
-                raise
             except Exception as exc:
-                print("[H3 A/V VALIDATION] warning:", exc, flush=True)
+                raise RuntimeError(
+                    f"Rendered shot {shot_id} failed A/V media validation: {exc}"
+                ) from exc
+            if not av_result.get("video_stream_present"):
+                raise RuntimeError(
+                    f"Rendered shot {shot_id} has no valid video stream: {result}"
+                )
+            if av_result.get("within_tolerance") is False:
+                raise RuntimeError(
+                    f"Rendered shot {shot_id} has an A/V duration mismatch: "
+                    f"video={av_result.get('video_duration_seconds')}s "
+                    f"audio={av_result.get('audio_duration_seconds')}s "
+                    f"delta={av_result.get('duration_delta_seconds')}s."
+                )
+            if av_result.get("audio_stream_present"):
+                shot["audio_duration_seconds"] = av_result.get("audio_duration_seconds")
+                shot["audio_duration_source"] = "ffprobe_rendered_output"
+                shot["av_sync_validated"] = True
+            elif shot.get("dialogue_events"):
+                raise RuntimeError(
+                    f"Rendered shot {shot_id} contains dialogue events but no audio stream was detected."
+                )
 
             results.append(
                 result
@@ -1844,6 +1889,11 @@ class ProductionRunner:
                 self.project_root / "data" / "production" / production_id / "production_manifest.json",
                 require_context_ir_results=True,
             )
+            if final_manifest.get("plan_sha256") != self._active_plan_sha256:
+                raise RuntimeError(
+                    "Final production manifest plan fingerprint drifted from the render plan: "
+                    f"manifest={final_manifest.get('plan_sha256')} active={self._active_plan_sha256}"
+                )
             production_plan["production_manifest"] = final_manifest
 
             self._update_render_checkpoint(

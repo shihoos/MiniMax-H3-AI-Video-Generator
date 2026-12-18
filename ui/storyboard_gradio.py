@@ -1323,13 +1323,20 @@ class ProductionController:
                     with self._lock:
                         plan_path = Path(job["plan_path"]).resolve()
                         with self._plan_store.lock(plan_path):
-                            plan = self._load_plan(str(plan_path))[0]
-                            if not job_completed:
-                                plan["job_status"] = "failed"
-                                plan["job_error"] = str(exc)
-                            else:
-                                plan["job_status"] = "completed"
-                            ProductionPlanStore.atomic_save_unlocked(plan_path, plan)
+                            current = self._job_queue.get(job_id)
+                            owns_job = bool(
+                                isinstance(current, dict)
+                                and current.get("status") in {"running", "failed"}
+                                and str(current.get("worker_token") or "") == worker_token
+                            )
+                            if job_completed or owns_job:
+                                plan = self._load_plan(str(plan_path))[0]
+                                if not job_completed:
+                                    plan["job_status"] = "failed"
+                                    plan["job_error"] = str(exc)
+                                else:
+                                    plan["job_status"] = "completed"
+                                ProductionPlanStore.atomic_save_unlocked(plan_path, plan)
                 except Exception:
                     pass
             finally:
