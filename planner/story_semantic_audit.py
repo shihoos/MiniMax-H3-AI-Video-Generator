@@ -83,8 +83,9 @@ def story_audit_schema(scene_count: int = 12) -> dict[str, Any]:
             "character_ids": {"type": "array", "items": {"type": "string", "minLength": 1}},
             "state_event_indices": {"type": "array", "items": {"type": "integer", "minimum": 0}},
             "setup_payoff_indices": {"type": "array", "items": {"type": "integer", "minimum": 0}},
+            "entity_ids": {"type": "array", "items": {"type": "string", "minLength": 1}},
         },
-        "required": ["scene_numbers", "character_ids", "state_event_indices", "setup_payoff_indices"],
+        "required": ["scene_numbers", "character_ids", "state_event_indices", "setup_payoff_indices", "entity_ids"],
         "additionalProperties": False,
     }
     return {
@@ -164,14 +165,14 @@ CHECK:
     assessments are supplemental findings for diagnostics/review, not a second plan generator.
 
 COVERAGE CONTRACT:
-- `audit_assignment` names the scene numbers assigned to this audit part. `completed_story` contains those
-  assigned scene blocks. Review every assigned scene and every entity, state event and setup/payoff pair
-  in the canonical plan before deciding the verdict.
-- `coverage.scene_numbers` must list every assigned scene number exactly once.
-- `coverage.character_ids` must list every CAST character_id in the canonical plan.
-- `coverage.state_event_indices` must list every index of the plan's state_events array ([] when empty).
-- `coverage.setup_payoff_indices` must list every index of the plan's setup_payoff_map array ([] when empty).
-- An incomplete coverage object is an invalid audit; the story is unverified and cannot pass production.
+- `audit_assignment` explicitly assigns this audit part its scene numbers, character_ids, state_event_indices,
+  setup_payoff_indices and entity_ids from the canonical plan. `completed_story` contains those assigned scene
+  blocks. Review every assigned scene and every assigned record before deciding the verdict.
+- `coverage` must exactly equal `audit_assignment` for these five lists; do not omit assigned records and do not
+  claim coverage of records assigned to another part. Send partial split assignments without outside findings.
+- `coverage.scene_numbers` lists each assigned scene exactly once; character_ids/entity_ids are stable plan IDs;
+  state_event_indices/setup_payoff_indices are zero-based array indices.
+- An incomplete or mismatched coverage object is an invalid audit; the story is unverified and cannot pass production.
 
 EVIDENCE REQUIREMENTS:
 - Report only a defect you can prove by comparing exact source text with the canonical plan.
@@ -335,48 +336,82 @@ def validate_story_audit_coverage(
     plan_data: dict[str, Any],
     scene_count: int = 12,
     assigned_scenes: list[int] | None = None,
+    *,
+    assigned_character_ids: list[str] | None = None,
+    assigned_state_event_indices: list[int] | None = None,
+    assigned_setup_payoff_indices: list[int] | None = None,
+    assigned_entity_ids: list[str] | None = None,
 ) -> tuple[bool, list[str], dict[str, Any]]:
-    """Validate that Qwen explicitly covered every required scene, identity, event and payoff."""
+    """Validate that Qwen explicitly covered the exact records assigned to this audit part."""
     issues: list[str] = []
     if not isinstance(result, dict) or not isinstance(result.get("coverage"), dict):
         return False, ["semantic auditor response is missing its mandatory coverage object"], {}
     raw = result["coverage"]
     expected_scenes = sorted(int(v) for v in (assigned_scenes if assigned_scenes is not None else range(1, int(scene_count) + 1)))
-    raw_scenes = raw.get("scene_numbers")
-    scenes = sorted(int(v) for v in raw_scenes) if isinstance(raw_scenes, list) and all(isinstance(v, int) and not isinstance(v, bool) for v in raw_scenes) else None
-    if scenes != expected_scenes:
-        issues.append(f"coverage.scene_numbers must equal assigned scenes {expected_scenes}; got {raw_scenes!r}")
-    if scenes is not None and len(scenes) != len(set(scenes)):
-        issues.append("coverage.scene_numbers contains duplicates")
     cast_ids = [
         str(item.get("character_id", "") or "").strip()
         for item in (plan_data.get("cast", []) or [])
         if isinstance(item, dict) and str(item.get("character_id", "") or "").strip()
     ]
+    expected_chars = sorted(set(cast_ids if assigned_character_ids is None else assigned_character_ids))
+    expected_events = list(range(len(plan_data.get("state_events", []) or []))) if assigned_state_event_indices is None else list(assigned_state_event_indices)
+    expected_payoffs = list(range(len(plan_data.get("setup_payoff_map", []) or []))) if assigned_setup_payoff_indices is None else list(assigned_setup_payoff_indices)
+    registry_ids = [
+        str(item.get("entity_id", "") or "").strip()
+        for item in (plan_data.get("entity_registry", []) or [])
+        if isinstance(item, dict) and str(item.get("entity_id", "") or "").strip()
+    ]
+    expected_entities = sorted(set(registry_ids if assigned_entity_ids is None else assigned_entity_ids))
+
+    def _int_list(value: Any) -> list[int] | None:
+        if not isinstance(value, list) or not all(isinstance(v, int) and not isinstance(v, bool) for v in value):
+            return None
+        return list(value)
+
+    def _str_list(value: Any) -> list[str] | None:
+        if not isinstance(value, list) or not all(isinstance(v, str) and v.strip() for v in value):
+            return None
+        return [v.strip() for v in value]
+
+    raw_scenes = raw.get("scene_numbers")
+    scenes = sorted(_int_list(raw_scenes) or []) if _int_list(raw_scenes) is not None else None
+    if scenes != expected_scenes:
+        issues.append(f"coverage.scene_numbers must equal assigned scenes {expected_scenes}; got {raw_scenes!r}")
+    if scenes is not None and len(scenes) != len(set(scenes)):
+        issues.append("coverage.scene_numbers contains duplicates")
+
     raw_chars = raw.get("character_ids")
-    chars = [str(v) for v in raw_chars] if isinstance(raw_chars, list) and all(isinstance(v, str) and v.strip() for v in raw_chars) else None
-    if chars is None or set(chars) != set(cast_ids):
-        issues.append(f"coverage.character_ids must equal the canonical cast IDs {sorted(cast_ids)!r}; got {raw_chars!r}")
+    chars = _str_list(raw_chars)
+    if chars is None or sorted(set(chars)) != expected_chars:
+        issues.append(f"coverage.character_ids must equal assigned CAST IDs {expected_chars!r}; got {raw_chars!r}")
     if chars is not None and len(chars) != len(set(chars)):
         issues.append("coverage.character_ids contains duplicates")
-    expected_events = list(range(len(plan_data.get("state_events", []) or [])))
+
     raw_events = raw.get("state_event_indices")
-    events = list(raw_events) if isinstance(raw_events, list) and all(isinstance(v, int) and not isinstance(v, bool) for v in raw_events) else None
+    events = _int_list(raw_events)
     if events is None or sorted(events) != expected_events or len(events) != len(set(events)):
-        issues.append(f"coverage.state_event_indices must equal {expected_events!r}; got {raw_events!r}")
-    expected_payoffs = list(range(len(plan_data.get("setup_payoff_map", []) or [])))
+        issues.append(f"coverage.state_event_indices must equal assigned {expected_events!r}; got {raw_events!r}")
+
     raw_payoffs = raw.get("setup_payoff_indices")
-    payoffs = list(raw_payoffs) if isinstance(raw_payoffs, list) and all(isinstance(v, int) and not isinstance(v, bool) for v in raw_payoffs) else None
+    payoffs = _int_list(raw_payoffs)
     if payoffs is None or sorted(payoffs) != expected_payoffs or len(payoffs) != len(set(payoffs)):
-        issues.append(f"coverage.setup_payoff_indices must equal {expected_payoffs!r}; got {raw_payoffs!r}")
+        issues.append(f"coverage.setup_payoff_indices must equal assigned {expected_payoffs!r}; got {raw_payoffs!r}")
+
+    raw_entities = raw.get("entity_ids")
+    entities = _str_list(raw_entities)
+    if entities is None or sorted(set(entities)) != expected_entities:
+        issues.append(f"coverage.entity_ids must equal assigned registry IDs {expected_entities!r}; got {raw_entities!r}")
+    if entities is not None and len(entities) != len(set(entities)):
+        issues.append("coverage.entity_ids contains duplicates")
+
     normalized = {
         "scene_numbers": expected_scenes if scenes is None else scenes,
-        "character_ids": list(cast_ids) if chars is None else chars,
+        "character_ids": expected_chars if chars is None else chars,
         "state_event_indices": expected_events if events is None else events,
         "setup_payoff_indices": expected_payoffs if payoffs is None else payoffs,
+        "entity_ids": expected_entities if entities is None else entities,
     }
     return not issues, issues, normalized
-
 
 def validate_story_audit_result(
     result: Any,

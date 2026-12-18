@@ -90,6 +90,7 @@ class StoryboardReferenceBuilder:
                 "order": int(shot.get("order", 0)),
                 "shot_id": str(shot.get("shot_id", "")),
                 "characters": list(shot.get("characters", []) or []),
+                "character_ids": list(shot.get("character_ids", []) or []),
                 "location": str(shot.get("location", "")),
                 "action": str(shot.get("action", "")),
                 "camera_shot": str(shot.get("camera_shot", "")),
@@ -193,7 +194,8 @@ class StoryboardReferenceBuilder:
             draw.text((x + 18, y + 14), headline, fill=self.TEXT, font=body_font)
 
             thumb = None
-            for name in shot.get("characters", []) or []:
+            character_refs = list(shot.get("character_ids", []) or []) or list(shot.get("characters", []) or [])
+            for name in character_refs:
                 char = EntityResolver.resolve_character_item(name, character_payloads)
                 if not char:
                     continue

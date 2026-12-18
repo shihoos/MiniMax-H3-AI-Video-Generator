@@ -625,10 +625,12 @@ def feature_enabled(name: str, default: bool = False) -> bool:
 
 
 def director_critic_enabled() -> bool:
-    """Resolve Director plan-critic enablement identically across runtime layers."""
-    preferred = os.getenv("H3_DIRECTOR_CRITIQUE")
-    if preferred is not None:
-        return str(preferred).strip().lower() in {"1", "true", "yes", "on"}
+    """Director plan critique is a mandatory production verification gate.
+
+    The runtime manifest controls the configured feature; no environment switch may
+    silently disable mandatory review. An explicit runtime false fails closed in the
+    critic instead of skipping.
+    """
     return feature_enabled("director_critic", True)
 
 

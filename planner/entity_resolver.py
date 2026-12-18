@@ -1,7 +1,5 @@
 from __future__ import annotations
 
-import re
-
 
 class EntityResolver:
     """Exact-only identity resolver over a Qwen-authored character roster.
@@ -11,9 +9,11 @@ class EntityResolver:
       2. an exact canonical name;
       3. an exact explicit Qwen-authored alias.
 
-    The resolver never derives first names, surnames, call signs, titleless
-    variants, initialisms or prose-based identities. It also never invents or
-    extends the roster.
+    One global identity namespace is built for the whole roster. If any surface
+    (ID, canonical name or alias) maps to more than one identity, the surface is
+    ambiguous and resolves to nothing instead of letting roster order choose a
+    winner. The resolver never derives first names, surnames, call signs,
+    titleless variants, initialisms or prose-based identities.
     """
 
     PRONOUNS = {
@@ -25,7 +25,7 @@ class EntityResolver:
     @classmethod
     def normalize(cls, value: str) -> str:
         """Whitespace/case normalization used for exact identity keys only."""
-        return re.sub(r"\s+", " ", str(value or "").strip()).casefold()
+        return " ".join(str(value or "").split()).casefold()
 
     @classmethod
     def _character_payloads(cls, characters) -> list[dict]:
@@ -61,7 +61,7 @@ class EntityResolver:
         seen: set[str] = set()
         canonical_key = cls.normalize(item.get("name", ""))
         for value in raw:
-            text = re.sub(r"\s+", " ", str(value or "")).strip()
+            text = " ".join(str(value or "").split())
             key = cls.normalize(text)
             if not key or key == canonical_key or key in cls.PRONOUNS or key in seen:
                 continue
@@ -70,79 +70,92 @@ class EntityResolver:
         return aliases
 
     @classmethod
-    def build_character_alias_map(cls, characters) -> dict[str, str]:
-        """Map exact canonical names and explicit Qwen aliases to canonical names."""
+    def _owner_key(cls, item: dict) -> str:
+        character_id = str(item.get("character_id", "") or item.get("id", "") or "").strip()
+        if character_id:
+            return "id:" + cls.normalize(character_id)
+        return "name:" + cls.normalize(item.get("name", ""))
+
+    @classmethod
+    def _identity_table(cls, characters) -> dict[str, object]:
+        """Build one authoritative exact namespace with explicit collisions."""
         payloads = cls._character_payloads(characters)
-        canonical_by_key: dict[str, str] = {}
-        alias_owners: dict[str, set[str]] = {}
+        owners_by_key: dict[str, set[str]] = {}
+        item_by_owner: dict[str, dict] = {}
+        display_by_key: dict[str, list[str]] = {}
         for item in payloads:
-            name = str(item.get("name", "") or "").strip()
-            key = cls.normalize(name)
-            if not key:
+            name = " ".join(str(item.get("name", "") or "").split())
+            if not name:
                 continue
-            canonical_by_key.setdefault(key, name)
+            owner = cls._owner_key(item)
+            if not owner or owner in item_by_owner:
+                continue
+            item_by_owner[owner] = item
+            canonical_key = cls.normalize(name)
+            surfaces = [name]
             character_id = str(item.get("character_id", "") or item.get("id", "") or "").strip()
             if character_id:
-                alias_owners.setdefault(cls.normalize(character_id), set()).add(key)
-            for alias in cls._explicit_aliases(item):
-                alias_owners.setdefault(cls.normalize(alias), set()).add(key)
-        aliases = dict(canonical_by_key)
-        for alias, owners in alias_owners.items():
-            if len(owners) != 1 or alias in canonical_by_key:
+                surfaces.extend([character_id, cls.normalize(character_id)])
+            surfaces.extend(cls._explicit_aliases(item))
+            for surface in surfaces:
+                key = cls.normalize(surface)
+                if key:
+                    owners_by_key.setdefault(key, set()).add(owner)
+            display_by_key.setdefault(canonical_key, []).append(name)
+
+        by_key: dict[str, dict] = {}
+        by_display: dict[str, dict] = {}
+        ambiguous: set[str] = set()
+        alias_map: dict[str, str] = {}
+        for key, owners in owners_by_key.items():
+            if len(owners) != 1:
+                ambiguous.add(key)
                 continue
-            aliases[alias] = next(iter(owners))
-        return aliases
+            owner = next(iter(owners))
+            item = item_by_owner[owner]
+            by_key[key] = item
+            alias_map[key] = str(item.get("name", "") or "").strip()
+        for key, names in display_by_key.items():
+            if len(set(names)) == 1 and key in by_key:
+                by_display[key] = by_key[key]
+        return {
+            "by_key": by_key,
+            "by_display": by_display,
+            "alias_map": alias_map,
+            "ambiguous": sorted(ambiguous),
+            "collisions": {key: sorted(owners) for key, owners in owners_by_key.items() if len(owners) > 1},
+        }
+
+    @classmethod
+    def build_character_alias_map(cls, characters) -> dict[str, str]:
+        """Map unambiguous exact canonical names, IDs and aliases to canonical names."""
+        return dict(cls._identity_table(characters)["alias_map"])
 
     @classmethod
     def character_display_alias_map(cls, characters) -> dict[str, str]:
         """Return normalized exact key -> canonical display spelling for a roster."""
-        payloads = cls._character_payloads(characters)
-        display_by_norm: dict[str, str] = {}
-        for item in payloads:
-            name = str(item.get("name", "") or "").strip()
-            key = cls.normalize(name)
-            if key and key not in display_by_norm:
-                display_by_norm[key] = name
-        result: dict[str, str] = {}
-        for alias, canonical_key in cls.build_character_alias_map(payloads).items():
-            result[alias] = display_by_norm.get(canonical_key, canonical_key)
-        for key, display in display_by_norm.items():
-            result[key] = display
-        return result
+        return dict(cls._identity_table(characters)["alias_map"])
 
     @classmethod
     def character_identity_index(cls, characters) -> dict[str, object]:
         """Build exact lookup tables for character IDs, canonical names and explicit aliases."""
-        payloads = cls._character_payloads(characters)
-        by_display: dict[str, dict] = {}
-        by_key: dict[str, dict] = {}
-        for item in payloads:
-            name = str(item.get("name", "") or "").strip()
-            if not name:
-                continue
-            key = cls.normalize(name)
-            by_display[key] = item
-            by_key.setdefault(key, item)
-            character_id = str(item.get("character_id", "") or item.get("id", "") or "").strip()
-            if character_id:
-                by_key.setdefault(character_id, item)
-                by_key.setdefault(cls.normalize(character_id), item)
-            for alias in cls._explicit_aliases(item):
-                alias_key = cls.normalize(alias)
-                if alias_key and alias_key not in by_key:
-                    by_key[alias_key] = item
-        return {"by_key": by_key, "by_display": by_display, "alias_map": cls.character_display_alias_map(payloads)}
+        return cls._identity_table(characters)
+
+    @classmethod
+    def identity_collisions(cls, characters) -> dict[str, list[str]]:
+        """Return every exact key that maps to more than one roster identity."""
+        return dict(cls._identity_table(characters)["collisions"])
 
     @classmethod
     def resolve_character_item(cls, value, characters):
-        """Resolve an exact character_id, canonical name or explicit alias."""
+        """Resolve an exact, unambiguous character_id, canonical name or explicit alias."""
         text = str(value or "").strip()
         if not text:
             return None
-        index = cls.character_identity_index(characters)
+        index = cls._identity_table(characters)
+        if cls.normalize(text) in index["ambiguous"]:
+            return None
         by_key = index["by_key"]
-        if text in by_key:
-            return by_key[text]
         return by_key.get(cls.normalize(text))
 
     @classmethod
@@ -155,4 +168,7 @@ class EntityResolver:
         if not text:
             return None
         aliases = alias_map if alias_map is not None else cls.character_display_alias_map(characters)
-        return aliases.get(text) or aliases.get(cls.normalize(text))
+        key = cls.normalize(text)
+        if key in cls._identity_table(characters)["ambiguous"]:
+            return None
+        return aliases.get(key)

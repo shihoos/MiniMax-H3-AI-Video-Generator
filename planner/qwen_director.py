@@ -397,6 +397,7 @@ class QwenDirector(
                     {
                         "text": str(item.get("text", "") or "").strip(),
                         "speaker": str(item.get("speaker", "") or "").strip(),
+                        **({"speaker_id": str(item.get("speaker_id", "")).strip()} if str(item.get("speaker_id", "") or "").strip() else {}),
                         **({"quote_id": int(item["quote_id"])} if str(item.get("quote_id", "")).isdigit() else {}),
                     }
                     for item in restored_semantic_dialogue
@@ -658,28 +659,37 @@ class QwenDirector(
         }
 
         scene_character_names = None
+        scene_character_ids = None
         if story_blueprint is not None:
             cast_name_by_id = {
                 str(member.get("character_id", "") or "").strip(): str(member.get("name", "") or "").strip()
                 for member in parse_cast(story_blueprint)
             }
+            roster_ids = {
+                str(character.character_id or "").strip()
+                for character in canonical_characters
+                if str(character.character_id or "").strip()
+            }
             scene_character_names = []
+            scene_character_ids = []
             for number in range(1, DIRECTOR_STORY_SCENES + 1):
                 record = story_blueprint.scenes.get(number)
                 state = dict(record.state) if record is not None else {}
                 ids = [part.strip() for part in str(state.get("ON_SCREEN_PRESENT", "") or "").split(",") if part.strip() and part.strip().lower() != "none"]
-                missing_ids = [cid for cid in ids if cid not in cast_name_by_id]
+                missing_ids = [cid for cid in ids if cid not in cast_name_by_id or cid not in roster_ids]
                 if missing_ids:
                     raise RuntimeError(
                         f"Architect scene {number:02d} references CAST character_id(s) absent from the Qwen roster: "
                         + ", ".join(missing_ids)
                     )
+                scene_character_ids.append(ids)
                 scene_character_names.append([cast_name_by_id[cid] for cid in ids])
         canonical_scenes = planner.create_scenes(
             canonical_source_story,
             canonical_characters,
             minimum_scenes=(1 if mode == PRESERVE_USER_STORY_MODE else 4),
             scene_character_names=scene_character_names,
+            scene_character_ids=scene_character_ids,
         )
 
         raw_scene_dicts = [

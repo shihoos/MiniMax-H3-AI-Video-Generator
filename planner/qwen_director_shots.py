@@ -704,9 +704,9 @@ class QwenDirectorShotMixin:
         )
 
         # Canonicalize continuation flags before semantic speaker filtering.
-        # The pass is alias-aware, so a valid continuation may survive when Qwen
-        # uses a safe alias (for example, a first-name form) for the same canonical
-        # character. Speaker changes are never allowed to inherit continuation.
+        # The pass is exact-identity aware (stable character_id, canonical name or
+        # explicit Qwen alias only); no partial-name alias is ever inferred.
+        # Speaker changes are never allowed to inherit continuation.
         # A second final pass is performed after filtering below because dialogue
         # normalization may remove boundary events.
         self._normalize_dialogue_continuations(
@@ -786,6 +786,7 @@ class QwenDirectorShotMixin:
 
         all_shots = CinematicCompiler(
             character_names=character_names,
+            characters=characters,
         ).compile_all(
             scenes,
             all_shots,

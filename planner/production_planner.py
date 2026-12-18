@@ -724,15 +724,40 @@ class ProductionPlanner:
         *,
         minimum_scenes: int = 4,
         scene_character_names: list[list[str]] | None = None,
+        scene_character_ids: list[list[str]] | None = None,
     ) -> list[Scene]:
         """Build scene topology; character presence comes only from Qwen-authored IDs."""
         units = self._split_story(story)
         units = self._rebalance_story_units(units, minimum_units=max(1, int(minimum_scenes)))
         valid_names = {str(character.name).strip() for character in characters if str(character.name or "").strip()}
+        by_id = {
+            str(character.character_id).strip(): character
+            for character in characters
+            if str(character.character_id or "").strip()
+        }
+        by_name = {
+            str(character.name).strip(): character
+            for character in characters
+            if str(character.name or "").strip()
+        }
         scenes = []
         for index, unit in enumerate(units, start=1):
             authored = []
-            if scene_character_names is not None and index - 1 < len(scene_character_names):
+            authored_ids = []
+            if scene_character_ids is not None and index - 1 < len(scene_character_ids):
+                for value in scene_character_ids[index - 1] or []:
+                    cid = str(value or "").strip()
+                    if not cid:
+                        continue
+                    character = by_id.get(cid)
+                    if character is None:
+                        raise RuntimeError(
+                            f"Scene {index} references character_id {cid!r}, which is absent from the Qwen canonical roster."
+                        )
+                    if cid not in authored_ids:
+                        authored_ids.append(cid)
+                        authored.append(character.name)
+            elif scene_character_names is not None and index - 1 < len(scene_character_names):
                 for value in scene_character_names[index - 1] or []:
                     name = str(value or "").strip()
                     if not name:
@@ -743,6 +768,9 @@ class ProductionPlanner:
                         )
                     if name not in authored:
                         authored.append(name)
+                        character = by_name.get(name)
+                        if character is not None and str(character.character_id or "").strip():
+                            authored_ids.append(str(character.character_id).strip())
             scenes.append(
                 Scene(
                     scene_id=f"scene_{index:03d}",
@@ -759,6 +787,7 @@ class ProductionPlanner:
                     key_props=[],
                     scene_objective=unit.text,
                     characters=authored,
+                    character_ids=authored_ids,
                     story_summary=unit.text,
                     continuity_notes="",
                     shot_ids=[],

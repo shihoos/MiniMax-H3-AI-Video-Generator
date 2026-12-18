@@ -67,18 +67,40 @@ class CinematicCompiler:
     def __init__(
         self,
         character_names: set[str] | None = None,
+        characters: list[dict] | None = None,
     ) -> None:
+
+        payloads = [item for item in (characters or []) if isinstance(item, dict)]
+        if payloads:
+            names_source = [
+                str(item.get("name", "") or "").strip()
+                for item in payloads if str(item.get("name", "") or "").strip()
+            ]
+        else:
+            names_source = [str(name).strip() for name in (character_names or set()) if str(name or "").strip()]
 
         self.character_names = {
             EntityResolver.normalize(name)
-            for name in (character_names or set())
+            for name in names_source
             if EntityResolver.normalize(name)
         }
 
         self._character_display_names = {
             EntityResolver.normalize(name): str(name).strip()
-            for name in (character_names or set())
+            for name in names_source
             if EntityResolver.normalize(name)
+        }
+        self._character_ids_by_name = {
+            EntityResolver.normalize(str(item.get("name", "") or "")): str(item.get("character_id", "") or "").strip()
+            for item in payloads
+            if EntityResolver.normalize(str(item.get("name", "") or ""))
+            and str(item.get("character_id", "") or "").strip()
+        }
+        self._character_names_by_id = {
+            str(item.get("character_id", "") or "").strip(): str(item.get("name", "") or "").strip()
+            for item in payloads
+            if str(item.get("character_id", "") or "").strip()
+            and str(item.get("name", "") or "").strip()
         }
 
     # ============================================================
@@ -625,6 +647,7 @@ class CinematicCompiler:
                             [],
                         )
                     ),
+                    "character_ids": self._list(scene.get("character_ids", [])),
                     "location": location,
                     "action": description,
                     "camera_shot": template[
@@ -720,19 +743,36 @@ class CinematicCompiler:
             shot
         )
 
+        raw_character_ids = self._list(shot.get("character_ids", []))
+        if raw_character_ids and self._character_names_by_id:
+            unknown_ids = [cid for cid in raw_character_ids if cid not in self._character_names_by_id]
+            if unknown_ids:
+                raise ValueError(
+                    "Cinematic shot contains unknown character_ids: " + ", ".join(unknown_ids)
+                )
         scene_characters = self._list(
             scene.get(
                 "characters",
                 [],
             )
         )
+        if not scene_characters:
+            scene_characters = [
+                self._character_names_by_id[cid]
+                for cid in self._list(scene.get("character_ids", []))
+                if cid in self._character_names_by_id
+            ]
+        shot_characters = self._list(shot.get("characters", []))
+        if not shot_characters:
+            shot_characters = [
+                self._character_names_by_id[cid]
+                for cid in raw_character_ids
+                if cid in self._character_names_by_id
+            ]
 
         characters = (
             self._canonical_characters(
-                shot.get(
-                    "characters",
-                    [],
-                ),
+                shot_characters,
                 scene_characters,
             )
         )
@@ -740,7 +780,22 @@ class CinematicCompiler:
         self._validate_characters(
             characters
         )
-
+        compiled_character_ids: list[str] = []
+        if raw_character_ids:
+            compiled_name_keys = {EntityResolver.normalize(name) for name in characters}
+            for cid in raw_character_ids:
+                mapped_name = self._character_names_by_id.get(cid, "")
+                if mapped_name and EntityResolver.normalize(mapped_name) not in compiled_name_keys:
+                    raise ValueError(
+                        f"Cinematic shot character_id {cid!r} does not match compiled characters {characters!r}."
+                    )
+                if cid not in compiled_character_ids:
+                    compiled_character_ids.append(cid)
+        else:
+            for name in characters:
+                cid = self._character_ids_by_name.get(EntityResolver.normalize(name), "")
+                if cid and cid not in compiled_character_ids:
+                    compiled_character_ids.append(cid)
         shot_id = self._string(
             shot.get(
                 "shot_id"
@@ -785,6 +840,9 @@ class CinematicCompiler:
 
             "characters":
                 characters,
+
+            "character_ids":
+                compiled_character_ids,
 
             "location":
                 location,

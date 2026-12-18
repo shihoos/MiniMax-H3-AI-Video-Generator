@@ -403,7 +403,7 @@ class QwenDirectorDialogueMixin:
 
         def _speaker_key(event: dict) -> str:
             raw = str(
-                event.get("speaker", event.get("speaker_name", "")) or ""
+                event.get("speaker_id") or event.get("speaker", event.get("speaker_name", "")) or ""
             ).strip()
             normalized = EntityResolver.normalize(raw)
             return alias_map.get(normalized, normalized)
@@ -661,6 +661,7 @@ class QwenDirectorDialogueMixin:
                     "text": key or cls._dialogue_anchor_key(source_display),
                     "display": source_display,
                     "source_speakers": {canonical_speaker},
+                    "speaker_id": str(item.get("speaker_id", "") or "").strip(),
                     "start": start,
                     "end": end,
                     "semantic": True,
@@ -715,9 +716,21 @@ class QwenDirectorDialogueMixin:
             if isinstance(value, dict) and str(value.get("name", "")).strip()
         ]
         alias_map = EntityResolver.character_display_alias_map(characters)
-        display_by_norm = {
-            EntityResolver.normalize(name): name for name in allowed_names if EntityResolver.normalize(name)
+        speaker_identity = EntityResolver.character_identity_index(characters)
+        id_by_key = {
+            key: str(item.get("character_id", "") or "").strip()
+            for key, item in speaker_identity.get("by_key", {}).items()
+            if isinstance(item, dict) and str(item.get("character_id", "") or "").strip()
         }
+
+        def resolve_speaker_id(value: str, speaker: str = "") -> str:
+            raw_key = EntityResolver.normalize(value)
+            if raw_key and raw_key in id_by_key:
+                return id_by_key[raw_key]
+            if speaker:
+                resolved_speaker = resolve_speaker(speaker)
+                return id_by_key.get(EntityResolver.normalize(resolved_speaker), "")
+            return ""
 
         def resolve_speaker(value: str) -> str:
             raw = str(value or "").strip()
@@ -726,9 +739,6 @@ class QwenDirectorDialogueMixin:
             resolved = EntityResolver.resolve_character_name(raw, characters, alias_map=alias_map)
             if resolved:
                 return resolved
-            key = EntityResolver.normalize(raw)
-            if key in display_by_norm:
-                return display_by_norm[key]
             return raw
 
         spoken_segments = self._extract_story_spoken_segments(
@@ -817,7 +827,19 @@ class QwenDirectorDialogueMixin:
                 if not speaker or not text:
                     continue
                 repaired = dict(event)
-                canonical = resolve_speaker(speaker)
+                raw_speaker_id = str(event.get("speaker_id", "") or "").strip()
+                if raw_speaker_id:
+                    bound = EntityResolver.resolve_character_item(raw_speaker_id, characters)
+                    if isinstance(bound, dict):
+                        canonical = str(bound.get("name", "") or "").strip()
+                        repaired["speaker_id"] = str(bound.get("character_id", "") or "").strip()
+                    else:
+                        canonical = resolve_speaker(speaker)
+                else:
+                    canonical = resolve_speaker(speaker)
+                    bound_id = resolve_speaker_id("", canonical)
+                    if bound_id:
+                        repaired["speaker_id"] = bound_id
                 if canonical != speaker:
                     self._record_recovery(
                         "dialogue_speaker_canonicalized",
@@ -866,8 +888,12 @@ class QwenDirectorDialogueMixin:
             canonical_speaker = resolve_speaker(source_speakers[0] if source_speakers else "")
             if not canonical_speaker:
                 continue
+            restored_speaker_id = resolve_speaker_id(
+                str(segment.get("speaker_id", "") or ""), canonical_speaker
+            )
             restored_event = {
                 "speaker": canonical_speaker,
+                **({"speaker_id": restored_speaker_id} if restored_speaker_id else {}),
                 "text": display,
                 "continues_from_previous_shot": False,
                 "continues_to_next_shot": False,
@@ -1195,6 +1221,7 @@ class QwenDirectorDialogueMixin:
                     continue
                 used_ids.add(dialogue_id)
                 expanded_events.append({
+                    **({"speaker_id": str(source.get("speaker_id", "") or "").strip()} if str(source.get("speaker_id", "") or "").strip() else {}),
                     "speaker": str(source["speaker"]),
                     "text": str(source["text"]),
                     "delivery": str(source.get("delivery", "in_person") or "in_person"),

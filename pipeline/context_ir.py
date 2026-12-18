@@ -361,8 +361,10 @@ class H3ContextIRCompiler:
         shot: dict[str, Any],
         refs: list[dict[str, Any]],
     ) -> str:
-        names = [cls._clean(v) for v in (shot.get("characters", []) or []) if cls._clean(v)]
         characters = [c for c in (plan.get("characters", []) or []) if isinstance(c, dict)]
+        names = [cls._clean(v) for v in (shot.get("character_ids", []) or []) if cls._clean(v)]
+        if not names:
+            names = [cls._clean(v) for v in (shot.get("characters", []) or []) if cls._clean(v)]
         refs_by_owner: dict[str, list[dict[str, Any]]] = {}
         for ref in refs:
             owner = cls._clean(ref.get("character_name") or ref.get("character_id"))
@@ -383,6 +385,7 @@ class H3ContextIRCompiler:
 
         for name in names:
             character = cls._find_character(plan, name)
+            display_name = cls._clean(character.get("name")) or name
             appearance = character.get("appearance", {}) if isinstance(character.get("appearance"), dict) else {}
             clothing = character.get("clothing", {}) if isinstance(character.get("clothing"), dict) else {}
             details = [
@@ -408,7 +411,7 @@ class H3ContextIRCompiler:
             if visual_refs:
                 subject_index += 1
                 subject_label = f"<Subject {subject_index}>"
-                sentence = f"{subject_label} is {name}"
+                sentence = f"{subject_label} is {display_name}"
                 if details:
                     sentence += ", " + ", ".join(details)
                 sentence += "."
@@ -417,18 +420,18 @@ class H3ContextIRCompiler:
                     defined_reference_labels.add(ref["label"])
                     if ref["media_type"] == "picture":
                         lines.append(
-                            f"{ref['label']} is the visual identity or appearance reference for {name}; "
+                            f"{ref['label']} is the visual identity or appearance reference for {display_name}; "
                             f"its role is {ref['role']}, with a {ref['relationship']} relationship."
                         )
                     else:
                         lines.append(
-                            f"{ref['label']} is the temporal or motion reference for {name}; "
+                            f"{ref['label']} is the temporal or motion reference for {display_name}; "
                             f"its role is {ref['role']}, with a {ref['relationship']} relationship."
                         )
             elif details:
                 # Unreferenced subjects remain ordinary textual subjects rather than
                 # inventing a reference-backed <Subject N> label.
-                sentence = f"{name} is " + ", ".join(details) + "."
+                sentence = f"{display_name} is " + ", ".join(details) + "."
                 lines.append(sentence)
 
             if identity_keys & speaker_keys:
@@ -447,12 +450,12 @@ class H3ContextIRCompiler:
                         raw_candidates.append(raw)
                 speaker_id = next((speaker_map.get(raw, "") for raw in raw_candidates if speaker_map.get(raw)), "")
                 if speaker_id:
-                    lines.append(f"{name} is the speaker identified as ({speaker_id}) for dialogue in this shot.")
+                    lines.append(f"{display_name} is the speaker identified as ({speaker_id}) for dialogue in this shot.")
 
             for ref in audio_refs:
                 defined_reference_labels.add(ref["label"])
                 lines.append(
-                    f"{ref['label']} is an audio reference for {name}; its role is {ref['role']}, "
+                    f"{ref['label']} is an audio reference for {display_name}; its role is {ref['role']}, "
                     f"with a {ref['relationship']} relationship."
                 )
 
@@ -751,8 +754,15 @@ class H3ContextIRCompiler:
         )
         setting = ", ".join(x for x in setting_values if x and x.casefold() != "unspecified")
         if setting: lines.append(f"Setting and tone: {setting}.")
-        characters = [cls._clean(x) for x in (shot.get("characters", []) or []) if cls._clean(x)]
-        if characters: lines.append("Characters present: " + ", ".join(dict.fromkeys(characters)) + ".")
+        character_refs = [cls._clean(x) for x in (shot.get("character_ids", []) or []) if cls._clean(x)]
+        if not character_refs:
+            character_refs = [cls._clean(x) for x in (shot.get("characters", []) or []) if cls._clean(x)]
+        character_labels = []
+        for value in character_refs:
+            matched = cls._find_character(plan, value)
+            character_labels.append(cls._clean(matched.get("name")) or value)
+        if character_labels:
+            lines.append("Characters present: " + ", ".join(dict.fromkeys(character_labels)) + ".")
         action = cls._clean(shot.get("detailed_description") or shot.get("visual_prompt") or shot.get("action"))
         instruction = cls._clean(shot.get("context_ir_instruction"))
         if action: lines.append(f"Desired visual action: {action}")

@@ -16,7 +16,7 @@ from planner.config import (
     STORY_TARGET_WORDS, STORY_WORDS_PER_SCENE, STORY_WRITER_WORDS_PER_SCENE,
 )
 from planner.entity_resolver import EntityResolver
-from planner.story_blueprint_schema import PLOT_FIELD_LABELS, blueprint_response_format, parse_blueprint_json
+from planner.story_blueprint_schema import PLOT_FIELD_LABELS, blueprint_response_format, normalize_surface, parse_blueprint_json
 from planner.story_contracts import CONTRACTS_REVISION, StoryPlan, _fields_and_beats, audit_story_against_blueprint, build_plan, parse_cast, parse_scene_state, split_contract_findings, structural_finding, advisory_finding, validate_blueprint_state_contract, story_scene_blocks
 from planner.story_semantic_audit import format_story_audit_feedback, story_audit_schema, story_audit_system_prompt, validate_entity_assessments, validate_story_audit_result, validate_story_audit_coverage
 
@@ -790,9 +790,108 @@ class QwenDirectorStoryMixin:
         paragraphs, boundary_errors = story_scene_blocks(story, DIRECTOR_STORY_SCENES)
         if boundary_errors:
             raise RuntimeError("Qwen semantic story audit could not map story scene blocks: " + "; ".join(boundary_errors))
+        cast_records_data = [item for item in (plan_data.get("cast", []) or []) if isinstance(item, dict)]
+        state_events_data = [item for item in (plan_data.get("state_events", []) or []) if isinstance(item, dict)]
+        pair_records_data = [item for item in (plan_data.get("setup_payoff_map", []) or []) if isinstance(item, dict)]
+        registry_records_data = [item for item in (plan_data.get("entity_registry", []) or []) if isinstance(item, dict)]
+        all_cast_ids = [str(item.get("character_id", "") or "").strip() for item in cast_records_data if str(item.get("character_id", "") or "").strip()]
+        all_entity_ids = [str(item.get("entity_id", "") or "").strip() for item in registry_records_data if str(item.get("entity_id", "") or "").strip()]
+
+        def assignment_for(assigned: list[int]) -> dict:
+            assigned_set = set(assigned)
+            event_indices = [
+                index for index, event in enumerate(state_events_data)
+                if int(event.get("scene", 0) or 0) in assigned_set
+            ]
+            payoff_indices = [
+                index for index, pair in enumerate(pair_records_data)
+                if int(pair.get("plant_scene", 0) or 0) in assigned_set
+                or int(pair.get("payoff_scene", 0) or 0) in assigned_set
+            ]
+            assigned_event_surfaces = set()
+            for index in event_indices:
+                event = state_events_data[index]
+                for key in ("entity", "actor"):
+                    value = normalize_surface(event.get(key))
+                    if value:
+                        assigned_event_surfaces.add(value)
+            character_ids: list[str] = []
+            for item in cast_records_data:
+                cid = str(item.get("character_id", "") or "").strip()
+                if not cid:
+                    continue
+                surfaces = {
+                    normalize_surface(surface)
+                    for surface in [cid, item.get("name"), *(item.get("aliases", []) or [])]
+                    if normalize_surface(surface)
+                }
+                scene_numbers = {
+                    int(v) for v in (item.get("on_screen_scenes", []) or [])
+                    if isinstance(v, int) and not isinstance(v, bool)
+                }
+                if (
+                    scene_numbers & assigned_set
+                    or bool(surfaces & assigned_event_surfaces)
+                    or (not scene_numbers and 1 in assigned_set)
+                ):
+                    character_ids.append(cid)
+            # A character with no on-screen scene and no event reference still needs coverage in one part.
+            if 1 in assigned_set:
+                for cid in all_cast_ids:
+                    if cid not in character_ids:
+                        item = next(
+                            (entry for entry in cast_records_data if str(entry.get("character_id", "") or "").strip() == cid),
+                            {},
+                        )
+                        scene_numbers = {
+                            int(v) for v in (item.get("on_screen_scenes", []) or [])
+                            if isinstance(v, int) and not isinstance(v, bool)
+                        }
+                        if not scene_numbers:
+                            character_ids.append(cid)
+            entity_ids: list[str] = []
+            for item in registry_records_data:
+                entity_id = str(item.get("entity_id", "") or "").strip()
+                if not entity_id:
+                    continue
+                surfaces = {
+                    normalize_surface(surface)
+                    for surface in [entity_id, item.get("canonical_name"), *(item.get("aliases", []) or [])]
+                    if normalize_surface(surface)
+                }
+                evidence_scenes = {
+                    int(entry.get("scene", 0) or 0)
+                    for entry in (item.get("evidence", []) or [])
+                    if isinstance(entry, dict)
+                }
+                if evidence_scenes & assigned_set or bool(surfaces & assigned_event_surfaces):
+                    entity_ids.append(entity_id)
+            if 1 in assigned_set:
+                for entity_id in all_entity_ids:
+                    if entity_id in entity_ids:
+                        continue
+                    item = next(
+                        (entry for entry in registry_records_data if str(entry.get("entity_id", "") or "").strip() == entity_id),
+                        {},
+                    )
+                    evidence_scenes = {
+                        int(entry.get("scene", 0) or 0)
+                        for entry in (item.get("evidence", []) or [])
+                        if isinstance(entry, dict)
+                    }
+                    if not (evidence_scenes & {int(n) for n in range(1, DIRECTOR_STORY_SCENES + 1)}):
+                        entity_ids.append(entity_id)
+            return {
+                "scene_numbers": sorted(assigned),
+                "character_ids": sorted(set(character_ids)),
+                "state_event_indices": sorted(set(event_indices)),
+                "setup_payoff_indices": sorted(set(payoff_indices)),
+                "entity_ids": sorted(set(entity_ids)),
+            }
 
         def audit_part(assigned_scenes: list[int], part_index: int, parts_total: int):
             assigned = sorted(int(v) for v in assigned_scenes)
+            assignment = assignment_for(assigned)
             story_assigned = "\n\n".join(
                 f"[[SCENE_{number:02d}]] {paragraphs[number - 1]}" for number in assigned
             )
@@ -803,6 +902,9 @@ class QwenDirectorStoryMixin:
                     "part": part_index,
                     "parts": parts_total,
                     "scenes": assigned,
+                    **{key: assignment[key] for key in (
+                        "character_ids", "state_event_indices", "setup_payoff_indices", "entity_ids",
+                    )},
                 },
                 "completed_story": story_assigned,
             }
@@ -831,6 +933,10 @@ class QwenDirectorStoryMixin:
                     in_scope.append(finding)
             coverage_ok, coverage_issues, coverage = validate_story_audit_coverage(
                 result, plan_data, DIRECTOR_STORY_SCENES, assigned,
+                assigned_character_ids=assignment["character_ids"],
+                assigned_state_event_indices=assignment["state_event_indices"],
+                assigned_setup_payoff_indices=assignment["setup_payoff_indices"],
+                assigned_entity_ids=assignment["entity_ids"],
             )
             if not coverage_ok:
                 raise RuntimeError("Qwen semantic audit coverage invalid: " + "; ".join(coverage_issues))
@@ -925,10 +1031,13 @@ class QwenDirectorStoryMixin:
             "character_ids": sorted({c for part in parts for c in part["coverage"]["character_ids"]}),
             "state_event_indices": sorted({i for part in parts for i in part["coverage"]["state_event_indices"]}),
             "setup_payoff_indices": sorted({i for part in parts for i in part["coverage"]["setup_payoff_indices"]}),
+            "entity_ids": sorted({e for part in parts for e in part["coverage"].get("entity_ids", [])}),
         }
         merged_result = {"coverage": merged_coverage}
         coverage_ok, coverage_issues, _coverage = validate_story_audit_coverage(
             merged_result, plan_data, DIRECTOR_STORY_SCENES, all_scenes,
+            assigned_character_ids=all_cast_ids,
+            assigned_entity_ids=all_entity_ids,
         )
         if not coverage_ok:
             self._last_story_semantic_audit = {

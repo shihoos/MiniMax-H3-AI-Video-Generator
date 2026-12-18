@@ -371,20 +371,18 @@ class QwenDirectorCriticMixin:
         return critique
 
     def critique_plan(self, *, mode: str, user_input: str, plan: dict) -> dict | None:
-        """Run the read-only cinematic critique when the shared feature setting enables it.
+        """Run the mandatory read-only cinematic critique with bounded scene-window fallback.
 
-        H3_DIRECTOR_CRITIQUE is the preferred explicit override; H3_DIRECTOR_CRITIC
-        remains a legacy override, followed by the runtime manifest default.
+        The full unabridged story is always the primary evidence. If it cannot fit the
+        context or a response is truncated/incomplete, adjacent scene windows are
+        audited separately. Every window must explicitly confirm its assigned scene and
+        shot IDs; a merged critique is accepted only when the deterministic coverage
+        manifest proves every scene and shot was reviewed. Any failure is fatal.
         """
         if not director_critic_enabled():
-            print(
-                "[QWEN] director_critique skipped (set H3_DIRECTOR_CRITIQUE=1 to enable)",
-                flush=True,
+            raise RuntimeError(
+                "Director critique is mandatory production verification, but the runtime feature is disabled."
             )
-            self._print_qwen_summary("FINAL")
-            # None is intentional: ProductionOrchestrator will not attach an empty
-            # critique or needlessly recompile the same shots after a skipped review.
-            return None
         system_prompt = """
     You audit a film production plan against its story. Check each item and report only defects you
     can point to.
@@ -402,7 +400,8 @@ class QwenDirectorCriticMixin:
       relevant sentence before reporting a continuity defect.
 
     CHECKS
-    1. ROSTER: compare the structured `roster`, scene `characters`, and shot `characters` arrays directly.
+    1. ROSTER: compare the structured `roster`, scene `character_ids`/`characters`, and shot `character_ids`/`characters`
+       arrays directly. character_ids are authoritative identity keys; display names are presentation only.
        A scene character may appear in only the shots where they are visible; do not require every scene character in every shot.
        A remote/off-screen speaker is not a visible character. Never report a roster mismatch unless the actual arrays show it.
     2. FIDELITY: each shot `action` and `visual_prompt` must depict events that happen in the story
@@ -419,12 +418,18 @@ class QwenDirectorCriticMixin:
        when the same physical action is repeated; identify both shot_ids and quote both action fields. A patch may refine the later shot only by selecting another
        reaction, evidence detail, or state change already supported by the story/scene; never invent an event.
 
+    COVERAGE CONTRACT
+    - `critique_assignment` names the exact scene_ids and shot_ids assigned to this critique window.
+    - `coverage.scene_ids` must equal the assigned scene_ids and `coverage.shot_ids` must equal the assigned shot_ids.
+      Never omit an assigned item or claim an item assigned to another window.
+    - An incomplete or mismatched coverage object is an invalid critique.
+
     OUTPUT RULES
     - overall_score is 1 (unusable) to 10 (no defects).
     - status is "review" if there is at least one finding, otherwise "pass".
-    - Report at most 3 findings, 3 shot_findings, and 1 shot_patch. Use `findings` for story/scene-level defects
-      and `shot_findings` for shot-specific defects; never duplicate one shot defect in both arrays. Merge repeats
-      of the same defect into ONE finding. Keep each finding concise. Never return a patch identical to the current field.
+    - Use `findings` for story/scene-level defects and `shot_findings` for shot-specific defects; never duplicate
+      one shot defect in both arrays. Merge repeats of the same defect into ONE finding. Keep each finding concise.
+      Never return a patch identical to the current field.
     - Every finding names a shot_id or scene_id and states one actionable defect concisely; include only the short evidence quote needed to prove it.
     - Add a shot_patch only for a defect in checks 2, 3, 5, or 6. Patch only `action`, `camera_shot`,
       `camera_movement`, `lens_and_depth_of_field`, `composition_notes`, `mood`, `visual_prompt`,
@@ -432,10 +437,12 @@ class QwenDirectorCriticMixin:
       ids, characters, timing, lighting, color_temperature, or continuity. If no concrete defect exists,
       return empty arrays.
     """.strip()
+
         def _slim_shot(shot: dict) -> dict:
             return {
                 "shot_id": str(shot.get("shot_id", "") or ""),
                 "scene_id": str(shot.get("scene_id", "") or ""),
+                "character_ids": list(shot.get("character_ids", []) or []),
                 "camera_shot": str(shot.get("camera_shot", "") or ""),
                 "camera_movement": str(shot.get("camera_movement", "") or ""),
                 "lighting": str(shot.get("lighting", "") or ""),
@@ -446,7 +453,8 @@ class QwenDirectorCriticMixin:
                 "visual_prompt": str(shot.get("visual_prompt", "") or "")[:180],
                 "action": str(shot.get("action", "") or "")[:180],
                 "dialogue_events": [
-                    {"speaker": str(event.get("speaker", "") or ""),
+                    {"speaker_id": str(event.get("speaker_id", "") or ""),
+                     "speaker": str(event.get("speaker", "") or ""),
                      "text": str(event.get("text", "") or "")[:100]}
                     for event in (shot.get("dialogue_events", []) or [])
                     if isinstance(event, dict)
@@ -460,115 +468,256 @@ class QwenDirectorCriticMixin:
                 "description": str(scene.get("description", "") or "")[:160],
                 "scene_objective": str(scene.get("scene_objective", "") or "")[:100],
                 "location": str(scene.get("location", "") or ""),
+                "character_ids": list(scene.get("character_ids", []) or []),
                 "characters": scene.get("characters", []) or [],
             }
 
-        # The entire source story is mandatory evidence. Only derived shot metadata is compacted.
-        compact = {
-            "mode": mode,
-            "story": str(plan.get("story", user_input) or ""),
-            "roster": [
-                str(c.get("name", "") or "").strip()
-                for c in (plan.get("characters", []) or [])
-                if isinstance(c, dict) and str(c.get("name", "") or "").strip()
-            ],
-            "scenes": [
-                _slim_scene(scene)
-                for scene in (plan.get("scenes", []) or [])
-                if isinstance(scene, dict)
-            ],
-            "shots": [
-                _slim_shot(shot)
-                for shot in (plan.get("shots", []) or [])
-                if isinstance(shot, dict)
-            ],
+        scenes = [scene for scene in (plan.get("scenes", []) or []) if isinstance(scene, dict)]
+        shots = [shot for shot in (plan.get("shots", []) or []) if isinstance(shot, dict)]
+        if not scenes or not shots:
+            raise RuntimeError("Director critique requires canonical scenes and shots.")
+        scene_order = {
+            str(scene.get("scene_id", "") or "").strip(): index
+            for index, scene in enumerate(scenes)
+            if str(scene.get("scene_id", "") or "").strip()
         }
-        user_payload = json.dumps(compact, ensure_ascii=False, separators=(",", ":"))
-        # Use the same rendered chat-template token counter as generation. If needed, compact
-        # only derived metadata; never truncate, summarize, or drop the source story.
-        prompt_tokens, available_completion = self._available_output_tokens(
-            system_prompt, user_payload, minimum_completion=700, enable_thinking=False,
-        )
-        critic_completion = min(1400, int(available_completion))
-        if critic_completion < 700:
-            raise RuntimeError(
-                "Director critic cannot fit the full unabridged story plus the minimum safe completion "
-                f"in the {int(DIRECTOR_N_CTX)}-token context (prompt={prompt_tokens}, available={available_completion})."
-            )
-        print(
-            f"[DIRECTOR] critic_context full_story_chars={len(compact['story'])} "
-            f"prompt_tokens={prompt_tokens}/{int(DIRECTOR_N_CTX)} completion={critic_completion}; "
-            "shot metadata compacted, story preserved",
-            flush=True,
-        )
-        from planner.qwen_director_prompts import CAMERA_MOVEMENT_OPTIONS, CAMERA_SHOT_OPTIONS
-        schema = {
-            "type": "object",
-            "additionalProperties": False,
-            "properties": {
-                "overall_score": {"type": "number"},
-                "status": {"type": "string", "enum": ["pass", "review"]},
-                "findings": {"type": "array", "maxItems": 3, "items": {"type": "string", "maxLength": 280}},
-                "shot_findings": {
+        shots_by_scene: dict[str, list[dict]] = {}
+        for shot in shots:
+            shots_by_scene.setdefault(str(shot.get("scene_id", "") or "").strip(), []).append(shot)
+        story_text = str(plan.get("story", user_input) or "")
+        story_paragraphs = [part.strip() for part in re.split(r"\n\s*\n+", story_text) if part.strip()]
+
+        roster = []
+        for character in (plan.get("characters", []) or []):
+            if not isinstance(character, dict):
+                continue
+            name = str(character.get("name", "") or "").strip()
+            cid = str(character.get("character_id", "") or "").strip()
+            if name or cid:
+                roster.append({"character_id": cid, "name": name})
+
+        def _story_for_scene_ids(scene_ids: list[str]) -> str:
+            if len(story_paragraphs) == len(scenes):
+                selected = []
+                for scene_id in scene_ids:
+                    index = scene_order.get(scene_id)
+                    if index is not None:
+                        selected.append(story_paragraphs[index])
+                if selected:
+                    return "\n\n".join(selected)
+            return story_text
+
+        def _critic_schema(expected_scene_ids: list[str], expected_shot_ids: list[str]) -> dict:
+            from planner.qwen_director_prompts import CAMERA_MOVEMENT_OPTIONS, CAMERA_SHOT_OPTIONS
+            def coverage_array(values: list[str]) -> dict:
+                item = {"type": "string"}
+                if values:
+                    item["enum"] = list(values)
+                return {
                     "type": "array",
-                    "maxItems": 3,
-                    "items": {
+                    "minItems": len(values),
+                    "maxItems": len(values),
+                    "items": item,
+                }
+            return {
+                "type": "object",
+                "additionalProperties": False,
+                "properties": {
+                    "coverage": {
                         "type": "object",
                         "additionalProperties": False,
                         "properties": {
-                            "shot_id": {"type": "string"},
-                            "severity": {"type": "string", "enum": ["info", "warning", "critical"]},
-                            "finding": {"type": "string", "maxLength": 280},
+                            "scene_ids": coverage_array(expected_scene_ids),
+                            "shot_ids": coverage_array(expected_shot_ids),
                         },
-                        "required": ["shot_id", "severity", "finding"],
+                        "required": ["scene_ids", "shot_ids"],
                     },
-                },
-                "recommended_focus": {"type": "array", "maxItems": 3, "items": {"type": "string", "maxLength": 120}},
-                "shot_patches": {
-                    "type": "array",
-                    "maxItems": 1,
-                    "items": {
-                        "type": "object",
-                        "additionalProperties": False,
-                        "properties": {
-                            "shot_id": {"type": "string"},
-                            "patch": {
-                                "type": "object",
-                                "additionalProperties": False,
-                                "properties": {
-                                    "action": {"type": "string"},
-                                    "camera_shot": {"type": "string", "enum": list(CAMERA_SHOT_OPTIONS), "maxLength": 24},
-                                    "camera_movement": {"type": "string", "enum": list(CAMERA_MOVEMENT_OPTIONS), "maxLength": 12},
-                                    "lens_and_depth_of_field": {"type": "string"},
-                                    "composition_notes": {"type": "string"},
-                                    "mood": {"type": "string"},
-                                    "visual_prompt": {"type": "string"},
-                                    "overall_soundscape": {"type": "string"},
-                                    "non_diegetic_music": {"type": "string"},
+                    "overall_score": {"type": "number"},
+                    "status": {"type": "string", "enum": ["pass", "review"]},
+                    "findings": {"type": "array", "items": {"type": "string"}},
+                    "shot_findings": {
+                        "type": "array",
+                        "items": {
+                            "type": "object",
+                            "additionalProperties": False,
+                            "properties": {
+                                "shot_id": {"type": "string"},
+                                "severity": {"type": "string", "enum": ["info", "warning", "critical"]},
+                                "finding": {"type": "string"},
+                            },
+                            "required": ["shot_id", "severity", "finding"],
+                        },
+                    },
+                    "recommended_focus": {"type": "array", "items": {"type": "string"}},
+                    "shot_patches": {
+                        "type": "array",
+                        "items": {
+                            "type": "object",
+                            "additionalProperties": False,
+                            "properties": {
+                                "shot_id": {"type": "string"},
+                                "patch": {
+                                    "type": "object",
+                                    "additionalProperties": False,
+                                    "properties": {
+                                        "action": {"type": "string"},
+                                        "camera_shot": {"type": "string", "enum": list(CAMERA_SHOT_OPTIONS)},
+                                        "camera_movement": {"type": "string", "enum": list(CAMERA_MOVEMENT_OPTIONS)},
+                                        "lens_and_depth_of_field": {"type": "string"},
+                                        "composition_notes": {"type": "string"},
+                                        "mood": {"type": "string"},
+                                        "visual_prompt": {"type": "string"},
+                                        "overall_soundscape": {"type": "string"},
+                                        "non_diegetic_music": {"type": "string"},
+                                    },
                                 },
                             },
+                            "required": ["shot_id", "patch"],
                         },
-                        "required": ["shot_id", "patch"],
                     },
                 },
-            },
-            "required": ["overall_score", "status", "findings", "shot_findings", "recommended_focus", "shot_patches"],
-        }
-        try:
+                "required": ["coverage", "overall_score", "status", "findings", "shot_findings", "recommended_focus", "shot_patches"],
+            }
+
+        def _validate_coverage(result: dict, expected_scene_ids: list[str], expected_shot_ids: list[str]) -> None:
+            coverage = result.get("coverage") if isinstance(result, dict) else None
+            if not isinstance(coverage, dict):
+                raise RuntimeError("critic response is missing its mandatory coverage manifest")
+            raw_scenes = coverage.get("scene_ids")
+            raw_shots = coverage.get("shot_ids")
+            if not isinstance(raw_scenes, list) or not isinstance(raw_shots, list):
+                raise RuntimeError("critic coverage manifest has an invalid shape")
+            if sorted(str(v) for v in raw_scenes) != sorted(expected_scene_ids):
+                raise RuntimeError(
+                    f"critic coverage scene_ids {raw_scenes!r} do not equal assigned {expected_scene_ids!r}"
+                )
+            if sorted(str(v) for v in raw_shots) != sorted(expected_shot_ids):
+                raise RuntimeError(
+                    f"critic coverage shot_ids {raw_shots!r} do not equal assigned {expected_shot_ids!r}"
+                )
+
+        windows: list[dict] = []
+
+        def _run_window(scene_ids: list[str], part_number: int, parts_total: int) -> dict:
+            scene_ids = [sid for sid in scene_ids if sid in scene_order]
+            window_shots = [
+                shot for scene_id in scene_ids for shot in shots_by_scene.get(scene_id, [])
+            ]
+            expected_shot_ids = [str(shot.get("shot_id", "") or "").strip() for shot in window_shots]
+            compact = {
+                "mode": mode,
+                "story": _story_for_scene_ids(scene_ids),
+                "roster": roster,
+                "critique_assignment": {
+                    "part": part_number,
+                    "parts": parts_total,
+                    "scene_ids": scene_ids,
+                    "shot_ids": expected_shot_ids,
+                },
+                "scenes": [_slim_scene(scene) for scene in scenes if str(scene.get("scene_id", "") or "").strip() in set(scene_ids)],
+                "shots": [_slim_shot(shot) for shot in window_shots],
+            }
+            payload_text = json.dumps(compact, ensure_ascii=False, separators=(",", ":"))
+            prompt_tokens, available_completion = self._available_output_tokens(
+                system_prompt, payload_text, minimum_completion=700, enable_thinking=False,
+            )
+            critic_completion = min(1400, int(available_completion))
+            if critic_completion < 700:
+                raise RuntimeError(
+                    "Director critic window cannot fit its assigned scenes plus minimum safe completion "
+                    f"in the {int(DIRECTOR_N_CTX)}-token context (prompt={prompt_tokens}, available={available_completion})."
+                )
+            print(
+                f"[DIRECTOR] critic_context part={part_number}/{parts_total} scenes={scene_ids} "
+                f"story_chars={len(compact['story'])} prompt_tokens={prompt_tokens} completion={critic_completion}; "
+                "story preserved without truncation",
+                flush=True,
+            )
             result = self._chat_json(
                 system_prompt,
-                json.dumps(compact, ensure_ascii=False, separators=(",", ":")),
+                payload_text,
                 minimum_completion=300,
                 temperature=0.10,
                 top_p=0.75,
-                call_name="director_critique",
+                call_name="director_critique" if parts_total == 1 else f"director_critique_part_{part_number}_of_{parts_total}",
                 max_completion=critic_completion,
                 json_mode=True,
                 disable_thinking=True,
-                response_schema=schema,
-                seed=self._stage_seed(mode, "production_critique"),
+                response_schema=_critic_schema(scene_ids, expected_shot_ids),
+                seed=self._stage_seed(
+                    mode,
+                    "production_critique" if parts_total == 1 else f"production_critique_{part_number}",
+                ),
             )
-            result = self._reconcile_critique(result, plan)
+            if not isinstance(result, dict):
+                raise RuntimeError("Director critic did not return a JSON object.")
+            _validate_coverage(result, scene_ids, expected_shot_ids)
+            windows.append({
+                "part": part_number,
+                "parts": parts_total,
+                "scene_ids": list(scene_ids),
+                "shot_ids": list(expected_shot_ids),
+                "mode": "full" if parts_total == 1 else "scene_window",
+            })
             return result
+
+        all_scene_ids = [str(scene.get("scene_id", "") or "").strip() for scene in scenes if str(scene.get("scene_id", "") or "").strip()]
+        part_counter = [0]
+
+        def _run_bounded(scene_ids: list[str], parts_total: int) -> list[dict]:
+            part_counter[0] += 1
+            part_number = part_counter[0]
+            try:
+                return [_run_window(scene_ids, part_number, parts_total)]
+            except Exception as exc:
+                if len(scene_ids) <= 1:
+                    raise RuntimeError(
+                        "Director critique failed closed for scene "
+                        f"{scene_ids[0] if scene_ids else 'unknown'}: {type(exc).__name__}: {exc}"
+                    ) from exc
+                middle = len(scene_ids) // 2
+                left = scene_ids[:middle]
+                right = scene_ids[middle:]
+                print(
+                    f"[DIRECTOR] critic window fallback scenes={len(scene_ids)} -> "
+                    f"{len(left)}+{len(right)} reason={type(exc).__name__}: {str(exc)[:160]}",
+                    flush=True,
+                )
+                return _run_bounded(left, parts_total + 1) + _run_bounded(right, parts_total + 1)
+
+        try:
+            parts = _run_bounded(all_scene_ids, 1)
+            merged = {
+                "overall_score": min(float(part.get("overall_score", 0) or 0) for part in parts),
+                "status": "review" if any(str(part.get("status", "")) == "review" for part in parts) else "pass",
+                "findings": [],
+                "shot_findings": [],
+                "recommended_focus": [],
+                "shot_patches": [],
+            }
+            for part in parts:
+                merged["findings"].extend(str(item) for item in (part.get("findings", []) or []) if str(item).strip())
+                merged["shot_findings"].extend(
+                    dict(item) for item in (part.get("shot_findings", []) or []) if isinstance(item, dict)
+                )
+                merged["recommended_focus"].extend(str(item) for item in (part.get("recommended_focus", []) or []) if str(item).strip())
+                merged["shot_patches"].extend(
+                    dict(item) for item in (part.get("shot_patches", []) or []) if isinstance(item, dict)
+                )
+            covered_scenes = sorted({sid for window in windows for sid in window["scene_ids"]})
+            covered_shots = sorted({sid for window in windows for sid in window["shot_ids"]})
+            expected_all_shots = sorted(str(shot.get("shot_id", "") or "").strip() for shot in shots if str(shot.get("shot_id", "") or "").strip())
+            if covered_scenes != sorted(all_scene_ids) or covered_shots != expected_all_shots:
+                raise RuntimeError(
+                    "Director critique coverage manifest is incomplete: "
+                    f"scenes={len(covered_scenes)}/{len(all_scene_ids)} shots={len(covered_shots)}/{len(expected_all_shots)}"
+                )
+            merged["critique_coverage"] = {
+                "coverage_verified": True,
+                "scene_ids": covered_scenes,
+                "shot_ids": covered_shots,
+                "windows": list(windows),
+            }
+            return self._reconcile_critique(merged, plan)
         finally:
             self._print_qwen_summary("FINAL")

@@ -16,7 +16,7 @@ import hashlib
 from collections import defaultdict
 from typing import Any, Mapping
 
-STORY_PLAN_SCHEMA_VERSION = "4.0"
+STORY_PLAN_SCHEMA_VERSION = "4.1"
 _EVIDENCE_FIELD_SEPARATOR = "\u241e"
 
 PLOT_TEXT_FIELDS = (
@@ -64,6 +64,7 @@ def entity_registry_schema(scene_count: int) -> dict:
     entity_record = {
         "type": "object",
         "properties": {
+            "entity_id": {"type": "string", "minLength": 1},
             "canonical_name": {"type": "string", "minLength": 1},
             "semantic_type": {"type": "string", "minLength": 1},
             "aliases": {"type": "array", "items": {"type": "string", "minLength": 1}},
@@ -74,7 +75,7 @@ def entity_registry_schema(scene_count: int) -> dict:
             "evidence": {"type": "array", "items": entity_evidence},
         },
         "required": [
-            "canonical_name", "semantic_type", "aliases", "entity_class", "embodiment",
+            "entity_id", "canonical_name", "semantic_type", "aliases", "entity_class", "embodiment",
             "classification_status", "description", "evidence",
         ],
         "additionalProperties": False,
@@ -151,12 +152,13 @@ def blueprint_json_schema(scene_count: int) -> dict:
     payoff_item = {
         "type": "object",
         "properties": {
+            "pair_id": text(),
             "plant_scene": {"type": "integer", "minimum": 1, "maximum": int(scene_count)},
             "plant": text(),
             "payoff_scene": {"type": "integer", "minimum": 1, "maximum": int(scene_count)},
             "payoff": text(),
         },
-        "required": ["plant_scene", "plant", "payoff_scene", "payoff"],
+        "required": ["pair_id", "plant_scene", "plant", "payoff_scene", "payoff"],
         "additionalProperties": False,
     }
     properties = {"cast": {"type": "array", "items": cast_item}, "protagonist": text()}
@@ -167,6 +169,7 @@ def blueprint_json_schema(scene_count: int) -> dict:
     state_event = {
         "type": "object",
         "properties": {
+            "state_event_id": text(),
             "scene": {"type": "integer", "minimum": 1, "maximum": int(scene_count)},
             "kind": {"type": "string", "minLength": 1},
             "entity": text(),
@@ -176,7 +179,7 @@ def blueprint_json_schema(scene_count: int) -> dict:
             "cause": text(),
             "declared_kind": {"type": "string"},
         },
-        "required": ["scene", "kind", "entity", "actor", "from_state", "to_state", "cause"],
+        "required": ["state_event_id", "scene", "kind", "entity", "actor", "from_state", "to_state", "cause"],
         "additionalProperties": False,
     }
     properties["state_events"] = {"type": "array", "items": state_event}
@@ -625,8 +628,8 @@ EVIDENCE_FIELDS = frozenset({
 
 
 def normalize_surface(value: Any) -> str:
-    """Normalization for identity matching only; never used to infer semantic type."""
-    return re.sub(r"\s+", " ", str(value or "")).strip().casefold()
+    """Normalization for exact identity matching only; never infers semantic type."""
+    return " ".join(str(value or "").split()).casefold()
 
 
 def _strings(value: Any) -> list[str]:
@@ -759,6 +762,12 @@ def normalize_entity_registry(data: Mapping[str, Any], scene_count: int) -> tupl
         if not name:
             warnings.append(f"ENTITY_REGISTRY_MALFORMED: entity_registry[{index}] has no canonical_name")
             continue
+        raw_entity_id = re.sub(r"\s+", " ", str(raw.get("entity_id", "") or "")).strip()
+        if not raw_entity_id:
+            warnings.append(
+                f"ENTITY_ID_MISSING: entity_registry[{index}] {name!r} has no stable Qwen entity_id; "
+                "a deterministic plan-local diagnostic ID was assigned"
+            )
         declared_class = str(raw.get("entity_class", "unresolved") or "unresolved").strip().casefold()
         semantic_type = re.sub(r"\s+", " ", str(raw.get("semantic_type", "") or "")).strip()
         embodiment = str(raw.get("embodiment", "uncertain") or "uncertain").strip().casefold()
@@ -816,6 +825,7 @@ def normalize_entity_registry(data: Mapping[str, Any], scene_count: int) -> tupl
             effective = "unresolved"
             status = "uncertain"
         records.append({
+            "entity_id": raw_entity_id,
             "canonical_name": name,
             "aliases": aliases,
             "entity_class": entity_class,
@@ -831,9 +841,9 @@ def normalize_entity_registry(data: Mapping[str, Any], scene_count: int) -> tupl
 
     # Coalesce repeated declarations only when Qwen gave the same type and embodiment.
     # Conflicting declarations remain visible and become uncertain; no type is selected by Python.
-    grouped: dict[str, list[dict[str, Any]]] = defaultdict(list)
+    grouped: dict[tuple[str, str], list[dict[str, Any]]] = defaultdict(list)
     for record in records:
-        grouped[normalize_surface(record["canonical_name"])].append(record)
+        grouped[(normalize_surface(record["canonical_name"]), record.get("entity_id") or "")].append(record)
     coalesced: list[dict[str, Any]] = []
     for key, group in grouped.items():
         if len(group) == 1:
@@ -853,9 +863,10 @@ def normalize_entity_registry(data: Mapping[str, Any], scene_count: int) -> tupl
         merged["aliases"] = list(group[0]["aliases"])
         merged["evidence"] = list(group[0]["evidence"])
         for duplicate in group[1:]:
+            canonical_key = normalize_surface(merged["canonical_name"])
             alias_keys = {normalize_surface(alias) for alias in merged["aliases"]}
             for alias in duplicate["aliases"]:
-                if normalize_surface(alias) not in alias_keys and normalize_surface(alias) != key:
+                if normalize_surface(alias) not in alias_keys and normalize_surface(alias) != canonical_key:
                     merged["aliases"].append(alias)
                     alias_keys.add(normalize_surface(alias))
             merged["evidence"].extend(duplicate["evidence"])
@@ -1021,15 +1032,28 @@ def normalize_entity_registry(data: Mapping[str, Any], scene_count: int) -> tupl
                 records[index]["consistency_status"] = "needs_review"
             warnings.append(f"ENTITY_IDENTITY_AMBIGUOUS: {surface!r} maps to multiple entities; all candidates and Qwen classifications preserved")
 
-    # Assign stable plan-local IDs after alias/collision analysis. IDs are derived from normalized
-    # canonical identity, never used to infer semantic type. Colliding identities remain distinct
-    # and receive deterministic suffixes so no record is silently overwritten.
+    # Preserve Qwen-authored stable entity IDs. Legacy calls without an ID receive a
+    # deterministic diagnostic fallback after collision analysis; live JSON mode requires
+    # entity_id in the schema. Never use canonical-name matching as the update identity.
     id_counts: dict[str, int] = defaultdict(int)
     for record in records:
+        explicit = str(record.get("entity_id", "") or "").strip()
+        if explicit:
+            record["entity_id"] = explicit
+            id_counts[explicit] += 1
+            continue
         digest = hashlib.sha256(normalize_surface(record["canonical_name"]).encode("utf-8")).hexdigest()[:12]
         id_counts[digest] += 1
         suffix = f"_{id_counts[digest]}" if id_counts[digest] > 1 else ""
         record["entity_id"] = f"ent_{digest}{suffix}"
+    seen_ids: dict[str, int] = defaultdict(int)
+    for record in records:
+        seen_ids[record["entity_id"]] += 1
+    for entity_id, count in seen_ids.items():
+        if count > 1:
+            warnings.append(
+                f"ENTITY_ID_AMBIGUOUS: entity_id {entity_id!r} is repeated across {count} entity_registry records"
+            )
 
     # Missing/unverified classification is explicitly diagnostic, not a structural rejection.
     # This is how arbitrary codenames (AI-8, The Oracle, etc.) remain represented until Qwen
@@ -1042,33 +1066,6 @@ def normalize_entity_registry(data: Mapping[str, Any], scene_count: int) -> tupl
                 "Python did not reject, demote or delete this entity"
             )
 
-    raw_key_objects = data.get("key_objects")
-    key_objects = [item.strip() for item in re.split(r"[,;|\n]", raw_key_objects) if item.strip()] if isinstance(raw_key_objects, str) else _strings(raw_key_objects)
-    if len(key_objects) == 1 and key_objects[0].casefold() in {"none", "n/a", "null"}:
-        key_objects = []
-    object_source = " ".join(
-        str(value or "")
-        for value in [
-            *(data.get("opening", {}) or {}).values(),
-            *[
-                scene.get(field, "")
-                for scene in (data.get("scenes", []) or []) if isinstance(scene, dict)
-                for field in ("purpose", "event", "next_cause", "scene_location", "entry_location", "exit_location", "on_screen_character_ids", "entry_character_ids", "exit_present_ids")
-            ],
-            *(data.get("state_events", []) or []),
-        ]
-    ).casefold()
-    for item in key_objects:
-        words = re.findall(r"[a-z0-9]+", item.casefold())
-        head = words[-1] if words else ""
-        if head.endswith("ies"):
-            head = head[:-3] + "y"
-        elif head.endswith("s") and not head.endswith(("ss", "us", "is")):
-            head = head[:-1]
-        if head and not re.search(r"(?<!\w)" + re.escape(head) + r"(?!\w)", object_source):
-            warnings.append(
-                f"ENTITY_REFERENCE_UNRESOLVED: key object {item!r} has no matching scene/opening/state-event reference; remove it or dramatize its use."
-            )
     return records, list(dict.fromkeys(warnings))
 
 
@@ -1077,8 +1074,11 @@ def resolve_entity(value: Any, records: list[Mapping[str, Any]]) -> Mapping[str,
     key = normalize_surface(value)
     if not key:
         return None
-    matches = [record for record in records or [] if key == normalize_surface(record.get("canonical_name"))
-               or key in {normalize_surface(a) for a in record.get("aliases", ()) or ()}]
+    matches = [record for record in records or [] if key in {
+        normalize_surface(record.get("entity_id")),
+        normalize_surface(record.get("canonical_name")),
+        *(normalize_surface(a) for a in record.get("aliases", ()) or ()),
+    }]
     return matches[0] if len(matches) == 1 else None
 
 

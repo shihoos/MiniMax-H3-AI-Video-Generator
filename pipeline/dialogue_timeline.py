@@ -40,32 +40,23 @@ class DialogueTimeline:
     ) -> None:
         self.characters = list(characters or [])
         self.duration_provider = duration_provider or ExplicitOrWPMDurationProvider()
+        identity_index = EntityResolver.character_identity_index(self.characters)
+        by_key = identity_index.get("by_key", {})
         self._by_name = {
-            self._norm(c.get("name", "")): c
-            for c in self.characters
-            if isinstance(c, dict) and self._norm(c.get("name", ""))
+            key: item for key, item in by_key.items() if isinstance(item, dict)
         }
-        for c in self.characters:
-            if not isinstance(c, dict):
+        self._by_id = {}
+        for item in self._by_name.values():
+            cid = str(item.get("character_id", "")).strip()
+            if not cid:
                 continue
-            for key in (
-                c.get("name", ""),
-                c.get("character_id", ""),
-                *(c.get("aliases", []) or []),
-                *(c.get("semantic_aliases", []) or []),
-            ):
-                normalized = self._norm(key)
-                if normalized:
-                    self._by_name.setdefault(normalized, c)
-        self._by_id = {
-            str(c.get("character_id", "")).strip(): c
-            for c in self.characters
-            if isinstance(c, dict) and str(c.get("character_id", "")).strip()
-        }
+            key = self._norm(cid)
+            if key in by_key and by_key[key] is item:
+                self._by_id.setdefault(cid, item)
 
     @staticmethod
     def _norm(value: Any) -> str:
-        return re.sub(r"\s+", " ", str(value or "").strip().lower())
+        return " ".join(str(value or "").split()).casefold()
 
     @classmethod
     def h3_legal_frames(cls, requested_seconds: float) -> int:
@@ -286,8 +277,9 @@ class DialogueTimeline:
         for index, raw in enumerate(raw_events, start=1):
             delivery = normalize_delivery(raw.get("delivery", "in_person"))
             remote_delivery = is_remote_delivery(delivery)
+            speaker_ref = str(raw.get("speaker_id", "") or raw.get("speaker", "") or raw.get("speaker_name", "")).strip()
             speaker = self._resolve_speaker(
-                str(raw.get("speaker", "")).strip(),
+                speaker_ref,
                 shot_characters,
                 allow_unbound=True,
                 delivery=delivery,

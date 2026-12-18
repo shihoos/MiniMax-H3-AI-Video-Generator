@@ -52,6 +52,9 @@ class Scene:
     characters: list[str] = field(
         default_factory=list
     )
+    character_ids: list[str] = field(
+        default_factory=list
+    )
 
     story_summary: str = ""
     continuity_notes: str = ""
@@ -116,6 +119,10 @@ class Scene:
             self.characters,
             "characters",
         )
+        self.character_ids = _string_list(
+            self.character_ids,
+            "character_ids",
+        )
         self.shot_ids = _string_list(
             self.shot_ids,
             "shot_ids",
@@ -138,6 +145,7 @@ class Scene:
             "key_props": self.key_props,
             "scene_objective": self.scene_objective,
             "characters": self.characters,
+            "character_ids": self.character_ids,
             "story_summary": self.story_summary,
             "continuity_notes": self.continuity_notes,
             "shot_ids": self.shot_ids,

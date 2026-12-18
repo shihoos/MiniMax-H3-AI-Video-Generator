@@ -1854,7 +1854,7 @@ def test_story_cinematic_coverage_enforces_unique_framing_without_camera_motion_
             "coverage normalization must not invent an object, viewpoint, or second participant")
 
 
-def test_story_completion_contract_reports_an_unresolved_final_hook_as_a_warning():
+def test_story_completion_contract_delegates_ending_judgement_to_qwen_semantic_audit():
     from planner.qwen_director import QwenDirector
     from planner.config import AI_STORY_MODE, STORY_MIN_WORDS
     director = QwenDirector.__new__(QwenDirector)
@@ -1863,11 +1863,12 @@ def test_story_completion_contract_reports_an_unresolved_final_hook_as_a_warning
     paragraphs[-1] = paragraphs[-1].replace(". ", ". ", 1) + " I\u2019ll find it. The harbor gate closes and the rescue crew reaches safe ground."
     story = "\n\n".join(paragraphs)
     _assert(len(re.findall(r"\b[\w'\u2019-]+\b", story)) >= 1400, "hook fixture must meet the length floor")
-    # A phrase list cannot separate a sequel hook from a resolved ending that mentions the future: warn, do not discard.
+    _assert(not hasattr(QwenDirector, "_story_has_open_ended_finale"),
+            "Python phrase lists must not classify narrative endings")
     director._validate_story_completion_contract(AI_STORY_MODE, story)
-    _assert(any("open future hook" in w for w in director._last_story_quality_warnings),
-            f"the ending phrase check must still be reported: {getattr(director, '_last_story_quality_warnings', None)!r}")
-
+    _assert("python" not in " ".join(getattr(director, "_last_story_quality_warnings", []) or []).lower()
+            and not any("open future hook" in w for w in getattr(director, "_last_story_quality_warnings", []) or []),
+            "ending meaning is owned by the Architect resolution contract and mandatory Qwen semantic audit")
 
 def test_story_pipeline_uses_two_bounded_stages_and_only_conditional_revisions():
     from planner.config import STORY_ARCHITECT_REVISION_RETRIES, STORY_AUTHOR_REVISION_RETRIES
@@ -4003,12 +4004,14 @@ def test_qwen_semantic_audit_is_one_batched_seeded_request_and_returns_verified_
         payload = json.loads(user)
         _assert(payload["canonical_story_plan"]["protagonist"] == "Ines Vale",
                 "semantic verifier must receive canonical plan, not rendered blueprint text")
+        assignment = payload["audit_assignment"]
         return {
             "coverage": {
-                "scene_numbers": list(range(1, 13)),
-                "character_ids": ["char_001"],
-                "state_event_indices": [0, 1],
-                "setup_payoff_indices": [0],
+                "scene_numbers": assignment["scenes"],
+                "character_ids": assignment["character_ids"],
+                "state_event_indices": assignment["state_event_indices"],
+                "setup_payoff_indices": assignment["setup_payoff_indices"],
+                "entity_ids": assignment["entity_ids"],
             },
             "verdict": "review",
             "entity_assessments": [{
@@ -4238,6 +4241,479 @@ def test_entity_diagnostic_arrays_are_saved_to_trace_files_and_stdout_is_compact
 
 
 
+
+
+# ── Identity / repair / propagation / audit / critic corrections ────────────
+
+def test_identity_resolver_uses_one_ambiguous_safe_namespace():
+    from planner.entity_resolver import EntityResolver
+    roster = [
+        {"character_id": "char_001", "name": "Kai Mercer", "aliases": ["Kai", "Commander"]},
+        {"character_id": "char_002", "name": "Kai Sato", "aliases": ["Kai"]},
+    ]
+    _assert(EntityResolver.resolve_character_name("Kai", roster) is None,
+            "a shared alias must be ambiguous, never resolved by roster order")
+    _assert("kai" in EntityResolver.identity_collisions(roster),
+            "alias collisions must be reported explicitly")
+    _assert("kai" not in EntityResolver.build_character_alias_map(roster),
+            "an ambiguous alias must not enter the alias map")
+    _assert(EntityResolver.resolve_character_name("Kai Mercer", roster) == "Kai Mercer"
+            and EntityResolver.resolve_character_name("char_002", roster) == "Kai Sato",
+            "unique exact canonical names and IDs must still resolve")
+    alias_vs_canonical = [
+        {"character_id": "char_001", "name": "Kai Mercer", "aliases": ["Sato"]},
+        {"character_id": "char_002", "name": "Sato", "aliases": []},
+    ]
+    _assert(EntityResolver.resolve_character_name("Sato", alias_vs_canonical) is None,
+            "an alias colliding with another canonical name must be ambiguous")
+    _assert(EntityResolver.resolve_character_name("char_001", alias_vs_canonical) == "Kai Mercer",
+            "stable IDs remain unambiguous even when an alias collides")
+    identity_source = (ROOT / "planner" / "entity_resolver.py").read_text(encoding="utf-8")
+    _assert("import re" not in identity_source
+            and "def normalize(cls, value: str) -> str:" in identity_source
+            and ".split()" in identity_source,
+            "identity normalization must not use regex")
+    from pipeline.dialogue_timeline import DialogueTimeline
+    timeline = DialogueTimeline(roster)
+    unresolved = timeline._resolve_speaker("Kai", ["Kai Mercer", "Kai Sato"], allow_unbound=True)
+    _assert(unresolved["character_id"] not in {"char_001", "char_002"},
+            "downstream dialogue resolution must not let roster order resolve an ambiguous alias")
+    resolved = timeline._resolve_speaker("char_002", ["Kai Sato"])
+    _assert(resolved["character_id"] == "char_002",
+            "downstream dialogue resolution must bind exact stable character_id first")
+
+
+def test_blueprint_contract_rejects_cross_record_identity_surface_collisions():
+    import copy
+    from planner.config import DIRECTOR_STORY_SCENES, STORY_PLAN_BEAT_MIN_WORDS
+    from planner.story_contracts import build_plan, validate_blueprint_state_contract
+    data = copy.deepcopy(_blueprint_json_from_fixture())
+    data["cast"][0]["aliases"] = ["Tomas Vale"]
+    data["cast"].append({
+        "character_id": "char_002", "name": "Tomas Vale", "kind": "person", "embodiment": "embodied",
+        "role": "clerk", "wants": "keep the ledger sealed", "pressure": "fear of audit", "voice": "curt",
+        "aliases": [], "fate_status": "alive", "death_scene": None,
+        "on_screen_scenes": [], "appearances": [],
+    })
+    plan = build_plan(data, DIRECTOR_STORY_SCENES, STORY_PLAN_BEAT_MIN_WORDS)
+    findings = validate_blueprint_state_contract(plan, DIRECTOR_STORY_SCENES)
+    _assert(any("ambiguous across" in str(item) and "tomas vale" in str(item) for item in findings),
+            f"CAST identity aliases/names must share one collision-checked namespace: {findings!r}")
+
+
+def test_structured_schema_requires_stable_record_ids():
+    from planner.story_blueprint_schema import blueprint_json_schema, STORY_PLAN_SCHEMA_VERSION
+    from planner.qwen_director import QwenDirector
+    from planner.config import AI_STORY_MODE
+    schema = blueprint_json_schema(12)
+    event = schema["properties"]["state_events"]["items"]
+    pair = schema["properties"]["setup_payoff_map"]["items"]
+    entity = schema["properties"]["entity_registry"]["items"]
+    _assert(STORY_PLAN_SCHEMA_VERSION == "4.1", "schema version must record the stable-ID contract")
+    _assert("state_event_id" in event["required"] and "state_event_id" in event["properties"],
+            "state events must carry a stable state_event_id")
+    _assert("pair_id" in pair["required"] and "pair_id" in pair["properties"],
+            "setup/payoff pairs must carry a stable pair_id")
+    _assert("entity_id" in entity["required"] and "entity_id" in entity["properties"],
+            "entity registry records must carry a stable entity_id")
+    prompt = " ".join(QwenDirector.__new__(QwenDirector)._story_blueprint_system(AI_STORY_MODE, structured=True).lower().split())
+    _assert("state_event_id" in prompt and "pair_id" in prompt and "entity_id" in prompt,
+            "live Architect prompt must require stable state/pair/entity IDs")
+
+
+def test_typed_repair_updates_only_explicit_stable_id_targets_and_fields():
+    import json
+    from planner.config import AI_STORY_MODE
+    from planner.qwen_director import QwenDirector
+    from planner.story_contracts import structural_finding
+    director = QwenDirector.__new__(QwenDirector)
+    director._stage_seed = lambda mode, stage: 7
+    data = {
+        "scenes": [{} for _ in range(12)],
+        "cast": [
+            {"character_id": "char_001", "name": "Ines Vale", "aliases": [], "kind": "person", "embodiment": "embodied",
+             "role": "surveyor", "wants": "ledger", "pressure": "flood", "voice": "precise",
+             "fate_status": "alive", "death_scene": None, "on_screen_scenes": [1], "appearances": [{"scene": 1, "context": "physical"}]},
+            {"character_id": "char_002", "name": "Tomas Vale", "aliases": [], "kind": "person", "embodiment": "embodied",
+             "role": "clerk", "wants": "seal", "pressure": "audit", "voice": "curt",
+             "fate_status": "alive", "death_scene": None, "on_screen_scenes": [2], "appearances": [{"scene": 2, "context": "physical"}]},
+        ],
+        "setup_payoff_map": [
+            {"pair_id": "pair_001", "plant_scene": 2, "plant": "notch", "payoff_scene": 8, "payoff": "proof"},
+            {"pair_id": "pair_002", "plant_scene": 3, "plant": "key", "payoff_scene": 9, "payoff": "door"},
+        ],
+        "state_events": [
+            {"state_event_id": "evt_001", "scene": 3, "kind": "object_custody", "entity": "ledger", "actor": "Ines Vale",
+             "from_state": "archive", "to_state": "Ines Vale", "cause": "she takes the ledger."},
+            {"state_event_id": "evt_002", "scene": 3, "kind": "object_condition", "entity": "door", "actor": "Tomas Vale",
+             "from_state": "locked", "to_state": "open", "cause": "he opens the door."},
+        ],
+        "entity_registry": [
+            {"entity_id": "ent_001", "canonical_name": "ledger", "aliases": [], "entity_class": "object",
+             "semantic_type": "shipping ledger", "embodiment": "not_applicable", "classification_status": "confirmed",
+             "description": "old", "evidence": []},
+            {"entity_id": "ent_002", "canonical_name": "door", "aliases": [], "entity_class": "object",
+             "semantic_type": "archive door", "embodiment": "not_applicable", "classification_status": "confirmed",
+             "description": "old", "evidence": []},
+        ],
+    }
+    import copy
+    captured = {}
+    def fake_chat(system, user, **kwargs):
+        payload = json.loads(user)
+        request = payload["repair_request"]
+        current = payload["current_story_plan"]
+        captured["schema"] = kwargs["response_schema"]["json_schema"]["schema"]
+        if request["affected_state_event_ids"]:
+            events = copy.deepcopy(current["state_events"])
+            events[0]["to_state"] = "crate"
+            # unrelated event 2 is returned unchanged
+            return {"scenes": [], "state_events": events}
+        if request["affected_setup_payoff_ids"]:
+            pairs = copy.deepcopy(current["setup_payoff_map"])
+            return {"scenes": [], "setup_payoff_map": [dict(pairs[0], payoff="new proof")]}
+        if request["affected_entity_ids"]:
+            registry = copy.deepcopy(current["entity_registry"])
+            return {"scenes": [], "entity_registry": [dict(registry[0], description="new")]}
+        if request["affected_character_ids"]:
+            cast = copy.deepcopy(current["cast"])
+            cast[0]["death_scene"] = 7
+            return {"scenes": [], "cast": cast, "state_events": copy.deepcopy(current["state_events"])}
+        return {"scenes": []}
+    director._chat_json = fake_chat
+
+    changed = director._patch_scenes_once(
+        AI_STORY_MODE, "premise", data,
+        [structural_finding("evt cause", code="state_event", scenes=(3,), event_ids=("evt_001",))],
+        scope=[], validate=False,
+    )
+    _assert(changed["state_events"][0]["to_state"] == "crate"
+            and changed["state_events"][1] == data["state_events"][1],
+            "only the targeted stable state_event_id may change; unrelated events stay identical")
+    state_schema = captured["schema"]["properties"]["state_events"]["items"]
+    _assert("state_event_id" in state_schema["required"]
+            and state_schema["properties"]["state_event_id"]["enum"] == ["evt_001"],
+            "repair schema must scope state events by stable ID enum")
+
+    changed = director._patch_scenes_once(
+        AI_STORY_MODE, "premise", data,
+        [structural_finding("pair payoff", code="setup_payoff_map", scenes=(8,), pair_ids=("pair_001",))],
+        scope=[], validate=False,
+    )
+    _assert(changed["setup_payoff_map"][0]["payoff"] == "new proof"
+            and changed["setup_payoff_map"][1] == data["setup_payoff_map"][1],
+            "setup/payoff repair must replace only the targeted pair_id and preserve all others")
+    pair_schema = captured["schema"]["properties"]["setup_payoff_map"]["items"]
+    _assert("pair_id" in pair_schema["required"]
+            and pair_schema["properties"]["pair_id"]["enum"] == ["pair_001"],
+            "repair schema must scope setup/payoff records by stable pair_id enum")
+
+    changed = director._patch_scenes_once(
+        AI_STORY_MODE, "premise", data,
+        [structural_finding("entity review", code="entity_state", entity_ids=("ent_001",))],
+        scope=[], validate=False,
+    )
+    _assert(changed["entity_registry"][0]["description"] == "new"
+            and changed["entity_registry"][1] == data["entity_registry"][1],
+            "entity registry updates must match stable entity_id and preserve unrelated records")
+    entity_schema = captured["schema"]["properties"]["entity_registry"]["items"]
+    _assert("entity_id" in entity_schema["required"],
+            "entity repair schema must require stable entity_id")
+
+    # Reject an edit to an unrelated state event and an out-of-scope CAST field.
+    def bad_event_chat(system, user, **kwargs):
+        payload = json.loads(user)
+        current = payload["current_story_plan"]
+        events = copy.deepcopy(current["state_events"])
+        events[1]["to_state"] = "broken"
+        return {"scenes": [], "state_events": events}
+    director._chat_json = bad_event_chat
+    try:
+        director._patch_scenes_once(
+            AI_STORY_MODE, "premise", data,
+            [structural_finding("evt cause", code="state_event", scenes=(3,), event_ids=("evt_001",))],
+            scope=[], validate=False,
+        )
+    except RuntimeError as exc:
+        _assert("outside the typed repair scope" in str(exc), f"unrelated state event edit must raise: {exc}")
+    else:
+        raise AssertionError("unrelated state_events edit must be rejected")
+
+    def bad_cast_chat(system, user, **kwargs):
+        payload = json.loads(user)
+        current = payload["current_story_plan"]
+        cast = copy.deepcopy(current["cast"])
+        cast[1]["name"] = "Changed Name"
+        return {"scenes": [], "cast": cast, "state_events": copy.deepcopy(current["state_events"])}
+    director._chat_json = bad_cast_chat
+    try:
+        director._patch_scenes_once(
+            AI_STORY_MODE, "premise", data,
+            [structural_finding("fate mismatch", code="character_fate", scenes=(7,),
+                                characters=("char_001",), fields=("death_scene",))],
+            scope=[], validate=False,
+        )
+    except RuntimeError as exc:
+        _assert("outside the typed field scope" in str(exc), f"untargeted CAST edit must raise: {exc}")
+    else:
+        raise AssertionError("CAST field changes outside typed finding scope must be rejected")
+
+
+def test_character_ids_propagate_from_shot_assignments_through_compiler_and_dialogue():
+    import json
+    from planner.qwen_director import QwenDirector
+    from planner.cinematic_compiler import CinematicCompiler
+    from planner.qwen_director_prompts import QwenDirectorPromptMixin
+    characters = [
+        {"character_id": "char_001", "name": "Ines Vale", "aliases": ["Vale"], "identity_type": "named_character"},
+        {"character_id": "char_002", "name": "Tomas Vale", "aliases": [], "identity_type": "named_character"},
+    ]
+    director = QwenDirector.__new__(QwenDirector)
+    director._record_recovery = lambda *args: None
+    director._reference_visual_context = {}
+    director._semantic_spoken_dialogue = []
+    scene = {
+        "scene_id": "scene_001", "description": "Ines waits while Tomas opens the ledger.",
+        "characters": ["Ines Vale", "Tomas Vale"], "character_ids": ["char_001", "char_002"],
+        "location": "archive", "lighting": "window light", "color_temperature": "cool",
+        "mood": "tense",
+    }
+    raw_shot = {
+        "scene_id": "scene_001", "shot_id": "scene_001_shot_001",
+        "character_ids": ["char_001", "char_002"],
+        "action": "Ines watches Tomas open the ledger.", "visual_prompt": "Archive interior with both figures.",
+        "dialogue_events": [{"speaker_id": "char_002", "speaker": "Tomas Vale", "text": "Wait."}],
+    }
+    sanitized = director._sanitize_shots([raw_shot], scene, {"ines vale", "tomas vale"}, character_payloads=characters)
+    _assert(len(sanitized) == 1
+            and sanitized[0]["character_ids"] == ["char_001", "char_002"]
+            and sanitized[0]["characters"] == ["Ines Vale", "Tomas Vale"],
+            f"sanitizer must resolve Qwen character_ids into authoritative IDs plus display names: {sanitized!r}")
+    _assert(sanitized[0]["dialogue_events"][0]["speaker_id"] == "char_002",
+            "dialogue speaker_id must survive shot sanitization")
+    compiled = CinematicCompiler(
+        character_names={"Ines Vale", "Tomas Vale"}, characters=characters,
+    ).compile_shot(scene, sanitized[0], 1)
+    _assert(compiled["character_ids"] == ["char_001", "char_002"],
+            "CinematicCompiler must preserve character_ids end to end")
+    from schemas.shot import Shot
+    shot_obj = Shot(**compiled)
+    _assert(shot_obj.to_dict()["character_ids"] == ["char_001", "char_002"],
+            "Shot persistence must retain character_ids")
+    scenes = director._sanitize_scenes([{"scene_id": "scene_001", "description": scene["description"],
+                                         "character_ids": ["char_001", "char_002"]}], characters)
+    _assert(scenes[0]["character_ids"] == ["char_001", "char_002"]
+            and scenes[0]["characters"] == ["Ines Vale", "Tomas Vale"],
+            "scene sanitizer must preserve ID-based presence")
+    prompt_payload = json.loads(director._shot_director_batch_user(
+        "Ines waits while Tomas opens the ledger.", characters, [scene], visual_language={},
+    ))
+    _assert(all(item.get("character_id") for item in prompt_payload["characters"]),
+            "shot prompt roster must carry stable character_id values")
+    schema = director._shot_batch_json_schema(scene_count=1)
+    shot_props = schema["properties"]["scene_shots"]["items"]["properties"]["shots"]["items"]["properties"]
+    _assert("character_ids" in shot_props and "character_ids" in schema["properties"]["scene_shots"]["items"]["properties"]["shots"]["items"]["required"],
+            "live shot schema must require character_ids rather than free-form names")
+
+    # Dialogue extraction carries stable speaker_id when the speaker is rostered.
+    mixin = object.__new__(QwenDirectorPromptMixin)
+    mixin._character_semantic_calls = 0
+    mixin._semantic_spoken_dialogue = []
+    mixin._qwen_telemetry = {"deterministic_recoveries": 0, "calls": [], "total_elapsed_seconds": 0,
+                             "prompt_tokens": 0, "completion_tokens": 0, "retries": 0, "cache_hits": 0}
+    mixin._anchor_semantic_dialogue_to_story = lambda _story, items: list(items)
+    mixin._chat_json = lambda *args, **kwargs: {
+        "candidates": [{"character_id": "char_001", "name": "Ines Vale", "entity_type": "PERSON",
+                        "is_character": True, "identity_type": "named_character"}],
+        "quote_classifications": [{"quote_id": 1, "classification": "in_person_spoken", "speaker": "Ines Vale"}],
+    }
+    result = mixin.extract_character_entities('Ines said, “Hold the door.”')
+    _assert(result["spoken_dialogue"] and result["spoken_dialogue"][0].get("speaker_id") == "char_001",
+            f"semantic dialogue must bind stable speaker_id: {result!r}")
+    _assert(mixin._semantic_spoken_dialogue[0].get("speaker_id") == "char_001",
+            "semantic dialogue checkpoint state must retain speaker_id")
+
+
+def test_semantic_audit_parts_get_disjoint_relevant_assignments_and_merge_coverage():
+    import json
+    from planner.config import AI_STORY_MODE, DIRECTOR_STORY_SCENES, STORY_PLAN_BEAT_MIN_WORDS
+    from planner.qwen_director import QwenDirector
+    from planner.story_contracts import build_plan
+    from planner.story_semantic_audit import validate_story_audit_coverage
+    data = _blueprint_json_from_fixture()
+    plan = build_plan(data, DIRECTOR_STORY_SCENES, STORY_PLAN_BEAT_MIN_WORDS)
+    plan_data = plan.to_dict()
+    good = {
+        "coverage": {
+            "scene_numbers": [1, 2],
+            "character_ids": ["char_001"],
+            "state_event_indices": [0],
+            "setup_payoff_indices": [0],
+            "entity_ids": ["ent_x"],
+        }
+    }
+    ok, issues, normalized = validate_story_audit_coverage(
+        good, plan_data, 12, [1, 2],
+        assigned_character_ids=["char_001"], assigned_state_event_indices=[0],
+        assigned_setup_payoff_indices=[0], assigned_entity_ids=["ent_x"],
+    )
+    _assert(ok and normalized["entity_ids"] == ["ent_x"],
+            f"exact per-part coverage must pass: {issues!r}")
+    bad = json.loads(json.dumps(good))
+    bad["coverage"]["entity_ids"] = []
+    bad["coverage"]["state_event_indices"] = [0, 1]
+    ok, issues, _ = validate_story_audit_coverage(
+        bad, plan_data, 12, [1, 2],
+        assigned_character_ids=["char_001"], assigned_state_event_indices=[0],
+        assigned_setup_payoff_indices=[0], assigned_entity_ids=["ent_x"],
+    )
+    _assert(not ok and any("state_event_indices" in item for item in issues)
+            and any("entity_ids" in item for item in issues),
+            f"out-of-part coverage must fail closed: {issues!r}")
+
+    story = "\n\n".join(
+        f"Scene {n:02d}: Ines Vale advances the archive investigation through a concrete obstacle."
+        for n in range(1, 13)
+    )
+    director = QwenDirector.__new__(QwenDirector)
+    director._vllm_session = object()
+    director._story_mode = AI_STORY_MODE
+    director._stage_seed = lambda mode, stage: 99
+    director._last_story_quality_warnings = []
+    assignments = []
+    def fake_chat(system, user, **kwargs):
+        payload = json.loads(user)
+        assignment = payload["audit_assignment"]
+        if assignment["parts"] == 1:
+            raise RuntimeError("finish_reason=length")
+        assignments.append(assignment)
+        return {
+            "coverage": {
+                "scene_numbers": assignment["scenes"],
+                "character_ids": assignment["character_ids"],
+                "state_event_indices": assignment["state_event_indices"],
+                "setup_payoff_indices": assignment["setup_payoff_indices"],
+                "entity_ids": assignment["entity_ids"],
+            },
+            "verdict": "pass",
+            "findings": [],
+            "entity_assessments": [],
+        }
+    director._chat_json = fake_chat
+    feedback = director._audit_story_semantics(story, plan, "A source premise.")
+    _assert(feedback == [], "complete split audit coverage should verify the story")
+    audit = director._last_story_semantic_audit
+    _assert(audit["verification_status"] == "VERIFIED" and audit["coverage_verified"],
+            f"split audit must merge into verified coverage: {audit!r}")
+    _assert(len(assignments) == 2
+            and assignments[0]["scenes"] == [1, 2, 3, 4, 5, 6]
+            and assignments[1]["scenes"] == [7, 8, 9, 10, 11, 12],
+            f"bounded scene split must assign both halves: {assignments!r}")
+    _assert(assignments[0]["state_event_indices"] == [0]
+            and assignments[1]["state_event_indices"] == [1],
+            "state events are assigned only to the part containing their scene")
+    _assert(sorted(audit["coverage"]["entity_ids"]) == sorted(
+        item["entity_id"] for item in plan_data["entity_registry"] if item.get("entity_id")
+    ), "merged coverage must prove every registry entity was reviewed across parts")
+
+
+def test_director_critic_falls_back_to_covered_scene_windows_and_fails_closed():
+    import json
+    import os
+    from planner.config import director_critic_enabled, AI_STORY_MODE
+    from planner.qwen_director import QwenDirector
+    previous = os.environ.get("H3_DIRECTOR_CRITIQUE")
+    try:
+        os.environ["H3_DIRECTOR_CRITIQUE"] = "0"
+        _assert(director_critic_enabled() is True,
+                "no environment switch may disable mandatory Director critique")
+    finally:
+        if previous is None:
+            os.environ.pop("H3_DIRECTOR_CRITIQUE", None)
+        else:
+            os.environ["H3_DIRECTOR_CRITIQUE"] = previous
+    plan = {
+        "story": "\n\n".join(f"Scene {n} text." for n in range(1, 5)),
+        "characters": [{"character_id": "char_001", "name": "Ines Vale"}],
+        "scenes": [
+            {"scene_id": f"scene_{n:03d}", "description": f"Scene {n} description.",
+             "character_ids": ["char_001"], "characters": ["Ines Vale"]}
+            for n in range(1, 5)
+        ],
+        "shots": [
+            {"shot_id": f"scene_{n:03d}_shot_{j:03d}", "scene_id": f"scene_{n:03d}",
+             "character_ids": ["char_001"], "characters": ["Ines Vale"],
+             "camera_shot": "wide" if j == 1 else "medium",
+             "camera_movement": "static" if j == 1 else "push-in",
+             "lighting": "window light", "location": "archive",
+             "action": f"Ines acts in shot {j}.", "visual_prompt": f"Scene {n} shot {j}."}
+            for n in range(1, 5) for j in range(1, 3)
+        ],
+    }
+    director = QwenDirector.__new__(QwenDirector)
+    director._stage_seed = lambda mode, stage: 5
+    director._print_qwen_summary = lambda *args: None
+    director._available_output_tokens = lambda system, user, minimum_completion=0, enable_thinking=False: (1000, 1500)
+    calls = []
+    def fake_chat(system, user, **kwargs):
+        payload = json.loads(user)
+        assignment = payload["critique_assignment"]
+        calls.append(assignment)
+        if assignment["parts"] == 1:
+            raise RuntimeError("finish_reason=length")
+        return {
+            "coverage": {
+                "scene_ids": assignment["scene_ids"],
+                "shot_ids": assignment["shot_ids"],
+            },
+            "overall_score": 10,
+            "status": "pass",
+            "findings": [],
+            "shot_findings": [],
+            "recommended_focus": [],
+            "shot_patches": [],
+        }
+    director._chat_json = fake_chat
+    critique = director.critique_plan(mode=AI_STORY_MODE, user_input="premise", plan=plan)
+    _assert(critique["status"] == "pass"
+            and critique["critique_coverage"]["coverage_verified"] is True
+            and len(critique["critique_coverage"]["windows"]) == 2
+            and critique["critique_coverage"]["scene_ids"] == [f"scene_{n:03d}" for n in range(1, 5)],
+            f"critic must cover every scene/shot through bounded scene windows: {critique!r}")
+    _assert(len(calls) == 3 and calls[0]["parts"] == 1,
+            "the full-story critic attempt must be followed by two scene-window calls")
+    _assert(all(len(item["shot_ids"]) == 4 for item in critique["critique_coverage"]["windows"]),
+            "each scene window must list the exact covered shots")
+
+    # Valid coverage is mandatory: a response omitting it fails closed.
+    def missing_coverage(system, user, **kwargs):
+        return {"overall_score": 10, "status": "pass", "findings": [], "shot_findings": [],
+                "recommended_focus": [], "shot_patches": []}
+    director._chat_json = missing_coverage
+    one_scene_plan = dict(plan,
+                          scenes=plan["scenes"][:1],
+                          shots=[shot for shot in plan["shots"] if shot["scene_id"] == "scene_001"])
+    try:
+        director.critique_plan(mode=AI_STORY_MODE, user_input="premise", plan=one_scene_plan)
+    except RuntimeError as exc:
+        _assert("critique" in str(exc).lower(), f"missing critique coverage must fail closed: {exc}")
+    else:
+        raise AssertionError("a critique without coverage must never pass")
+
+
+def test_python_semantic_text_guessing_removed_from_coverage_schema_and_endings():
+    from planner import story_contracts, story_blueprint_schema, qwen_director_sanitize
+    contract_src = (ROOT / "planner" / "story_contracts.py").read_text(encoding="utf-8")
+    schema_src = (ROOT / "planner" / "story_blueprint_schema.py").read_text(encoding="utf-8")
+    sanitize_src = (ROOT / "planner" / "qwen_director_sanitize.py").read_text(encoding="utf-8")
+    for forbidden in ("object_re", "motion_re", "reaction_re"):
+        _assert(forbidden not in contract_src, f"framing normalization must not keyword-guess {forbidden}")
+    _assert("raw_key_objects" not in schema_src and "has no matching scene/opening/state-event reference" not in schema_src,
+            "key_objects brand matching must be semantic Qwen audit responsibility")
+    _assert("_story_has_open_ended_finale" not in sanitize_src and "hook_patterns" not in sanitize_src,
+            "ending hook classification must not use Python phrase lists")
+    _assert(not hasattr(qwen_director_sanitize, "_story_has_open_ended_finale"),
+            "removed Python ending classifier must stay removed")
 
 def main():
     import inspect

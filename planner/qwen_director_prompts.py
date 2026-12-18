@@ -164,8 +164,9 @@ For each `scene_shots` item, return one `scene_metadata` object that is the cano
 
 The parent `scene_metadata.location` is the one physical setting for every shot. Never combine outside and interior locations. Do not emit a per-shot location field. Keep shots there unless the source establishes a scene change; prose that moves between places does not imply simultaneous presence in both.
 
-The scenes are part of one coherent film. Use ONLY the supplied characters. Do not create new characters or invent character names.
-In `characters` and in every dialogue speaker use the EXACT canonical spelling and capitalization from the supplied `characters` list (never a lower-cased or shortened copy).
+The scenes are part of one coherent film. Use ONLY the supplied roster characters. Do not create new characters or invent character IDs.
+In `character_ids` use the EXACT stable `character_id` from the supplied roster and scene `character_ids`; the canonical display name is presentation only. Never use a shortened copy, guessed name, surname or title as an identity key.
+Dialogue whitelist entries carry `speaker_id` when the speaker is a rostered character; never change that ID or reassign the line.
 List only physically visible characters; story mentions and audio alone do not prove visibility. A terminal/intercom/radio voice does not put its speaker in the room; depict the source only when the story establishes a visible hologram/projection or physical entrance. Distinguish sentient devices from humans.
 Keep action 10–30 words, visual_prompt 15–40 words, composition_notes <=18 words, lens_and_depth_of_field <=10 words, mood <=5 words, camera_shot <=5 words, and camera_movement <=5 words. Use the canonical scene-metadata location; never output a separate per-shot location field.
 `action` describes only physical/narrative events; never describe camera behavior there.
@@ -179,11 +180,11 @@ Preserve:
 - visual-language consistency.
 DIALOGUE CONTRACT:
 - Use only explicit source speech; exclude narration, actions, thoughts, writing, and remembered/archival quotes. `in_person` means the speaker is physically present; `remote` is an attributed live in-world voice whose source stays off-screen.
-- `source_dialogue` is the whitelist `{dialogue_id, speaker, text, delivery}`. Assign each ID in `dialogue_assignments` to exactly one shot number (1..__SHOTS_PER_SCENE__); never omit, repeat, or null an ID. The caller restores exact text, canonical speaker, and delivery.
+- `source_dialogue` is the whitelist `{dialogue_id, speaker_id, speaker, text, delivery}`. Assign each ID in `dialogue_assignments` to exactly one shot number (1..__SHOTS_PER_SCENE__); never omit, repeat, or null an ID. The caller restores exact text, stable speaker_id, canonical speaker display name, and delivery.
 - `dialogue_assignments` is a keyed object: each source ID is a key, so a key must never be copied to another shot or another scene. Use only the exact keys supplied for that specific scene. The schema rejects foreign IDs.
 - Do not emit `dialogue_events`, `speaker`, `text`, `speaking_characters`, or `speech_text` inside shot objects. Those are reconstructed by the caller from `dialogue_assignments` and the source whitelist.
 - Never invent generic speakers or use noncanonical name spellings. Source identities are authoritative; never use a role label unless it is a supplied canonical identity.
-- Assign in-person lines to a shot where the speaker is visible and speaking. For remote lines, show the receiver/channel or listener reaction; keep the source out of visible `characters` unless a projection/hologram or physical entrance is established. Long-line timing is handled downstream; never duplicate an ID. Spread a scene's source lines across DIFFERENT shots (at most one line per shot) so each line can fit its shot; preserve each line and its speaker together, preserve source order, and never move an in-person line to a shot where its speaker is not visible. Leave remote/off-screen lines on a shot that establishes the live channel or listener reaction; the remote speaker must not be added to visible characters.
+- Assign in-person lines to a shot whose `character_ids` include the in-person speaker_id. For remote lines, show the receiver/channel or listener reaction; keep the source out of visible `character_ids` unless a projection/hologram or physical entrance is established. Long-line timing is handled downstream; never duplicate an ID. Spread a scene's source lines across DIFFERENT shots (at most one line per shot) so each line can fit its shot; preserve each line and its speaker together, preserve source order, and never move an in-person line to a shot where its speaker is not visible. Leave remote/off-screen lines on a shot that establishes the live channel or listener reaction; the remote speaker must not be added to visible characters.
 - JSON validity: never type a raw double-quote character inside any string value. In action, description, and visual_prompt text, refer to speech indirectly (for example, she whispers a warning) or use single quotes; spoken words are attached only through dialogue_assignments.
 - Treat shot duration as a hard production constraint: when dialogue is present, leave timing headroom; the compiler finalizes legal duration. Do not put timestamps in the response.
 
@@ -216,7 +217,7 @@ Choose natural, concrete lighting language supported by the actual environment a
 
 Return JSON only in this structure. COMPACT OUTPUT CONTRACT: individual shot objects omit `shot_id` and `scene_id` (derived from parent scene and shot-array order); omit per-shot `location`, `lighting`, and `color_temperature` (derived from scene metadata); omit `speaking_characters` and `speech_text` (derived from dialogue references); omit `is_scene_boundary` (derived from scene order); omit `continuity_start_state` and `continuity_end_state` (the production continuity ledger derives these after generation); and omit the six `character_spatial_*` maps (the supplied traces consistently leave them empty). These fields are restored or derived before persistence, validation, and compilation. Do not output them.
 
-{"scene_shots":[{"scene_id":"scene_001","scene_metadata":{"location":"the supplied scene location","time_of_day":"unspecified","weather":"unspecified","atmosphere":"grounded atmosphere","mood":"scene mood","lighting":"visible motivated light source","color_temperature":"neutral","environment_details":[],"key_props":[],"dramatic_purpose":"what this scene changes in the story"},"dialogue_assignments":{},"shots":[{"duration_seconds":5.2,"characters":[],"action":"A visible physical story action changes the situation in a way supported by the source.","camera_shot":"wide","camera_movement":"static","lens_and_depth_of_field":"normal lens","composition_notes":"Clear subject separation.","mood":"tense","visual_prompt":"Grounded cinematic wide view of the supplied location, lit by the specific motivated source established in the scene."},{"duration_seconds":5.2,"characters":[],"action":"A character reacts to the event and reveals a distinct detail grounded in the same scene.","camera_shot":"medium","camera_movement":"push-in","lens_and_depth_of_field":"shallow focus","composition_notes":"Readable foreground and depth.","mood":"tense","visual_prompt":"Closer cinematic framing shows a distinct observable reaction in the same location and motivated light."},{"duration_seconds":5.2,"characters":[],"action":"A supported state change or consequence completes this scene's visible beat without new events.","camera_shot":"close-up","camera_movement":"static","lens_and_depth_of_field":"selective focus","composition_notes":"Isolate the meaningful detail.","mood":"uneasy","visual_prompt":"Cinematic close detail shows the established consequence while keeping character, location, and motivated lighting consistent."}]}]}
+{"scene_shots":[{"scene_id":"scene_001","scene_metadata":{"location":"the supplied scene location","time_of_day":"unspecified","weather":"unspecified","atmosphere":"grounded atmosphere","mood":"scene mood","lighting":"visible motivated light source","color_temperature":"neutral","environment_details":[],"key_props":[],"dramatic_purpose":"what this scene changes in the story"},"dialogue_assignments":{},"shots":[{"duration_seconds":5.2,"character_ids":[],"action":"A visible physical story action changes the situation in a way supported by the source.","camera_shot":"wide","camera_movement":"static","lens_and_depth_of_field":"normal lens","composition_notes":"Clear subject separation.","mood":"tense","visual_prompt":"Grounded cinematic wide view of the supplied location, lit by the specific motivated source established in the scene."},{"duration_seconds":5.2,"character_ids":[],"action":"A character reacts to the event and reveals a distinct detail grounded in the same scene.","camera_shot":"medium","camera_movement":"push-in","lens_and_depth_of_field":"shallow focus","composition_notes":"Readable foreground and depth.","mood":"tense","visual_prompt":"Closer cinematic framing shows a distinct observable reaction in the same location and motivated light."},{"duration_seconds":5.2,"character_ids":[],"action":"A supported state change or consequence completes this scene's visible beat without new events.","camera_shot":"close-up","camera_movement":"static","lens_and_depth_of_field":"selective focus","composition_notes":"Isolate the meaningful detail.","mood":"uneasy","visual_prompt":"Cinematic close detail shows the established consequence while keeping character, location, and motivated lighting consistent."}]}]}
 
 There must be exactly __SHOTS_PER_SCENE__ shots inside every scene_shots entry and exactly one entry for every supplied scene. Do not add prose outside JSON.
 Do NOT output compiler-owned fields.
@@ -523,14 +524,15 @@ class QwenDirectorPromptMixin:
               named_entities or key_objects. Every key_object must appear in a scene EVENT/state_event and affect action or state;
               do not infer a physical object from a pressure/resource phrase (limited oxygen supply is not an oxygen tank).
             - Do NOT emit `continuity_ledger`; the application derives it after decoding.
-            - `setup_payoff_map`: map each major clue/rule/object/behavior to plant_scene, plant, payoff_scene and payoff.
+            - `setup_payoff_map`: each pair has a unique stable `pair_id`, plus plant_scene, plant, payoff_scene, payoff.
               The array may be empty when the story has no distinct setup/payoff pair. The plant must be observable in its
               declared scene; the payoff must use it in a consequential action.
               `payoff_scene` is where that action actually occurs, not a later consequence/death scene. If the payoff is a
               realization/decision, use the scene where it is reached, not the later execution scene. Verify both endpoints
               against their scene EVENTs. A mention, warning or repeated topic alone is not a payoff.
             - `protagonist`: exact canonical CAST name.
-            - `entity_registry`: one canonical record for each plot-relevant person, animal, embodied agent, remote system,
+            - `entity_registry`: one canonical record with a unique stable `entity_id` for each plot-relevant
+              person, animal, embodied agent, remote system,
               non-present person, location, object, organization or consequential knowledge referenced by the plan. Store
               aliases; classify from whole-story actions/relations, never from names or spelling. `location` means a place,
               area, building or room; weather/forces such as a storm are `other`, not a location. Do not invent a physical object
@@ -541,8 +543,8 @@ class QwenDirectorPromptMixin:
               Presence fields quote one character_id item; event/purpose/next_cause/scene_location/state_event quote the same numbered scene and field.
               Never combine fields/items, paraphrase or cite another scene. Case/whitespace differences are immaterial;
               invalid evidence means `unverified`, not an invalid semantic class.
-            - `state_events`: include every plot-critical transition needed for continuity; there is no fixed cap. Use scene,
-              kind, entity, actor, from_state, to_state, cause. Typical kinds: object_custody, object_condition,
+            - `state_events`: every plot-critical transition; there is no fixed cap. Each has a unique stable
+              `state_event_id` and scene, kind, entity, actor, from_state, to_state, cause. Preserve IDs on repair. Typical kinds: object_custody, object_condition,
               knowledge_acquisition, character_location, character_fate, system_status, location_condition, entity_state.
               Use character_fate/location for physical characters, system_status for non-embodied systems, location_condition
               for places; use entity_state or another clearly named kind if genuinely unresolved. The scene is where the
@@ -941,21 +943,17 @@ class QwenDirectorPromptMixin:
             if item.get("is_character", False) is True
             and str(item.get("name", "") or "").strip()
         ]
-        canonical_names = {
-            EntityResolver.normalize(str(item.get("name", ""))): str(item.get("name", "")).strip()
-            for item in accepted_candidates
-            if EntityResolver.normalize(str(item.get("name", "")))
-        }
-        accepted_aliases = EntityResolver.build_character_alias_map(accepted_candidates)
-
         def resolve_roster_speaker(surface: str) -> str | None:
-            key = EntityResolver.normalize(surface)
-            if not key:
+            item = EntityResolver.resolve_character_item(surface, accepted_candidates)
+            if not isinstance(item, dict):
                 return None
-            canonical_key = accepted_aliases.get(key, key)
-            if canonical_key in canonical_names:
-                return canonical_names[canonical_key]
-            return None
+            return str(item.get("name", "") or "").strip() or None
+
+        def resolve_roster_speaker_id(surface: str) -> str:
+            item = EntityResolver.resolve_character_item(surface, accepted_candidates)
+            if not isinstance(item, dict):
+                return ""
+            return str(item.get("character_id", "") or "").strip()
 
         quote_by_id = {int(item["quote_id"]): item for item in quote_inventory}
         raw_classifications = result.get("quote_classifications")
@@ -990,9 +988,11 @@ class QwenDirectorPromptMixin:
                 canonical_speaker = resolve_roster_speaker(speaker) if speaker else None
                 if canonical_speaker:
                     speaker = canonical_speaker
+                speaker_id = resolve_roster_speaker_id(speaker)
                 normalized_dialogue.append({
                     "text": str(source_quote["text"]),
                     "speaker": speaker,
+                    **({"speaker_id": speaker_id} if speaker_id else {}),
                     "quote_id": quote_id,
                     "delivery": delivery,
                     **({"source_start": int(source_quote["start"]), "source_end": int(source_quote["end"])}
@@ -1028,7 +1028,8 @@ class QwenDirectorPromptMixin:
                 canonical_speaker = resolve_roster_speaker(speaker)
                 if canonical_speaker:
                     speaker = canonical_speaker
-                entry = {"text": text_value, "speaker": speaker}
+                speaker_id = resolve_roster_speaker_id(speaker)
+                entry = {"text": text_value, "speaker": speaker, **({"speaker_id": speaker_id} if speaker_id else {})}
                 if delivery and delivery != "in_person":
                     entry["delivery"] = delivery
                 if quote_id is not None:
@@ -1073,6 +1074,7 @@ class QwenDirectorPromptMixin:
             {
                 "text": str(item.get("text", "") or "").strip(),
                 "speaker": str(item.get("speaker", "") or "").strip(),
+                **({"speaker_id": str(item.get("speaker_id", "")).strip()} if str(item.get("speaker_id", "")).strip() else {}),
                 **({"delivery": str(item.get("delivery", "")).strip()}
                    if str(item.get("delivery", "")).strip() else {}),
                 **({"quote_id": int(item["quote_id"])} if str(item.get("quote_id", "")).isdigit() else {}),
@@ -1185,7 +1187,7 @@ class QwenDirectorPromptMixin:
             "shot_id": {"type": "string"},
             "scene_id": {"type": "string"},
             "duration_seconds": {"type": "number"},
-            "characters": {
+            "character_ids": {
                 "type": "array",
                 "items": {"type": "string"},
             },
@@ -1341,10 +1343,10 @@ class QwenDirectorPromptMixin:
             for key, limit in shot_limits.items():
                 if key in shot and shot[key].get("type") == "string":
                     shot[key].setdefault("maxLength", limit)
-            if "characters" in shot:
-                shot["characters"].setdefault("maxItems", 6)
-                if isinstance(shot["characters"].get("items"), dict):
-                    shot["characters"]["items"].setdefault("maxLength", 96)
+            if "character_ids" in shot:
+                shot["character_ids"].setdefault("maxItems", 6)
+                if isinstance(shot["character_ids"].get("items"), dict):
+                    shot["character_ids"]["items"].setdefault("maxLength", 96)
         return schema
 
     def _shot_batch_json_schema_base(
@@ -1677,7 +1679,7 @@ class QwenDirectorPromptMixin:
             if not name:
                 continue
 
-            entry = {"name": name}
+            entry = {"character_id": str(item.get("character_id", "") or "").strip(), "name": name}
             role_value = str(item.get("role", "") or "").strip()
             # A role identical to the name (or the generic placeholder) carries no information.
             if role_value and role_value.lower() not in {name.lower(), "story character"}:
@@ -1700,6 +1702,11 @@ class QwenDirectorPromptMixin:
         canonical_names = {
             str(c.get("name")).strip().lower(): str(c.get("name")).strip()
             for c in compact_characters
+        }
+        canonical_ids_by_name = {
+            str(c.get("name")).strip(): str(c.get("character_id", "") or "").strip()
+            for c in compact_characters
+            if str(c.get("character_id", "") or "").strip()
         }
         # Placeholder values emitted by the deterministic scene builder. They describe nothing
         # and some are actively wrong (weather "natural", mood "cinematic"), so they are omitted
@@ -1786,6 +1793,17 @@ class QwenDirectorPromptMixin:
                         limit=6,
                     )
                 ],
+                "character_ids": list(dict.fromkeys(
+                    str(value).strip()
+                    for value in (
+                        list(scene.get("character_ids", []) or [])
+                        + [
+                            canonical_ids_by_name.get(canonical_names.get(str(name).strip().lower(), str(name).strip()), "")
+                            for name in self._clean_list(scene.get("characters", []), limit=6)
+                        ]
+                    )
+                    if str(value or "").strip()
+                )),
                 "scene_objective": self._limit_text(
                     scene.get("scene_objective", ""),
                     DIRECTOR_SHOT_SCENE_OBJECTIVE_CHARS,
@@ -1876,11 +1894,18 @@ class QwenDirectorPromptMixin:
                 if _part.strip()
             ]
 
-            # Canonical speaker map includes the approved roster and its aliases.
+            # Canonical speaker map includes only unambiguous roster identities.
+            _speaker_identity = EntityResolver.character_identity_index(characters)
+            _ambiguous_surfaces = set(_speaker_identity.get("ambiguous", ()))
             _canonical_by_norm = {
                 EntityResolver.normalize(str(item.get("name", ""))): str(item.get("name", "")).strip()
-                for item in characters
+                for item in _speaker_identity.get("by_key", {}).values()
                 if isinstance(item, dict) and str(item.get("name", "")).strip()
+            }
+            _speaker_id_by_norm = {
+                key: str(item.get("character_id", "") or "").strip()
+                for key, item in _speaker_identity.get("by_key", {}).items()
+                if isinstance(item, dict) and str(item.get("character_id", "") or "").strip()
             }
             _alias_map = EntityResolver.build_character_alias_map(characters)
             _remote_only_speaker_by_norm = {}
@@ -1925,6 +1950,9 @@ class QwenDirectorPromptMixin:
                 if not _phrase or len(_speakers) != 1:
                     continue
                 _speaker_key = EntityResolver.normalize(_speakers[0])
+                if _speaker_key in _ambiguous_surfaces:
+                    _unmapped_speakers.add(_speakers[0])
+                    continue
                 _canonical_speaker = _canonical_by_norm.get(_speaker_key)
                 if _canonical_speaker is None:
                     _alias_target = _alias_map.get(_speaker_key)
@@ -1962,6 +1990,7 @@ class QwenDirectorPromptMixin:
                         _available = (" " + _target_paragraph_key + " ").count(" " + _phrase + " ")
                         if _available > _already_used:
                             _target_scene["source_dialogue"].append({
+                                **({"speaker_id": _speaker_id_by_norm.get(EntityResolver.normalize(_canonical_speaker), "")} if _speaker_id_by_norm.get(EntityResolver.normalize(_canonical_speaker)) else {}),
                                 "speaker": _canonical_speaker,
                                 "text": _display,
                                 **({"delivery": "remote"} if str(_segment.get("delivery", "in_person")).lower() == "remote" else {}),
@@ -1989,6 +2018,7 @@ class QwenDirectorPromptMixin:
                         continue
 
                     _scene_payload["source_dialogue"].append({
+                        **({"speaker_id": _speaker_id_by_norm.get(EntityResolver.normalize(_canonical_speaker), "")} if _speaker_id_by_norm.get(EntityResolver.normalize(_canonical_speaker)) else {}),
                         "speaker": _canonical_speaker,
                         "text": _display,
                         **({"delivery": "remote"} if str(_segment.get("delivery", "in_person")).lower() == "remote" else {}),
@@ -2029,6 +2059,7 @@ class QwenDirectorPromptMixin:
                         _available = (" " + _target_paragraph_key + " ").count(" " + _phrase + " ")
                         if _already_used < _available:
                             _target_scene["source_dialogue"].append({
+                                **({"speaker_id": _speaker_id_by_norm.get(EntityResolver.normalize(_canonical_speaker), "")} if _speaker_id_by_norm.get(EntityResolver.normalize(_canonical_speaker)) else {}),
                                 "speaker": _canonical_speaker,
                                 "text": _display,
                                 **({"delivery": "remote"} if str(_segment.get("delivery", "in_person")).lower() == "remote" else {}),

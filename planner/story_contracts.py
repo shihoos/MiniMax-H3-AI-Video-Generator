@@ -66,6 +66,9 @@ class ContractFinding(str):
     scenes: tuple[int, ...]
     fields: tuple[str, ...]
     characters: tuple[str, ...]
+    event_ids: tuple[str, ...]
+    pair_ids: tuple[str, ...]
+    entity_ids: tuple[str, ...]
 
     def __new__(
         cls,
@@ -76,6 +79,9 @@ class ContractFinding(str):
         scenes: tuple[int, ...] | list[int] | None = None,
         fields: tuple[str, ...] | list[str] | None = None,
         characters: tuple[str, ...] | list[str] | None = None,
+        event_ids: tuple[str, ...] | list[str] | None = None,
+        pair_ids: tuple[str, ...] | list[str] | None = None,
+        entity_ids: tuple[str, ...] | list[str] | None = None,
     ):
         obj = super().__new__(cls, str(message))
         obj.hard = bool(hard)
@@ -96,6 +102,9 @@ class ContractFinding(str):
             if text and text not in cleaned_chars:
                 cleaned_chars.append(text)
         obj.characters = tuple(cleaned_chars)
+        obj.event_ids = tuple(str(item).strip() for item in (event_ids or ()) if str(item or "").strip())
+        obj.pair_ids = tuple(str(item).strip() for item in (pair_ids or ()) if str(item or "").strip())
+        obj.entity_ids = tuple(str(item).strip() for item in (entity_ids or ()) if str(item or "").strip())
         return obj
 
 
@@ -106,8 +115,12 @@ def structural_finding(
     scenes: tuple[int, ...] | list[int] | None = None,
     fields: tuple[str, ...] | list[str] | None = None,
     characters: tuple[str, ...] | list[str] | None = None,
+    event_ids: tuple[str, ...] | list[str] | None = None,
+    pair_ids: tuple[str, ...] | list[str] | None = None,
+    entity_ids: tuple[str, ...] | list[str] | None = None,
 ) -> ContractFinding:
-    return ContractFinding(message, hard=True, code=code, scenes=scenes, fields=fields, characters=characters)
+    return ContractFinding(message, hard=True, code=code, scenes=scenes, fields=fields, characters=characters,
+                           event_ids=event_ids, pair_ids=pair_ids, entity_ids=entity_ids)
 
 
 def advisory_finding(
@@ -117,8 +130,12 @@ def advisory_finding(
     scenes: tuple[int, ...] | list[int] | None = None,
     fields: tuple[str, ...] | list[str] | None = None,
     characters: tuple[str, ...] | list[str] | None = None,
+    event_ids: tuple[str, ...] | list[str] | None = None,
+    pair_ids: tuple[str, ...] | list[str] | None = None,
+    entity_ids: tuple[str, ...] | list[str] | None = None,
 ) -> ContractFinding:
-    return ContractFinding(message, hard=False, code=code, scenes=scenes, fields=fields, characters=characters)
+    return ContractFinding(message, hard=False, code=code, scenes=scenes, fields=fields, characters=characters,
+                           event_ids=event_ids, pair_ids=pair_ids, entity_ids=entity_ids)
 
 
 def split_contract_findings(findings: list[str], *_args, **_kwargs) -> tuple[list[str], list[str]]:
@@ -361,7 +378,9 @@ def build_plan(
     for index, item in enumerate(data.get("setup_payoff_map") or [], 1):
         if not isinstance(item, dict):
             raise RuntimeError(f"setup_payoff_map item {index} must be an object.")
+        pair_id = _clean(item.get("pair_id")) or f"pair_{index:03d}"
         record = {
+            "pair_id": pair_id,
             "plant_scene": int(item.get("plant_scene", 0) or 0),
             "plant": _clean(item.get("plant")),
             "payoff_scene": int(item.get("payoff_scene", 0) or 0),
@@ -388,6 +407,7 @@ def build_plan(
         if not isinstance(item, dict):
             raise RuntimeError(f"state_events item {index} must be an object.")
         event = {
+            "state_event_id": _clean(item.get("state_event_id")) or f"evt_{index:03d}",
             "scene": int(item.get("scene", 0) or 0),
             "kind": _clean(item.get("kind")).casefold(),
             "entity": _clean(item.get("entity")),
@@ -574,13 +594,14 @@ def validate_blueprint_state_contract(blueprint: StoryPlan, expected_scenes: int
     findings: list[ContractFinding] = []
     seen: set[tuple[str, str]] = set()
 
-    def add(message: str, code: str, *, scenes: tuple[int, ...] | list[int] = (), fields_: tuple[str, ...] | list[str] = (), characters: tuple[str, ...] | list[str] = (), hard: bool = True) -> None:
+    def add(message: str, code: str, *, scenes: tuple[int, ...] | list[int] = (), fields_: tuple[str, ...] | list[str] = (), characters: tuple[str, ...] | list[str] = (), event_ids: tuple[str, ...] | list[str] = (), pair_ids: tuple[str, ...] | list[str] = (), entity_ids: tuple[str, ...] | list[str] = (), hard: bool = True) -> None:
         key = (code, message)
         if key in seen:
             return
         seen.add(key)
         factory = structural_finding if hard else advisory_finding
-        findings.append(factory(message, code=code, scenes=scenes, fields=fields_, characters=characters))
+        findings.append(factory(message, code=code, scenes=scenes, fields=fields_, characters=characters,
+                                event_ids=event_ids, pair_ids=pair_ids, entity_ids=entity_ids))
 
     required_fields = {
         "LOGLINE", "PROTAGONIST_GOAL", "OPPOSITION", "PRESSURE", "STORY_ENGINE", "REVERSAL",
@@ -601,9 +622,20 @@ def validate_blueprint_state_contract(blueprint: StoryPlan, expected_scenes: int
     # Qwen owns cast membership and count; an empty cast is valid when the story has no characters.
     id_seen: dict[str, str] = {}
     name_seen: dict[str, str] = {}
+    # One global exact namespace: IDs, canonical names and aliases may not collide across identities.
+    surface_owners: dict[str, set[str]] = {}
+    surface_owner_names: dict[str, set[str]] = {}
+    surface_owner_ids: dict[str, set[str]] = {}
+    def register_surface(surface: str, identity: str, display: str, owner_id: str = "") -> None:
+        key = normalize_surface(surface)
+        if key:
+            surface_owners.setdefault(key, set()).add(identity)
+            surface_owner_names.setdefault(key, set()).add(display)
+            surface_owner_ids.setdefault(key, set()).add(owner_id or display)
     for item in cast:
         cid = str(item.get("character_id", "") or "").strip()
         name = str(item.get("name", "") or "").strip()
+        identity = normalize_surface(cid) or normalize_surface(name) or f"missing_{len(cast)}"
         if not cid:
             add(f"CAST character {name!r} has no Qwen-authored character_id", "cast_identity", characters=(name,))
         elif normalize_surface(cid) in id_seen:
@@ -616,17 +648,30 @@ def validate_blueprint_state_contract(blueprint: StoryPlan, expected_scenes: int
             add(f"CAST contains duplicate canonical name {name!r}", "cast_duplicate", characters=(cid,))
         else:
             name_seen[normalize_surface(name)] = cid
+        register_surface(cid, identity, name or cid, cid or name)
+        register_surface(name, identity, name or cid, cid or name)
         aliases = [str(a).strip() for a in (item.get("aliases", ()) or ()) if str(a).strip()]
         alias_keys: set[str] = set()
         for alias in aliases:
             key = normalize_surface(alias)
             if key == normalize_surface(name) or key == normalize_surface(cid):
                 add(f"CAST alias {alias!r} for {name!r} duplicates its own identity", "cast_duplicate", characters=(cid,))
-            elif key in name_seen:
-                add(f"CAST alias {alias!r} for {name!r} collides with canonical name of {name_seen[key]!r}", "cast_duplicate", characters=(cid, name_seen[key]))
             elif key in alias_keys:
                 add(f"CAST repeats alias {alias!r} for {name!r}", "cast_duplicate", characters=(cid,))
+            else:
+                register_surface(alias, identity, name or cid, cid or name)
             alias_keys.add(key)
+    for key, owners in surface_owners.items():
+        if len(owners) > 1:
+            names = sorted(surface_owner_names.get(key, set()))
+            add(
+                f"CAST identity surface {key!r} is ambiguous across {len(owners)} characters: {', '.join(names)}",
+                "cast_duplicate", characters=tuple(sorted(surface_owner_ids.get(key, set()) or names)),
+            )
+
+    for item in cast:
+        cid = str(item.get("character_id", "") or "").strip()
+        name = str(item.get("name", "") or "").strip()
         kind = str(item.get("kind", "") or "").strip()
         embodiment = str(item.get("embodiment", "") or "").strip().casefold()
         if not kind:
@@ -697,28 +742,45 @@ def validate_blueprint_state_contract(blueprint: StoryPlan, expected_scenes: int
 
     # --- Typed setup/payoff map -------------------------------------------------------------
     payoff_pairs = list(getattr(blueprint, "setup_payoff_map", ()) or ())
+    seen_pair_ids: set[str] = set()
     for pair in payoff_pairs:
+        pair_id = str(pair.get("pair_id", "") or "").strip()
         plant_scene = int(pair.get("plant_scene", 0) or 0)
         payoff_scene = int(pair.get("payoff_scene", 0) or 0)
+        pair_ids = (pair_id,) if pair_id else ()
+        if not pair_id:
+            add("SETUP_PAYOFF_MAP pair is missing its stable pair_id", "setup_payoff_map", scenes=(plant_scene, payoff_scene))
+        elif normalize_surface(pair_id) in seen_pair_ids:
+            add(f"SETUP_PAYOFF_MAP contains duplicate pair_id {pair_id!r}", "setup_payoff_map", scenes=(plant_scene, payoff_scene), pair_ids=pair_ids)
+        else:
+            seen_pair_ids.add(normalize_surface(pair_id))
         plant_detail = str(pair.get("plant", "") or "")
         payoff_detail = str(pair.get("payoff", "") or "")
         if not plant_detail.strip() or not payoff_detail.strip():
-            add("SETUP_PAYOFF_MAP plant and payoff details must both be concrete", "setup_payoff_map", scenes=(plant_scene, payoff_scene))
+            add("SETUP_PAYOFF_MAP plant and payoff details must both be concrete", "setup_payoff_map", scenes=(plant_scene, payoff_scene), pair_ids=pair_ids)
         if not (1 <= plant_scene < payoff_scene <= expected_scenes):
             add(
                 f"SETUP_PAYOFF_MAP has invalid ordering/range: plant scene {plant_scene:02d}, payoff scene {payoff_scene:02d}",
-                "setup_payoff_map", scenes=(plant_scene, payoff_scene),
+                "setup_payoff_map", scenes=(plant_scene, payoff_scene), pair_ids=pair_ids,
             )
 
     # --- State events and object custody ----------------------------------------------------
     previous_custody: dict[str, tuple[int, str]] = {}
     state_events = list(getattr(blueprint, "state_events", ()) or ())
+    seen_event_ids: set[str] = set()
     for event_index, event in enumerate(state_events):
+        event_id = str(event.get("state_event_id", "") or "").strip()
+        if not event_id:
+            add(f"STATE_EVENT_INVALID: state_events[{event_index}] is missing its stable state_event_id", "state_event")
+        elif normalize_surface(event_id) in seen_event_ids:
+            add(f"STATE_EVENT_INVALID: duplicate state_event_id {event_id!r}", "state_event")
+        else:
+            seen_event_ids.add(normalize_surface(event_id))
         kind = str(event.get("kind", "")).casefold()
         scene_number = int(event.get("scene", 0) or 0)
         entity = str(event.get("entity", "") or "").strip()
         if not kind or not (1 <= scene_number <= expected_scenes) or not entity:
-            add(f"STATE_EVENT_INVALID: invalid kind, scene or entity in {dict(event)!r}", "state_event", scenes=(scene_number,))
+            add(f"STATE_EVENT_INVALID: invalid kind, scene or entity in {dict(event)!r}", "state_event", scenes=(scene_number,), event_ids=(event_id,) if event_id else ())
             continue
         if kind in {"character_fate", "system_status"} or str(event.get("declared_kind", "")).casefold() in {"character_fate", "system_status"}:
             cause = str(event.get("cause", "") or "").strip()
@@ -736,6 +798,7 @@ def validate_blueprint_state_contract(blueprint: StoryPlan, expected_scenes: int
                     f"STATE_EVENT_CAUSE_ALIGNMENT: state_events[{event_index}] {kind} for {entity!r} "
                     f"cause is not an exact contiguous substring of EVENT in scene {scene_number:02d}{relocation}",
                     "state_event", scenes=(scene_number, *other_scenes),
+                    event_ids=(event_id,) if event_id else (),
                 )
         if kind == "object_custody":
             key = entity.casefold()
@@ -747,8 +810,40 @@ def validate_blueprint_state_contract(blueprint: StoryPlan, expected_scenes: int
                     f"OBJECT_CUSTODY_INVALID: {entity!r} in scene {scene_number} starts with {from_state!r}; "
                     f"previous holder after scene {prior[0]} was {prior[1]!r}",
                     "object_custody", scenes=(prior[0], scene_number),
+                    event_ids=(event_id,) if event_id else (),
                 )
             previous_custody[key] = (scene_number, to_state)
+
+    # --- Entity registry stable IDs and global surface namespace ---------------------------
+    registry = list(getattr(blueprint, "entity_registry", ()) or ())
+    seen_entity_ids: set[str] = set()
+    entity_surface_owners: dict[str, set[str]] = {}
+    entity_surface_names: dict[str, set[str]] = {}
+    for record in registry:
+        entity_id = str(record.get("entity_id", "") or "").strip()
+        canonical_name = str(record.get("canonical_name", "") or "").strip()
+        entity_ids = (entity_id,) if entity_id else ()
+        if not entity_id:
+            add("ENTITY_REGISTRY record is missing its stable entity_id", "entity_registry", entity_ids=())
+            continue
+        if normalize_surface(entity_id) in seen_entity_ids:
+            add(f"ENTITY_REGISTRY contains duplicate entity_id {entity_id!r}", "entity_registry", entity_ids=entity_ids)
+        else:
+            seen_entity_ids.add(normalize_surface(entity_id))
+        surfaces = [canonical_name] + [str(a).strip() for a in (record.get("aliases", ()) or ()) if str(a).strip()]
+        for surface in surfaces:
+            key = normalize_surface(surface)
+            if not key:
+                continue
+            entity_surface_owners.setdefault(key, set()).add(entity_id)
+            entity_surface_names.setdefault(key, set()).add(canonical_name or entity_id)
+    for key, owners in entity_surface_owners.items():
+        if len(owners) > 1:
+            names = sorted(entity_surface_names.get(key, set()))
+            add(
+                f"ENTITY_REGISTRY identity surface {key!r} is ambiguous across {len(owners)} records: {', '.join(names)}",
+                "entity_registry", entity_ids=tuple(sorted(owners)),
+            )
 
     # --- Typed CAST <-> state-event fate alignment ------------------------------------------
     cast_by_identity: dict[str, dict[str, Any]] = {}
@@ -756,6 +851,7 @@ def validate_blueprint_state_contract(blueprint: StoryPlan, expected_scenes: int
         for key in _cast_identity_keys(item):
             cast_by_identity.setdefault(key, item)
     terminal_events: dict[str, list[int]] = {}
+    terminal_event_ids: dict[str, list[str]] = {}
     for event in state_events:
         kind = str(event.get("kind", "") or "").casefold()
         declared_kind = str(event.get("declared_kind", "") or "").casefold()
@@ -764,11 +860,14 @@ def validate_blueprint_state_contract(blueprint: StoryPlan, expected_scenes: int
         target = str(event.get("entity", "") or "").strip()
         member = cast_by_identity.get(normalize_surface(target))
         scene_number = int(event.get("scene", 0) or 0)
+        event_id = str(event.get("state_event_id", "") or "").strip()
         if member is None:
-            add(f"CHARACTER_FATE_ALIGNMENT: character_fate event targets unknown CAST identity {target!r}", "character_fate", scenes=(scene_number,))
+            add(f"CHARACTER_FATE_ALIGNMENT: character_fate event targets unknown CAST identity {target!r}", "character_fate", scenes=(scene_number,), event_ids=(event_id,) if event_id else ())
             continue
         cid = str(member.get("character_id", "") or "").strip()
         terminal_events.setdefault(normalize_surface(cid), []).append(scene_number)
+        if event_id:
+            terminal_event_ids.setdefault(normalize_surface(cid), []).append(event_id)
     for item in cast:
         cid = str(item.get("character_id", "") or "").strip()
         name = str(item.get("name", "") or "").strip()
@@ -780,11 +879,13 @@ def validate_blueprint_state_contract(blueprint: StoryPlan, expected_scenes: int
                 add(
                     f"CHARACTER_FATE_ALIGNMENT: CAST death scene {death_scene:02d} for {name!r} does not match exactly one terminal character_fate event; event scenes={events_for_char}",
                     "character_fate", scenes=(death_scene, *events_for_char), characters=(cid,),
+                    event_ids=tuple(terminal_event_ids.get(normalize_surface(cid), ())),
                 )
         elif fate_status not in {"dead", "terminated", "destroyed"} and events_for_char:
             add(
                 f"CHARACTER_FATE_ALIGNMENT: CAST says {name!r} is {fate_status!r} but a character_fate event exists in scene(s) {events_for_char}",
                 "character_fate", scenes=tuple(events_for_char), characters=(cid,),
+                event_ids=tuple(terminal_event_ids.get(normalize_surface(cid), ())),
             )
 
     # --- Per-scene presence must agree bidirectionally by character ID ----------------------
@@ -917,21 +1018,12 @@ def ensure_cinematic_coverage(shots: list[dict], scene_id: str = "") -> tuple[li
         valid_moves = {"static", "pan", "tilt", "dolly", "tracking", "handheld", "crane", "push-in", "orbit"}
         DEFAULT_CAMERA_SHOT = "medium wide"
 
-    object_re = re.compile(r"\b(key|map|journal|diary|photograph|photo|screen|monitor|panel|console|document|letter|file|note|device|instrument|blade|ring|token|seal|permit|record|evidence|switch|lever|handle|lock)\b", re.I)
-    motion_re = re.compile(r"\b(run|ran|walk|walked|cross|crossed|climb|climbed|drive|drove|move|moved|enter|entered|leave|left|follow|followed|approach|approached|carry|carried|chase|chased|sprint|sprinted)\b", re.I)
-    reaction_re = re.compile(r"\b(face|eyes|expression|realiz\w*|react\w*|hesitat\w*|fear|grief|shock|stare|watched|looked|turn\w*|whisper\w*)\b", re.I)
-
     def preference(shot: dict) -> list[str]:
-        text = " ".join(str(shot.get(k, "") or "") for k in ("action", "visual_prompt", "composition_notes"))
+        # Framing diversity is structural: use only the roster size in the shot,
+        # never keyword-guess objects, motions or emotions from prose.
         chars = shot.get("characters") or []
-        if object_re.search(text):
-            return ["insert", "close-up", "extreme close-up", "medium", "over-the-shoulder"]
-        if motion_re.search(text):
-            return ["full", "wide", "medium wide", "over-the-shoulder"]
         if len(chars) >= 2:
-            return ["two-shot", "over-the-shoulder", "medium", "medium wide"]
-        if reaction_re.search(text):
-            return ["close-up", "medium close-up", "over-the-shoulder", "medium"]
+            return ["two-shot", "over-the-shoulder", "medium", "medium wide", "wide", "full"]
         return ["wide", "medium", "medium close-up", "close-up", "full", "extreme wide"]
 
     used: set[str] = set()

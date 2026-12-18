@@ -387,8 +387,37 @@ class ProductionOrchestrator:
             EntityResolver.normalize(character.name): character
             for character in characters
         }
+        by_id = {
+            str(character.character_id).strip(): character
+            for character in characters
+            if str(character.character_id or "").strip()
+        }
         character_payloads = [character.to_dict() for character in characters]
         aliases = EntityResolver.build_character_alias_map(characters)
+
+        def _bind_dialogue_events(events):
+            bound = []
+            for event in (events or []):
+                if not isinstance(event, dict):
+                    continue
+                item = dict(event)
+                raw_id = str(item.get("speaker_id", "") or "").strip()
+                matched = (
+                    EntityResolver.resolve_character_item(raw_id, character_payloads)
+                    if raw_id else None
+                )
+                if not isinstance(matched, dict):
+                    raw_speaker = str(item.get("speaker", "") or item.get("speaker_name", "") or "").strip()
+                    matched = (
+                        EntityResolver.resolve_character_item(raw_speaker, character_payloads)
+                        if raw_speaker else None
+                    )
+                if isinstance(matched, dict) and str(matched.get("character_id", "") or "").strip():
+                    item["speaker_id"] = str(matched.get("character_id", "")).strip()
+                    if not str(item.get("speaker", "") or "").strip():
+                        item["speaker"] = str(matched.get("name", "") or "").strip()
+                bound.append(item)
+            return bound
 
         scenes_by_id = {
             str(
@@ -437,61 +466,57 @@ class ProductionOrchestrator:
                 or ""
             ).strip()
 
-            raw_characters = raw.get(
-                "characters",
-                [],
-            )
-
-            if not raw_characters:
-
-                scene = scenes_by_id.get(
-                    scene_id,
-                    {},
-                )
-
-                raw_characters = scene.get(
-                    "characters",
-                    [],
-                )
-
-            names = []
-
-            for value in (
-                raw_characters
-                if isinstance(
-                    raw_characters,
-                    (list, tuple, set),
-                )
-                else [raw_characters]
-            ):
-
-                name = str(
-                    value
-                ).strip()
-
-                normalized = EntityResolver.normalize(name)
-                resolved_name = EntityResolver.resolve_character_name(
-                    name, character_payloads, alias_map=aliases
-                )
-                resolved = EntityResolver.normalize(resolved_name) if resolved_name else None
-
-                if (
-                    resolved
-                    and resolved in by_name
-                    and resolved not in {
-                        EntityResolver.normalize(item)
-                        for item in names
-                    }
+            scene = scenes_by_id.get(scene_id, {}) or {}
+            raw_character_ids = raw.get("character_ids")
+            if not isinstance(raw_character_ids, (list, tuple, set)):
+                raw_character_ids = []
+            raw_characters = raw.get("characters")
+            # character_ids are authoritative; legacy display-name bindings remain supported.
+            if not raw_character_ids:
+                if not raw_characters:
+                    raw_character_ids = scene.get("character_ids", []) or []
+                if not raw_character_ids:
+                    raw_characters = scene.get("characters", [])
+            names: list[str] = []
+            selected_ids: list[str] = []
+            if raw_character_ids:
+                for value in raw_character_ids:
+                    raw_id = str(value or "").strip()
+                    if not raw_id:
+                        continue
+                    item = EntityResolver.resolve_character_item(raw_id, character_payloads)
+                    character = by_id.get(str((item or {}).get("character_id", "") or "").strip())
+                    if item is None or character is None:
+                        raise RuntimeError(
+                            f"Shot {raw.get('shot_id', '')} references unknown character_id {raw_id!r}; "
+                            "cannot bind production identity."
+                        )
+                    if character.character_id not in selected_ids:
+                        selected_ids.append(character.character_id)
+                        names.append(character.name)
+            else:
+                for value in (
+                    raw_characters
+                    if isinstance(raw_characters, (list, tuple, set))
+                    else [raw_characters]
                 ):
-                    names.append(
-                        by_name[resolved].name
+                    name = str(value or "").strip()
+                    if not name:
+                        continue
+                    resolved_name = EntityResolver.resolve_character_name(
+                        name, character_payloads, alias_map=aliases
                     )
+                    resolved = EntityResolver.normalize(resolved_name) if resolved_name else None
+                    if (
+                        resolved
+                        and resolved in by_name
+                        and resolved not in {EntityResolver.normalize(item) for item in names}
+                    ):
+                        character = by_name[resolved]
+                        names.append(character.name)
+                        selected_ids.append(character.character_id)
 
-            selected = [
-                by_name[EntityResolver.normalize(name)]
-                for name in names
-                if EntityResolver.normalize(name) in by_name
-            ]
+            selected = [by_id[cid] for cid in selected_ids if cid in by_id]
 
             images = []
             videos = []
@@ -692,6 +717,7 @@ class ProductionOrchestrator:
                 ),
 
                 characters=names,
+                character_ids=selected_ids,
 
                 location=str(
                     raw.get(
@@ -873,13 +899,7 @@ class ProductionOrchestrator:
                     )
                 ),
 
-                dialogue_events=list(
-                    raw.get(
-                        "dialogue_events",
-                        [],
-                    )
-                    or []
-                ),
+                dialogue_events=_bind_dialogue_events(raw.get("dialogue_events", [])),
 
                 is_scene_boundary=bool(
                     raw.get(
@@ -1252,35 +1272,30 @@ class ProductionOrchestrator:
             return canonical_by_name.get(EntityResolver.normalize(value))
         desired_by_scene: dict[str, set[str]] = {}
 
+        def collect(scene_id: str, values, ids=None) -> None:
+            desired = desired_by_scene.setdefault(scene_id, set())
+            for value in (ids or []) if isinstance(ids, (list, tuple, set)) else []:
+                resolved_id = str(value or "").strip()
+                if resolved_id:
+                    desired.add("id:" + resolved_id)
+            for value in (values or []) if isinstance(values, (list, tuple, set)) else ([] if values is None else [values]):
+                canonical = resolve_character_name(value)
+                if canonical:
+                    desired.add("name:" + EntityResolver.normalize(canonical))
+
         for scene in plan.get("scenes", []) or []:
             if not isinstance(scene, dict):
                 continue
             scene_id = str(scene.get("scene_id", "") or "").strip()
-            if not scene_id:
-                continue
-            desired = desired_by_scene.setdefault(scene_id, set())
-            existing = scene.get("characters", []) or []
-            if not isinstance(existing, (list, tuple, set)):
-                existing = [existing]
-            for value in existing:
-                canonical = resolve_character_name(value)
-                if canonical:
-                    desired.add(EntityResolver.normalize(canonical))
+            if scene_id:
+                collect(scene_id, scene.get("characters", []) or [], scene.get("character_ids", []) or [])
 
         for shot in plan.get("shots", []) or []:
             if not isinstance(shot, dict):
                 continue
             scene_id = str(shot.get("scene_id", "") or "").strip()
-            if not scene_id:
-                continue
-            desired = desired_by_scene.setdefault(scene_id, set())
-            raw_characters = shot.get("characters", []) or []
-            if not isinstance(raw_characters, (list, tuple, set)):
-                raw_characters = [raw_characters]
-            for value in raw_characters:
-                canonical = resolve_character_name(value)
-                if canonical:
-                    desired.add(EntityResolver.normalize(canonical))
+            if scene_id:
+                collect(scene_id, shot.get("characters", []) or [], shot.get("character_ids", []) or [])
 
         for scene in plan.get("scenes", []) or []:
             if not isinstance(scene, dict):
@@ -1291,6 +1306,13 @@ class ProductionOrchestrator:
                 character.name
                 for character in characters
                 if EntityResolver.normalize(character.name) in desired
+                or "id:" + str(character.character_id) in desired
+            ]
+            scene["character_ids"] = [
+                character.character_id
+                for character in characters
+                if EntityResolver.normalize(character.name) in desired
+                or "id:" + str(character.character_id) in desired
             ]
 
     @staticmethod
@@ -1575,53 +1597,50 @@ class ProductionOrchestrator:
                 else:
                     plan["characters"] = deepcopy(canonical_characters or base_plan.get("characters", []) or [])
 
-                if director_critic_enabled():
-                    try:
-                        critique = self.director.critique_plan(
-                            mode=mode,
-                            user_input=user_input,
-                            plan=plan,
+                # Director critique is mandatory and fail-closed. There is no
+                # silent-skip path: an unavailable/incomplete critique aborts the plan.
+                if not director_critic_enabled():
+                    raise RuntimeError("Director critique is mandatory but disabled in the runtime manifest.")
+                critique = self.director.critique_plan(
+                    mode=mode,
+                    user_input=user_input,
+                    plan=plan,
+                )
+                if not isinstance(critique, dict):
+                    raise RuntimeError("Director critique returned no result.")
+                if not isinstance(critique.get("critique_coverage"), dict) or not critique["critique_coverage"].get("coverage_verified"):
+                    raise RuntimeError("Director critique is missing its verified coverage manifest.")
+                plan["director_critique"] = critique
+                pre_critic_shots = deepcopy(plan.get("shots", []) or [])
+                plan = self._apply_director_critic_patches(plan, critique)
+
+                # Critique is read-only with respect to canonical entities.
+                # Preserve the already verified roster (or fall back to the
+                # planner roster if verification is absent).
+                if plan.get("_canonical_character_roster_verified") is not True:
+                    plan["characters"] = deepcopy(canonical_characters)
+
+                # Recompile only if the critic produced a real, changed, whitelisted
+                # shot-field patch. A findings-only/empty critique must not rebuild an
+                # identical plan or mutate compiler-derived fields needlessly.
+                if plan.get("director_critique_applied"):
+                    from planner.cinematic_compiler import CinematicCompiler
+                    plan["shots"] = CinematicCompiler(
+                        character_names={
+                            str(c.get("name", "")).strip()
+                            for c in plan.get("characters", []) or []
+                            if isinstance(c, dict) and str(c.get("name", "")).strip()
+                        },
+                        characters=[c for c in (plan.get("characters", []) or []) if isinstance(c, dict)],
+                    ).compile_all(plan.get("scenes", []) or [], plan.get("shots", []) or [])
+                    framing_errors = self._framing_errors(plan)
+                    if framing_errors:
+                        plan["shots"] = pre_critic_shots
+                        plan["director_critique_applied"] = []
+                        plan["director_critique_warning"] = (
+                            "critic patches reverted; they broke the cinematic coverage contract: "
+                            + "; ".join(framing_errors[:3])
                         )
-                        if isinstance(critique, dict):
-                            plan["director_critique"] = critique
-                            pre_critic_shots = deepcopy(plan.get("shots", []) or [])
-                            plan = self._apply_director_critic_patches(plan, critique)
-
-                            # Critique is read-only with respect to canonical
-                            # entities. Preserve the already verified roster (or
-                            # fall back to the planner roster if verification is absent).
-                            if plan.get("_canonical_character_roster_verified") is not True:
-                                plan["characters"] = deepcopy(canonical_characters)
-
-                            # Recompile only if the critic produced a real, changed, whitelisted
-                            # shot-field patch. A findings-only/empty critique must not rebuild an
-                            # identical plan or mutate compiler-derived fields needlessly.
-                            if plan.get("director_critique_applied"):
-                                from planner.cinematic_compiler import CinematicCompiler
-                                plan["shots"] = CinematicCompiler(
-                                    character_names={
-                                        str(c.get("name", "")).strip()
-                                        for c in plan.get("characters", []) or []
-                                        if isinstance(c, dict) and str(c.get("name", "")).strip()
-                                    }
-                                ).compile_all(plan.get("scenes", []) or [], plan.get("shots", []) or [])
-                                # The compiler runs after the critic: the three-distinct-framings guarantee must still hold.
-                                framing_errors = self._framing_errors(plan)
-                                if framing_errors:
-                                    plan["shots"] = pre_critic_shots
-                                    plan["director_critique_applied"] = []
-                                    plan["director_critique_warning"] = (
-                                        "critic patches reverted; they broke the cinematic coverage contract: "
-                                        + "; ".join(framing_errors[:3])
-                                    )
-                    except Exception as critique_error:
-                        plan["director_critique_warning"] = str(critique_error)
-                        print(f"[DIRECTOR] director_critique skipped: {str(critique_error)[:240]}", flush=True)
-                else:
-                    print(
-                        "[QWEN] director_critique skipped (set H3_DIRECTOR_CRITIQUE=1 to enable)",
-                        flush=True,
-                    )
 
                 # This finalizer is independent of the optional critic. It runs after the full
                 # Director pass and captures the actual run, including every model-call trace.

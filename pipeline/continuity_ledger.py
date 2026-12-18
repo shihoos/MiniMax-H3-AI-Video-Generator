@@ -91,6 +91,7 @@ class ContinuityLedger:
                 "location": str(shot.get("location", "") or ""),
                 "lighting": str(shot.get("lighting", "") or ""),
                 "characters": list(shot.get("characters", []) or []),
+                "character_ids": list(shot.get("character_ids", []) or []),
                 "camera_side": str(shot.get("camera_side", "") or ""),
                 "props": deepcopy(shot.get("props", []) or []),
                 "state_description": str(
@@ -108,10 +109,15 @@ class ContinuityLedger:
     @staticmethod
     def _identity_map_for_shot(shot: dict, fingerprint_map: dict[str, str], name_to_id: dict[str, str]) -> dict[str, str]:
         result: dict[str, str] = {}
+        for cid_value in shot.get("character_ids", []) or []:
+            cid = str(cid_value).strip()
+            if cid:
+                result[cid] = fingerprint_map.get(cid, "")
         for name in shot.get("characters", []) or []:
             label = str(name).strip()
             cid = name_to_id.get(EntityResolver.normalize(label), "")
-            result[label] = fingerprint_map.get(cid, "")
+            if cid and cid in fingerprint_map:
+                result[label] = fingerprint_map.get(cid, "")
         return result
 
     @staticmethod

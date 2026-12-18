@@ -403,8 +403,27 @@ class QwenDirectorSanitizeMixin:
                 continue
 
             selected: list[str] = []
+            selected_ids: list[str] = []
             seen_selected: set[str] = set()
             unresolved_scene_characters = []
+            payload_roster = [item for item in (roster or []) if isinstance(item, dict)]
+            raw_ids = self._coerce_list(value.get("character_ids", []))
+            for cid in raw_ids:
+                resolved_item = EntityResolver.resolve_character_item(cid, payload_roster) if payload_roster else None
+                if not isinstance(resolved_item, dict):
+                    unresolved_scene_characters.append(str(cid))
+                    continue
+                resolved = str(resolved_item.get("name", "") or "").strip()
+                resolved_id = str(resolved_item.get("character_id", "") or "").strip()
+                if not resolved or not resolved_id:
+                    unresolved_scene_characters.append(str(cid))
+                    continue
+                key = EntityResolver.normalize(resolved_id)
+                if key in seen_selected:
+                    continue
+                seen_selected.add(key)
+                selected.append(resolved)
+                selected_ids.append(resolved_id)
             for name in self._coerce_list(value.get("characters", [])):
                 resolved = EntityResolver.resolve_character_name(
                     name,
@@ -412,13 +431,19 @@ class QwenDirectorSanitizeMixin:
                     alias_map=alias_map,
                 )
                 if not resolved:
+                    if raw_ids:
+                        continue
                     unresolved_scene_characters.append(str(name))
                     continue
-                key = EntityResolver.normalize(resolved)
+                resolved_item = EntityResolver.resolve_character_item(resolved, payload_roster) if payload_roster else None
+                resolved_id = str((resolved_item or {}).get("character_id", "") or "").strip()
+                key = EntityResolver.normalize(resolved_id or resolved)
                 if key in seen_selected:
                     continue
                 seen_selected.add(key)
                 selected.append(resolved)
+                if resolved_id:
+                    selected_ids.append(resolved_id)
             if unresolved_scene_characters:
                 raise RuntimeError(
                     f"Scene {index} contains unresolved character reference(s): {', '.join(unresolved_scene_characters)}."
@@ -471,6 +496,7 @@ class QwenDirectorSanitizeMixin:
                     "key_props": self._clean_list(value.get("key_props", [])),
                     "scene_objective": str(value.get("scene_objective", "") or ""),
                     "characters": selected,
+                    "character_ids": selected_ids,
                     "dramatic_purpose": str(value.get("dramatic_purpose", "") or "").strip(),
                     "story_summary": str(value.get("story_summary", description) or description),
                     "continuity_notes": str(value.get("continuity_notes", "") or ""),
@@ -711,13 +737,36 @@ class QwenDirectorSanitizeMixin:
             # approved roster through the canonical alias map. No scene-cast
             # inheritance, lexical inference, or fixed-size truncation occurs.
             selected_characters: list[str] = []
+            selected_character_ids: list[str] = []
             seen_characters: set[str] = set()
+            payload_roster = [item for item in (character_payloads or []) if isinstance(item, dict)]
+            unresolved_characters = []
+            raw_ids = candidate.get("character_ids", [])
+            if isinstance(raw_ids, str):
+                raw_ids = [raw_ids]
+            if not isinstance(raw_ids, (list, tuple, set)):
+                raw_ids = []
+            for cid in raw_ids:
+                resolved_item = EntityResolver.resolve_character_item(cid, payload_roster) if payload_roster else None
+                if not isinstance(resolved_item, dict):
+                    unresolved_characters.append(str(cid))
+                    continue
+                resolved = str(resolved_item.get("name", "") or "").strip()
+                resolved_id = str(resolved_item.get("character_id", "") or "").strip()
+                if not resolved or not resolved_id:
+                    unresolved_characters.append(str(cid))
+                    continue
+                key = EntityResolver.normalize(resolved_id)
+                if key in seen_characters:
+                    continue
+                seen_characters.add(key)
+                selected_characters.append(resolved)
+                selected_character_ids.append(resolved_id)
             raw_characters = candidate.get("characters", [])
             if isinstance(raw_characters, str):
                 raw_characters = [raw_characters]
             if not isinstance(raw_characters, (list, tuple, set)):
                 raw_characters = []
-            unresolved_characters = []
             for name in raw_characters:
                 resolved = EntityResolver.resolve_character_name(
                     name,
@@ -725,19 +774,26 @@ class QwenDirectorSanitizeMixin:
                     alias_map=alias_map,
                 )
                 if not resolved:
+                    if raw_ids:
+                        continue
                     unresolved_characters.append(str(name))
                     continue
-                key = EntityResolver.normalize(resolved)
+                resolved_item = EntityResolver.resolve_character_item(resolved, payload_roster) if payload_roster else None
+                resolved_id = str((resolved_item or {}).get("character_id", "") or "").strip()
+                key = EntityResolver.normalize(resolved_id or resolved)
                 if key in seen_characters:
                     continue
                 seen_characters.add(key)
                 selected_characters.append(resolved)
+                if resolved_id:
+                    selected_character_ids.append(resolved_id)
             if unresolved_characters:
                 raise RuntimeError(
                     f"Shot character binding(s) in scene {scene_id or 'unknown'} could not be resolved against the "
                     f"approved Qwen roster: {', '.join(unresolved_characters)}; original bindings were preserved, not dropped."
                 )
             candidate["characters"] = selected_characters
+            candidate["character_ids"] = selected_character_ids
 
             dialogue = candidate.get("dialogue_events", [])
             if not isinstance(dialogue, list):
@@ -752,6 +808,8 @@ class QwenDirectorSanitizeMixin:
                     continue
                 normalized_event = dict(event)
                 normalized_event["speaker"] = speaker
+                if str(event.get("speaker_id", "") or "").strip():
+                    normalized_event["speaker_id"] = str(event.get("speaker_id", "")).strip()
                 normalized_event["text"] = text
                 normalized_event.setdefault("continues_from_previous_shot", False)
                 normalized_event.setdefault("continues_to_next_shot", False)
@@ -970,56 +1028,6 @@ class QwenDirectorSanitizeMixin:
         return "\n\n".join(paragraphs)
 
     @staticmethod
-    def _story_has_open_ended_finale(text: str) -> bool:
-        value = str(text or "").strip()
-        if not value:
-            return True
-
-        paragraphs = [part.strip() for part in re.split(r"\n\s*\n+", value) if part.strip()]
-        final_scene = paragraphs[-1] if paragraphs else value
-        sentences = [
-            sentence.strip()
-            for sentence in re.split(r"(?<=[.!?])\s+", final_scene)
-            if sentence.strip()
-        ]
-        final_sentence = sentences[-1].lower() if sentences else final_scene.lower()
-        # Check the whole final scene for explicit sequel promises, not only its
-        # final punctuation-delimited sentence (which can hide an earlier hook).
-        hook_patterns = (
-            r"\b(?:he|she|they|[a-z][a-z'-]*(?:\s+[a-z][a-z'-]*){0,2})\s+(?:would|will|could|might)\s+(?:find|follow|face|continue|discover|uncover|return|seek|search|learn|pursue)\b",
-            r"\bwould begin\b",
-            r"\bwas about to\b",
-            r"\bwas only the beginning\b",
-            r"\bthe beginning of\b",
-            r"\bhad only begun\b",
-            r"\bquestions remained\b",
-            r"\bwhat happened next\b",
-            r"\bthe next chapter\b",
-            r"\bready to discover\b",
-            r"\bready to uncover\b",
-            r"\b(?:walked|stepped|headed|disappeared|went) into the unknown\b",
-            r"\bset something in motion that could never be undone\b",
-            r"\buntil (?:the|it|they|he|she|something|someone)\b.{0,40}\b(?:returned|came back|woke|stirred|found|rose|called)\b",
-            r"\byet to come\b",
-            r"\bonce more\b.{0,30}\buntil\b",
-            r"\bfirst step of\b",
-        )
-
-        scene_hook_patterns = (
-            # Contraction must be attached to the pronoun (I'll / we'll / he'll).
-            # Accept both straight and typographic apostrophes.
-            r"\b(?:i|we|he|she|they|[a-z][a-z'-]*)[’']ll\s+(?:find|follow|face|continue|discover|uncover|return|seek|search|learn|pursue)\b",
-            r"\b(?:i|we|he|she|they|[a-z][a-z'-]*)\s+(?:will|shall)\s+(?:find|follow|face|continue|discover|uncover|return|seek|search|learn|pursue)\b",
-            r"\b(?:one day|someday|some day)\b.{0,80}\b(?:find|discover|return|uncover|face)\b",
-            r"\b(?:the hunt|the search|the journey|the fight)\s+(?:would|will|had)\s+(?:continue|begin|start)\b",
-            r"\b(?:promised|vowed|swore)\s+(?:to|that they would|that he would|that she would)\s+(?:find|discover|return|uncover|search)\b",
-        )
-        return (
-            any(re.search(pattern, final_sentence, flags=re.IGNORECASE) for pattern in hook_patterns)
-            or any(re.search(pattern, final_scene, flags=re.IGNORECASE) for pattern in scene_hook_patterns)
-        )
-
-    @staticmethod
     def _ends_cleanly(text: str) -> bool:
         value = str(text or "").strip()
         if not value:
@@ -1104,13 +1112,9 @@ class QwenDirectorSanitizeMixin:
                     f"{len(starved)} scenes below the {STORY_SCENE_HARD_FLOOR_WORDS}-word hard floor ({', '.join(starved)})."
                 )
 
-        # A phrase list cannot tell a sequel hook from a resolved ending that mentions the future, and the pipeline
-        # treats this as advisory, including across any hard-gate revision. The Author prompt and Architect RESOLUTION
-        # field are what drive a completed ending.
-        if self._story_has_open_ended_finale(result):
-            warnings = list(getattr(self, "_last_story_quality_warnings", []) or [])
-            warnings.append("ending may read as an open future hook (advisory)")
-            self._last_story_quality_warnings = list(dict.fromkeys(warnings))
+        # Ending quality (resolved consequence versus sequel hook) is a semantic decision
+        # owned by the Architect RESOLUTION contract and the mandatory Qwen semantic audit.
+        # Python does not keyword-guess endings from prose.
 
         if errors:
             raise RuntimeError(" | ".join(errors))
@@ -1195,6 +1199,12 @@ class QwenDirectorSanitizeMixin:
             if isinstance(value, dict)
             and str(value.get("name", "")).strip()
         }
+        allowed_ids = {
+            str(value.get("character_id", "")).strip()
+            for value in characters
+            if isinstance(value, dict)
+            and str(value.get("character_id", "")).strip()
+        }
         for shot in shots:
             if not isinstance(shot, dict):
                 continue
@@ -1202,6 +1212,11 @@ class QwenDirectorSanitizeMixin:
                 if str(name).strip().casefold() not in allowed:
                     raise RuntimeError(
                         f"Shot {shot.get('shot_id', '')} contains unknown character '{name}'."
+                    )
+            for cid in (shot.get("character_ids", []) or []):
+                if str(cid).strip() not in allowed_ids:
+                    raise RuntimeError(
+                        f"Shot {shot.get('shot_id', '')} contains unknown character_id '{cid}'."
                     )
 
     @staticmethod
@@ -1313,6 +1328,14 @@ class QwenDirectorSanitizeMixin:
             for name in shot_characters:
                 if allowed and str(name).strip().lower() not in allowed:
                     raise RuntimeError(f"Shot {shot_id} contains unknown character '{name}'.")
+            allowed_ids = {
+                str(item.get("character_id", "")).strip()
+                for item in characters
+                if isinstance(item, dict) and str(item.get("character_id", "")).strip()
+            }
+            for cid in (shot.get("character_ids", []) or []):
+                if allowed_ids and str(cid).strip() not in allowed_ids:
+                    raise RuntimeError(f"Shot {shot_id} contains unknown character_id '{cid}'.")
 
         if any(count != self.SHOTS_PER_SCENE for count in scene_counts.values()):
             raise RuntimeError(
