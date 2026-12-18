@@ -672,6 +672,13 @@ def _validate_bootstrap_restore_after_gpu_toggle() -> None:
             raise RuntimeError("Registration must report failure instead of raising when site-packages is unwritable.")
 
 
+def _validate_kaggle_layout_planner_contract() -> None:
+    """Run the Kaggle layout planner verifier so it cannot drift from source."""
+    from kaggle.verify_kaggle_layout import verify_planner
+
+    verify_planner()
+
+
 def main() -> int:
     runtime_path = ROOT / "configs" / "runtime_versions.yaml"
     manifest_path = ROOT / "configs" / "custom_nodes.yaml"
@@ -695,6 +702,7 @@ def main() -> int:
     _validate_director_runtime_source()
     _validate_bootstrap_upgrade_source()
     _validate_bootstrap_restore_after_gpu_toggle()
+    _validate_kaggle_layout_planner_contract()
     director = dict(runtime.get("director", {}) or {})
     if str(director.get("backend", "") or "").strip().lower() != "vllm":
         raise RuntimeError("Director backend must be vllm.")

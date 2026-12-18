@@ -3,7 +3,6 @@ from __future__ import annotations
 import sys
 import ast
 import json
-import re
 import subprocess
 from pathlib import Path
 
@@ -515,59 +514,75 @@ def verify_custom_nodes() -> None:
 
 
 def verify_planner() -> None:
+    """Verify the structural planner contract and Qwen-owned cast boundary.
+
+    Deterministic regex cast detection was removed when Qwen became the sole
+    authority for character identity and membership. This verifier must check
+    the current boundary instead of requiring the retired detector.
+    """
     path = ROOT / "planner/production_planner.py"
     require_file(path)
 
-    tree = ast.parse(
-        path.read_text(encoding="utf-8"),
-        filename=str(path),
-    )
+    source = path.read_text(encoding="utf-8")
+    ast.parse(source, filename=str(path))
 
-    found = False
+    for forbidden in (
+        "coordinated_name_pattern",
+        "detect_character_descriptors",
+        "derive_on_screen_scenes",
+        "_name_is_present",
+        "strip_honorific",
+        "_TITLE_PREFIX_RE",
+        "contextual_generic_alias",
+    ):
+        if forbidden in source:
+            fail(
+                "production_planner.py must not reintroduce deterministic "
+                f"character inference helper: {forbidden}"
+            )
 
-    for node in ast.walk(tree):
-        if not isinstance(node, ast.Assign):
-            continue
+    from planner.production_planner import ProductionPlanner
 
-        if any(
-            isinstance(target, ast.Name)
-            and target.id == "coordinated_name_pattern"
-            for target in node.targets
-        ):
-            found = True
-            break
-
-    if not found:
-        fail(
-            "coordinated_name_pattern is missing "
-            "from production_planner.py"
-        )
-
-    pattern = re.compile(
-        r"\b"
-        r"([A-Z][A-Za-z0-9'_-]+"
-        r"(?:\s+[A-Z][A-Za-z0-9'_-]+){0,2})"
-        r"\s*,\s*"
-        r"[^.!?;]{0,120}?"
-        r"\band\b"
-        r"\s+"
-        r"([A-Z][A-Za-z0-9'_-]+"
-        r"(?:\s+[A-Z][A-Za-z0-9'_-]+){0,2})"
-    )
-
+    planner = ProductionPlanner(ROOT)
     story = (
         "Mira, a systems engineer, and Arun, "
         "her specialist, arrive at the station."
     )
-
-    matches = [
-        (match.group(1), match.group(2))
-        for match in pattern.finditer(story)
-    ]
-
-    if not matches or matches[0] != ("Mira", "Arun"):
+    units = planner._split_story(story)
+    rebalanced = planner._rebalance_story_units(units)
+    if len(rebalanced) < 4:
         fail(
-            f"Planner coordinated-name test failed: {matches}"
+            "ProductionPlanner must produce at least four structural "
+            f"planning units for a non-empty short story, got {len(rebalanced)}"
+        )
+
+    if planner.build(
+        mode="preserve_user_story",
+        user_input=story,
+        workflow_mode="ref2va",
+        profile="base",
+    ).get("characters"):
+        fail(
+            "ProductionPlanner must not invent characters before Qwen "
+            "semantic extraction supplies the canonical roster"
+        )
+
+    try:
+        planner.create_characters(
+            story,
+            qwen_character_extractor=None,
+        )
+    except RuntimeError as exc:
+        message = str(exc).lower()
+        if "qwen" not in message or "required" not in message:
+            fail(
+                "ProductionPlanner missing-extractor failure must identify "
+                f"the required Qwen semantic extraction: {exc}"
+            )
+    else:
+        fail(
+            "ProductionPlanner must fail closed when Qwen semantic "
+            "character extraction is unavailable"
         )
 
     print("[PASS] Production planner")

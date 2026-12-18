@@ -51,11 +51,10 @@ class ProductionPlanner:
     """
     Production validation and H3 binding layer.
 
-    With the Qwen Director enabled, this class must not choose the creative
-    cast. Its legacy deterministic character detector is available only to
-    explicit Director-disabled/offline callers. The live Director build starts
-    without guessed characters; Qwen's completed-story extraction supplies the
-    canonical roster, which this class validates and canonicalizes.
+    This class must not choose the creative cast. Deterministic character
+    detection is disabled; Qwen's semantic extraction supplies the canonical
+    roster and stable character IDs, which this class validates, binds, and
+    canonicalizes.
 
     The planner never rewrites the story by injecting instructions or inferred
     prose. It handles production structure, safe identity/reference binding,
@@ -1231,10 +1230,9 @@ class ProductionPlanner:
             user_input,
         )
 
-        # Do not run the word-list character detector in the live Qwen path.
-        # It is only a legacy/offline fallback when the Director is disabled.
-        # When Qwen is enabled, the final-story extractor owns cast identity and
-        # count; an empty provisional roster is safer than guessed characters.
+        # Deterministic character detection is disabled. Qwen's semantics own
+        # cast identity and count; an empty provisional roster is the only safe
+        # starting point until the Director supplies the canonical roster.
         characters = []
 
         scenes = self.create_scenes(
