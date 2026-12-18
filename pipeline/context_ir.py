@@ -7,6 +7,9 @@ import hashlib
 import json
 import re
 
+from planner.entity_resolver import EntityResolver
+from schemas.dialogue import is_remote_delivery, normalize_delivery
+
 
 class H3ContextIRCompiler:
     """Compile canonical production state into MiniMax H3 Ref2VA Context-IR.
@@ -99,13 +102,39 @@ class H3ContextIRCompiler:
 
     @classmethod
     def _find_character(cls, plan: dict[str, Any], name: str) -> dict[str, Any]:
-        target = cls._clean(name).lower()
-        for character in plan.get("characters", []) or []:
-            if not isinstance(character, dict):
-                continue
-            if cls._clean(character.get("name")).lower() == target:
+        characters = [c for c in (plan.get("characters", []) or []) if isinstance(c, dict)]
+        item = EntityResolver.resolve_character_item(cls._clean(name), characters)
+        if isinstance(item, dict):
+            return item
+        target = cls._clean(name).casefold()
+        for character in characters:
+            if cls._clean(character.get("name")).casefold() == target:
                 return character
         return {}
+
+    @classmethod
+    def _character_identity_keys(cls, plan: dict[str, Any], value: Any) -> set[str]:
+        """Resolve one character reference (name, alias or ID) to all its identity keys."""
+        text = cls._clean(value)
+        if not text:
+            return set()
+        characters = [c for c in (plan.get("characters", []) or []) if isinstance(c, dict)]
+        item = EntityResolver.resolve_character_item(text, characters)
+        keys = {EntityResolver.normalize(text)}
+        if isinstance(item, dict):
+            for field in (
+                item.get("name"),
+                item.get("character_id"),
+                item.get("id"),
+                *(item.get("aliases", []) or []),
+                *(item.get("semantic_aliases", []) or []),
+                *(((item.get("identity_profile") or {}).get("semantic_aliases") or [])),
+            ):
+                normalized = EntityResolver.normalize(field)
+                if normalized:
+                    keys.add(normalized)
+        keys.discard("")
+        return keys
 
     @classmethod
     def _reference_kind(cls, role: dict[str, Any], path: str) -> str:
@@ -333,18 +362,19 @@ class H3ContextIRCompiler:
         refs: list[dict[str, Any]],
     ) -> str:
         names = [cls._clean(v) for v in (shot.get("characters", []) or []) if cls._clean(v)]
+        characters = [c for c in (plan.get("characters", []) or []) if isinstance(c, dict)]
         refs_by_owner: dict[str, list[dict[str, Any]]] = {}
         for ref in refs:
-            owner = cls._clean(ref.get("character_name"))
+            owner = cls._clean(ref.get("character_name") or ref.get("character_id"))
             if owner:
-                refs_by_owner.setdefault(owner.lower(), []).append(ref)
+                resolved = EntityResolver.resolve_character_name(owner, characters) or owner
+                refs_by_owner.setdefault(EntityResolver.normalize(resolved), []).append(ref)
 
-        speaker_names: set[str] = set()
+        speaker_keys: set[str] = set()
         for event in shot.get("dialogue_events", []) or []:
             if isinstance(event, dict):
-                speaker = cls._speaker_name(event)
-                if speaker:
-                    speaker_names.add(speaker.lower())
+                speaker_keys |= cls._character_identity_keys(plan, cls._speaker_name(event))
+                speaker_keys |= cls._character_identity_keys(plan, event.get("speaker_id"))
 
         speaker_map = cls._speaker_map(shot)
         lines: list[str] = []
@@ -365,7 +395,12 @@ class H3ContextIRCompiler:
                 cls._list_text(character.get("continuity_rules", [])),
             ]
             details = [x for x in details if x]
-            owner_refs = refs_by_owner.get(name.lower(), [])
+            identity_keys = cls._character_identity_keys(plan, name)
+            owner_refs = []
+            for key in identity_keys:
+                for ref in refs_by_owner.get(key, []):
+                    if ref not in owner_refs:
+                        owner_refs.append(ref)
             visual_refs = [r for r in owner_refs if r["media_type"] in {"picture", "video"}]
             audio_refs = [r for r in owner_refs if r["media_type"] == "audio"]
 
@@ -396,14 +431,21 @@ class H3ContextIRCompiler:
                 sentence = f"{name} is " + ", ".join(details) + "."
                 lines.append(sentence)
 
-            if name.lower() in speaker_names:
-                raw_candidates = [
-                    cls._clean(event.get("speaker_id"))
-                    for event in (shot.get("dialogue_events", []) or [])
-                    if isinstance(event, dict) and cls._speaker_name(event).lower() == name.lower()
-                ]
-                raw_candidates = [x for x in raw_candidates if x]
-                speaker_id = speaker_map.get(raw_candidates[0], "") if raw_candidates else ""
+            if identity_keys & speaker_keys:
+                raw_candidates = []
+                for event in (shot.get("dialogue_events", []) or []):
+                    if not isinstance(event, dict):
+                        continue
+                    event_keys = cls._character_identity_keys(plan, cls._speaker_name(event))
+                    event_keys |= cls._character_identity_keys(plan, event.get("speaker_id"))
+                    if not (identity_keys & event_keys):
+                        continue
+                    raw = cls._clean(
+                        event.get("speaker_id") or event.get("speaker") or event.get("speaker_name") or cls._speaker_name(event)
+                    )
+                    if raw:
+                        raw_candidates.append(raw)
+                speaker_id = next((speaker_map.get(raw, "") for raw in raw_candidates if speaker_map.get(raw)), "")
                 if speaker_id:
                     lines.append(f"{name} is the speaker identified as ({speaker_id}) for dialogue in this shot.")
 
@@ -529,8 +571,18 @@ class H3ContextIRCompiler:
                 continue
             text = str(event.get("text", "") or "").strip()
             speaker_name = cls._speaker_name(event)
-            raw_speaker = cls._clean(event.get("speaker_id") or speaker_name)
+            raw_speaker = cls._clean(
+                event.get("speaker_id") or event.get("speaker") or event.get("speaker_name") or speaker_name
+            )
             speaker_id = speaker_map.get(raw_speaker, raw_speaker if re.fullmatch(r"S\d+", raw_speaker) else "")
+            if not speaker_id:
+                resolved_name = EntityResolver.resolve_character_name(
+                    speaker_name, [c for c in (plan.get("characters", []) or []) if isinstance(c, dict)]
+                ) or speaker_name
+                for raw_key, mapped in speaker_map.items():
+                    if EntityResolver.normalize(raw_key) == EntityResolver.normalize(resolved_name):
+                        speaker_id = mapped
+                        break
             if not text or not speaker_id:
                 continue
             language = cls._language(plan, shot, event)
@@ -539,7 +591,7 @@ class H3ContextIRCompiler:
             timing = f" at {start:.2f} seconds" if end <= start else f" from {start:.2f} to {end:.2f} seconds"
             speaker_phrase = f"{speaker_name} ({speaker_id})" if speaker_name else f"({speaker_id})"
             continuation = " Continue this dialogue into the next shot." if bool(event.get("continues_to_next_shot", False)) else ""
-            if str(event.get("delivery", "in_person")).strip().lower() == "remote":
+            if is_remote_delivery(event.get("delivery", "in_person")):
                 line = f"At{timing}, {speaker_phrase} is heard over an established in-world remote channel; do not show a physical source body. Show a projection or hologram only if the story explicitly establishes one. The audible line is <d>[{language}] {text}</d>.{continuation}"
             else:
                 line = f"At{timing}, {speaker_phrase} says <d>[{language}] {text}</d>.{continuation}"
@@ -836,7 +888,7 @@ class H3ContextIRCompiler:
             if not isinstance(event,dict): continue
             raw=self._clean(event.get("speaker_id") or event.get("speaker_name") or event.get("speaker"))
             if not raw: continue
-            dialogue_rows.append({"speaker_id":speaker_map.get(raw,raw if re.fullmatch(r"S\d+",raw) else ""),"speaker_name":self._speaker_name(event),"language":self._language(plan,shot,event),"text":str(event.get("text","") or ""),"start_seconds":float(event.get("start_seconds",0.0) or 0.0),"end_seconds":float(event.get("end_seconds",0.0) or 0.0),"delivery":"remote" if str(event.get("delivery","in_person")).strip().lower()=="remote" else "in_person"})
+            dialogue_rows.append({"speaker_id":speaker_map.get(raw,raw if re.fullmatch(r"S\d+",raw) else ""),"speaker_name":self._speaker_name(event),"language":self._language(plan,shot,event),"text":str(event.get("text","") or ""),"start_seconds":float(event.get("start_seconds",0.0) or 0.0),"end_seconds":float(event.get("end_seconds",0.0) or 0.0),"delivery":"remote" if is_remote_delivery(event.get("delivery","in_person")) else "in_person"})
         production_id = self._clean(plan.get("production_id"))
         capture_root = str(plan.get("context_ir_capture_root", "") or "").strip()
         if not capture_root and production_id:

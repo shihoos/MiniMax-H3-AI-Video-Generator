@@ -32,25 +32,18 @@ SCENE_ORDER = (
 AUTHORED_SCENE_FIELDS = ("purpose", "on_screen_present", "event", "exit_location", "exit_present", "next_cause")
 OPENING_FIELDS = ("location", "present")
 _ENTRY_FROM_EXIT = {"entry_location": "exit_location", "entry_present": "exit_present"}
-KINDS = ("person", "animal", "embodied agent")
-
-
-# Cap on the Architect's critical-state ledger; diagnostics report whether a run reached it.
-STATE_EVENT_LIMIT = 10
-
-
 def entity_registry_schema(scene_count: int) -> dict:
-    """Strict Qwen-authored entity registry schema shared by Architect and patch calls."""
+    """Strict Qwen-authored entity registry schema shared by Architect and patch calls.
+
+    Qwen owns semantic class, embodiment, status, aliases and evidence; the schema
+    enforces only the record shape and one-based scene bounds.
+    """
     entity_evidence = {
         "type": "object",
         "properties": {
             "scene": {"type": "integer", "minimum": 0, "maximum": int(scene_count)},
-            "field": {"type": "string", "enum": [
-                "event", "purpose", "next_cause", "entry_location", "entry_present",
-                "on_screen_present", "exit_location", "exit_present", "scene_location",
-                "opening", "state_event", "plot_field", "cast",
-            ]},
-            "quote": {"type": "string", "minLength": 1, "maxLength": 240},
+            "field": {"type": "string", "minLength": 1},
+            "quote": {"type": "string", "minLength": 1},
         },
         "required": ["scene", "field", "quote"],
         "additionalProperties": False,
@@ -58,19 +51,14 @@ def entity_registry_schema(scene_count: int) -> dict:
     entity_record = {
         "type": "object",
         "properties": {
-            "canonical_name": {"type": "string", "minLength": 1, "maxLength": 100},
-            "semantic_type": {"type": "string", "minLength": 1, "maxLength": 64},
-            "aliases": {"type": "array", "maxItems": 8, "items": {"type": "string", "minLength": 1, "maxLength": 100}},
-            "entity_class": {"type": "string", "enum": [
-                "physical_character", "non_embodied_system", "non_present_person", "location",
-                "object", "organization", "knowledge_item", "other", "unresolved",
-            ]},
-            "embodiment": {"type": "string", "enum": [
-                "embodied", "non_embodied", "not_applicable", "uncertain",
-            ]},
-            "classification_status": {"type": "string", "enum": ["confirmed", "uncertain"]},
-            "description": {"type": "string", "minLength": 1, "maxLength": 180},
-            "evidence": {"type": "array", "maxItems": 3, "items": entity_evidence},
+            "canonical_name": {"type": "string", "minLength": 1},
+            "semantic_type": {"type": "string", "minLength": 1},
+            "aliases": {"type": "array", "items": {"type": "string", "minLength": 1}},
+            "entity_class": {"type": "string", "minLength": 1},
+            "embodiment": {"type": "string", "minLength": 1},
+            "classification_status": {"type": "string", "minLength": 1},
+            "description": {"type": "string", "minLength": 1},
+            "evidence": {"type": "array", "items": entity_evidence},
         },
         "required": [
             "canonical_name", "semantic_type", "aliases", "entity_class", "embodiment",
@@ -78,47 +66,34 @@ def entity_registry_schema(scene_count: int) -> dict:
         ],
         "additionalProperties": False,
     }
-    return {"type": "array", "maxItems": 96, "items": entity_record}
+    return {"type": "array", "items": entity_record}
 
 def blueprint_json_schema(scene_count: int) -> dict:
     def text(max_length: int | None = None) -> dict:
-        value = {"type": "string", "minLength": 1}
-        if max_length is not None:
-            value["maxLength"] = int(max_length)
-        return value
+        # Qwen owns field length/detail; the schema checks only presence and type.
+        return {"type": "string", "minLength": 1}
 
     names = {"type": "array", "items": text(80)}
     cast_item = {
         "type": "object",
         "properties": {
             "name": text(80),
-            "kind": {"type": "string", "enum": list(KINDS)},
+            "kind": {"type": "string", "minLength": 1},
             "role": text(100),
             "wants": text(200),
             "pressure": text(200),
             "voice": text(100),
             "aliases": names,
-            "fate": {"type": "string", "enum": ["survives", "dies"]},
+            "fate": {"type": "string", "minLength": 1},
             "death_scene": {"type": "integer", "minimum": 0, "maximum": scene_count},
         },
         "required": ["name", "kind", "role", "wants", "pressure", "voice", "aliases", "fate", "death_scene"],
         "additionalProperties": False,
     }
-    scene_text_limits = {
-        "purpose": 180,
-        "event": 520,
-        "exit_location": 120,
-        "next_cause": 280,
-    }
     scene_props = {
-        key: (names if key in SCENE_LIST_FIELDS else text(scene_text_limits.get(key, 320)))
+        key: (names if key in SCENE_LIST_FIELDS else text())
         for key in AUTHORED_SCENE_FIELDS
     }
-    # Require enough structured detail for the Author to dramatize a scene. These are
-    # schema-shape safeguards on Architect EVENT/PURPOSE fields, not prose word-count
-    # gates and not Python judgements of narrative meaning.
-    scene_props["purpose"] = {"type": "string", "minLength": 45, "maxLength": scene_text_limits["purpose"]}
-    scene_props["event"] = {"type": "string", "minLength": 140, "maxLength": scene_text_limits["event"]}
     scene_item = {
         "type": "object",
         "properties": scene_props,
@@ -143,39 +118,31 @@ def blueprint_json_schema(scene_count: int) -> dict:
         "additionalProperties": False,
     }
     # The protagonist is named explicitly so the continuity summary never guesses it from who is listed first.
-    properties = {"cast": {"type": "array", "minItems": 1, "items": cast_item}, "protagonist": text(80)}
-    plot_text_limits = {
-        "logline": 320, "protagonist_goal": 240, "opposition": 420, "pressure": 360,
-        "story_engine": 420, "reversal": 360, "climax_choice": 480, "resolution": 360,
-        "relationships": 300, "named_entities": 300, "key_objects": 360,
-    }
+    properties = {"cast": {"type": "array", "items": cast_item}, "protagonist": text(80)}
     for key in PLOT_TEXT_FIELDS:
-        properties[key] = text(plot_text_limits.get(key, 420))
-    properties["setup_payoff_map"] = {"type": "array", "minItems": 1, "maxItems": 8, "items": payoff_item}
+        properties[key] = text()
+    properties["setup_payoff_map"] = {"type": "array", "items": payoff_item}
     properties["entity_registry"] = entity_registry_schema(scene_count)
-    # Sparse ConWriter-inspired state ledger. Only plot-critical transitions belong here;
-    # ordinary props and routine movement stay in natural prose.
+    # Sparse ConWriter-inspired state ledger. Qwen owns which transitions are
+    # plot-critical and what kind label describes them.
     state_event = {
         "type": "object",
         "properties": {
             "scene": {"type": "integer", "minimum": 1, "maximum": scene_count},
-            "kind": {"type": "string", "enum": [
-                "object_custody", "object_condition", "knowledge_acquisition",
-                "character_location", "character_fate", "system_status", "location_condition", "entity_state",
-            ]},
+            "kind": {"type": "string", "minLength": 1},
             "entity": text(100),
-            "actor": {"type": "string", "maxLength": 80},
-            "from_state": {"type": "string", "maxLength": 120},
+            "actor": {"type": "string"},
+            "from_state": {"type": "string"},
             "to_state": text(120),
             "cause": text(180),
             # Set by deterministic normalization when Qwen's provisional event kind is
             # preserved as a generic entity_state pending semantic confirmation.
-            "declared_kind": {"type": "string", "maxLength": 40},
+            "declared_kind": {"type": "string"},
         },
         "required": ["scene", "kind", "entity", "actor", "from_state", "to_state", "cause"],
         "additionalProperties": False,
     }
-    properties["state_events"] = {"type": "array", "maxItems": STATE_EVENT_LIMIT, "items": state_event}
+    properties["state_events"] = {"type": "array", "items": state_event}
     properties["opening"] = opening
     properties["scenes"] = {"type": "array", "minItems": scene_count, "maxItems": scene_count, "items": scene_item}
     return {
@@ -300,10 +267,10 @@ def derive_continuity_ledger(data: dict, scenes: list[dict] | None = None) -> st
     start_location = clip_words(opening.get("location") or first.get("entry_location"), 4, "the opening location")
     end_location = clip_words(last.get("exit_location"), 4, "the final location")
     key_objects = clip_words(data.get("key_objects"), 18, "none declared")
-    lead_fate = "survives"
+    lead_fate = "unspecified"
     for member in data.get("cast") or []:
         if isinstance(member, dict) and str(member.get("name", "")).casefold() == lead_name.casefold():
-            lead_fate = "dies" if str(member.get("fate", "survives")).casefold() == "dies" else "survives"
+            lead_fate = clip_words(member.get("fate") or "unspecified", 12, "unspecified")
             break
     summary = (
         f"{lead} begins at {start_location} and ends at {end_location}. Key objects: {key_objects}. {lead} {lead_fate}. "
@@ -336,12 +303,17 @@ def cast_records(data: dict, scenes: list[dict], scene_count: int) -> tuple[list
         name = re.sub(r"[()]", "", _clean(member.get("name")))
         aliases = [_clean(a) for a in (member.get("aliases") or []) if _clean(a)]
         scene_numbers = derive_on_screen_scenes(name, aliases, scenes, shared)
-        fate, death = "survives", 0
-        if str(member.get("fate", "")).casefold() == "dies":
-            try:
-                death = int(member.get("death_scene") or 0)
-            except (TypeError, ValueError):
-                death = 0
+        raw_fate = _clean(member.get("fate")) or "unspecified"
+        fate, death = raw_fate, 0
+        try:
+            typed_death = int(member.get("death_scene") or 0)
+        except (TypeError, ValueError):
+            typed_death = 0
+        fate_death_match = re.search(r"\bdies(?:\s+in\s+scene\s*0*(\d+))?\b", raw_fate, re.I)
+        if fate_death_match or typed_death > 0:
+            death = typed_death
+            if death <= 0 and fate_death_match and fate_death_match.group(1):
+                death = int(fate_death_match.group(1))
             # A declared death is itself a claimed physical appearance. Preserve the
             # record even when the scene snapshot omitted the character: the state
             # contract must report that mismatch so the bounded Architect patch can
@@ -360,7 +332,7 @@ def cast_records(data: dict, scenes: list[dict], scene_count: int) -> tuple[list
             continue
         records.append({
             "name": name, "aliases": aliases, "scenes": scene_numbers, "fate": fate, "death": death,
-            "kind": _clean(member.get("kind")).casefold(), "role": _clean(member.get("role")),
+            "kind": _clean(member.get("kind")), "role": _clean(member.get("role")),
             "wants": _clean(member.get("wants")), "pressure": _clean(member.get("pressure")),
             "voice": _clean(member.get("voice")),
         })
@@ -431,7 +403,7 @@ def format_blueprint(
             lines.append(base)
     if include_entity_diagnostics and entity_diagnostics:
         lines.append("ENTITY REVIEW NOTES (preserve these entities and facts; do not silently delete them):")
-        lines.extend(f"- {str(item)}" for item in entity_diagnostics[:24])
+        lines.extend(f"- {str(item)}" for item in entity_diagnostics)
     for label, _key in PLOT_FIELD_LABELS:
         if label in fields:
             lines.append(f"{label}: {fields[label]}")
@@ -484,12 +456,26 @@ def render_blueprint_text(data: dict, scene_count: int, dropped: list[str] | Non
     for record in records:
         title = title_re.match(record["name"])
         if title:
+            honorific = title.group(0).strip()
             original = record["name"]
-            aliases = list(record.get("aliases", []))
-            if original.casefold() not in {value.casefold() for value in aliases}:
+            titleless = original[title.end():].strip()
+            if not titleless:
+                raise RuntimeError(f"CAST name {original!r} is only a title; give a name.")
+            aliases = []
+            seen_aliases: set[str] = set()
+            for alias in record.get("aliases", []):
+                alias_text = re.sub(r"\s+", " ", str(alias or "")).strip()
+                alias_key = alias_text.casefold()
+                if alias_text and alias_key not in seen_aliases:
+                    aliases.append(alias_text)
+                    seen_aliases.add(alias_key)
+            if original.casefold() not in seen_aliases:
                 aliases.append(original)
             record["aliases"] = aliases
-            record["name"] = original[title.end():].strip()
+            record["role"] = (
+                f"{record['role']}, addressed as {honorific}" if record["role"] else f"addressed as {honorific}"
+            )
+            record["name"] = titleless
         if record["death"]:
             record["fate"] = f"dies in scene {record['death']}"
         record["metadata"] = cast_metadata(record)
@@ -718,19 +704,18 @@ def normalize_entity_registry(data: Mapping[str, Any], scene_count: int) -> tupl
             warnings.append(f"ENTITY_REGISTRY_MALFORMED: entity_registry[{index}] has no canonical_name")
             continue
         declared_class = str(raw.get("entity_class", "unresolved") or "unresolved").strip().casefold()
-        semantic_type = re.sub(r"\s+", " ", str(raw.get("semantic_type", "") or "")).strip()[:64]
+        semantic_type = re.sub(r"\s+", " ", str(raw.get("semantic_type", "") or "")).strip()
         embodiment = str(raw.get("embodiment", "uncertain") or "uncertain").strip().casefold()
         status = str(raw.get("classification_status", "uncertain") or "uncertain").strip().casefold()
+        entity_class = declared_class
         if declared_class not in ENTITY_CLASSES:
-            warnings.append(f"ENTITY_CLASS_UNSUPPORTED: {name!r} declared {declared_class!r}; retained unresolved")
-            entity_class = "unresolved"
-            status = "uncertain"
-        else:
-            entity_class = declared_class
+            warnings.append(
+                f"ENTITY_CLASS_EXTENDED: {name!r} declared Qwen class {declared_class!r}; retained verbatim for semantic review"
+            )
         if embodiment not in EMBODIMENTS:
-            warnings.append(f"ENTITY_EMBODIMENT_UNSUPPORTED: {name!r} declared {embodiment!r}; marked uncertain")
-            embodiment = "uncertain"
-            status = "uncertain"
+            warnings.append(
+                f"ENTITY_EMBODIMENT_EXTENDED: {name!r} declared Qwen embodiment {embodiment!r}; retained verbatim"
+            )
         if status not in CLASSIFICATION_STATUSES:
             status = "uncertain"
         aliases: list[str] = []
@@ -781,8 +766,8 @@ def normalize_entity_registry(data: Mapping[str, Any], scene_count: int) -> tupl
             "semantic_type": semantic_type or (entity_class if entity_class != "unresolved" else "unclassified entity"),
             "embodiment": embodiment,
             "classification_status": status,
-            "description": str(raw.get("description", "") or "").strip()[:180],
-            "evidence": evidence[:3],
+            "description": str(raw.get("description", "") or "").strip(),
+            "evidence": evidence,
             "evidence_verified": bool(evidence_ok),
             "evidence_status": "verified" if evidence_ok else "unverified",
             "effective_class": effective,
@@ -818,12 +803,11 @@ def normalize_entity_registry(data: Mapping[str, Any], scene_count: int) -> tupl
                     merged["aliases"].append(alias)
                     alias_keys.add(normalize_surface(alias))
             merged["evidence"].extend(duplicate["evidence"])
-        merged["evidence"] = merged["evidence"][:3]
         merged["evidence_verified"] = all(item["evidence_verified"] for item in group)
         semantic_types = {str(item.get("semantic_type", "") or "") for item in group if item.get("semantic_type")}
         semantic_type_conflict = len(semantic_types) > 1
         if semantic_type_conflict:
-            merged["semantic_type"] = " / ".join(sorted(semantic_types))[:64]
+            merged["semantic_type"] = " / ".join(sorted(semantic_types))
             warnings.append(
                 f"ENTITY_SEMANTIC_TYPE_CONFLICT: {merged['canonical_name']!r} has conflicting semantic descriptions; "
                 "all proposals preserved as uncertain"
@@ -993,8 +977,6 @@ def normalize_entity_registry(data: Mapping[str, Any], scene_count: int) -> tupl
                 "Python did not reject, demote or delete this entity"
             )
 
-    if len(records) > 96:
-        warnings.append(f"ENTITY_REGISTRY_LARGE: {len(records)} records; no records were truncated")
     raw_key_objects = data.get("key_objects")
     key_objects = [item.strip() for item in re.split(r"[,;|\n]", raw_key_objects) if item.strip()] if isinstance(raw_key_objects, str) else _strings(raw_key_objects)
     if len(key_objects) == 1 and key_objects[0].casefold() in {"none", "n/a", "null"}:
@@ -1036,11 +1018,11 @@ def resolve_entity(value: Any, records: list[Mapping[str, Any]]) -> Mapping[str,
 
 
 def effective_entity_class(record: Mapping[str, Any] | None) -> str:
-    """Return Qwen's confirmed semantic class; evidence and reference consistency stay separate."""
+    """Return Qwen's confirmed semantic class verbatim; Python does not remap it."""
     if not record:
         return "unresolved"
-    value = str(record.get("entity_class", "unresolved") or "unresolved").casefold()
+    value = str(record.get("entity_class", "unresolved") or "unresolved").strip().casefold()
     status = str(record.get("classification_status", "uncertain") or "uncertain").casefold()
-    if status == "confirmed" and value in ENTITY_CLASSES and value != "unresolved":
+    if status == "confirmed" and value:
         return value
     return "unresolved"

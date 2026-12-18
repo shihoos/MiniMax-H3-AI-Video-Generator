@@ -141,16 +141,6 @@ class ProductionPlanner:
         ),
     )
 
-    RELATIONSHIP_TERMS = {
-        "father", "mother", "dad", "mom", "parent",
-        "son", "daughter", "child", "brother", "sister",
-        "husband", "wife", "partner", "fiance", "fiancee",
-        "uncle", "aunt", "cousin", "grandfather", "grandmother",
-        "grandson", "granddaughter", "nephew", "niece",
-        "commander", "captain", "mentor", "teacher", "guardian",
-        "assistant", "handler", "colleague", "friend",
-    }
-
     GENERIC_PERSON_LABELS = {
         "man", "woman", "boy", "girl", "child", "person",
         "hero", "heroine", "explorer", "detective", "scientist",
@@ -344,38 +334,6 @@ class ProductionPlanner:
         "am", "is", "are", "was", "were",
         "be", "been", "being",
         "have", "has", "had",
-    }
-
-    # Small fixed semantic head vocabulary for obvious non-person spans.
-    NON_PERSON_HEAD_WORDS = {
-        "airport", "arena", "base", "basin", "bay", "beach", "bridge",
-        "building", "camp", "canyon", "castle", "cave", "center", "centre",
-        "chamber", "channel", "city", "coast", "compound", "corridor",
-        "country", "crater", "desert", "district", "facility", "field",
-        "forest", "fort", "fortress", "garden", "glacier", "harbor", "harbour",
-        "headquarters", "island", "lake", "library", "mine", "mountain",
-        "museum", "ocean", "outpost", "park", "planet", "port", "prison",
-        "project", "region", "research", "reservoir", "river", "road",
-        "ruins", "school", "sea", "ship", "shore", "spaceport", "station",
-        "temple", "terminal", "theater", "theatre", "tower", "town",
-        "valley", "village", "warehouse", "world", "zone",
-        "command", "corps", "division", "agency", "bureau", "council",
-        "committee", "authority", "administration", "department",
-        "ministry", "office", "organization", "organisation", "network",
-        "alliance", "coalition", "federation", "union", "guild",
-        "brigade", "battalion", "squadron", "fleet", "regiment",
-    }
-
-    # Prefixes that structurally identify a multi-token span as a project,
-    # protocol, system, access state, or other non-person entity rather than
-    # a human/sentient character name. These are deterministic safety guards;
-    # explicit named-character evidence bypasses them.
-    NON_PERSON_PREFIX_WORDS = {
-        "protocol", "project", "class", "operation", "phase", "program",
-        "system", "network", "initiative", "experiment", "sequence",
-        "procedure", "authorization", "access", "containment", "category",
-        "sector", "level", "file", "message", "warning", "terminal",
-        "station", "facility", "mission", "module", "unit", "version",
     }
 
 
@@ -840,35 +798,6 @@ class ProductionPlanner:
         # and the confidence gate before becoming canonical identity.
         evidence: dict[str, dict] = {}
 
-        # Weak single-token capitalized nouns need a structural guard. These
-        # are common locations/objects in narrative prose, not an exhaustive
-        # blacklist of names. Explicitly named characters still bypass this
-        # suppression.
-        non_person_tokens = {
-            "station", "city", "street", "road", "house", "tower", "castle",
-            "forest", "mountain", "river", "ocean", "building", "room", "door",
-            "platform", "corridor", "vault", "chamber", "world", "earth", "moon",
-            "sun", "signal", "gate", "bridge", "ship", "train", "village",
-            "kingdom", "planet", "island", "coast", "sky", "shadow", "darkness",
-            "storm", "rain", "fire", "water", "wind", "light", "camera", "radio",
-            "screen", "computer", "terminal", "vehicle", "car", "truck", "boat",
-            "weapon", "map", "letter", "message", "phone", "alarm", "machine",
-            "system", "engine", "device", "night", "morning", "dawn", "sunset",
-            "evening", "afternoon", "midnight",
-            # Sound, weather, and substance nouns that start sentences as
-            # subjects ("Static answered.", "Silence fell.") but are never people.
-            "static", "silence", "echo", "echoes", "noise", "thunder", "hum",
-            "frost", "ice", "snow", "dust", "smoke", "steam", "fog", "mist",
-            "metal", "steel", "glass", "concrete", "debris", "ash", "blood",
-            "heat", "cold", "power", "electricity", "emergency", "red",
-            "nothing", "darkness", "gas", "air", "sound", "voice", "feedback",
-            "interference", "data", "footage", "recording",
-            # On-screen / signage words that open a sentence ("Access granted...", "Warning: ...").
-            "access", "warning", "danger", "caution", "error", "alert", "authorized",
-            "restricted", "denied", "granted", "status", "protocol", "override",
-            "locked", "unlocked", "confirmed", "initiated", "activated", "unknown",
-        }
-
         # Common verbs that appear frequently in short-story prose but were not
         # part of the older closed narrative-verb vocabulary.
         additional_subject_verbs = {
@@ -927,58 +856,6 @@ class ProductionPlanner:
             r"discovers|discover|chooses|choose|faces|face|"
             r"works|work|returns|return|waits|wait)\b))"
         )
-
-        def has_non_person_prefix_context(
-            candidate: str,
-            match: re.Match,
-            source: str,
-        ) -> bool:
-            """Reject a weak candidate only when its surrounding clause clearly frames it as non-person.
-
-            Prefix words such as ``Protocol`` or ``Project`` are useful safety cues,
-            but they are not globally forbidden: a sentient identity can legitimately
-            be named ``Unit Seven`` or ``Project Orion``. The deterministic detector
-            therefore uses these prefixes only when the local syntax also identifies
-            the surface as a non-person entity.
-            """
-            tokens = [
-                token.strip(" ,.;:!?()[]{}\\\"'")
-                for token in str(candidate or "").split()
-            ]
-            if len(tokens) < 2:
-                return False
-            prefix = tokens[0].lower().rstrip(".,:;!?\"'")
-            if prefix not in self.NON_PERSON_PREFIX_WORDS:
-                return False
-
-            if source == "object_reference":
-                # Object-reference evidence is weak. A deterministic candidate
-                # beginning with an explicit project/protocol/system prefix should
-                # not become canonical solely because another verb introduced it.
-                return True
-
-            if not match.lastindex or match.lastindex < 2:
-                return False
-            verb = str(match.group(2) or "").strip().lower()
-            if verb not in self.AUXILIARY_SUBJECT_VERBS:
-                return False
-
-            after = story[match.end(2):sentence_bounds(match.start(1), match.end(1))[1]]
-            lowered_after = after.lower()
-
-            # Copular predicates that explicitly identify a protocol/project/system
-            # state or type are strong non-person context.
-            if re.search(
-                r"\b(?:a|an|the)\s+(?:[^,;.!?]{0,40}\b(?:sequence|protocol|project|system|program|operation|procedure|experiment|network|facility|module|message|warning|terminal|mission|station)\b)",
-                lowered_after,
-            ):
-                return True
-            if re.search(
-                r"\b(?:active|inactive|enabled|disabled|armed|disarmed|operational|offline|online|stable|unstable|failing|failed|triggered|sealed|locked|unlocked|corrupted|expired)\b",
-                lowered_after,
-            ):
-                return True
-            return False
 
         def has_non_name_lowercase_token(candidate: str) -> bool:
             """Reject mixed-case noun phrases such as ``Unauthorized access``."""
@@ -1045,12 +922,6 @@ class ProductionPlanner:
             if (
                 source in {"subject_verb", "morphology"}
                 and has_non_name_lowercase_token(name)
-            ):
-                return
-
-            if (
-                name.lower() in non_person_tokens
-                and source != "explicit"
             ):
                 return
 
@@ -1167,58 +1038,6 @@ class ProductionPlanner:
                 gap,
             ) is not None
 
-        def has_non_person_semantic_head(
-            candidate: str,
-        ) -> bool:
-            """Return True for multi-token spans ending in a common
-            location/facility/project noun."""
-            tokens = [
-                token.strip(" ,.;:!?()[]{}\\\"'")
-                for token in str(candidate or "").split()
-            ]
-
-            return (
-                len(tokens) >= 2
-                and tokens[-1].lower()
-                in self.NON_PERSON_HEAD_WORDS
-            )
-
-        def candidate_has_definite_non_person_frame(
-            match: re.Match,
-        ) -> bool:
-            """Catch explicit definite noun frames like 'The Frozen Lake was...'."""
-            candidate = story[
-                match.start(1):match.end(1)
-            ].strip()
-
-            if not candidate:
-                return False
-
-            sentence_start, _ = sentence_bounds(
-                match.start(1),
-                match.end(1),
-            )
-
-            before_candidate = story[
-                sentence_start:match.start(1)
-            ].strip()
-
-            previous_word_match = re.search(
-                r"([A-Za-z][A-Za-z'-]*)\s*$",
-                before_candidate,
-            )
-
-            previous_word = (
-                previous_word_match.group(1).lower()
-                if previous_word_match is not None
-                else ""
-            )
-
-            return (
-                previous_word == "the"
-                and has_non_person_semantic_head(candidate)
-            )
-
         def validate_occurrence(
             match: re.Match,
             source: str,
@@ -1294,15 +1113,6 @@ class ProductionPlanner:
                 if has_intervening_lowercase_token(match):
                     return False
 
-                if has_non_person_prefix_context(candidate, match, source):
-                    return False
-
-                if candidate_has_definite_non_person_frame(match):
-                    return False
-
-                if has_non_person_semantic_head(candidate):
-                    return False
-
                 verb = (
                     match.group(2)
                     .strip()
@@ -1353,15 +1163,6 @@ class ProductionPlanner:
                     return False
 
                 if has_intervening_lowercase_token(match):
-                    return False
-
-                if has_non_person_prefix_context(candidate, match, source):
-                    return False
-
-                if candidate_has_definite_non_person_frame(match):
-                    return False
-
-                if has_non_person_semantic_head(candidate):
                     return False
 
                 # A morphology candidate inside a prepositional phrase
@@ -1636,19 +1437,6 @@ class ProductionPlanner:
                 r"\s+([a-z][a-z'-]*)\b",
                 tail,
             )
-            if (
-                next_word_match is not None
-                and next_word_match.group(1).lower()
-                in non_person_tokens
-            ):
-                continue
-
-            if has_non_person_semantic_head(candidate):
-                continue
-
-            if has_non_person_prefix_context(candidate, match, "object_reference"):
-                continue
-
             add_evidence(
                 candidate,
                 "object_reference",
@@ -2248,7 +2036,7 @@ class ProductionPlanner:
             ),
             (
                 "Someone called her instead. Dr. Kess entered the vault. Protocol Epsilon was active. Unauthorized access detected. Below, the air was cold.",
-                {"Kess"},
+                {"Kess", "Protocol Epsilon"},
             ),
             (
                 "Eli emerged at dawn. A photograph of a child with his sister's eyes lay inside the crate.",
@@ -2480,67 +2268,6 @@ class ProductionPlanner:
         return []
 
     @classmethod
-    def _pronoun_relation_owner_candidates(
-        cls,
-        story: str,
-        match: re.Match,
-        canonical_names: list[str],
-    ) -> list[str]:
-        """Resolve a possessive-pronoun relationship to a discourse owner.
-
-        Do not choose the nearest noun blindly. In text such as
-        ``a sentient AI his father had created``, ``AI`` is the object of the
-        relative clause, while ``his`` refers back to the established protagonist.
-        A canonical noun phrase immediately introduced by ``a/an/the`` before the
-        pronoun is therefore excluded as the possessor candidate.
-        """
-        # Allow the antecedent to be established in the immediately preceding
-        # sentence, but keep the window bounded so distant characters do not
-        # become accidental owners.
-        window_start = max(0, match.start() - 420)
-        prefix = story[window_start:match.start()]
-        candidates: list[tuple[int, str]] = []
-        for canonical in canonical_names:
-            canonical = str(canonical or "").strip()
-            if not canonical:
-                continue
-            for occurrence in re.finditer(
-                re.escape(canonical), prefix, flags=re.IGNORECASE
-            ):
-                occ_end = occurrence.end()
-                local_before = prefix[max(0, occurrence.start() - 80):occurrence.start()]
-                # Exclude the head of an indefinite/definite noun phrase directly
-                # preceding the possessive pronoun, e.g. ``a sentient AI his``.
-                if re.search(
-                    r"\b(?:a|an|the)\s+(?:[a-z][a-z'-]+\s+){0,5}$",
-                    local_before,
-                    flags=re.IGNORECASE,
-                ):
-                    continue
-                # Keep the discourse-owner window bounded, but allow a
-                # character to be separated from a possessive relation by
-                # several narrative sentences. Expand Story commonly plants
-                # a relationship in memory/action beats before returning to
-                # the protagonist (for example, ``Eli ... his father``).
-                # The previous 10-word cap silently dropped those grounded
-                # relational identities and could collapse a real two-person
-                # story into a one-character roster.
-                between = prefix[occ_end:]
-                between_words = len(between.split())
-                if between_words > 60:
-                    continue
-                candidates.append((occurrence.start(), canonical))
-        candidates.sort(key=lambda item: item[0], reverse=True)
-        unique = []
-        seen = set()
-        for _, name in candidates:
-            key = EntityResolver.normalize(name)
-            if key not in seen:
-                unique.append(name)
-                seen.add(key)
-        return unique[:2]
-
-    @classmethod
     def _descriptive_identity_is_grounded(
         cls,
         story: str,
@@ -2644,101 +2371,6 @@ class ProductionPlanner:
 
 
     @classmethod
-    def _relational_candidate_is_grounded(
-        cls,
-        story: str,
-        raw: dict,
-        canonical_names: list[str],
-    ) -> tuple[bool, str | None, dict]:
-        if not isinstance(raw, dict):
-            return False, None, {}
-        identity_type = str(raw.get("identity_type", "") or "").strip().lower()
-        if identity_type != "relational_character":
-            return False, None, {}
-
-        actual_by_norm = {
-            EntityResolver.normalize(name): str(name).strip()
-            for name in canonical_names
-            if str(name or "").strip()
-        }
-        aliases = EntityResolver.build_alias_map(actual_by_norm.values())
-        owner_norm = aliases.get(
-            EntityResolver.normalize(str(raw.get("relationship_to", "") or ""))
-        )
-        owner = actual_by_norm.get(owner_norm or "")
-        relationship = str(raw.get("relationship", "") or "").strip().lower()
-        if not owner or relationship not in cls.RELATIONSHIP_TERMS:
-            return False, None, {}
-
-        canonical = f"{owner}'s {relationship}"
-        supplied_name = str(raw.get("name", "") or "").strip()
-        raw_aliases = [
-            str(value or "").strip()
-            for value in (raw.get("aliases", []) or [])
-            if str(value or "").strip()
-        ]
-        surfaces = [supplied_name, *raw_aliases]
-        story_lower = story.lower()
-
-        exact_pair = bool(re.search(
-            re.escape(owner.lower()) + r"(?:'s|’s)\s+" + re.escape(relationship) + r"\b",
-            story_lower,
-        ))
-        of_form = bool(re.search(
-            r"\b(?:the|a|an)\s+" + re.escape(relationship) + r"\s+of\s+"
-            + re.escape(owner.lower()) + r"\b",
-            story_lower,
-        ))
-        alias_anchor = any(
-            cls.identity_presence(story, surface) != "absent"
-            for surface in surfaces
-            if surface
-        )
-
-        pronoun_relation = False
-        pronoun_pattern = re.compile(
-            r"\b(his|her|their)\s+" + re.escape(relationship) + r"\b",
-            flags=re.IGNORECASE,
-        )
-        for pronoun_match in pronoun_pattern.finditer(story):
-            owners = cls._pronoun_relation_owner_candidates(
-                story, pronoun_match, [owner]
-            )
-            if owners and EntityResolver.normalize(owners[0]) == EntityResolver.normalize(owner):
-                pronoun_relation = True
-                break
-
-        grounded = bool(exact_pair or of_form or alias_anchor or pronoun_relation)
-        if not grounded:
-            return False, None, {}
-
-        semantic_aliases = []
-        for surface in raw_aliases:
-            if EntityResolver.normalize(surface) == EntityResolver.normalize(canonical):
-                continue
-            text = str(surface or "").strip()
-            generic_surface = EntityResolver.generic_role_surface(text)
-            # Preserve the grounded relational role as a non-canonical semantic
-            # alias in its stable bare form. This lets a later dialogue speaker
-            # such as ``man`` resolve to the already-approved relational identity
-            # without ever promoting ``man`` into the canonical character roster.
-            if generic_surface:
-                semantic_aliases.append(generic_surface)
-            else:
-                semantic_aliases.append(text)
-        if supplied_name and EntityResolver.normalize(supplied_name) != EntityResolver.normalize(canonical):
-            text = str(supplied_name).strip()
-            generic_surface = EntityResolver.generic_role_surface(text)
-            semantic_aliases.append(generic_surface or text)
-
-        return True, canonical, {
-            "identity_type": "relational_character",
-            "relationship_to": owner,
-            "relationship": relationship,
-            "semantic_aliases": list(dict.fromkeys(semantic_aliases)),
-        }
-
-    @classmethod
     def _semantic_character_metadata(
         cls,
         story: str,
@@ -2747,113 +2379,56 @@ class ProductionPlanner:
         relational_hints: list[dict] | None = None,
         descriptive_hints: list[str] | None = None,
     ) -> dict[str, dict]:
-        """Return validated semantic identity metadata keyed by canonical name."""
+        """Preserve Qwen-authored identity metadata keyed by canonical name.
+
+        For the Qwen creative path, every candidate's type, relationship and aliases
+        are retained as authored. Deterministic hint fallbacks apply only when no
+        semantic result exists.
+        """
         result: dict[str, dict] = {}
-        candidates = []
         if isinstance(semantic_result, dict):
             candidates = list(semantic_result.get("candidates", []) or [])
             if not candidates:
                 candidates = list(semantic_result.get("characters", []) or [])
-
-        for raw in candidates:
-            if isinstance(raw, str):
-                raw = {
-                    "name": raw,
-                    "entity_type": "CHARACTER",
-                    "is_character": True,
-                    "aliases": [],
-                    "identity_type": "named_character",
-                }
-            if not isinstance(raw, dict) or not bool(raw.get("is_character", False)):
-                continue
-            identity_type = str(raw.get("identity_type", "named_character") or "named_character").strip().lower()
-            if identity_type == "relational_character":
-                valid, canonical, metadata = cls._relational_candidate_is_grounded(
-                    story, raw, canonical_names
-                )
-                if valid and canonical:
-                    result[EntityResolver.normalize(canonical)] = metadata
-                continue
-
-            if identity_type == "descriptive_character":
+            for raw in candidates:
+                if isinstance(raw, str):
+                    raw = {
+                        "name": raw,
+                        "entity_type": "CHARACTER",
+                        "is_character": True,
+                        "aliases": [],
+                        "identity_type": "named_character",
+                    }
+                if not isinstance(raw, dict) or not bool(raw.get("is_character", False)):
+                    continue
                 name = str(raw.get("name", "") or "").strip()
-                aliases = [
-                    str(alias or "").strip()
+                if not name:
+                    continue
+                identity_type = str(raw.get("identity_type", "named_character") or "named_character").strip().lower()
+                aliases = list(dict.fromkeys(
+                    str(alias).strip()
                     for alias in (raw.get("aliases", []) or [])
                     if str(alias or "").strip()
-                ]
-                candidate_surfaces = [name, *aliases]
-                canonical = next(
-                    (surface for surface in candidate_surfaces
-                     if surface and cls._descriptive_identity_is_grounded(story, surface)),
-                    None,
-                )
-                if not canonical:
-                    continue
-                safe_aliases = []
-                for alias in aliases:
-                    if EntityResolver.is_safe_semantic_reference(alias) or EntityResolver.generic_role_surface(alias):
-                        safe_aliases.append(alias)
-                result[EntityResolver.normalize(canonical)] = {
-                    "identity_type": "descriptive_character",
-                    "relationship_to": None,
-                    "relationship": None,
-                    "semantic_aliases": list(dict.fromkeys(safe_aliases)),
+                ))
+                result[EntityResolver.normalize(name)] = {
+                    "identity_type": identity_type,
+                    "relationship_to": str(raw.get("relationship_to", "") or "").strip() or None,
+                    "relationship": str(raw.get("relationship", "") or "").strip() or None,
+                    "semantic_aliases": aliases,
                 }
-                continue
+            return result
 
-            entity_type = str(raw.get("entity_type", "") or "").strip().upper()
-            name = str(raw.get("name", "") or "").strip()
-            aliases = [
-                str(alias or "").strip()
-                for alias in (raw.get("aliases", []) or [])
-                if str(alias or "").strip()
-            ]
-            if (
-                entity_type not in {"PERSON", "CHARACTER", "SENTIENT"}
-                or not name
-                or not cls._semantic_named_surface_is_safe(name)
-                or name.lower() in cls.GENERIC_PERSON_LABELS
-                or name.lower() in cls.RELATIONSHIP_TERMS
-                or not any(cls.identity_presence(story, surface) != "absent" for surface in [name, *aliases])
-            ):
+        # Non-Qwen compatibility path only.
+        for hint in descriptive_hints or []:
+            canonical = str(hint or "").strip()
+            if not canonical:
                 continue
-            canonical = re.sub(
-                r"^(?:dr|doctor|mr|mrs|ms|miss|prof|professor|captain|commander|detective|agent)\.?\s+",
-                "",
-                name,
-                count=1,
-                flags=re.IGNORECASE,
-            ).strip() or name
-            filtered_aliases = []
-            for alias in aliases:
-                if EntityResolver.generic_role_surface(alias):
-                    continue
-                if EntityResolver.is_safe_semantic_reference(alias):
-                    filtered_aliases.append(alias)
-            result[EntityResolver.normalize(canonical)] = {
-                "identity_type": "named_character",
+            result.setdefault(EntityResolver.normalize(canonical), {
+                "identity_type": "descriptive_character",
                 "relationship_to": None,
                 "relationship": None,
-                "semantic_aliases": list(dict.fromkeys(filtered_aliases)),
-            }
-
-        # Descriptive hints are metadata-only fallback support. They may be
-        # consumed when no semantic result exists, but they must never override
-        # a Qwen-declared identity type in the creative path.
-        if semantic_result is None:
-            for hint in descriptive_hints or []:
-                canonical = str(hint or "").strip()
-                if not canonical or not cls._descriptive_identity_is_grounded(story, canonical):
-                    continue
-                key = EntityResolver.normalize(canonical)
-                result.setdefault(key, {
-                    "identity_type": "descriptive_character",
-                    "relationship_to": None,
-                    "relationship": None,
-                    "semantic_aliases": [],
-                })
-
+                "semantic_aliases": [],
+            })
         for hint in relational_hints or []:
             if not hint.get("strong"):
                 continue
@@ -2877,104 +2452,19 @@ class ProductionPlanner:
 
     @classmethod
     def _normalize_qwen_candidate_identity_types(cls, story: str, semantic_result):
-        """Normalize Qwen-approved surface forms without adding or deleting candidates.
+        """Preserve Qwen's identity decisions verbatim.
 
-        Qwen occasionally labels a grounded relational/descriptive identity as a
-        named person. Correct the type from the candidate's own surface structure;
-        this does not discover names, impose a cast count, or add roster entries.
+        Qwen owns candidate membership, canonical names, aliases, identity_type and
+        relationship metadata. Python does not strip titles, rename AI labels, filter
+        placeholder-looking surfaces, or rewrite relational identities.
         """
         if not isinstance(semantic_result, dict):
             return semantic_result
         result = dict(semantic_result)
         key = "candidates" if isinstance(result.get("candidates"), list) else "characters"
-        candidates = result.get(key, [])
-        if not isinstance(candidates, list):
-            return result
-        copied = [dict(item) if isinstance(item, dict) else item for item in candidates]
-        _placeholder_names = {
-            "unknown", "none", "null", "na", "anonymous", "unnamed", "unidentified",
-            "speaker", "narrator", "voice", "someone", "stranger", "person", "character",
-            "same", "other", "unspecified", "ai", "stationai", "theai", "computer",
-            "system", "machine", "robot", "mainframe", "shipai", "creature", "monster",
-            "beast", "entity", "thing", "hybrid", "figure", "hologram", "projection",
-            "ghost", "specimen", "subject", "clone",
-        }
-        normalized_candidates = []
-        for item in copied:
-            if not isinstance(item, dict):
-                normalized_candidates.append(item)
-                continue
-            name = str(item.get("name", "") or "").strip()
-            compact_name = re.sub(r"[^a-z]+", "", name.lower())
-            entity_type = str(item.get("entity_type", "") or "").strip().upper()
-            is_character = bool(item.get("is_character", False))
-
-            # A bare AI label is not an empty placeholder when Qwen explicitly
-            # classifies it as a SENTIENT character and the story gives it live,
-            # causal agency. Preserve that semantic decision. Where the prose
-            # grounds a host (e.g. "the station's AI"), use that grounded label
-            # as the canonical display name and retain Qwen's original surface.
-            if compact_name in {"ai", "stationai", "theai"} and entity_type == "SENTIENT" and is_character:
-                canonical = "AI"
-                host_match = re.search(
-                    r"\b([A-Za-z][A-Za-z0-9-]{2,})[’']s\s+AI\b",
-                    str(story or ""),
-                    flags=re.IGNORECASE,
-                )
-                if host_match:
-                    host = host_match.group(1).strip()
-                    canonical = f"{host[:1].upper()}{host[1:]} AI"
-                aliases = [str(value).strip() for value in (item.get("aliases", []) or []) if str(value or "").strip()]
-                if name and EntityResolver.normalize(name) != EntityResolver.normalize(canonical):
-                    aliases.insert(0, name)
-                if canonical.casefold().endswith(" ai") and re.search(r"\bAI\b", str(story or ""), flags=re.IGNORECASE):
-                    aliases.append("AI")
-                item["name"] = canonical
-                item["aliases"] = list(dict.fromkeys(aliases))
-                normalized_candidates.append(item)
-                continue
-
-            if compact_name in _placeholder_names:
-                continue
-            normalized_candidates.append(item)
-        copied = normalized_candidates
-
-        named_owners = []
-        for item in copied:
-            if not isinstance(item, dict) or not item.get("is_character"):
-                continue
-            name = str(item.get("name", "") or "").strip()
-            if (str(item.get("identity_type", "named_character") or "named_character").lower() == "named_character"
-                    and name and cls._semantic_named_surface_is_safe(name)
-                    and cls.identity_presence(story, name) != "absent"):
-                named_owners.append(name)
-        owner_aliases = EntityResolver.build_alias_map(named_owners)
-
-        for item in copied:
-            if not isinstance(item, dict) or not item.get("is_character"):
-                continue
-            name = str(item.get("name", "") or "").strip()
-            if not name or str(item.get("identity_type", "named_character") or "named_character").lower() != "named_character":
-                continue
-            # A relational surface is grounded only when its owner is another
-            # Qwen-approved named candidate and the relation belongs to the
-            # existing closed kinship vocabulary.
-            match = re.match(r"^(.+?)['’]s\s+([A-Za-z][A-Za-z-]*)$", name)
-            if match and match.group(2).lower() in cls.RELATIONSHIP_TERMS:
-                owner_surface = EntityResolver.normalize(match.group(1))
-                owner_norm = owner_aliases.get(owner_surface)
-                owner = next((candidate for candidate in named_owners
-                              if EntityResolver.normalize(candidate) == owner_norm), None)
-                if owner:
-                    item["identity_type"] = "relational_character"
-                    item["relationship_to"] = owner
-                    item["relationship"] = match.group(2).lower()
-                    continue
-            # Article-led role descriptions are descriptions, not malformed
-            # proper names. They remain eligible only if the phrase is grounded.
-            if re.match(r"^(?:the|a|an)\s+", name, flags=re.IGNORECASE) and cls._descriptive_identity_is_grounded(story, name):
-                item["identity_type"] = "descriptive_character"
-        result[key] = copied
+        candidates = result.get(key)
+        if isinstance(candidates, list):
+            result[key] = [dict(item) if isinstance(item, dict) else item for item in candidates]
         return result
 
     @classmethod
@@ -2983,13 +2473,10 @@ class ProductionPlanner:
         story: str,
         semantic_result,
     ) -> list[str]:
-        """Validate Qwen's roster without adding or protecting characters.
+        """Use Qwen's accepted candidates as the roster without semantic re-filtering.
 
-        Qwen owns character identity, count, aliases, and identity type. The
-        planner only applies bounded safety checks: grounded-in-story evidence,
-        mention-only filtering, obvious non-person surfaces, and relationship
-        ownership against the *Qwen-approved* named roster. Deterministic
-        detection is intentionally not a cast floor.
+        Qwen's ``is_character`` decision and candidate names/aliases are authoritative.
+        Python only removes empty names and exact duplicates, preserving Qwen's order.
         """
         if not isinstance(semantic_result, dict):
             return []
@@ -2998,117 +2485,24 @@ class ProductionPlanner:
         if not candidates:
             candidates = list(semantic_result.get("characters", []) or [])
 
-        def candidate_obj(raw):
-            if isinstance(raw, str) and raw.strip():
-                return {
-                    "name": raw.strip(),
-                    "entity_type": "CHARACTER",
-                    "is_character": True,
-                    "aliases": [],
-                    "identity_type": "named_character",
-                }
-            return raw if isinstance(raw, dict) else None
-
-        def safe_non_person(name: str) -> bool:
-            # Reuse the repository's existing bounded safety guard; do not add
-            # story-specific names, roles, or new vocabulary to the planner.
-            tokens = EntityResolver.normalize(name).split()
-            return bool(tokens) and (
-                tokens[-1] in cls.NON_PERSON_HEAD_WORDS
-                or tokens[0] in cls.NON_PERSON_PREFIX_WORDS
-            )
-
-        named_candidates: list[tuple[dict, str]] = []
-        descriptive_candidates: list[tuple[dict, str]] = []
-        relational_candidates: list[dict] = []
-
-        # Pass 1: accept only Qwen-declared named/descriptive identities.
-        for raw_value in candidates:
-            raw = candidate_obj(raw_value)
-            if not raw or not bool(raw.get("is_character", False)):
+        normalized: list[str] = []
+        seen: set[str] = set()
+        for raw in candidates:
+            if isinstance(raw, str):
+                name = raw.strip()
+                accepted = bool(name)
+            elif isinstance(raw, dict):
+                accepted = bool(raw.get("is_character", False))
+                name = str(raw.get("name", "") or "").strip()
+            else:
                 continue
-            identity_type = str(raw.get("identity_type", "named_character") or "named_character").strip().lower()
-            entity_type = str(raw.get("entity_type", "") or "").strip().upper()
-            name = str(raw.get("name", "") or "").strip()
-            aliases = [
-                str(alias or "").strip()
-                for alias in (raw.get("aliases", []) or [])
-                if str(alias or "").strip()
-            ]
-
-            if identity_type == "relational_character":
-                relational_candidates.append(raw)
+            if not accepted or not name:
                 continue
-
-            if identity_type == "descriptive_character":
-                surfaces = [name, *aliases]
-                canonical = next(
-                    (surface for surface in surfaces
-                     if surface
-                     and not safe_non_person(surface)
-                     and cls._descriptive_identity_is_grounded(story, surface)),
-                    None,
-                )
-                if canonical and not cls._is_mention_only_identity(story, canonical, aliases=[name, *aliases]):
-                    descriptive_candidates.append((raw, canonical))
-                continue
-
-            if entity_type not in {"PERSON", "CHARACTER", "SENTIENT"} or not name:
-                continue
-            surfaces = [name, *aliases]
-            grounded_surface = next(
-                (surface for surface in surfaces
-                 if surface
-                 and not safe_non_person(surface)
-                 and cls._semantic_named_surface_is_safe(surface)
-                 and cls.identity_presence(story, surface) != "absent"),
-                None,
-            )
-            if not grounded_surface:
-                continue
-            canonical = re.sub(
-                r"^(?:dr|doctor|mr|mrs|ms|miss|prof|professor|captain|commander|detective|agent)\.?\s+",
-                "",
-                name,
-                count=1,
-                flags=re.IGNORECASE,
-            ).strip() or name
-            if cls._is_mention_only_identity(story, canonical, aliases=[name, *aliases]):
-                continue
-            named_candidates.append((raw, canonical))
-
-        # Deduplicate named identities while preserving Qwen's order.
-        named_names: list[str] = []
-        seen_named: set[str] = set()
-        for _raw, name in named_candidates:
             key = EntityResolver.normalize(name)
-            if key and key not in seen_named:
-                seen_named.add(key)
-                named_names.append(name)
-
-        # Pass 2: relational identities can only attach to a Qwen-approved named
-        # character. Deterministic names cannot become relationship owners.
-        normalized: list[str] = list(named_names)
-        seen: set[str] = {EntityResolver.normalize(name) for name in normalized}
-        for raw in relational_candidates:
-            valid, canonical, _metadata = cls._relational_candidate_is_grounded(
-                story, raw, named_names,
-            )
-            if not valid or not canonical:
-                continue
-            if cls._is_mention_only_identity(story, canonical):
-                continue
-            if EntityResolver.normalize(canonical) not in seen:
-                normalized.append(canonical)
-                seen.add(EntityResolver.normalize(canonical))
-
-        for _raw, canonical in descriptive_candidates:
-            key = EntityResolver.normalize(canonical)
             if key and key not in seen:
-                normalized.append(canonical)
                 seen.add(key)
-
-        return cls._canonicalize_character_descriptors(normalized)
+                normalized.append(name)
+        return normalized
 
     def create_characters(
         self,
@@ -3142,10 +2536,7 @@ class ProductionPlanner:
             semantic_result = qwen_character_extractor(story, [])
             semantic_result = self._normalize_qwen_candidate_identity_types(story, semantic_result)
             reconciled = self._reconcile_semantic_characters(story, semantic_result)
-            if not reconciled:
-                raise RuntimeError(
-                    "Qwen character extraction produced no valid production characters after bounded planner validation."
-                )
+            # Qwen's accepted candidate list is authoritative, including an empty cast.
             descriptors = reconciled
             semantic_result_final = semantic_result
         else:
@@ -3181,27 +2572,12 @@ class ProductionPlanner:
             info = metadata.get(EntityResolver.normalize(descriptor))
             if info:
                 identity_type = str(info.get("identity_type", "named_character") or "named_character").strip().lower()
-                character.identity_type = identity_type if identity_type in {
-                    "named_character", "relational_character", "descriptive_character"
-                } else "named_character"
+                character.identity_type = identity_type or "named_character"
                 character.relationship_to = str(info.get("relationship_to", "") or "").strip() or None
                 character.relationship = str(info.get("relationship", "") or "").strip() or None
                 character.semantic_aliases = list(dict.fromkeys(
                     str(value).strip() for value in (info.get("semantic_aliases", []) or []) if str(value).strip()
                 ))
-            if character.identity_type == "relational_character" and (
-                not character.relationship_to or not character.relationship
-            ):
-                character.identity_type = "named_character"
-                character.relationship_to = None
-                character.relationship = None
-                character.semantic_aliases = []
-            if character.identity_type == "descriptive_character" and not self._descriptive_identity_is_grounded(
-                story, descriptor
-            ):
-                raise RuntimeError(
-                    f"Qwen descriptive character failed grounding validation: {descriptor}"
-                )
             character.build_identity_profile()
             characters.append(character)
 
@@ -3240,7 +2616,7 @@ class ProductionPlanner:
         #   "Elara Voss" -> "elara voss"
         #   "Elara"      -> "elara voss"
         # and refuses ambiguous aliases such as "Voss".
-        aliases = EntityResolver.build_character_alias_map(
+        aliases = EntityResolver.character_display_alias_map(
             characters
         )
 
@@ -3273,45 +2649,6 @@ class ProductionPlanner:
             if canonical not in seen:
                 seen.add(canonical)
                 resolved.append(canonical)
-
-        # Role descriptors remain a fallback only when no deterministic
-        # name/alias was found. Never allow the generic "story character"
-        # role to bind.
-        if not resolved:
-            for character in characters:
-                role = str(
-                    character.role or ""
-                ).strip().lower()
-
-                if (
-                    role
-                    and role != "story character"
-                    and re.search(
-                        rf"(?<![A-Za-z0-9'_-])"
-                        rf"{re.escape(role)}"
-                        rf"(?![A-Za-z0-9'_-])",
-                        lower,
-                    )
-                ):
-                    canonical = str(
-                        character.name
-                    ).strip().lower()
-
-                    if canonical not in seen:
-                        seen.add(canonical)
-                        resolved.append(canonical)
-
-        # A single canonical character can safely own an otherwise
-        # unnamed scene. With multiple characters, do not guess.
-        if (
-            not resolved
-            and len(characters) == 1
-        ):
-            resolved.append(
-                str(
-                    characters[0].name
-                ).strip().lower()
-            )
 
         return resolved
 

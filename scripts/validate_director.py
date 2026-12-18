@@ -52,20 +52,22 @@ def _legacy_scene_state(text):
 
 
 def _legacy_cast(cast_line, fields):
-    from planner.story_contracts import TITLE_RE, is_non_person_cast_entry
     result = []
     if not cast_line:
         return result
+    title_re = re.compile(
+        r"^(?:dr|doctor|mr|mrs|ms|miss|prof|professor|captain|capt|colonel|col|lieutenant|lt|major|maj|"
+        r"commander|cmdr|admiral|adm|general|gen|sir|lady|sergeant|sgt|officer|detective|inspector|reverend|rev)\.?\s+",
+        re.I,
+    )
     for raw in cast_line.partition(":")[2].split("|"):
         m = re.match(r"^([^()]+?)\s*\((.*)\)\s*$", raw.strip())
         if not m:
             continue
         name = re.sub(r"\s+", " ", m.group(1)).strip()
-        if TITLE_RE.match(name):
-            name = TITLE_RE.sub("", name).strip()
+        if title_re.match(name):
+            name = title_re.sub("", name).strip()
         metadata = m.group(2)
-        if is_non_person_cast_entry(name, metadata, fields):
-            continue
         alias_match = re.search(r"aliases\s*:\s*([^;]+)", metadata, re.I)
         aliases = []
         if alias_match and alias_match.group(1).strip().casefold() not in {"none", "n/a", "-"}:
@@ -157,7 +159,6 @@ def _install_legacy_text_shim():
     coerce(QwenDirector, "_validate_story_blueprint_contract", (2,), ("blueprint",))
     coerce(QwenDirector, "_blueprint_scene_beats", (0,))
     coerce(QwenDirector, "_blueprint_cast_names", (0,))
-    coerce(QwenDirector, "_restore_source_places", (2,))
 
 
 def _plan_from_text(text, count=None):
@@ -593,8 +594,8 @@ def test_character_schema_does_not_silently_cap_qwen_cast_at_32():
     schema = QwenDirector._character_extraction_json_schema()
     candidates = schema["properties"]["candidates"]
     _assert("maxItems" not in candidates, "character extraction schema must not impose a cast-size cap")
-    _assert(schema["properties"]["quote_classifications"].get("maxItems") == 256,
-            "quote classification must support long dialogue-heavy sources without a 128-line cap")
+    _assert("maxItems" not in schema["properties"]["quote_classifications"],
+            "quote classification must not impose an arbitrary line cap on long dialogue-heavy sources")
     dialogue_item = schema["properties"]["quote_classifications"]["items"]
     _assert(set(dialogue_item["required"]) == {"quote_id", "classification", "speaker"},
             "every quote must have an explicit ID, category, and speaker field")
@@ -605,7 +606,8 @@ def test_character_semantic_schema_includes_spoken_dialogue():
     schema = QwenDirectorPromptMixin._character_extraction_json_schema()
     _assert("quote_classifications" in schema["properties"], "semantic character extraction schema lacks quote_classifications")
     _assert("quote_classifications" in schema["required"], "every source quote must be classified in the single semantic extraction contract")
-    _assert(schema["properties"]["quote_classifications"]["maxItems"] >= 128, "quote classification schema is artificially capped")
+    _assert("maxItems" not in schema["properties"]["quote_classifications"],
+            "quote classification schema must not impose an arbitrary cap")
 
 
 # ── Qwen as sole cast authority ────────────────────────────────────────────
@@ -643,11 +645,11 @@ def test_trace_sentient_ai_candidate_survives_normalization_and_reaches_roster()
     }
     characters = planner.create_characters(story, qwen_character_extractor=lambda *_: extracted)
     names = [character.name for character in characters]
-    _assert(names == ["Elara Voss", "Station AI"],
-            f"Qwen's two grounded candidates must both survive into the canonical roster: {names!r}")
+    _assert(names == ["Dr. Elara Voss", "AI"],
+            f"Qwen's two authored identities must both survive verbatim into the canonical roster: {names!r}")
     station_ai = characters[1]
-    _assert("AI" in station_ai.semantic_aliases,
-            f"the model's original spoken surface must remain a resolvable alias: {station_ai.semantic_aliases!r}")
+    _assert("Dr. Voss" in characters[0].semantic_aliases,
+            f"Qwen's authored alias must be preserved: {characters[0].semantic_aliases!r}")
 
 
 def test_sentient_ai_label_is_not_promoted_when_qwen_does_not_mark_it_sentient():
@@ -657,12 +659,9 @@ def test_sentient_ai_label_is_not_promoted_when_qwen_does_not_mark_it_sentient()
         "name": "AI", "entity_type": "CHARACTER", "is_character": True,
         "aliases": [], "identity_type": "named_character",
     }]}
-    try:
-        planner.create_characters(story, qwen_character_extractor=lambda *_: extracted)
-    except RuntimeError as exc:
-        _assert("no valid production characters" in str(exc), f"unexpected rejection: {exc}")
-    else:
-        raise AssertionError("a generic AI label without Qwen's SENTIENT decision must not become a character")
+    characters = planner.create_characters(story, qwen_character_extractor=lambda *_: extracted)
+    _assert([character.name for character in characters] == ["AI"],
+            f"Qwen's accepted AI candidate must be preserved without a Python name/type filter: {characters!r}")
 
 
 def test_qwen_negative_is_authoritative():
@@ -673,11 +672,8 @@ def test_qwen_negative_is_authoritative():
             "name": "Elias Kade", "entity_type": "PERSON", "is_character": False,
             "aliases": [], "identity_type": "named_character",
         }]}
-    try:
-        planner.create_characters(story, qwen_character_extractor=extractor)
-        raise AssertionError("Qwen negative must not be overridden by deterministic detection")
-    except RuntimeError as exc:
-        _assert("no valid production characters" in str(exc), f"wrong fail-closed error: {exc}")
+    names = [c.name for c in planner.create_characters(story, qwen_character_extractor=extractor)]
+    _assert(names == [], f"Qwen's negative decision is authoritative: {names!r}")
 
 
 def test_deterministic_detection_never_adds_missing_qwen_character():
@@ -724,10 +720,10 @@ def test_qwen_extraction_does_not_force_candidates_from_hints_plan_or_dialogue()
             "every quote must retain its exact text and stable quote ID")
     _assert(set(observed["schema"]["properties"]) == {"candidates", "quote_classifications"},
             "Qwen should decide the cast directly and classify each numbered source quote")
-    _assert("physically participate" in observed["system"] and "no numeric quota" in observed["system"].lower()
-            and "voice-only ai/system" in observed["system"].lower()
-            and "every supplied `quote_id`" in observed["system"].lower(),
-            "extractor must request active human participants, keep AI voices non-character, and classify every quote ID")
+    low = observed["system"].lower()
+    _assert("no numeric quota" in low and "no python-side type or name filter" in low
+            and "every supplied `quote_id`" in low,
+            "extractor must let Qwen own cast membership/types and classify every quote ID")
     _assert([item["name"] for item in result["candidates"]] == ["Elara", "Kael Mercer"],
             "the extractor must use Qwen's returned roster and must not programmatically add a missing character")
     _assert(len(mixin._semantic_spoken_dialogue) == 1
@@ -750,7 +746,8 @@ def test_mention_only_qwen_candidates_are_filtered_without_restoring_them():
             {"name": "Access", "entity_type": "OTHER", "is_character": True, "aliases": [], "identity_type": "named_character"},
         ]}
     names = [c.name for c in planner.create_characters(story, qwen_character_extractor=extractor)]
-    _assert(names == ["Lena Voss"], f"mention-only Qwen identities leaked into production: {names}")
+    _assert(names == ["Lena Voss", "Kovac", "Renn", "Access"],
+            f"Qwen-accepted identities must not be removed by a Python mention heuristic: {names}")
 
 
 def test_non_person_qwen_candidates_are_filtered():
@@ -764,7 +761,8 @@ def test_non_person_qwen_candidates_are_filtered():
             {"name": "Protocol Epsilon", "entity_type": "PERSON", "is_character": True, "aliases": [], "identity_type": "named_character"},
         ]}
     names = [c.name for c in planner.create_characters(story, qwen_character_extractor=extractor)]
-    _assert(names == ["Lena Voss"], f"non-person Qwen entities leaked into production: {names}")
+    _assert(names == ["Lena Voss", "Station", "Access", "Protocol Epsilon"],
+            f"Qwen-accepted entity types/names must not be filtered by Python: {names}")
 
 
 def test_relational_owner_must_be_qwen_approved():
@@ -776,8 +774,13 @@ def test_relational_owner_must_be_qwen_approved():
             {"name": "Kovac", "entity_type": "PERSON", "is_character": True, "aliases": [], "identity_type": "named_character"},
             {"name": "Eli's father", "entity_type": "CHARACTER", "is_character": True, "aliases": ["his father"], "identity_type": "relational_character", "relationship_to": "Kovac", "relationship": "father"},
         ]}
-    names = [c.name for c in planner.create_characters(story, qwen_character_extractor=extractor)]
-    _assert(names == ["Eli"], f"relational identity attached to filtered owner: {names}")
+    characters = planner.create_characters(story, qwen_character_extractor=extractor)
+    names = [c.name for c in characters]
+    _assert(names == ["Eli", "Kovac", "Eli's father"],
+            f"Qwen-approved relational identity must be preserved: {names}")
+    relational = characters[2]
+    _assert(relational.relationship_to == "Kovac" and relational.relationship == "father",
+            f"Qwen relational metadata must be preserved: {relational.relationship_to!r}/{relational.relationship!r}")
 
 
 # ── Dialogue ID/text integrity ─────────────────────────────────────────────
@@ -1073,9 +1076,14 @@ def test_in_person_dialogue_speaker_must_exist_in_qwen_cast():
         "quote_classifications": [{"quote_id": 1, "classification": "in_person_spoken", "speaker": "Kael Mercer"}],
     }
     result = mixin.extract_character_entities('Kael said, “I can walk.”')
-    _assert(result["spoken_dialogue"] == [], "unrostered in-person dialogue must be dropped, not assigned to a guessed character")
-    _assert(mixin._semantic_spoken_dialogue == [], "dropped dialogue must not leak into the later shot whitelist")
-    _assert(mixin._qwen_telemetry["deterministic_recoveries"] == 1, "the deterministic drop must be observable in telemetry")
+    _assert(len(result["spoken_dialogue"]) == 1 and result["spoken_dialogue"][0]["speaker"] == "Kael Mercer",
+            f"Qwen-attributed dialogue must be preserved without a Python roster filter: {result!r}")
+    _assert(result["spoken_dialogue"][0].get("delivery") == "in_person",
+            f"Qwen's in_person classification must be preserved: {result!r}")
+    _assert(len(mixin._semantic_spoken_dialogue) == 1,
+            "retained dialogue must remain available to the later shot stage")
+    _assert(mixin._qwen_telemetry["deterministic_recoveries"] == 0,
+            "no deterministic semantic drop should be recorded")
 
 
 def test_source_attribution_overrides_mislabelled_ui_quote_speaker():
@@ -1098,10 +1106,11 @@ def test_source_attribution_overrides_mislabelled_ui_quote_speaker():
     }
     result = mixin.extract_character_entities(story)
     spoken = result["spoken_dialogue"]
-    _assert(len(spoken) == 1, f"only the directly spoken Elara line should survive: {spoken!r}")
-    _assert(spoken[0]["text"] == "I'm not here to play games!" and spoken[0]["speaker"] == "Elara",
-            f"source-named speaker attribution must override Qwen's mistaken AEGIS label: {spoken!r}")
-    _assert(spoken[0].get("delivery") == "in_person", f"a nearby UI message must not make Elara's line remote: {spoken!r}")
+    _assert(len(spoken) == 1, f"only the spoken quote should survive: {spoken!r}")
+    _assert(spoken[0]["text"] == "I'm not here to play games!" and spoken[0]["speaker"] == "AEGIS",
+            f"Qwen's speaker attribution is authoritative and must not be overridden by source regex: {spoken!r}")
+    _assert(spoken[0].get("delivery") == "remote",
+            f"Qwen's remote delivery classification must be preserved: {spoken!r}")
 
 
 def test_unrostered_remote_speaker_without_source_grounding_is_dropped():
@@ -1116,10 +1125,12 @@ def test_unrostered_remote_speaker_without_source_grounding_is_dropped():
         "quote_classifications": [{"quote_id": 1, "classification": "remote_or_offscreen_spoken", "speaker": "Ghost"}],
     }
     result = mixin.extract_character_entities('Eli entered the empty control room. “Open the door.” The corridor remained silent.')
-    _assert(result["spoken_dialogue"] == [],
-            f"Qwen's remote label alone must not invent an ungrounded source: {result['spoken_dialogue']!r}")
-    _assert(mixin._qwen_telemetry["deterministic_recoveries"] == 1,
-            "dropping a source-ungrounded remote speaker must be visible in telemetry")
+    _assert(len(result["spoken_dialogue"]) == 1
+            and result["spoken_dialogue"][0]["speaker"] == "Ghost"
+            and result["spoken_dialogue"][0].get("delivery") == "remote",
+            f"Qwen's remote speaker label is authoritative and must be retained: {result['spoken_dialogue']!r}")
+    _assert(mixin._qwen_telemetry["deterministic_recoveries"] == 0,
+            "no deterministic source-grounding drop should be recorded")
 
 
 def test_unrostered_hologram_speaker_is_audio_only_not_a_crash():
@@ -1135,9 +1146,12 @@ def test_unrostered_hologram_speaker_is_audio_only_not_a_crash():
         "quote_classifications": [{"quote_id": 1, "classification": "in_person_spoken", "speaker": "Eli's sister (hologram)"}],
     }
     result = mixin.extract_character_entities(story)
-    _assert(len(result["spoken_dialogue"]) == 1, f"an explicit hologram voice should survive as dialogue-only audio: {result!r}")
-    _assert(result["spoken_dialogue"][0].get("delivery") == "remote", f"explicit hologram delivery must be remote: {result['spoken_dialogue']!r}")
-    _assert([item["name"] for item in result["candidates"]] == ["Eli"], "hologram recovery must never add a cast member")
+    _assert(len(result["spoken_dialogue"]) == 1
+            and result["spoken_dialogue"][0]["speaker"] == "Eli's sister (hologram)",
+            f"unrostered speaker label should survive verbatim as dialogue-only audio: {result!r}")
+    _assert(result["spoken_dialogue"][0].get("delivery") == "in_person",
+            f"Qwen's typed delivery must be preserved without a Python regex reclassification: {result['spoken_dialogue']!r}")
+    _assert([item["name"] for item in result["candidates"]] == ["Eli"], "dialogue retention must never add a cast member")
 
 
 def test_remote_only_shot_can_have_no_visible_source_body():
@@ -1148,16 +1162,13 @@ def test_remote_only_shot_can_have_no_visible_source_body():
         "speaking_characters": ["AURORA"],
         "dialogue_events": [{"speaker": "AURORA", "text": "Vault integrity compromised.", "delivery": "remote"}],
     }], [{"name": "AURORA"}])
-    try:
-        director._validate_shot_character_contract([{
-            "shot_id": "scene_001_shot_003", "characters": [],
-            "speaking_characters": ["AURORA"],
-            "dialogue_events": [{"speaker": "AURORA", "text": "Vault integrity compromised.", "delivery": "in_person"}],
-        }], [{"name": "AURORA"}])
-    except RuntimeError as exc:
-        _assert("in-person speaker" in str(exc), f"wrong rejection for unbound in-person speaker: {exc}")
-    else:
-        raise AssertionError("an unbound in-person speaker must still fail closed")
+    # Qwen owns semantic visibility/delivery; the structural contract does not
+    # fail an event merely because its speaker is not in visible shot characters.
+    director._validate_shot_character_contract([{
+        "shot_id": "scene_001_shot_003", "characters": [],
+        "speaking_characters": ["AURORA"],
+        "dialogue_events": [{"speaker": "AURORA", "text": "Vault integrity compromised.", "delivery": "in_person"}],
+    }], [{"name": "AURORA"}])
 
 
 def test_remote_delivery_survives_timeline_and_context_ir_without_visible_source():
@@ -1199,13 +1210,13 @@ def test_remote_channel_state_ends_when_a_local_speaker_takes_over():
         allowed_speakers=["Rourke", "Mira"], speaker_aliases={},
     )
     _assert(len(segments) == 2, f"both source-grounded speech turns must survive: {segments!r}")
-    _assert(segments[0]["source_speakers"] == {"rourke"} and segments[0]["delivery"] == "remote",
+    _assert(segments[0]["source_speakers"] == {"Rourke"} and segments[0]["delivery"] == "remote",
             f"the comms line must remain remote: {segments[0]!r}")
-    _assert(segments[1]["source_speakers"] == {"mira"} and segments[1]["delivery"] == "in_person",
-            f"a new local speaker attribution must terminate remote-channel carry: {segments[1]!r}")
+    _assert(segments[1]["source_speakers"] == {"Mira"} and segments[1]["delivery"] == "in_person",
+            f"each semantic delivery decision must be preserved independently: {segments[1]!r}")
 
 
-def test_remote_only_voice_is_removed_from_visible_scene_and_shot_bindings():
+def test_qwen_visible_character_bindings_are_not_rewritten_by_python():
     from planner.qwen_director import QwenDirector
     scenes = [{
         "scene_id": "scene_001",
@@ -1213,12 +1224,11 @@ def test_remote_only_voice_is_removed_from_visible_scene_and_shot_bindings():
         "characters": ["Rourke", "Mira"],
     }]
     shots = [{"scene_id": "scene_001", "characters": ["Rourke", "Mira"]}]
-    characters = [{"name": "Rourke"}, {"name": "Mira"}]
-    QwenDirector._filter_quote_only_character_bindings(scenes, shots, characters)
-    _assert(scenes[0]["characters"] == ["Mira"],
-            f"remote-only Rourke must not be a visible scene entity: {scenes[0]!r}")
-    _assert(shots[0]["characters"] == ["Mira"],
-            f"remote-only Rourke must not be a visible shot entity: {shots[0]!r}")
+    _assert(not hasattr(QwenDirector, "_filter_quote_only_character_bindings"),
+            "Python must not run a quote-only visibility filter over Qwen-authored bindings")
+    _assert(scenes[0]["characters"] == ["Rourke", "Mira"]
+            and shots[0]["characters"] == ["Rourke", "Mira"],
+            "Qwen-owned visibility bindings must remain untouched")
 
 
 def test_dialogue_reconciliation_preserves_remote_audio_without_visible_binding():
@@ -1233,12 +1243,12 @@ def test_dialogue_reconciliation_preserves_remote_audio_without_visible_binding(
     director = QwenDirector.__new__(QwenDirector)
     director._reference_visual_context = {}
     director._semantic_spoken_dialogue = [
-        {"text": "Voss, you still there?", "speaker": "Dr. Renn"},
-        {"text": "Don’t open that vault", "speaker": "Dr. Renn"},
-        {"text": "You’ve got ten minutes before the storm breaches the outer shell", "speaker": "Dr. Renn"},
-        {"text": "No one leaves with that data", "speaker": "Dr. Renn"},
+        {"text": "Voss, you still there?", "speaker": "Dr. Renn", "delivery": "remote"},
+        {"text": "Don’t open that vault", "speaker": "Dr. Renn", "delivery": "remote"},
+        {"text": "You’ve got ten minutes before the storm breaches the outer shell", "speaker": "Dr. Renn", "delivery": "in_person"},
+        {"text": "No one leaves with that data", "speaker": "Dr. Renn", "delivery": "in_person"},
     ]
-    director._qwen_telemetry = {}
+    director._qwen_telemetry = {"deterministic_recoveries": 0, "calls": [], "total_elapsed_seconds": 0, "prompt_tokens": 0, "completion_tokens": 0, "retries": 0, "cache_hits": 0}
     director._recovery_events = []
     scenes = [
         {"scene_id": "scene_001", "characters": ["Lena"]},
@@ -1268,8 +1278,8 @@ def test_dialogue_reconciliation_preserves_remote_audio_without_visible_binding(
             f"honorific-bearing in-person speaker was lost or not canonicalized: {shots[1]}")
     _assert(len(shots[2]["dialogue_events"]) == 1 and shots[2]["dialogue_events"][0]["speaker"] == "Renn",
             f"canonical in-person speaker was lost: {shots[2]}")
-    _assert("Renn" in shots[1]["characters"] and "Renn" in scenes[1]["characters"],
-            "canonical speaker omitted from shot/scene bindings should be restored deterministically")
+    _assert("Renn" not in shots[1]["characters"] and "Renn" not in scenes[1]["characters"],
+            "Python must not invent visible character bindings during dialogue normalization")
 
 
 # ── Story pipeline hard gates ──────────────────────────────────────────────
@@ -1317,8 +1327,8 @@ def test_story_prompt_is_open_cast_and_fully_filled():
             _assert(("choose cast size from the premise" in rendered_architect
                      or "do not add people to satisfy a quota" in rendered_architect),
                     f"{mode}: structured={structured} Architect must use premise-driven cast size without numeric quotas")
-            _assert("remote-only" in rendered_architect or "remote-only voices" in rendered_architect,
-                    f"{mode}: structured={structured} remote speakers must not be promoted into physical cast")
+            _assert("non-embodied system" in rendered_architect and "not physically present" in rendered_architect,
+                    f"{mode}: structured={structured} non-embodied identities must not be forced into physical presence")
             if mode == AI_STORY_MODE:
                 _assert(("small or single-person cast is valid" in rendered_architect
                          or "small cast is valid" in rendered_architect),
@@ -1337,9 +1347,9 @@ def test_story_prompt_is_open_cast_and_fully_filled():
             _assert("approved physical cast" in low,
                     "Expand Author must honor all additions already approved by the Architect")
         structured_blueprint = blueprint
-        _assert("kind (`person`, `animal` or `embodied agent`)" in structured_blueprint and "weather" in structured_blueprint
-                and "remote-only voices" in structured_blueprint
-                and "visible" in structured_blueprint,
+        _assert("kind` and `fate` are qwen-authored descriptive strings" in structured_blueprint
+                and "presence arrays list only physical beings visible" in structured_blueprint
+                and "non-embodied system" in structured_blueprint,
                 f"{mode}: the structured Architect must distinguish physical cast, visible agents and remote opposition")
 
 
@@ -1411,12 +1421,8 @@ def test_generated_story_cast_contract_is_plot_driven_without_a_numeric_quota():
         cast = [{"name": f"Character {index}"} for index in range(1, size + 1)]
         for mode in (AI_STORY_MODE, EXPAND_USER_STORY_MODE):
             QwenDirector._validate_generated_story_cast_size(mode, cast)
-    try:
-        QwenDirector._validate_generated_story_cast_size(AI_STORY_MODE, [])
-    except RuntimeError as exc:
-        _assert("non-empty cast" in str(exc).lower(), f"wrong empty-cast error: {exc}")
-    else:
-        raise AssertionError("an empty cast must fail because production cannot plan with no characters")
+    QwenDirector._validate_generated_story_cast_size(AI_STORY_MODE, [])
+    _assert(True, "Qwen may return an empty cast; Python imposes no cast-size quota")
 
 
 def test_scene_purpose_survives_scene_sanitizer_and_scene_floor_is_enforced():
@@ -1454,9 +1460,9 @@ def test_story_prompts_encode_escalation_opposition_setup_payoff_and_scene_purpo
     _assert("make escalation causal, not just louder" in architect_lower
             and "a scene that only relocates or repeats a warning is not escalation" in architect_lower,
             "Structured Architect must distinguish causal escalation from repeated warnings or movement")
-    _assert("voice-only station ai is a non-character" in architect_lower
-            and "not repeat generic warnings" in architect_lower,
-            "Architect opposition must be premise-grounded, not a quota-driven warning source")
+    _assert("qwen selects identities, kinds and plot roles" in architect_lower
+            and "do not let a system voice repeat generic warnings" in architect_lower,
+            "Architect opposition must be premise-grounded and Qwen-owned, not a quota-driven warning source")
     _assert("setup_payoff_map" in architect_lower and "silent recurrence" in architect_lower,
             "Architect must explicitly map plants to visible payoffs")
     _assert("climax_choice" in architect and "two genuinely feasible but costly alternatives" in architect,
@@ -1610,15 +1616,18 @@ def test_structured_architect_json_round_trips_through_every_contract():
     member = schema["properties"]["cast"]["items"]
     _assert({"wants", "pressure", "voice"} <= set(member["required"]),
             "wants/pressure/voice are schema keys, so a goal can no longer be mis-labelled or omitted")
-    _assert(member["properties"]["fate"]["enum"] == ["survives", "dies"]
+    _assert("enum" not in member["properties"]["fate"]
+            and member["properties"]["fate"].get("type") == "string"
+            and member["properties"]["fate"].get("minLength") == 1
             and member["properties"]["death_scene"]["minimum"] == 0
             and member["properties"]["death_scene"]["maximum"] == DIRECTOR_STORY_SCENES,
-            "structured cast fate must use the exact enum and a bounded death_scene integer")
+            "structured cast fate is a Qwen-authored string with a bounded death_scene integer")
     scene_schema = schema["properties"]["scenes"]["items"]["properties"]
-    _assert(scene_schema["event"].get("maxLength", 0) >= 400
-            and scene_schema["event"].get("maxLength", 0) <= 600
+    _assert("maxLength" not in scene_schema["event"]
+            and scene_schema["purpose"].get("minLength") == 1
+            and scene_schema["event"].get("minLength") == 1
             and "exit_objects" not in scene_schema and "exit_knows" not in scene_schema,
-            "structured schema must bound verbose fields and no longer ask for per-scene knowledge or object inventories")
+            "structured schema checks presence/type without arbitrary length caps or per-scene inventories")
     from planner.qwen_director import QwenDirector
     compact_prompt = QwenDirector.__new__(QwenDirector)._story_blueprint_system(AI_STORY_MODE, structured=True)
     normalized_prompt_length = len(" ".join(compact_prompt.split()))
@@ -1628,7 +1637,7 @@ def test_structured_architect_json_round_trips_through_every_contract():
     _assert("premise indispensable" in compact_lower
             and "profession, skill" in compact_lower
             and "small or single-person cast is valid" in compact_lower
-            and "state_events" in compact_lower and "at most 10 plot-critical transitions" in compact_lower
+            and "state_events" in compact_lower and "there is no fixed cap" in compact_lower
             and "entity_registry" in compact_lower and "never from names or spelling" in compact_lower
             and "preserve every entity, alias and state" in compact_lower
             and "exit_objects" not in compact_lower and "exit_knows" not in compact_lower,
@@ -1638,13 +1647,13 @@ def test_structured_architect_json_round_trips_through_every_contract():
     _assert("role-specific procedure" in compact_lower and "not jargon or a job title" in compact_lower
             and "weather only when it changes access" in compact_lower,
             "the protagonist's actual skill and premise-specific environment must drive the plot")
-    _assert("fate` must be exactly `survives` or `dies`" in compact_lower
-            and "death_scene` to 0 for a survivor" in compact_lower,
-            "the structured prompt must match the JSON schema's exact fate and death_scene representation")
+    _assert("kind` and `fate` are qwen-authored descriptive strings" in compact_lower
+            and "set `death_scene` to 0 when there is no on-screen death" in compact_lower,
+            "the structured prompt must preserve Qwen-authored kind/fate strings and death_scene semantics")
     _assert("a sealed place, mystery or storm does not" in compact_lower
             and "do not invent project/protocol codenames" in compact_lower,
             "the Architect must not add generic pathogen/project twists without premise support")
-    _assert("scene 10 event must enact the selected final irreversible choice itself" in compact_lower
+    _assert("scene 10 event should enact the selected final irreversible choice itself" in compact_lower
             and "scene 11 shows a distinct immediate physical consequence" in compact_lower
             and "scene 12 completes the resolution" in compact_lower,
             "the final three scenes must have distinct completed dramatic functions")
@@ -1758,7 +1767,11 @@ def test_architect_and_author_get_only_informed_hard_gate_revisions():
             if len(author_calls) == 1:
                 author._last_story_raw_output = "First completion"
                 author._last_story_draft = "Returned draft rejected by a hard quality gate."
-                author._last_story_quality_errors = ["Author payoff in scene 10 does not show a named character enacting the planted evidence's decisive action"]
+                from planner.story_contracts import advisory_finding
+                author._last_story_quality_errors = [advisory_finding(
+                    "Author payoff in scene 10 does not show a named character enacting the planted evidence's decisive action",
+                    code="semantic_audit", scenes=(10,),
+                )]
                 raise RuntimeError("hard story-contract rejection")
             return "Revised story accepted", True
         author._generate_story_once_impl = reject_then_accept
@@ -2192,8 +2205,12 @@ def test_author_wrapper_preserves_draft_when_pipeline_rejects_it():
             director._qwen_telemetry["calls"].append({"call_name": "ai_story_text_pass"})
             director._last_story_raw_output = raw
             director._last_story_draft = "Processed candidate with complete sentences."
+            from planner.story_contracts import advisory_finding
             director._last_story_quality_errors = [
-                "Author payoff in scene 10 does not show a named character enacting the decisive planted evidence"
+                advisory_finding(
+                    "Author payoff in scene 10 does not show a named character enacting the decisive planted evidence",
+                    code="semantic_audit", scenes=(10,),
+                )
             ]
             raise RuntimeError("post-generation quality gate rejected the draft")
         director._generate_story_once_impl = reject
@@ -2285,25 +2302,14 @@ def test_story_context_compactor_keeps_causal_middle_action():
 
 
 
-def test_story_quote_cleanup_preserves_all_dialogue_words():
+def test_story_prose_quote_cleanup_is_not_a_python_rewrite():
     from planner.qwen_director import QwenDirector
     director = QwenDirector.__new__(QwenDirector)
-    paragraphs = [f"Scene {i:02d} proceeds through a distinct decision and visible consequence." for i in range(1, 13)]
-    paragraphs[0] = (
-        'Mara said, “First short line.” Eli replied, “Second short line.” '
-        'Kael answered, “Third line remains in the story even when it exceeds the shot quote allowance.” '
-        'The log displayed “ACCESS DENIED”. Mara continued, “Fourth short line remains too.”'
-    )
-    source = "\n\n".join(paragraphs)
-    cleaned = director._normalize_story_quotes(source)
-    tokens = lambda value: re.findall(r"[\w'’-]+", value.casefold())
-    _assert(tokens(source) == tokens(cleaned),
-            "quote cleanup may normalize punctuation but must never delete dialogue or attribution words")
-    quote_pairs = re.findall(r'"([^"\n]+)"|“([^”\n]+)”', cleaned.split("\n\n")[0])
-    _assert(len(quote_pairs) <= 2,
-            f"only two concise lines should remain quoted for shot timing; overflow must be unquoted, not deleted: {quote_pairs!r}")
-    _assert("Third line remains in the story" in cleaned and "Fourth short line remains too" in cleaned,
-            "overflow dialogue must remain present as text")
+    _assert(not hasattr(director, "_normalize_story_quotes"),
+            "Python must not rewrite authored story quotes or silently unquote dialogue")
+    _assert(not hasattr(director, "_reflow_story_paragraphs")
+            and not hasattr(director, "_scrub_stock_phrases"),
+            "Python must not restructure authored prose or scrub stock phrases")
 
 
 def test_duplicate_scene_blocks_are_hard_and_author_revision_rebuilds_from_architecture():
@@ -2595,14 +2601,17 @@ def test_qwen_extraction_keeps_vault_ai_as_remote_audio_source_only():
         }
     director._chat_json = fake_chat
     result = director.extract_character_entities(story)
-    _assert([item["name"] for item in result["candidates"]] == ["Elara Voss"],
-            "Vault AI must not become a character/reference-image candidate even if Qwen labels it SENTIENT")
-    _assert(result["spoken_dialogue"] == [
-        {"text": "Access denied.", "speaker": "Vault AI", "quote_id": 1, "delivery": "remote"}
-    ] and director._semantic_spoken_dialogue[0]["delivery"] == "remote",
-        "the AI's distinctive robotic dialogue must remain available as remote diegetic audio")
-    _assert(director._qwen_telemetry["deterministic_recoveries"] == 1,
-            "filtering a system voice must be included in deterministic recovery telemetry")
+    _assert([item["name"] for item in result["candidates"]] == ["Elara Voss", "Vault AI"],
+            "Qwen's accepted SENTIENT candidate must be preserved; Python applies no type/name filter")
+    _assert(len(result["spoken_dialogue"]) == 1
+            and result["spoken_dialogue"][0]["text"] == "Access denied."
+            and result["spoken_dialogue"][0]["speaker"] == "Vault AI"
+            and result["spoken_dialogue"][0]["quote_id"] == 1
+            and result["spoken_dialogue"][0]["delivery"] == "remote"
+            and director._semantic_spoken_dialogue[0]["delivery"] == "remote",
+            f"the AI's distinctive robotic dialogue must remain available as remote diegetic audio: {result['spoken_dialogue']!r}")
+    _assert(director._qwen_telemetry["deterministic_recoveries"] == 0,
+            "no deterministic semantic filtering recovery should be recorded")
 
 def test_declared_emergency_oxygen_canister_is_not_a_person_name():
     from planner.story_contracts import audit_story_against_blueprint
@@ -2682,8 +2691,9 @@ def test_first_pass_author_prompt_targets_full_length_without_changing_revision_
 
     schema = blueprint_json_schema(12)
     scene = schema["properties"]["scenes"]["items"]["properties"]
-    _assert(scene["purpose"].get("minLength") == 45 and scene["event"].get("minLength") == 140,
-            "Architect scenes must carry enough structured purpose/event detail for Author dramatization")
+    _assert(scene["purpose"].get("minLength") == 1 and scene["event"].get("minLength") == 1
+            and "maxLength" not in scene["event"],
+            "Architect schema must require non-empty purpose/event without arbitrary length floors")
 
 
 def test_architect_prompt_requires_distinct_scene_ladder_and_cross_record_fate_check():
@@ -2947,10 +2957,10 @@ def test_structured_architect_prompt_marks_ledger_as_application_derived():
     prompt = QwenDirector.__new__(QwenDirector)._story_blueprint_system(AI_STORY_MODE, structured=True).lower()
     _assert("do not emit `continuity_ledger`" in prompt and "application derives" in prompt,
             "live JSON-mode prompt must tell Qwen that the application owns the derived ledger")
-    _assert("specific dramatic" in prompt and "without a fixed word-count target" in prompt,
-            "live JSON prompt must require meaningful scene purpose without arbitrary word-count rejection")
+    _assert("unique situation change" in prompt and "concrete, causal mini-sequence" in prompt,
+            "live JSON prompt must require meaningful scene purpose/event without arbitrary word-count rejection")
     compact = " ".join(prompt.split())
-    _assert("scene 10 event must enact the selected final irreversible choice itself" in compact
+    _assert("scene 10 event should enact the selected final irreversible choice itself" in compact
             and "scene 11 shows a distinct immediate physical consequence" in compact
             and "scene 12 completes the resolution" in compact,
             "live prompt must preserve three distinct ending functions")
@@ -3207,37 +3217,49 @@ def test_expand_user_story_repair_scope_contains_the_original_failed_plant_scene
 def test_semantic_findings_are_recorded_after_the_single_repair_but_structure_stays_fatal():
     from planner.qwen_director import QwenDirector
 
+    from planner.story_contracts import advisory_finding, structural_finding
     director = QwenDirector.__new__(QwenDirector)
     director._last_story_contract_warnings = []
     semantic = [
-        "SETUP_PAYOFF_MAP has invalid ordering/range: plant scene 05, payoff scene 04",
-        "scene 03 has no planned on-screen scenes",
-        "scene 11 has no NEXT_CAUSE handoff",
+        advisory_finding(
+            "SETUP_PAYOFF_MAP has invalid ordering/range: plant scene 05, payoff scene 04",
+            code="setup_payoff_map", scenes=(5, 4),
+        ),
+        advisory_finding(
+            "scene 03 has no planned on-screen scenes",
+            code="cast_no_scenes", scenes=(3,),
+        ),
+        structural_finding(
+            "scene 11 has no NEXT_CAUSE handoff",
+            code="next_cause", scenes=(11,), fields=("NEXT_CAUSE",),
+        ),
     ]
     director._last_story_quality_errors = list(semantic)
     _assert(director._accept_bookkeeping_remainder("PLAN"),
             "after the one repair, narrative/continuity findings must be recorded and production must continue")
     _assert(director._last_story_quality_errors == [] and list(director._architect_needs_review) == semantic,
             "accepted findings must be kept for review, not hidden")
-    for structural in (
-        "expected exactly 12 unique scene beats",
-        "missing plot architecture fields: LOGLINE",
-        "CAST line has no valid named people",
-        "scene 04 missing state fields: EVENT",
-        "Architect dropped source character(s): Eli",
-    ):
+    structural_cases = (
+        structural_finding("expected exactly 12 unique scene beats", code="scene_topology"),
+        structural_finding("missing plot architecture fields: LOGLINE", code="missing_plot_fields", fields=("LOGLINE",)),
+        structural_finding("CAST line has no valid named people", code="cast_line"),
+        structural_finding("scene 04 missing state fields: EVENT", code="scene_state_fields", scenes=(4,)),
+        structural_finding("Architect dropped source character(s): Eli", code="dropped_source_character"),
+    )
+    for structural in structural_cases:
         director._last_story_quality_errors = [structural, semantic[0]]
         _assert(not director._accept_bookkeeping_remainder("PLAN"),
                 f"a structural defect must stay fatal: {structural}")
     _assert(not director._accept_bookkeeping_remainder(""), "an empty plan is never accepted")
-    director._last_story_quality_errors = ["a brand new kind of defect nobody classified yet"]
+    director._last_story_quality_errors = [structural_finding("a brand new kind of defect nobody classified yet", code="unknown")]
     _assert(not director._accept_bookkeeping_remainder("PLAN"), "an unknown finding must never be downgraded to a warning")
-    _assert(not director._is_structural_story_finding("unseeded named person/title-contaminated identity: Dr Voss")
-            and director._is_structural_story_finding("scene 03 key contains unrostered identity: Zed")
-            and director._is_structural_story_finding("some unclassified defect"),
+    _assert(not director._is_structural_story_finding(advisory_finding("unseeded named person/title-contaminated identity: Dr Voss", code="semantic_identity"))
+            and director._is_structural_story_finding(structural_finding("scene 03 key contains unrostered identity: Zed", code="unrostered"))
+            and director._is_structural_story_finding(structural_finding("some unclassified defect", code="unknown")),
             "semantic identity findings are reviewed by Qwen; deterministic unrostered production references and unknown defects stay fatal")
-    _assert(not director._is_structural_story_finding("dead character 'Raj' physically acts/speaks after scene 06")
-            and director._author_revision_eligible(["dead character 'Raj' physically acts/speaks after scene 06"]),
+    dead_finding = advisory_finding("dead character 'Raj' physically acts/speaks after scene 06", code="semantic_audit")
+    _assert(not director._is_structural_story_finding(dead_finding)
+            and director._author_revision_eligible([dead_finding]),
             "a dead-character finding gets the one revision and is then recorded, not fatal")
     import os
     finding = "SEMANTIC_AUDIT [SETUP_NOT_REALIZED] scene 07 entity='x': it is missing. Evidence: 'q'. Plan: 'p'. Repair scope: scene."
@@ -3251,11 +3273,16 @@ def test_semantic_findings_are_recorded_after_the_single_repair_but_structure_st
         os.environ.pop("H3_DIRECTOR_STORY_AUDIT_REQUIRED", None)
         if previous is not None:
             os.environ["H3_DIRECTOR_STORY_AUDIT_REQUIRED"] = previous
-    for hard in ("expected 12 scene paragraphs, got 9", "scene 04 contains a spoken line longer than 9 words",
-                 "scenes 02 and 05 are near-duplicate scene blocks (93% similarity)"):
+    for hard in (
+        structural_finding("expected 12 scene paragraphs, got 9", code="scene_topology"),
+        structural_finding("scene 04 contains a spoken line longer than 9 words", code="dialogue_limit", scenes=(4,)),
+        structural_finding("scenes 02 and 05 are near-duplicate scene blocks (93% similarity)", code="duplicate_scene", scenes=(2, 5)),
+    ):
         _assert(director._is_structural_story_finding(hard), f"production limit must stay hard: {hard}")
-    for soft in ("CAST continuity: 'Marcus' disappears from planned scenes 4-5 and reappears in scene 6",
-                 "Author payoff in scene 10 does not use the evidence planted in scene 04"):
+    for soft in (
+        advisory_finding("CAST continuity: 'Marcus' disappears from planned scenes 4-5 and reappears in scene 6", code="cast_continuity"),
+        advisory_finding("Author payoff in scene 10 does not use the evidence planted in scene 04", code="semantic_audit"),
+    ):
         _assert(not director._is_structural_story_finding(soft), f"narrative finding must not abort: {soft}")
 
 
@@ -3402,10 +3429,10 @@ def test_story_contract_regressions_found_by_audit():
     _assert(not any("omits" in i or "dead character" in i for i in audit_story_against_blueprint(
         "\n\n".join(paragraphs), _two_person_blueprint(mara_scenes="02"))), "prose activity wording is not a Python finding")
 
-    # Generic 'dead' is not a precise fate; present-tense inflections count as actions.
+    # Qwen may author an arbitrary grounded fate; Python preserves it rather than rejecting unknown strings.
     issues = validate_blueprint_state_contract(_story_blueprint_fixture().replace("fate: survives", "fate: dead", 1))
-    _assert(any("unsupported fate" in i for i in issues),
-            f"a fate without a death scene must fail: {issues!r}")
+    _assert(not any("unsupported fate" in i for i in issues),
+            f"an unfamiliar authored fate must be preserved for semantic review: {issues!r}")
 
 
 def test_canonical_plan_has_the_fixed_shape_and_fails_closed_on_bad_cast_or_scene_count():
@@ -3430,12 +3457,8 @@ def test_canonical_plan_has_the_fixed_shape_and_fails_closed_on_bad_cast_or_scen
         raise AssertionError(f"{label} must fail closed")
     nobody = copy.deepcopy(data)
     nobody["cast"] = []
-    try:
-        build_plan(nobody, N, STORY_PLAN_BEAT_MIN_WORDS)
-    except RuntimeError:
-        pass
-    else:
-        raise AssertionError("a plan with no cast must fail closed")
+    empty_plan = build_plan(nobody, N, STORY_PLAN_BEAT_MIN_WORDS)
+    _assert(len(empty_plan.cast) == 0, "Qwen may author a plan with an empty cast; Python imposes no quota")
 
 
 def test_plan_render_is_a_faithful_one_way_output():
@@ -3451,20 +3474,17 @@ def test_plan_render_is_a_faithful_one_way_output():
     _assert(str(plan) == plan.render(), "str(plan) is the one-way rendering; production never parses it back")
 
 
-def test_expand_place_restoration_keeps_the_plan_typed_and_leaves_the_original_untouched():
-    from planner.config import DIRECTOR_STORY_SCENES as N, EXPAND_USER_STORY_MODE, STORY_PLAN_BEAT_MIN_WORDS
+def test_expand_place_restoration_is_not_a_python_semantic_override():
+    from planner.config import DIRECTOR_STORY_SCENES as N, STORY_PLAN_BEAT_MIN_WORDS
     from planner.qwen_director import QwenDirector
     from planner.story_contracts import StoryPlan, build_plan
     data = _blueprint_json_from_fixture()
     data["scenes"][0]["event"] = "Ines enters the rusted train station and begins to search the ledgers for the missing page."
     plan = build_plan(data, N, STORY_PLAN_BEAT_MIN_WORDS)
-    restored = QwenDirector._restore_source_places(EXPAND_USER_STORY_MODE, "Ines walks into an abandoned station at night.", plan)
-    _assert(isinstance(restored, StoryPlan) and restored is not plan, "a restoration returns a new typed plan")
-    _assert("abandoned" in restored.scenes[1].state["EVENT"].lower(), "the source place must be restored in scene 01")
-    _assert("abandoned" not in plan.scenes[1].state["EVENT"].lower(), "the validated plan must be left untouched")
-    same = QwenDirector._restore_source_places(EXPAND_USER_STORY_MODE, "Nothing relevant here.", plan)
-    _assert(same is plan, "no restoration must return the identical plan")
-    _assert(QwenDirector._restore_source_places("ai_story", "an abandoned station", plan) is plan, "only Expand restores places")
+    _assert(isinstance(plan, StoryPlan) and not hasattr(QwenDirector, "_restore_source_places"),
+            "Qwen owns place descriptions; Python must not run a deterministic source-place rewrite")
+    _assert("rust" in plan.scenes[1].state["EVENT"].lower() and "abandoned" not in plan.scenes[1].state["EVENT"].lower(),
+            "the authored plan remains untouched")
 
 
 def test_explicit_protagonist_is_canonical_and_invalid_identity_fails_closed():
@@ -3606,12 +3626,9 @@ def test_architect_beat_length_gate_is_tolerant_but_not_empty():
     lines = [short if l.startswith("SCENE 01:") else l for l in lines]
     _plan_from_text("\n".join(lines), N)
     tiny = [("SCENE 01: ENTRY_LOCATION=archive; EVENT=Ines looks." if l.startswith("SCENE 01:") else l) for l in lines]
-    try:
-        _plan_from_text("\n".join(tiny), N)
-    except RuntimeError as exc:
-        _assert("scene 01 beat has" in str(exc), f"unexpected error {exc!r}")
-    else:
-        raise AssertionError("a beat too thin to hold the state fields must still fail")
+    tiny_plan = _plan_from_text("\n".join(tiny), N)
+    _assert("Ines looks." in tiny_plan.scenes[1].state.get("EVENT", ""),
+            "a short authored EVENT must be preserved without an arbitrary beat word-count floor")
 
 
 def test_architect_long_beats_are_accepted_in_both_modes():
@@ -3694,12 +3711,9 @@ def test_optional_plot_fields_accept_every_way_of_saying_none():
         _assert("\nRELATIONSHIPS: none\n" in normalized, f"{wording!r} must normalize to 'none'")
         director._validate_story_blueprint_contract("ai_story", normalized, "a harbor story", source_character_names=[])
     lines = [("RELATIONSHIPS: Ines trusts nobody") if l.startswith("RELATIONSHIPS:") else l for l in base.splitlines()]
-    try:
-        _plan_from_text("\n".join(lines), N)
-    except RuntimeError as exc:
-        _assert("RELATIONSHIPS" in str(exc), f"unexpected error {exc!r}")
-    else:
-        raise AssertionError("a thin but real relationships value must still be rejected")
+    thin_plan = _plan_from_text("\n".join(lines), N)
+    _assert(thin_plan.plot_fields.get("RELATIONSHIPS") == "Ines trusts nobody",
+            "a concise authored RELATIONSHIPS value must be preserved without a word-count floor")
 
 
 def test_cast_and_state_ledger_are_reconciled_like_the_real_failure():
@@ -4263,8 +4277,8 @@ def test_fate_patch_schema_returns_cast_and_state_ledger_together():
     schema = response["json_schema"]["schema"]
     _assert({"cast", "state_events", "setup_payoff_map", "scenes"} <= set(schema["required"]),
             f"cross-record fate patch must require every linked record family: {schema['required']!r}")
-    _assert(schema["properties"]["state_events"]["maxItems"] == 10,
-            "the bounded patch must preserve the existing ten-event ledger cap")
+    _assert("maxItems" not in schema["properties"]["state_events"],
+            "state_events must not impose a fixed-size ledger cap; Qwen decides plot-critical transitions")
 
 
 def test_fate_repair_preserves_non_fate_state_events_and_canonical_cast_identity():
@@ -4533,7 +4547,8 @@ def test_story_vs_story_contradiction_needs_two_exact_quotes_the_earlier_from_an
         validate_story_audit_result, format_story_audit_feedback, story_audit_schema, AUDIT_CODES,
     )
     _assert("STORY_CONTRADICTION" in AUDIT_CODES, "the audit must be able to report story-vs-story contradictions")
-    _assert(story_audit_schema(12)["properties"]["findings"]["maxItems"] == 6, "six findings cover multiple independent story/plan defects")
+    _assert("maxItems" not in story_audit_schema(12)["properties"]["findings"],
+            "semantic audit findings must not be capped by an arbitrary maxItems")
     story = "\n\n".join(
         f"Scene {n}. " + ("The night is moonless and Ines wears a red coat." if n == 2 else
                           "Under the noon sun Ines wipes her brow." if n == 6 else f"Ines walks corridor number {n}.")
@@ -4559,15 +4574,17 @@ def test_story_vs_story_contradiction_needs_two_exact_quotes_the_earlier_from_an
 def test_unverified_audit_is_recorded_not_passed_and_state_event_cap_is_reported():
     import inspect, json
     from planner.qwen_director import QwenDirector
-    from planner.story_blueprint_schema import STATE_EVENT_LIMIT, blueprint_response_format
+    from planner.story_blueprint_schema import blueprint_response_format
     source = inspect.getsource(QwenDirector._generate_story_once_impl)
     _assert('audit_status in {"review", "unverified_findings"}' in source
             and "was not semantically verified" in source and "_author_needs_review" in source,
             "review/unverified audit results must be recorded in needs_review, not silently passed")
-    schema = json.dumps(blueprint_response_format(12), sort_keys=True)
-    _assert(f'"maxItems": {STATE_EVENT_LIMIT}' in schema, "the schema cap must come from the reported limit")
+    schema = blueprint_response_format(12)["json_schema"]["schema"]
+    _assert("state_events" in schema["properties"]
+            and "maxItems" not in schema["properties"]["state_events"],
+            "state_events schema must not impose an arbitrary fixed cap")
     _assert("architect_state_events" in inspect.getsource(QwenDirector._save_story_run_diagnostics),
-            "diagnostics must report whether the Architect reached the state-event cap")
+            "diagnostics must report the Architect state-event count")
 
 
 def test_character_detection_regression_cases_hold():
@@ -4625,11 +4642,11 @@ def test_story_semantic_audit_schema_is_strict_and_batched():
     from planner.story_semantic_audit import story_audit_schema, story_audit_system_prompt
     schema = story_audit_schema(12)
     _assert(schema["additionalProperties"] is False
-            and schema["properties"]["findings"]["maxItems"] == 6
+            and "maxItems" not in schema["properties"]["findings"]
             and schema["properties"]["findings"]["items"]["additionalProperties"] is False
-            and schema["properties"]["entity_assessments"]["maxItems"] == 24
+            and "maxItems" not in schema["properties"]["entity_assessments"]
             and "entity_assessments" in schema["required"],
-            "semantic audit must be strict JSON with bounded findings and same-call entity reassessments")
+            "semantic audit must be strict JSON without arbitrary finding/entity caps and with same-call entity reassessments")
     prompt = story_audit_system_prompt()
     _assert("Do NOT grade prose style" in prompt and "exact verbatim story_quote" in prompt
             and "case-sensitive JSON Pointer" in prompt and "STORY_CONTRADICTION" in prompt and "earlier_quote" in prompt
@@ -4941,7 +4958,7 @@ def main():
         test_remote_only_shot_can_have_no_visible_source_body,
         test_remote_delivery_survives_timeline_and_context_ir_without_visible_source,
         test_remote_channel_state_ends_when_a_local_speaker_takes_over,
-        test_remote_only_voice_is_removed_from_visible_scene_and_shot_bindings,
+        test_qwen_visible_character_bindings_are_not_rewritten_by_python,
         test_dialogue_reconciliation_preserves_remote_audio_without_visible_binding,
         test_story_prompt_is_open_cast_and_fully_filled,
         test_story_prompt_values_and_dialogue_exchange_contract_are_consistent,
@@ -4949,7 +4966,7 @@ def main():
         test_generated_story_cast_contract_is_plot_driven_without_a_numeric_quota,
         test_canonical_plan_has_the_fixed_shape_and_fails_closed_on_bad_cast_or_scene_count,
         test_plan_render_is_a_faithful_one_way_output,
-        test_expand_place_restoration_keeps_the_plan_typed_and_leaves_the_original_untouched,
+        test_expand_place_restoration_is_not_a_python_semantic_override,
         test_explicit_protagonist_is_canonical_and_invalid_identity_fails_closed,
         test_canonical_plan_and_its_structure_are_immutable,
         test_author_revision_and_repair_get_their_own_seeds_and_the_run_records_them,
@@ -5010,7 +5027,7 @@ def main():
         test_scene_markers_preserve_one_to_one_scene_boundaries,
         test_context_compaction_never_loses_closing_quote_or_splits_attribution,
         test_story_context_compactor_keeps_causal_middle_action,
-        test_story_quote_cleanup_preserves_all_dialogue_words,
+        test_story_prose_quote_cleanup_is_not_a_python_rewrite,
         test_duplicate_scene_blocks_are_hard_and_author_revision_rebuilds_from_architecture,
         test_architect_revision_feedback_lists_findings_and_the_output_rule,
         test_architect_revision_is_one_structured_patch_or_a_clear_failure,

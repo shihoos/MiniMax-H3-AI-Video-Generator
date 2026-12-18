@@ -381,8 +381,6 @@ class QwenDirectorPromptMixin:
         instructions. This prompt states the production contract once, in the format Qwen actually emits.
         """
         n = int(DIRECTOR_STORY_SCENES)
-        beat_min = int(STORY_PLAN_BEAT_MIN_WORDS)
-        beat_max = int(STORY_PLAN_BEAT_MAX_WORDS)
         if mode == AI_STORY_MODE:
             source_rule = (
                 "Create an original story grounded in the premise; preserve its defining facts and emotional promise."
@@ -418,23 +416,20 @@ class QwenDirectorPromptMixin:
               feel important. Avoid unearned simulation/dream/memory, protagonist-was-dead, secret mentor/partner,
               one-last-job, chosen-one, symbolic monster or rogue sentient AI reveals; demonstrate every mechanism
               physically and earn it through evidence.
-            - CAST DESIGN (original AI Story): choose cast size from the premise. A small or single-person cast is valid
-              when it creates the strongest story. Do not add people to satisfy a quota; every included character must
-              materially affect events, opposition, choices, information or consequences.
-              Test plausible survivors, a trapped specialist, field partner, operator, arrival or opposing person—never
-              stock templates. Each person needs a distinct want, pressure, tactic, relationship and consequential choice;
-              no interchangeable/filler roles. Remote/AI voices, dead people, recordings, institutions and devices do not
-              count as human cast. Qwen selects identities and plot roles.
-            - Each candidate has a distinct skill/voice and materially affects at least two scenes, unless one irreversible
-              action carries the role. Reject exposition-only, warning-repeat, key-delivery or passive roles. Merge people
-              whose actions can be exchanged without changing the story.
-            - CAST lists only physical beings visible in present scenes. Remote voices, recordings, memories, institutions
-              and non-embodied systems belong in OPPOSITION, not presence lists. A voice-only station AI is a non-character
-              SYSTEM/INTERFACE: give it a clipped synthetic/robotic station voice through speakers/intercom/terminal audio;
-              let it affect access, locks, sensors or power, not human emotions or a body. It must never enter CAST or
-              physical presence arrays unless a distinct visible embodiment is explicitly shown.
-            - Opposition needs a coherent goal/constraint and credible leverage. People act; environmental forces create
-              physical consequences. AI/system announcements must change information or consequence, not repeat generic warnings.
+            - CAST DESIGN: choose cast size from the premise. A small or single-person cast is valid
+              when it creates the strongest story. Do not add identities to satisfy a quota; every included
+              character must materially affect events, opposition, choices, information or consequences.
+              Each person needs a distinct want, pressure, tactic, relationship and consequential choice;
+              no interchangeable/filler roles. Qwen selects identities, kinds and plot roles. You may include
+              people, animals, embodied agents, sentient systems/AI voices or other participating identities;
+              Python applies no name- or type-based cast filter.
+            - Presence arrays list only physical beings visible in a present scene. A remote voice, recording,
+              institution or non-embodied system is not physically present and must not appear in a physical
+              presence array unless the story explicitly gives it a visible body there. A non-embodied system
+              may still be included in `cast` when it is a production identity; if Qwen decides it has no visual
+              presence, keep it out of `on_screen_present` and let its actions live in EVENT/dialogue.
+            - Do not let a system voice repeat generic warnings; any announcement must change information or
+              consequences. You decide whether it has a body, avatar, interface or audio-only presence.
             - The protagonist drives events through consequential decisions, not just arrivals, accidents, warnings or
               convenient failures. Escalation may be physical, temporal, procedural, relational or moral. Their
               role-specific skill must materially change options and contribute to the solution/climax; merely opening a
@@ -450,7 +445,7 @@ class QwenDirectorPromptMixin:
               change the protagonist's objective, available options, opposition, leverage or cost, and end with a
               consequence that makes the next movement necessary. Do not output act labels or follow equal-sized acts.
             - Build one clear dramatic question and a causal chain of exactly {n} scenes. Before returning JSON, make an
-              internal 12-row scene ladder. For each scene identify: (a) its unique dramatic job, (b) what a character
+              internal {n}-row scene ladder. For each scene identify: (a) its unique dramatic job, (b) what a character
               actually does, (c) the specific resistance or complication, (d) the new fact/resource/relationship/risk
               that changes, and (e) the concrete result that forces the next scene. These must be different from the
               preceding and following scenes; do not output this ladder as extra fields.
@@ -477,12 +472,13 @@ class QwenDirectorPromptMixin:
               makes each costly, the deliberate choice, and its irreversible consequence. The physical mechanism must
               make sense: do not claim an action releases and destroys the same object unless the sequence explains how.
               Do not invent a last-minute ability, rule, helper or technology to solve the climax.
-            - For 12 scenes, Scene 10 EVENT must enact the selected final irreversible choice itself, not merely
-              discover evidence, discuss alternatives or announce an intention. Scene 11 shows a distinct immediate
-              physical consequence caused by that completed choice. Scene 12 completes the resolution and lasting cost
-              through a different completed action/outcome. These are three different events, not repeated
-              explosion/death/aftermath beats. Do not resolve the central question before Scene 12. Scene 12 next_cause
-              is exactly 'none'. The scene 10 action must match the mechanism and selected option in CLIMAX_CHOICE.
+            - Use the scene count to pace the ending naturally. In the final three scenes, Scene {n-2:02d} EVENT should
+              enact the selected final irreversible choice itself, not merely discover evidence, discuss alternatives or
+              announce an intention. Scene {n-1:02d} shows a distinct immediate physical consequence caused by that
+              completed choice. Scene {n:02d} completes the resolution and lasting cost through a different completed
+              action/outcome. These are three different events, not repeated explosion/death/aftermath beats. Do not
+              resolve the central question before Scene {n:02d}. The final scene's next_cause is exactly 'none' (or
+              'resolved'). The final choice must match the mechanism and selected option in CLIMAX_CHOICE.
             - Do not force a midpoint at Scene 06, a death, a twist, a countdown, a rescue or a sequel hook. Use the
               premise's natural dramatic rhythm. The ending must close the central question on screen.
 
@@ -505,21 +501,20 @@ class QwenDirectorPromptMixin:
               its starting value, units and arithmetic consistent; do not invent, reset or skip elapsed time.
 
             OUTPUT CONTRACT — JSON only, exactly matching the supplied schema:
-            - `cast`: physical cast only; each item has name, kind (`person`, `animal` or `embodied agent`), role, wants,
-              pressure, voice, aliases, fate and death_scene. Fate is `survives` or `dies`; death_scene is 0 or the actual
-              on-screen death scene. `fate` must be exactly `survives` or `dies`; set `death_scene` to 0 for a survivor.
-              Weather and remote-only voices/systems are not physical cast. A named AI, automated
-              system, intercom or security program is NOT an embodied agent
-              merely because it speaks or acts. Include it in CAST only if a physical body/avatar is explicitly visible
-              in an EVENT and `on_screen_present`; otherwise classify it as `non_embodied_system`, retain its speech/actions
-              in EVENT, and omit it from CAST and physical-presence arrays.
+            - `cast`: identities Qwen decides need production representation. Each item has name, kind, role, wants,
+              pressure, voice, aliases, fate and death_scene. `kind` and `fate` are Qwen-authored descriptive strings
+              (for example kind `person`, `animal`, `embodied agent`, `system`; fate `survives`, `dies`, or another
+              grounded outcome). Set `death_scene` to 0 when there is no on-screen death, otherwise the death scene.
+              Presence arrays still include only physical beings visible in that scene. Qwen owns these semantic
+              decisions; Python will not reject an unfamiliar kind/fate or reclassify an identity by name.
             - Required plot strings: logline, protagonist_goal, opposition, pressure, story_engine, reversal, climax_choice,
               resolution, relationships, named_entities and key_objects. Use `none` only for empty relationships,
               named_entities or key_objects. Every key_object must appear in a scene EVENT/state_event and affect action or state;
               do not infer a physical object from a pressure/resource phrase (limited oxygen supply is not an oxygen tank).
             - Do NOT emit `continuity_ledger`; the application derives it after decoding.
             - `setup_payoff_map`: map each major clue/rule/object/behavior to plant_scene, plant, payoff_scene and payoff.
-              The plant must be observable in its declared scene; the payoff must use it in a consequential action.
+              The array may be empty when the story has no distinct setup/payoff pair. The plant must be observable in its
+              declared scene; the payoff must use it in a consequential action.
               `payoff_scene` is where that action actually occurs, not a later consequence/death scene. If the payoff is a
               realization/decision, use the scene where it is reached, not the later execution scene. Verify both endpoints
               against their scene EVENTs. A mention, warning or repeated topic alone is not a payoff.
@@ -535,29 +530,31 @@ class QwenDirectorPromptMixin:
               Presence arrays quote one item; event/purpose/next_cause/scene_location/state_event quote the same numbered scene and field.
               Never combine fields/items, paraphrase or cite another scene. Case/whitespace differences are immaterial;
               invalid evidence means `unverified`, not an invalid semantic class.
-            - `state_events`: at most 10 plot-critical transitions with scene, kind, entity, actor, from_state, to_state, cause.
-              Kinds: object_custody, object_condition, knowledge_acquisition, character_location, character_fate,
-              system_status, location_condition or entity_state. Use character_fate/location for physical characters,
-              system_status for non-embodied systems, location_condition for places; use entity_state only if genuinely
-              unresolved. The scene is where the transition occurs; `cause` is an exact contiguous substring from that
-              same scene's EVENT, and the quoted cause itself must express the from_state→to_state change, not merely mention
-              the entity. Do not move an event to a scene where it is only discussed, infer room entry from a doorway
-              appearance, or open an object before the scene that opens it. A system shutdown is not a death.
+            - `state_events`: include every plot-critical transition needed for continuity; there is no fixed cap. Use scene,
+              kind, entity, actor, from_state, to_state, cause. Typical kinds: object_custody, object_condition,
+              knowledge_acquisition, character_location, character_fate, system_status, location_condition, entity_state.
+              Use character_fate/location for physical characters, system_status for non-embodied systems, location_condition
+              for places; use entity_state or another clearly named kind if genuinely unresolved. The scene is where the
+              transition occurs; `cause` is an exact contiguous substring from that same scene's EVENT, and the quoted cause
+              itself must express the from_state→to_state change, not merely mention the entity. Do not move an event to a
+              scene where it is only discussed, infer room entry from a doorway appearance, or open an object before the
+              scene that opens it. A system shutdown is not a death.
             - `opening`: location and present array. `scenes`: exactly {n} ordered objects with purpose, on_screen_present,
-              event, exit_location, exit_present and next_cause. PURPOSE states the unique situation change and must state a specific dramatic change without a fixed word-count target; EVENT is 30-45
-              words across 2-3 sentences with actor, action, resistance and observable result; NEXT_CAUSE is the actual
-              condition forcing the next scene. Use {beat_min}-{beat_max} words across PURPOSE+EVENT+NEXT_CAUSE as guidance.
-              Keep presence/location snapshots complete. No extra properties, scenes or prose; no semicolons or pipes in strings.
+              event, exit_location, exit_present and next_cause. PURPOSE states the unique situation change; EVENT is a
+              concrete causal mini-sequence with actor, action, resistance and observable result; NEXT_CAUSE is the actual
+              condition forcing the next scene. Keep presence/location snapshots complete. No extra properties, scenes or prose;
+              no semicolons or pipes in strings.
 
             FINAL SELF-CHECK:
             1. The premise-specific skill/setting drive the solution; stakes remain earned and at the premise's scale.
                A sealed place, mystery or storm does not by itself make the profession indispensable; do not invent project/protocol codenames.
-            2. All 12 scene beats are distinct and causal; each NEXT_CAUSE leads to the next EVENT.
-            3. CAST, entity_registry, physical presence, fate and state_events agree; remote voices/systems are not visible cast.
+            2. All {n} scene beats are distinct and causal; each NEXT_CAUSE leads to the next EVENT.
+            3. CAST, entity_registry, physical presence, fate and state_events agree; a remote/non-embodied identity is
+               never listed in physical presence unless Qwen explicitly gives it a visible body there.
                If CAST says survives, the EVENT/RESOLUTION must show how they survive.
             4. Every setup/payoff plant is actually established in its declared plant-scene EVENT; every payoff endpoint
-               matches its actual scene EVENT. Scene 10 EVENT must enact the selected final
-               irreversible choice itself; Scene 11 shows a distinct immediate physical consequence; Scene 12 completes the resolution.
+               matches its actual scene EVENT. The final choice scene (Scene {n-2:02d}) EVENT must enact the selected final
+               irreversible choice itself; Scene {n-1:02d} shows a distinct immediate physical consequence; Scene {n:02d} completes the resolution.
             Return one valid JSON object and stop.
         """).strip()
 
@@ -590,23 +587,6 @@ class QwenDirectorPromptMixin:
             "and all character fates agree across CAST, scenes and state_events."
         )
         return result
-
-    @staticmethod
-    def _scrub_unsourced_years(text: str, source: str) -> str:
-        """Years the Architect invented (not in the user's source) become plain words; no model call."""
-        known = set(re.findall(r"\b(?:1[5-9]\d\d|20\d\d)\b", str(source or "")))
-
-        def _sub_prep(m):
-            return m.group(0) if m.group(1) in known else "long ago"
-
-        def _sub_bare(m):
-            return m.group(0) if m.group(1) in known else ""
-
-        text = re.sub(r"\b((?:1[5-9]\d\d|20\d\d))[-/.]\d{1,2}[-/.]\d{1,2}\b", lambda m: m.group(0) if m.group(1) in known else "an old date", str(text or ""))
-        text = re.sub(r"\b(?:in|since|from|by|during|of)\s+(?:the\s+year\s+)?((?:1[5-9]\d\d|20\d\d))\b", _sub_prep, text)
-        text = re.sub(r"\b((?:1[5-9]\d\d|20\d\d))\b", _sub_bare, text)
-        text = re.sub(r"[ \t]{2,}", " ", text)
-        return re.sub(r"[ \t]+(?=[.,;:!?\u201d\"])", "", text)
 
     @staticmethod
     def _presence_change_directive(plan: StoryPlan) -> str:
@@ -739,22 +719,16 @@ class QwenDirectorPromptMixin:
 
     @staticmethod
     def _character_extraction_json_schema() -> dict:
-        """Speakers are named first, then the cast is listed; the cast can never be empty."""
-        schema = QwenDirectorPromptMixin._character_extraction_json_schema_base()
-        props = schema["properties"]
-        schema["properties"] = {
-            "quote_classifications": props["quote_classifications"],
-            "candidates": {**props["candidates"], "minItems": 1},
-        }
-        schema["required"] = ["quote_classifications", "candidates"]
-        return schema
+        """Let Qwen return its complete cast, including an empty cast when appropriate."""
+        return QwenDirectorPromptMixin._character_extraction_json_schema_base()
 
     @staticmethod
     def _character_extraction_json_schema_base() -> dict:
         """Let Qwen return the complete cast without per-name or cast-count rules.
 
-        The candidates array has no minItems/maxItems cast quota. Output tokens and
-        the normal planner validations still bound the response operationally.
+        Qwen owns semantic membership and identity typing. The schema keeps only
+        the structural shape (arrays/objects and required keys); it does not cap
+        cast size, alias count, quote count, or identity/entity vocabularies.
         """
         return {
             "type": "object",
@@ -764,27 +738,17 @@ class QwenDirectorPromptMixin:
                     "items": {
                         "type": "object",
                         "properties": {
-                            "name": {"type": "string", "maxLength": 96},
-                            "entity_type": {
-                                "type": "string",
-                                "enum": ["PERSON", "CHARACTER", "SENTIENT"],
-                            },
+                            "name": {"type": "string", "minLength": 1},
+                            "entity_type": {"type": "string"},
                             "is_character": {"type": "boolean"},
                             "aliases": {
                                 "type": "array",
-                                "maxItems": 2,
-                                "items": {"type": "string", "maxLength": 96},
+                                "items": {"type": "string"},
                             },
-                            "identity_type": {
-                                "type": "string",
-                                "enum": [
-                                    "named_character",
-                                    "relational_character",
-                                    "descriptive_character",
-                                ],
-                            },
-                            "relationship_to": {"type": "string", "maxLength": 96},
-                            "relationship": {"type": "string", "maxLength": 64},
+                            "identity_type": {"type": "string"},
+                            "relationship_to": {"type": "string"},
+                            "relationship": {"type": "string"},
+                            "description": {"type": "string"},
                         },
                         "required": ["name", "entity_type", "is_character", "identity_type"],
                         "additionalProperties": False,
@@ -792,16 +756,12 @@ class QwenDirectorPromptMixin:
                 },
                 "quote_classifications": {
                     "type": "array",
-                    "maxItems": 256,
                     "items": {
                         "type": "object",
                         "properties": {
                             "quote_id": {"type": "integer", "minimum": 1},
-                            "classification": {
-                                "type": "string",
-                                "enum": ["in_person_spoken", "remote_or_offscreen_spoken", "written_or_displayed", "remembered_or_recalled", "inner_monologue", "other"],
-                            },
-                            "speaker": {"type": "string", "maxLength": 96},
+                            "classification": {"type": "string"},
+                            "speaker": {"type": "string"},
                         },
                         "required": ["quote_id", "classification", "speaker"],
                         "additionalProperties": False,
@@ -814,190 +774,61 @@ class QwenDirectorPromptMixin:
 
     @staticmethod
     def _source_quote_inventory(story: str) -> list[dict]:
-        """Enumerate every quote-delimited source span once, preserving exact text and offsets."""
+        """Enumerate source dialogue spans once, preserving exact text and offsets.
+
+        Includes quote-delimited spans plus screenplay-style speaker labels and
+        em-dash dialogue lines so unquoted dialogue is not invisible to Qwen.
+        """
         text = str(story or "")
-        pattern = re.compile(
+        quote_pattern = re.compile(
             r'"([^"\n]+)"|“([^”\n]+)”|‘([^’\n]+)’|(?<!\w)\'([^\'\n]+)\'(?!\w)',
             flags=re.UNICODE,
         )
-        result = []
-        for quote_id, match in enumerate(pattern.finditer(text), start=1):
+        label_pattern = re.compile(
+            r"(?m)^[ \t]*(?:\[)?([A-Z][A-Za-z0-9.'’\-]*(?:[ \t]+[A-Z][A-Za-z0-9.'’\-]*){0,4})(?:\])?[ \t]*:[ \t]*(\S[^\n]*?)[ \t]*$"
+        )
+        dash_pattern = re.compile(r"(?m)^[ \t]*[—–][ \t]*(\S[^\n]*?)[ \t]*$")
+        reserved_labels = {
+            "scene", "location", "time", "int", "ext", "note", "cut to", "fade in", "fade out",
+            "chapter", "part", "act", "date", "day", "night", "morning", "evening",
+        }
+        spans: list[tuple[int, int, str]] = []
+        for match in quote_pattern.finditer(text):
             value = next((part for part in match.groups() if part is not None), "")
-            if not value.strip():
+            if value.strip():
+                spans.append((match.start(), match.end(), value))
+        for match in label_pattern.finditer(text):
+            label = re.sub(r"\s+", " ", match.group(1)).strip()
+            value = match.group(2).strip()
+            if label.casefold() in reserved_labels or not value:
                 continue
-            context_start = max(0, match.start() - 90)
-            context_end = min(len(text), match.end() + 90)
+            spans.append((match.start(), match.end(), value))
+        for match in dash_pattern.finditer(text):
+            value = match.group(1).strip()
+            if value:
+                spans.append((match.start(), match.end(), value))
+        spans.sort(key=lambda item: (item[0], -(item[1] - item[0])))
+        result = []
+        occupied_end = -1
+        quote_id = 0
+        for start, end, value in spans:
+            if start < occupied_end:
+                continue
+            occupied_end = end
+            quote_id += 1
+            context_start = max(0, start - 90)
+            context_end = min(len(text), end + 90)
             result.append({
                 "quote_id": quote_id,
                 "text": value,
                 "context": re.sub(r"\s+", " ", text[context_start:context_end]).strip(),
-                "start": match.start(),
-                "end": match.end(),
+                "start": start,
+                "end": end,
             })
         return result
 
     @staticmethod
-    def _source_named_quote_attribution(story: str, quote: dict) -> dict | None:
-        """Return only an unambiguous, immediately attached named-speaker attribution.
-
-        This is a correction/validation signal for the semantic extractor, not a cast
-        discovery mechanism. A name is accepted as authoritative only when the source
-        directly couples it to a speech verb next to this exact quote span. It never
-        promotes a mere mention or reaction into a speaker assignment.
-        """
-        text = str(story or "")
-        try:
-            start = int(quote.get("start", -1))
-            end = int(quote.get("end", -1))
-        except (TypeError, ValueError):
-            return None
-        if start < 0 or end <= start or end > len(text):
-            return None
-
-        # Names may be canonical names, AI names, or a source-grounded relational
-        # identity such as "Eli's sister (hologram)". The attribution verb and local
-        # position, rather than capitalization alone, establish the speaker.
-        atom = r"[A-Z][A-Za-z0-9]*(?:['’][A-Za-z]+)?(?:[.\-][A-Za-z0-9]+)*"
-        role = (
-            r"sister|brother|mother|father|daughter|son|wife|husband|partner|"
-            r"security|system|assistant|scientist|doctor|captain|commander|"
-            r"hologram|projection|operator"
-        )
-        speaker_pattern = (
-            # "Then Lena" must not be parsed as a single speaker identity.
-            r"(?!(?i:(?:we|you|they|he|she|it|i|that|there|here|what|who|how|let)[\u2019']\w+)\b)"
-            r"(?!(?i:(?:the|a|an|this|that|these|those|then|she|he|they|it|we|i|you|someone|somebody|everyone|everybody|anyone|anybody|nobody|no one))\s)"
-            r"(?:(?:Dr|Mr|Mrs|Ms|Prof|Capt|Cmdr|Lt|Sgt)\.\s+)?"
-            + atom
-            + rf"(?:\s+(?:{atom}|(?i:{role})))*"
-            + r"(?:\s*\((?i:hologram|projection|projected image|AI|remote)\))?"
-        )
-        speech_verb = (
-            r"said|say|says|asked|asks|replied|replies|whispered|whispers|shouted|shouts|"
-            r"screamed|screams|muttered|mutters|answered|answers|warned|warns|"
-            r"told|tells|cried|cries|yelled|yells|barked|barks|called|calls|"
-            r"snapped|snaps|added|adds|insisted|insists|admitted|admits|"
-            r"demanded|demands|repeated|repeats|continued|continues|declared|declares|"
-            r"announced|announces|hissed|hisses|stated|states|voiced|voices|"
-            r"echoed|echoes|crackled|crackles|boomed|booms|played|plays"
-        )
-
-        paragraph_separator = text.rfind("\n\n", 0, start)
-        paragraph_start = paragraph_separator + 2 if paragraph_separator >= 0 else 0
-        before = text[max(paragraph_start, start - 220):start]
-        # Prefix attribution: Elara shouted, “...”; allow a short physical/emotional
-        # descriptor between the name and verb but never cross a sentence boundary.
-        before_clause = re.split(r"(?<=[.!?])\s+", before)[-1]
-        # AI/system voice descriptions often use a source-first construction rather
-        # than `AURORA said`: `AURORA's voice echoed through the speakers:`.
-        remote_voice_prefix = re.search(
-            rf"(?<!\w)(?P<speaker>{speaker_pattern})\s+voice\b"
-            r"[^.!?\n]{0,64}?\b(?i:(?:echoed|echoes|crackled|crackles|boomed|booms|played|plays|"
-            r"came through|rang out|sounded|filled|fills|returned|returns|warned|warns|said|says|"
-            r"responded|responds|replied|replies|announced|announces|insisted|insists|spoke|speaks))\b"
-            r"[^.!?\n]{0,48}[,;:—–-]?\s*$",
-            before_clause,
-        )
-        prefix = re.search(
-            rf"(?<!\w)(?P<speaker>{speaker_pattern})(?:\s+[^.!?\n,;\u201c\u201d\"]{{0,48}})?\s+"
-            rf"(?P<verb>(?i:{speech_verb}))\s*[,;:—–-]?\s*$",
-            before_clause,
-        )
-        attribution = None
-        if remote_voice_prefix:
-            attribution = (remote_voice_prefix.group("speaker").strip(), "before")
-        elif prefix:
-            attribution = (prefix.group("speaker").strip(), "before")
-        else:
-            # Suffix attribution: “...,” Elara said. Crucially, do not apply
-            # "Elara shouted, “next quote" to the preceding quoted sign/message.
-            # The punctuation before a following quote must terminate the attribution.
-            after = text[end:min(len(text), end + 180)]
-            suffix = re.match(
-                rf"^\s*[,;:]?\s*(?P<speaker>{speaker_pattern})\s+"
-                rf"(?P<verb>(?i:{speech_verb}))\b[^.!?\n]{{0,32}}[.!?…](?=\s|$)",
-                after,
-            )
-            if suffix:
-                attribution = (suffix.group("speaker").strip(), "after")
-        if not attribution:
-            return None
-
-        speaker, placement = attribution
-        # `AURORA's voice` and similar possessive source labels identify AURORA,
-        # not a separate character named `AURORA's`.
-        speaker = re.sub(r"(?i)['’]s$", "", speaker).strip()
-        # A projected/holographic identity or explicit in-world transmission is an
-        # audio/remote source for cast-binding purposes. Do not turn it into a physical
-        # canonical character just because Qwen marked the quote in-person.
-        # Keep delivery inference inside the attribution's own sentence. Looking at
-        # the wider paragraph would misclassify an in-person line merely because a
-        # hologram/radio/sign appeared one sentence earlier.
-        local = before_clause if placement == "before" else after[:120]
-        remote_source = bool(
-            remote_voice_prefix
-            or re.search(r"\(\s*(?:hologram|projection|projected image|AI|remote)\s*\)", speaker, re.IGNORECASE)
-            or re.search(
-                r"\b(?:hologram|holographic projection|projected image|remote voice|"
-                r"over the radio|through the radio|over the intercom|through the intercom|"
-                r"over the comms|through the comms|from the comms|"
-                r"over the communications relay|through the communications relay|"
-                r"from the terminal|through the terminal|over the phone|through the phone|"
-                r"through the speakers|over the speakers|through loudspeakers|over loudspeakers|"
-                r"through the station speakers)\b",
-                local,
-                re.IGNORECASE,
-            )
-        )
-        # H3_REMOTE_VOICE_ATTRIBUTION_FIX_V1: a matched source-first voice construction is off-screen audio.
-        return {
-            "speaker": speaker,
-            "placement": placement,
-            "delivery": "remote" if remote_source else "in_person",
-        }
-
-    @staticmethod
-    def _source_supports_remote_speaker(quote: dict, speaker: str) -> bool:
-        """Require local source evidence before retaining an unrostered remote voice.
-
-        Qwen's `remote` label alone is not evidence that a source exists in the story.
-        The quoted span's bounded context must contain both a remote-channel cue and
-        at least one identity-bearing token from the proposed speaker surface.
-        """
-        context = str(quote.get("context", "") or "")
-        surface = re.sub(r"\([^)]*\)", " ", str(speaker or ""))
-        tokens = re.findall(r"[A-Za-z][A-Za-z0-9'’-]*", surface)
-        generic = {
-            "the", "a", "an", "and", "of", "voice", "hologram", "holographic",
-            "projection", "projected", "image", "remote", "offscreen", "off-screen",
-            "sister", "brother", "mother", "father", "daughter", "son", "wife",
-            "husband", "partner", "assistant", "operator", "system", "security",
-            "dr", "mr", "mrs", "ms", "prof", "capt", "cmdr", "lt", "sgt",
-        }
-        identity_tokens = []
-        for token in tokens:
-            cleaned = re.sub(r"(?i)['’]s$", "", token).casefold()
-            if cleaned and cleaned not in generic and len(cleaned) >= 3:
-                identity_tokens.append(cleaned)
-        if not identity_tokens:
-            return False
-        remote_cue = re.search(
-            r"\b(?:hologram|holographic|projection|projected image|remote voice|"
-            r"AI|artificial intelligence|radio|intercom|comms|communications? relay|"
-            r"terminal|loudspeaker|loudspeakers|station speakers|"
-            r"through the speakers|over the speakers|phone|transmission|voice came through)\b",
-            context,
-            re.IGNORECASE,
-        )
-        if not remote_cue:
-            return False
-        return any(
-            re.search(r"(?<!\w)" + re.escape(token) + r"(?!\w)", context, re.IGNORECASE)
-            for token in identity_tokens
-        )
-
-    @staticmethod
-    def _source_name_surface_index(story: str, max_surfaces: int = 256) -> list[str]:
+    def _source_name_surface_index(story: str, max_surfaces: int | None = None) -> list[str]:
         """Build a recall-only index of source name-like surfaces; it never decides cast membership."""
         text = str(story or "")
         stop = {
@@ -1033,12 +864,17 @@ class QwenDirectorPromptMixin:
             -counts[key],
             order_index[key],
         ))
-        chosen = ordered[:max_surfaces]
+        chosen = ordered if max_surfaces is None else ordered[:max_surfaces]
         return [surfaces[key] for key in chosen]
 
     @staticmethod
-    def _source_name_surface_evidence(story: str, surfaces: list[str], max_items: int = 48, max_chars: int = 4800) -> list[dict]:
-        """Carry small source-grounded contexts for name-like surfaces omitted by long-text compaction."""
+    def _source_name_surface_evidence(
+        story: str,
+        surfaces: list[str],
+        max_items: int | None = None,
+        max_chars: int | None = None,
+    ) -> list[dict]:
+        """Carry source-grounded contexts for name-like surfaces omitted by long-text compaction."""
         text = str(story or "")
         indexed = []
         seen = set()
@@ -1052,20 +888,20 @@ class QwenDirectorPromptMixin:
             if match:
                 indexed.append((match.start(), value, match.start(), match.end()))
         indexed.sort(key=lambda item: item[0])
-        if len(indexed) > max_items:
+        if max_items is not None and len(indexed) > max_items:
             half = max_items // 2
             indexed = indexed[:half] + indexed[-(max_items - half):]
         evidence = []
         used_chars = 0
         for _, surface, start, end in indexed:
-            before = text[max(0, start - 48):start]
-            after = text[end:min(len(text), end + 48)]
+            before = text[max(0, start - 72):start]
+            after = text[end:min(len(text), end + 72)]
             context = re.sub(r"\s+", " ", (before + surface + after)).strip()
-            if len(context) > 104:
-                context = context[:103].rstrip() + "…"
+            if len(context) > 160:
+                context = context[:159].rstrip() + "…"
             item = {"surface": surface, "source_context": context}
             item_size = len(json.dumps(item, ensure_ascii=False, separators=(",", ":")))
-            if used_chars + item_size > max_chars:
+            if max_chars is not None and used_chars + item_size > max_chars:
                 break
             evidence.append(item)
             used_chars += item_size
@@ -1073,7 +909,12 @@ class QwenDirectorPromptMixin:
 
     @staticmethod
     def _semantic_extraction_evidence(story: str, quote_inventory: list[dict]) -> dict:
-        """Build bounded evidence while never silently dropping quoted source spans."""
+        """Build evidence without silently dropping or capping source spans.
+
+        Exact quote text and stable IDs are always retained. When the inventory is
+        very large, redundant context is omitted before any dialogue span is lost;
+        there is no hard capacity exception.
+        """
         quotes = [
             {"quote_id": int(item["quote_id"]), "text": str(item["text"]), "context": str(item["context"])}
             for item in quote_inventory
@@ -1083,12 +924,6 @@ class QwenDirectorPromptMixin:
             # Exact quote text and stable IDs take precedence over redundant context.
             quotes = [{"quote_id": int(item["quote_id"]), "text": str(item["text"])} for item in quote_inventory]
             quote_json = json.dumps(quotes, ensure_ascii=False, separators=(",", ":"))
-        if len(quote_json) > 22000 or len(quote_inventory) > 256:
-            raise RuntimeError(
-                "Source dialogue exceeds the single-pass extraction capacity "
-                f"({len(quote_inventory)} quoted spans; limit 256 spans/22000 inventory characters). "
-                "No quotes were silently truncated and no retry was attempted. Split the source into smaller source-preserving production units."
-            )
         name_surface_index = QwenDirectorPromptMixin._source_name_surface_index(story)
         name_surface_evidence = QwenDirectorPromptMixin._source_name_surface_evidence(story, name_surface_index)
         name_evidence_json = json.dumps(name_surface_evidence, ensure_ascii=False, separators=(",", ":"))
@@ -1127,15 +962,15 @@ class QwenDirectorPromptMixin:
         system_prompt = textwrap.dedent("""
     You are Qwen's character and dialogue extractor for a film-production planner. Return JSON only.
 
-    Read all supplied `story_evidence` and inspect every item in the numbered `quotes` inventory. The evidence text may be compacted for a long source, but the quote inventory retains each quote-delimited source span; use its local context for speaker attribution and speech-vs-writing decisions. Determine the actual production cast from the story evidence itself. `candidates` is the set of materially active HUMAN/PHYSICAL characters: people who act, speak in person, oppose/help another person, touch or rescue someone, enter or leave, or otherwise take part in a present-time event. Do NOT add a voice-only AI, station computer, automated security, intercom, recording, terminal, institution or infrastructure as a character candidate, even when its messages causally affect the plot. Classify its utterances in `quote_classifications` as `remote_or_offscreen_spoken` with a grounded source label (for example, `Vault AI (station system voice)`) so dialogue remains in the audio track without a visual character/reference identity. Include a nonhuman entity in candidates only when the story explicitly depicts a distinct visible physical body that acts in the scene. Include a person first introduced in backstory if that person later physically appears and acts in present events. Do not stop after the protagonist. The JSON lists `quote_classifications` first and `candidates` second: every speaker you attribute in an in_person_spoken quote who physically takes part in the story MUST also appear in `candidates`, together with every other named person who acts. `candidates` is never empty.
+    Read all supplied `story_evidence` and inspect every item in the numbered `quotes` inventory. The evidence text may be compacted for a long source, but the quote inventory retains every source dialogue span, including quote-delimited speech, screenplay speaker labels, and em-dash dialogue; use its local context for speaker attribution and speech-vs-writing decisions. Determine the production cast from the story evidence itself. Qwen owns semantic membership: include every person, animal, embodied agent, sentient system/AI voice, or other identity that materially participates in the story and needs production representation. A remote or non-embodied voice may be a candidate when Qwen judges it a production identity; it may also be represented only in dialogue if it has no visual identity. `candidates` may be empty when the story has no such identities. There is no numeric quota and no Python-side type or name filter.
 
-    Review the beginning, middle and ending evidence for distinct human people performing present-time actions, then merge aliases for the same identity. Do not bias toward a protagonist-only roster or stop after the first candidate. A live AI/system voice may be retained as a dialogue source label but is NOT a character candidate and must never receive a human/visual identity. Do not add people merely because a planning outline suggested them. There is no numeric quota during extraction. Do not include people who appear only in memories, documents, photographs, archival recordings, logs, signs, or reported history. A name printed on a drawer, label, screen, journal, or directive is not an active character. A line spoken by one character that mentions another person is still the first character's dialogue, not evidence that the mentioned person is present or speaking. Only include a human as an active present-time cast member when the story shows that person physically acting/appearing or directly speaking in a present-time scene. Do not treat places, objects, organizations, weather, labels, and generic role words as people; a station AI/system voice is a non-character source and must not be mislabeled as a human PERSON or receive a visual identity. When a voice-only AI/system is named in prose, classify it as a system voice rather than a character, even if it gives warnings, controls infrastructure or has causal agency. Do not assign it a reference image, on-screen scene or character identity. Use the story's grounded source label (for example, "station system voice") only for dialogue attribution; do not invent a personal name or serial number.
+    Review the beginning, middle and ending evidence for distinct identities and merge aliases for the same identity. Do not add identities merely because a planning outline suggested them. Qwen alone decides which names are people or systems, how aliases resolve, and who belongs in `candidates`. The `candidates` array is the final cast decision; no downstream step will add names from these indexes, a planned cast, or dialogue speakers.
 
-    Use grounded canonical names and aliases from the story. Never invent names, relationships, or characters. `name_surface_index` and `name_surface_evidence` are recall aids generated from source text; they can contain places, objects, sentence-initial words, or other false positives. They are NOT a cast list. The evidence entries contain short source contexts around name-like surfaces that may be absent from compacted story evidence. Use them to check the source, and include a surface only when the source supports a person physically participating in present-time events. Qwen alone decides which names are people, how aliases resolve, and who belongs in `candidates`. The `candidates` array is the final cast decision; no downstream step will add names from these indexes, a planned cast, or dialogue speakers. A dialogue speaker must also be represented in `candidates` when that person physically participates in the story.
+    Use grounded canonical names and aliases from the story. Never invent names, relationships, or identities. `name_surface_index` and `name_surface_evidence` are recall aids generated from source text; they can contain places, objects, sentence-initial words, or other false positives. They are NOT a cast list. Use them to check the source, then make your own semantic decision.
 
-    The payload includes a numbered `quotes` inventory. Return exactly one `quote_classifications` item for EVERY supplied `quote_id`, with the same ID, one classification, and a speaker. Use `in_person_spoken` for direct speech from a speaker physically present in the current scene; use `remote_or_offscreen_spoken` for an explicitly attributed, live, diegetic voice over radio/intercom/phone/terminal/loudspeaker or another in-world channel when the source remains off-screen; use `written_or_displayed` for notes, journals, signs, screens, labels, messages or documents; use `remembered_or_recalled` for remembered or archival speech; use `inner_monologue` for thoughts; and `other` when no listed category applies. Do not promote narration, generic voice-over, written text, or a recording merely being read to spoken dialogue. For both spoken classifications, provide the canonical speaker when the source explicitly identifies one and the speaker belongs in the current story cast; otherwise leave speaker empty. Resolve consecutive dialogue turns from grammar: when a quote is followed by an attribution such as “she shouted” and the next quote follows without a new named-speaker attribution, carry the same speaker forward unless source text clearly signals a speaker change. Do not reassign a continuing multi-quote turn merely because another character is mentioned or reacts between lines. A remote speaker is audible but is NOT thereby a visible shot character. For `in_person_spoken`, the speaker must physically participate in that scene. Do not return quote text: the application restores it exactly from the source.
+    The payload includes a numbered `quotes` inventory. Return exactly one `quote_classifications` item for EVERY supplied `quote_id`, with the same ID, one classification, and a speaker. Use `in_person_spoken` for direct speech from a speaker physically present in the current scene; use `remote_or_offscreen_spoken` for an explicitly attributed, live, diegetic voice over radio/intercom/phone/terminal/loudspeaker or another in-world channel when the source remains off-screen; use `written_or_displayed` for notes, journals, signs, screens, labels, messages or documents; use `remembered_or_recalled` for remembered or archival speech; use `inner_monologue` for thoughts; and `other` when no listed category applies. Do not promote narration, generic voice-over, written text, or a recording merely being read to spoken dialogue. For both spoken classifications, provide the speaker exactly as the source grounds it. The speaker may be a cast member, a remote-only identity, or a system voice; do not silently reassign the line to a different character. Resolve consecutive dialogue turns from grammar: when a quote is followed by an attribution such as “she shouted” and the next quote follows without a new named-speaker attribution, carry the same speaker forward unless source text clearly signals a speaker change. Do not reassign a continuing multi-quote turn merely because another character is mentioned or reacts between lines. A remote speaker is audible but is not thereby a visible shot character. Do not return quote text: the application restores it exactly from the source.
 
-    The quote inventory is an exhaustive coverage checklist. Do not omit, duplicate, or invent quote IDs. If unsure whether a quote is speech, classify it explicitly rather than omitting it. This lets the application detect missing classifications and apply only source-grounded deterministic fallback. Return compact JSON on one line: no indentation, pretty-printing, or optional whitespace between JSON fields. Return exactly `candidates` and `quote_classifications`, with no prose outside JSON.
+    The quote inventory is an exhaustive coverage checklist. Do not omit, duplicate, or invent quote IDs. If unsure whether a quote is speech, classify it explicitly rather than omitting it. Return compact JSON on one line: no indentation, pretty-printing, or optional whitespace between JSON fields. Return exactly `candidates` and `quote_classifications`, with no prose outside JSON.
     """).strip()
 
         quote_inventory = self._source_quote_inventory(story)
@@ -1150,7 +985,7 @@ class QwenDirectorPromptMixin:
             temperature=0.05,
             top_p=0.70,
             call_name="character_entity_extraction",
-            max_completion=min(4096, max(2048, 800 + 7 * len(quote_inventory) + 2 * len(evidence_payload.get("name_surface_index", [])))),
+            max_completion=max(2048, 800 + 7 * len(quote_inventory) + 2 * len(evidence_payload.get("name_surface_index", []))),
             json_mode=True,
             disable_thinking=True,
             response_schema=extraction_schema,
@@ -1161,73 +996,21 @@ class QwenDirectorPromptMixin:
         )
         if not isinstance(result, dict):
             result = {"candidates": [], "spoken_dialogue": []}
-        # A bare generic noun used as a name ("duplicate") becomes a proper label ("Duplicate").
-        for _it in list(result.get("candidates") or []) + list(result.get("quote_classifications") or []):
-            if isinstance(_it, dict):
-                for _k in ("name", "speaker"):
-                    _v = str(_it.get(_k, "") or "").strip()
-                    if _v.lower() in {"duplicate", "clone", "double", "twin", "copy"}:
-                        _it[_k] = _v.title()
         # Never supplement candidates from hints, the planning outline, or dialogue
         # speaker names. Qwen's `candidates` response remains the cast authority.
         raw_candidates = [
             item for item in (result.get("candidates") or []) if isinstance(item, dict)
         ]
-        # Voice-only facility AIs are useful diegetic audio/interface sources, not visual
-        # characters. Filter them even if Qwen labels one SENTIENT/PERSON; the dialogue
-        # classification is processed separately below and can retain a grounded remote voice.
-        system_voice_pattern = re.compile(
-            r"\b(?:vault|station|ship|facility|security|control|terminal|shipboard)\s+"
-            r"(?:ai|system|computer|voice|intelligence|interface)\b|"
-            r"\b(?:station|vault|facility)\s+ai\b|\b(?:system voice|station computer)\b",
-            re.I,
-        )
-        embodied_system_pattern = re.compile(
-            r"\b(?:visible robot|robot body|android body|physical chassis|hologram avatar|"
-            r"projected avatar|visible physical embodiment|walks on (?:two )?legs)\b", re.I,
-        )
-        filtered_system_names = []
-        visual_candidates = []
-        for item in raw_candidates:
-            name = str(item.get("name", "") or "").strip()
-            if not name or not system_voice_pattern.search(name):
-                visual_candidates.append(item)
-                continue
-            contexts = []
-            for match in re.finditer(r"(?<!\w)" + re.escape(name) + r"(?!\w)", str(story or ""), re.I):
-                contexts.append(str(story or "")[max(0, match.start()-120):min(len(str(story or "")), match.end()+180)])
-            explicitly_embodied = bool(
-                embodied_system_pattern.search(str(item.get("description", "") or ""))
-                or any(embodied_system_pattern.search(context) for context in contexts)
-            )
-            if explicitly_embodied:
-                visual_candidates.append(item)
-            else:
-                filtered_system_names.append(name)
-        if filtered_system_names:
-            telemetry = getattr(self, "_qwen_telemetry", None)
-            if isinstance(telemetry, dict):
-                telemetry["deterministic_recoveries"] = int(telemetry.get("deterministic_recoveries", 0)) + len(filtered_system_names)
-            print(
-                "[DIRECTOR] voice-only AI/system excluded from visual cast (remote dialogue source retained if grounded): "
-                + repr(filtered_system_names), flush=True,
-            )
-        raw_candidates = visual_candidates
+        # Qwen's is_character flag is the membership decision. Preserve every
+        # candidate Qwen accepted, including systems, voices, animals and other
+        # non-human identities; Python does no name/type blacklist filtering.
         accepted_candidates = [
-            item for item in raw_candidates
+            dict(item) for item in raw_candidates
             if item.get("is_character", False) is True
-            and str(item.get("entity_type", "")).strip().upper() in {"PERSON", "CHARACTER", "SENTIENT"}
             and str(item.get("name", "") or "").strip()
-            and re.sub(r"[^a-z]+", "", str(item.get("name", "")).lower())
-            not in {"unknown", "none", "null", "na", "anonymous", "unnamed", "unidentified", "speaker", "narrator", "voice", "someone", "stranger", "person", "character", "same", "other", "unspecified"}
         ]
         canonical_names = {
             EntityResolver.normalize(str(item.get("name", ""))): str(item.get("name", "")).strip()
-            for item in accepted_candidates
-            if EntityResolver.normalize(str(item.get("name", "")))
-        }
-        accepted_entity_types = {
-            EntityResolver.normalize(str(item.get("name", ""))): str(item.get("entity_type", "")).strip().upper()
             for item in accepted_candidates
             if EntityResolver.normalize(str(item.get("name", "")))
         }
@@ -1260,43 +1043,31 @@ class QwenDirectorPromptMixin:
                     continue
                 seen_quote_ids.add(quote_id)
                 classification = str(item.get("classification", "other") or "other").strip().lower()
-                if classification not in {"in_person_spoken", "remote_or_offscreen_spoken"}:
+                if classification in {"in_person_spoken", "remote_or_offscreen_spoken"}:
+                    delivery = "remote" if classification == "remote_or_offscreen_spoken" else "in_person"
+                elif classification.endswith("_spoken") or "spoken" in classification:
+                    # Qwen may use a finer typed spoken-delivery label; retain it
+                    # verbatim rather than collapsing or discarding the decision.
+                    delivery = classification
+                else:
                     continue
 
                 source_quote = quote_by_id[quote_id]
                 speaker = str(item.get("speaker", "") or "").strip()
-                delivery = "remote" if classification == "remote_or_offscreen_spoken" else "in_person"
-
-                # A local, explicit named attribution beats a conflicting model label.
-                # This is especially important for text/UI quotes followed by a human
-                # attribution, e.g. `“AEGIS: Access Denied.” Elara shouted, “...”`.
-                source_attribution = self._source_named_quote_attribution(story, source_quote)
-                if source_attribution:
-                    source_speaker = str(source_attribution.get("speaker", "") or "").strip()
-                    canonical_source = resolve_roster_speaker(source_speaker)
-                    source_key = EntityResolver.normalize(source_speaker)
-                    generic_ai_sources = {"ai", "the ai", "station ai", "system", "station system", "computer", "station computer"}
-                    semantic_canonical = resolve_roster_speaker(speaker)
-                    semantic_type = accepted_entity_types.get(EntityResolver.normalize(semantic_canonical or ""), "")
-
-                    # H3_GENERIC_REMOTE_SOURCE_FALLBACK_V1: a generic source label is not a new identity.
-                    # If Qwen identified the only grounded sentient roster member, retain that canonical name.
-                    if source_key in generic_ai_sources and semantic_canonical and semantic_type == "SENTIENT":
-                        speaker = semantic_canonical
-                        delivery = "remote"
-                    elif canonical_source:
-                        speaker = canonical_source
-                        delivery = str(source_attribution.get("delivery", delivery))
-                    elif source_speaker:
-                        # Preserve explicitly identified remote-only entities only if source-grounded below.
-                        speaker = source_speaker
-                        delivery = str(source_attribution.get("delivery", delivery))
-
+                # Qwen's speaker/delivery decision is authoritative. Only canonicalize
+                # a surface that unambiguously matches the Qwen-approved roster; keep
+                # unrostered/remote/system speakers verbatim rather than dropping them.
+                canonical_speaker = resolve_roster_speaker(speaker) if speaker else None
+                if canonical_speaker:
+                    speaker = canonical_speaker
                 normalized_dialogue.append({
                     "text": str(source_quote["text"]),
                     "speaker": speaker,
                     "quote_id": quote_id,
-                    "delivery": "remote" if delivery == "remote" else "in_person",
+                    "delivery": delivery,
+                    **({"source_start": int(source_quote["start"]), "source_end": int(source_quote["end"])}
+                       if str(source_quote.get("start", "")).lstrip("-").isdigit()
+                       and str(source_quote.get("end", "")).lstrip("-").isdigit() else {}),
                 })
             missing_quote_ids = sorted(set(quote_by_id) - seen_quote_ids)
             if missing_quote_ids:
@@ -1323,23 +1094,19 @@ class QwenDirectorPromptMixin:
                     if quote_id in seen_quote_ids or source_quote is None:
                         continue
                     seen_quote_ids.add(quote_id)
-                delivery = "remote" if str(item.get("delivery", "in_person")).strip().lower() == "remote" else "in_person"
-                if source_quote:
-                    source_attribution = self._source_named_quote_attribution(story, source_quote)
-                    if source_attribution:
-                        source_speaker = str(source_attribution.get("speaker", "") or "").strip()
-                        canonical_source = resolve_roster_speaker(source_speaker)
-                        if canonical_source:
-                            speaker = canonical_source
-                            delivery = str(source_attribution.get("delivery", "in_person"))
-                        elif source_speaker:
-                            speaker = source_speaker
-                            delivery = str(source_attribution.get("delivery", delivery))
+                delivery = str(item.get("delivery", "in_person") or "in_person").strip() or "in_person"
+                canonical_speaker = resolve_roster_speaker(speaker)
+                if canonical_speaker:
+                    speaker = canonical_speaker
                 entry = {"text": text_value, "speaker": speaker}
-                if delivery == "remote":
-                    entry["delivery"] = "remote"
+                if delivery and delivery != "in_person":
+                    entry["delivery"] = delivery
                 if quote_id is not None:
                     entry["quote_id"] = quote_id
+                if source_quote:
+                    for key in ("start", "end"):
+                        if str(source_quote.get(key, "")).lstrip("-").isdigit():
+                            entry["source_" + key] = int(source_quote[key])
                 normalized_dialogue.append(entry)
 
         result = {
@@ -1347,49 +1114,17 @@ class QwenDirectorPromptMixin:
             "spoken_dialogue": normalized_dialogue,
             "quote_classifications": [item for item in (raw_classifications or []) if isinstance(item, dict)] if isinstance(raw_classifications, list) else [],
         }
-        remote_only_speakers = set()
-        dropped_unrostered = []
-        retained_dialogue = []
-        for item in normalized_dialogue:
-            speaker = str(item.get("speaker", "") or "").strip()
-            canonical_speaker = resolve_roster_speaker(speaker)
-            if canonical_speaker:
-                item["speaker"] = canonical_speaker
-                retained_dialogue.append(item)
-                continue
-            if str(item.get("delivery", "in_person")).strip().lower() == "remote":
-                # Qwen's remote label is not enough: require source-local evidence of
-                # both this identity and an in-world transmission/projection channel.
-                try:
-                    source_quote_id = int(item.get("quote_id", -1))
-                except (TypeError, ValueError):
-                    source_quote_id = -1
-                source_quote = quote_by_id.get(source_quote_id)
-                if source_quote and self._source_supports_remote_speaker(source_quote, speaker):
-                    remote_only_speakers.add(speaker)
-                    retained_dialogue.append(item)
-                    continue
-            dropped_unrostered.append(item)
-
-        # Fail closed for ambiguous/unrostered in-person attribution without aborting
-        # the whole production. Do not add the speaker to the cast or guess another one.
-        normalized_dialogue = retained_dialogue
-        result["spoken_dialogue"] = normalized_dialogue
-        if dropped_unrostered:
-            dropped_ids = [str(item.get("quote_id", "?")) for item in dropped_unrostered]
-            print(
-                f"[DIRECTOR] dropped {len(dropped_unrostered)} unrostered or source-ungrounded dialogue "
-                f"event(s) at quote_id={','.join(dropped_ids[:12])}; no cast add-back or retry",
-                flush=True,
-            )
-            telemetry = getattr(self, "_qwen_telemetry", None)
-            if isinstance(telemetry, dict):
-                telemetry["deterministic_recoveries"] = int(telemetry.get("deterministic_recoveries", 0)) + len(dropped_unrostered)
+        remote_only_speakers = sorted({
+            str(item.get("speaker", "") or "").strip()
+            for item in normalized_dialogue
+            if str(item.get("speaker", "") or "").strip()
+            and not resolve_roster_speaker(str(item.get("speaker", "") or "").strip())
+            and str(item.get("delivery", "in_person")).strip().lower() == "remote"
+        })
         if remote_only_speakers:
             print(
-                "[DIRECTOR] retained source-grounded remote dialogue-only speaker(s) outside the "
-                "canonical visual cast; no cast add-back: "
-                + repr(sorted(remote_only_speakers)),
+                "[DIRECTOR] retained Qwen-attributed remote dialogue source(s) outside the "
+                "canonical visual cast: " + repr(remote_only_speakers),
                 flush=True,
             )
         print(
@@ -1408,8 +1143,11 @@ class QwenDirectorPromptMixin:
             {
                 "text": str(item.get("text", "") or "").strip(),
                 "speaker": str(item.get("speaker", "") or "").strip(),
-                **({"delivery": "remote"} if str(item.get("delivery", "in_person")).strip().lower() == "remote" else {}),
+                **({"delivery": str(item.get("delivery", "")).strip()}
+                   if str(item.get("delivery", "")).strip() else {}),
                 **({"quote_id": int(item["quote_id"])} if str(item.get("quote_id", "")).isdigit() else {}),
+                **({"source_start": int(item["source_start"])} if str(item.get("source_start", "")).lstrip("-").isdigit() else {}),
+                **({"source_end": int(item["source_end"])} if str(item.get("source_end", "")).lstrip("-").isdigit() else {}),
             }
             for item in (result.get("spoken_dialogue", []) or [])
             if isinstance(item, dict)
@@ -1429,12 +1167,12 @@ class QwenDirectorPromptMixin:
         story: str,
         items: list[dict],
     ) -> list[dict]:
-        """Keep semantic dialogue items anchored to source text.
+        """Record source-anchor status without dropping Qwen-attributed dialogue.
 
-        Quote-ID items are restored from the exact source span. Legacy text-only items
-        must equal a quote-delimited span or explicit `Name: line` label. Missing quote IDs
-        are diagnosed separately and can only be recovered by explicit source attribution;
-        unanchored narration is never promoted to dialogue.
+        Items restored from a numbered quote inventory are anchored by construction.
+        Legacy text-only items are checked against the full source and its dialogue
+        spans. An unanchored item is surfaced as a diagnostic warning rather than
+        silently deleted or rewritten; Qwen remains the semantic dialogue authority.
         """
         text = str(story or "")
         quote_pattern = re.compile(
@@ -1454,11 +1192,29 @@ class QwenDirectorPromptMixin:
             key = self._dialogue_anchor_key(display)
             if key:
                 anchors.add(key)
-        return [
-            item
-            for item in (items or [])
-            if self._dialogue_anchor_key(str(item.get("text", "") or "")) in anchors
-        ]
+        retained: list[dict] = []
+        unanchored = 0
+        for item in (items or []):
+            if not isinstance(item, dict):
+                continue
+            key = self._dialogue_anchor_key(str(item.get("text", "") or ""))
+            if item.get("quote_id") is not None or (key and (key in anchors or key in self._dialogue_anchor_key(text))):
+                retained.append(item)
+                continue
+            # Keep Qwen's semantic dialogue and record the discrepancy for repair/review.
+            unanchored += 1
+            retained.append(item)
+        if unanchored:
+            warnings = list(getattr(self, "_last_story_quality_warnings", []) or [])
+            warnings.append(
+                f"{unanchored} semantic dialogue item(s) could not be matched to an exact source span; retained for review"
+            )
+            self._last_story_quality_warnings = list(dict.fromkeys(warnings))
+            print(
+                f"[DIRECTOR] dialogue anchor warning: {unanchored} item(s) not matched to exact source span; retained",
+                flush=True,
+            )
+        return retained
 
     @staticmethod
     def _assign_source_dialogue_ids(scene_payloads: list[dict]) -> None:

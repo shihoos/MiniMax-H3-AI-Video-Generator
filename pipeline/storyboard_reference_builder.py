@@ -10,6 +10,7 @@ from typing import Any
 from PIL import Image, ImageDraw, ImageFont, ImageOps
 
 from pipeline.storyboard_cache import StoryboardCache
+from planner.entity_resolver import EntityResolver
 
 
 class StoryboardReferenceBuilder:
@@ -176,11 +177,8 @@ class StoryboardReferenceBuilder:
         panel_w = (self.WIDTH - 2 * 35 - (columns - 1) * self.GAP) // columns
         panel_h = (available_h - max(0, rows - 1) * self.GAP) // max(1, rows)
 
-        char_by_name = {
-            str(c.get("name", "")).strip().lower(): c
-            for c in characters
-            if isinstance(c, dict)
-        }
+        character_payloads = [c for c in characters if isinstance(c, dict)]
+        char_by_name = EntityResolver.character_identity_index(character_payloads)
         panels = []
         for index, shot in enumerate(shots):
             col = index % columns
@@ -196,7 +194,7 @@ class StoryboardReferenceBuilder:
 
             thumb = None
             for name in shot.get("characters", []) or []:
-                char = char_by_name.get(str(name).strip().lower())
+                char = EntityResolver.resolve_character_item(name, character_payloads)
                 if not char:
                     continue
                 paths = list(char.get("reference_paths", []) or [])

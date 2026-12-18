@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+from planner.entity_resolver import EntityResolver
+
 
 class IdentityContinuity:
 
@@ -13,13 +15,18 @@ class IdentityContinuity:
             character.name.lower(): character
             for character in characters
         }
+        payloads = []
+        for character in characters:
+            payload = character.to_dict() if hasattr(character, "to_dict") else {}
+            payloads.append(payload)
 
         locks = []
 
         for name in shot_characters:
 
+            canonical = EntityResolver.resolve_character_name(name, payloads)
             character = by_name.get(
-                str(name).lower()
+                str(canonical or name).lower()
             )
 
             if character is None:

@@ -6,6 +6,7 @@ from pathlib import Path
 from typing import Any
 
 from schemas.character import Character
+from planner.entity_resolver import EntityResolver
 
 
 class ContinuityViolation(RuntimeError):
@@ -109,7 +110,7 @@ class ContinuityLedger:
         result: dict[str, str] = {}
         for name in shot.get("characters", []) or []:
             label = str(name).strip()
-            cid = name_to_id.get(label.lower(), "")
+            cid = name_to_id.get(EntityResolver.normalize(label), "")
             result[label] = fingerprint_map.get(cid, "")
         return result
 
@@ -194,12 +195,24 @@ class ContinuityLedger:
         name_to_id: dict[str, str] = {}
         for item in characters:
             if isinstance(item, Character):
-                name_to_id[item.name.strip().lower()] = item.character_id
+                payload = item.to_dict()
             elif isinstance(item, dict):
-                name = str(item.get("name", "")).strip().lower()
-                cid = str(item.get("character_id", "")).strip()
-                if name and cid:
-                    name_to_id[name] = cid
+                payload = item
+            else:
+                continue
+            cid = str(payload.get("character_id", "") or payload.get("id", "")).strip()
+            if not cid:
+                continue
+            for field in (
+                payload.get("name", ""),
+                cid,
+                *(payload.get("aliases", []) or []),
+                *(payload.get("semantic_aliases", []) or []),
+                *(((payload.get("identity_profile") or {}).get("semantic_aliases") or [])),
+            ):
+                normalized = EntityResolver.normalize(field)
+                if normalized:
+                    name_to_id.setdefault(normalized, cid)
 
         self.validate_proposed(plan)
         previous_by_scene: dict[str, dict[str, Any] | None] = {}

@@ -387,6 +387,7 @@ class ProductionOrchestrator:
             EntityResolver.normalize(character.name): character
             for character in characters
         }
+        character_payloads = [character.to_dict() for character in characters]
         aliases = EntityResolver.build_character_alias_map(characters)
 
         scenes_by_id = {
@@ -469,10 +470,10 @@ class ProductionOrchestrator:
                 ).strip()
 
                 normalized = EntityResolver.normalize(name)
-                resolved = (
-                    aliases.get(normalized)
-                    or aliases.get(EntityResolver.strip_honorific(normalized))
+                resolved_name = EntityResolver.resolve_character_name(
+                    name, character_payloads, alias_map=aliases
                 )
+                resolved = EntityResolver.normalize(resolved_name) if resolved_name else None
                 if not resolved:
                     scene = scenes_by_id.get(scene_id, {})
                     scene_bound_names = {
@@ -482,7 +483,7 @@ class ProductionOrchestrator:
                     }
                     contextual = EntityResolver.contextual_generic_alias(
                         name,
-                        [character.to_dict() for character in characters],
+                        character_payloads,
                         bound_names=scene_bound_names,
                         story=str(plan.get("story", "") or ""),
                     )
@@ -860,8 +861,8 @@ class ProductionOrchestrator:
                     in by_name
                 },
 
-                speaking_characters=[
-                    str(value).strip()
+                speaking_characters=list(dict.fromkeys(
+                    canonical
                     for value in (
                         raw.get(
                             "speaking_characters",
@@ -869,14 +870,16 @@ class ProductionOrchestrator:
                         )
                         or []
                     )
-                    if (
-                        EntityResolver.normalize(value)
-                        in {
-                            EntityResolver.normalize(item)
-                            for item in names
-                        }
-                    )
-                ],
+                    for canonical in [
+                        EntityResolver.resolve_character_name(value, character_payloads, alias_map=aliases)
+                        or (str(value).strip() if EntityResolver.normalize(value) in {
+                            EntityResolver.normalize(item) for item in names
+                        } else "")
+                    ]
+                    if canonical and EntityResolver.normalize(canonical) in {
+                        EntityResolver.normalize(item) for item in names
+                    }
+                )),
 
                 speech_text=str(
                     raw.get(
@@ -1252,6 +1255,16 @@ class ProductionOrchestrator:
             for character in characters
             if str(character.name or "").strip()
         }
+        payloads = []
+        for character in characters:
+            payload = character.to_dict() if hasattr(character, "to_dict") else {}
+            payloads.append(payload)
+        alias_map = EntityResolver.character_display_alias_map(payloads)
+        def resolve_character_name(value) -> str | None:
+            resolved = EntityResolver.resolve_character_name(value, payloads, alias_map=alias_map)
+            if resolved:
+                return resolved
+            return canonical_by_name.get(EntityResolver.normalize(value))
         desired_by_scene: dict[str, set[str]] = {}
 
         for scene in plan.get("scenes", []) or []:
@@ -1265,8 +1278,7 @@ class ProductionOrchestrator:
             if not isinstance(existing, (list, tuple, set)):
                 existing = [existing]
             for value in existing:
-                key = EntityResolver.normalize(value)
-                canonical = canonical_by_name.get(key)
+                canonical = resolve_character_name(value)
                 if canonical:
                     desired.add(EntityResolver.normalize(canonical))
 
@@ -1281,8 +1293,7 @@ class ProductionOrchestrator:
             if not isinstance(raw_characters, (list, tuple, set)):
                 raw_characters = [raw_characters]
             for value in raw_characters:
-                key = EntityResolver.normalize(value)
-                canonical = canonical_by_name.get(key)
+                canonical = resolve_character_name(value)
                 if canonical:
                     desired.add(EntityResolver.normalize(canonical))
 

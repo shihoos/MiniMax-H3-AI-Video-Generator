@@ -19,11 +19,11 @@ from planner.cinematic_compiler import CinematicCompiler
 from planner.entity_resolver import EntityResolver
 from planner.story_contracts import (
     CONTRACTS_REVISION,
-    HARD_PROSE_MARKERS,
+    ContractFinding,
+    structural_finding,
+    advisory_finding,
     split_contract_findings,
     audit_story_against_blueprint,
-    blueprint_beat_floor,
-    blueprint_field_floor,
     parse_cast,
     parse_scene_state,
     ensure_cinematic_coverage,
@@ -68,7 +68,6 @@ from planner.config import (
 )
 
 from planner.story_blueprint_schema import (
-    STATE_EVENT_LIMIT,
     PLOT_FIELD_LABELS,
     blueprint_response_format,
     parse_blueprint_json,
@@ -559,18 +558,6 @@ class QwenDirector(
                 user_input,
                 source_character_names=source_character_names,
             )
-            restored_blueprint = self._restore_source_places(mode, user_input, story_blueprint)
-            if restored_blueprint is not story_blueprint:
-                # A change made after validation is never assumed safe: re-run the state contract and keep the
-                # validated plan if restoring the source place would add a continuity finding.
-                added = [
-                    finding for finding in validate_blueprint_state_contract(restored_blueprint, DIRECTOR_STORY_SCENES)
-                    if finding not in validate_blueprint_state_contract(story_blueprint, DIRECTOR_STORY_SCENES)
-                ]
-                if added:
-                    print(f"[DIRECTOR] source place restoration skipped: it would add {len(added)} continuity finding(s)")
-                else:
-                    story_blueprint = restored_blueprint
             if story_blueprint is not None:
                 self._plan_fingerprint = story_blueprint.fingerprint
                 self._canonical_story_plan_snapshot = story_blueprint.to_dict()
@@ -1478,12 +1465,6 @@ class QwenDirector(
             characters,
         )
 
-        self._filter_quote_only_character_bindings(
-            scenes,
-            all_shots,
-            characters,
-        )
-
         # No Qwen-shot failure is fatal here: the deterministic compiler
         # completes production fields while preserving every valid creative
         # shot Qwen produced.
@@ -1844,8 +1825,6 @@ class QwenDirector(
                 "plan_fingerprint": str(getattr(self, "_plan_fingerprint", "") or ""),
                 "architect_state_events": {
                     "count": len((getattr(self, "_last_blueprint_data", None) or {}).get("state_events") or []),
-                    "limit": STATE_EVENT_LIMIT,
-                    "limit_reached": len((getattr(self, "_last_blueprint_data", None) or {}).get("state_events") or []) >= STATE_EVENT_LIMIT,
                 },
                 "timestamp_utc": datetime.now(timezone.utc).isoformat(),
                 "status": str(status),
@@ -2064,11 +2043,8 @@ class QwenDirector(
                 names.append(name)
                 seen.add(key)
         if not names:
-            raise RuntimeError(
-                "Generated-story cast contract failed: no named character could be canonicalized. "
-                "A non-empty cast is required for production planning; there is no numeric cast-size quota. "
-                "No shot batches were launched and no story retry was attempted."
-            )
+            # Qwen owns cast membership, including an empty cast when the story has no characters.
+            return
 
     def _validate_expand_story_cast(
         self,
@@ -2249,80 +2225,6 @@ class QwenDirector(
                 f"matched adjacent scene {later_index:02d}; scene now has {remaining_words} words"
             )
         return "\n\n".join(paragraphs), events
-
-    def _normalize_story_quotes(self, story: str) -> str:
-        """Normalize quote marks without deleting dialogue, speaker attribution, or story content.
-
-        The former overflow handler removed complete dialogue clauses and adjacent attribution when a scene
-        exceeded two short quoted lines. In the supplied trace this discarded 197 words before validation.
-        Keep at most two concise spoken quote pairs per scene, but unquote overflow/long lines instead of
-        deleting their words. Written/displayed text is also unquoted without content loss.
-        """
-        written_before = re.compile(
-            r"(?:timestamp|label(?:ed|led)?|marked|sign|reads?|word|words|displaying|displays?|shows?|showing|"
-            r"handwriting|journal|entry|note|screen|log|printed|etched|scrawled|inscribed|text|message|"
-            r"countdown\s+(?:now\s+)?(?:hits|reads|shows)|titled|named|called)\s*[:,]?\s*$",
-            re.IGNORECASE,
-        )
-        speech_verb = re.compile(
-            r"\b(?:said|says|asked|asks|shouted|muttered|whispered|replied|demanded|growled|hissed|warned|snapped|called|"
-            r"cried|yelled|barked|sneered|laughed|murmured|answered|added|insisted|declared|announced|explained|"
-            r"exclaimed|breathed|sighed|screamed|urged|ordered|began|continued|stated|spoke|snarled|grunted|gasped|"
-            r"pleaded|begged|agreed|chuckled|scoffed|retorted|countered|offered|suggested|conceded|stammered|thundered|"
-            r"whimpered|radioed|transmitted)\b",
-            re.IGNORECASE,
-        )
-        pair = re.compile(r"\u201c([^\u201c\u201d]*)\u201d|\"([^\"]*)\"")
-
-        def is_written(inner: str, before: str, after: str) -> bool:
-            value = inner.strip()
-            if not value or not any(ch.islower() for ch in value if ch.isalpha()):
-                return True
-            if re.fullmatch(r"[\d:.,\s/-]+", value):
-                return True
-            if (len(re.findall(r"[\w'’-]+", value)) <= 4
-                    and not re.search(r"[.!?…—]$", value)
-                    and not speech_verb.search(before[-50:])
-                    and not speech_verb.search(after[:40])):
-                return True
-            return bool(written_before.search(before[-50:]))
-
-        value = re.sub(r"\(words to convey:\s*([^()]*?)\)", lambda m: m.group(1).strip(), str(story or ""))
-        chunks = re.split(r"(\n\s*\n+)", value)
-        total_normalized = 0
-        for index, chunk in enumerate(chunks):
-            if not chunk.strip() or re.fullmatch(r"\n\s*\n+", chunk):
-                continue
-            matches = list(pair.finditer(chunk))
-            if not matches:
-                continue
-            spoken_kept = 0
-            pieces = []
-            cursor = 0
-            for match in matches:
-                inner = match.group(1) if match.group(1) is not None else match.group(2)
-                before = chunk[:match.start()]
-                after = chunk[match.end():]
-                words = len(re.findall(r"[\w'’-]+", inner))
-                written = is_written(inner, before, after)
-                keep_as_dialogue = not written and spoken_kept < 2 and words <= 9
-                pieces.append(chunk[cursor:match.start()])
-                # Preserve every word and its attribution. Only the quotation marks are normalized.
-                pieces.append(match.group(0) if keep_as_dialogue else inner)
-                if keep_as_dialogue:
-                    spoken_kept += 1
-                else:
-                    total_normalized += 1
-                cursor = match.end()
-            pieces.append(chunk[cursor:])
-            chunks[index] = "".join(pieces)
-        if total_normalized:
-            print(
-                f"[QWEN] story_cleanup=normalized quote marks on {total_normalized} written/overflow spans; "
-                "preserved all dialogue text; no model call",
-                flush=True,
-            )
-        return "".join(chunks)
 
     class _BlueprintRejected(RuntimeError):
         """A returned Architect plan failed a hard contract; retain the candidate for a targeted revision."""
@@ -2509,15 +2411,127 @@ class QwenDirector(
         return values
 
     @staticmethod
+    def _cast_surfaces_for_finding(text: str, data: dict) -> set[str]:
+        """Return canonical cast surfaces whose identity is named by a finding."""
+        lowered = str(text or "").casefold()
+        surfaces: set[str] = set()
+        for member in data.get("cast") or []:
+            if not isinstance(member, dict):
+                continue
+            name = str(member.get("name", "") or "").strip()
+            aliases = [str(value).strip() for value in (member.get("aliases") or []) if str(value).strip()]
+            if any(value and value.casefold() in lowered for value in [name, *aliases]):
+                for value in [name, *aliases]:
+                    if value:
+                        surfaces.add(EntityResolver.normalize(value))
+        return surfaces
+
+    @staticmethod
+    def _dependency_scenes_for_finding(finding, data: dict, total: int) -> set[int]:
+        """Typed dependency-closure scenes for one contract finding.
+
+        Direct scenes come from the finding's typed ``scenes`` attribute (falling back
+        to explicit scene numbers for legacy string findings). Dependency closure then
+        expands only along declared structural links: cast presence/fate <-> scene
+        snapshots/state events, setup/payoff endpoints, custody chains, and causal
+        next-scene handoffs. Unrelated scenes are never pulled in.
+        """
+        text = str(finding or "")
+        code = str(getattr(finding, "code", "") or "")
+        typed_scenes = [int(v) for v in (getattr(finding, "scenes", ()) or ()) if int(v) > 0]
+        direct = set(typed_scenes) or QwenDirector._patch_problem_scenes(text)
+        closure = set(direct)
+        scenes = [scene for scene in (data.get("scenes") or []) if isinstance(scene, dict)]
+
+        if code == "next_cause":
+            for number in list(direct):
+                if number < total:
+                    closure.add(number + 1)
+                if number > 1:
+                    closure.add(number - 1)
+
+        if code in {"cast_presence", "character_fate", "object_custody", "state_event"}:
+            cast_surfaces = QwenDirector._cast_surfaces_for_finding(text, data)
+            if code in {"cast_presence", "character_fate"} and cast_surfaces:
+                for member in data.get("cast") or []:
+                    if not isinstance(member, dict):
+                        continue
+                    surfaces = {
+                        EntityResolver.normalize(value)
+                        for value in [member.get("name"), *(member.get("aliases") or [])]
+                        if str(value or "").strip()
+                    }
+                    if surfaces & cast_surfaces:
+                        try:
+                            death = int(member.get("death_scene") or 0)
+                        except (TypeError, ValueError):
+                            death = 0
+                        if 1 <= death <= total:
+                            closure.add(death)
+                for event in data.get("state_events") or []:
+                    if not isinstance(event, dict):
+                        continue
+                    event_surfaces = {
+                        EntityResolver.normalize(event.get("entity")),
+                        EntityResolver.normalize(event.get("actor")),
+                    }
+                    if event_surfaces & cast_surfaces:
+                        try:
+                            closure.add(int(event.get("scene") or 0))
+                        except (TypeError, ValueError):
+                            pass
+            if code in {"object_custody", "state_event"}:
+                lowered = text.casefold()
+                entity_keys = set()
+                for event in data.get("state_events") or []:
+                    if not isinstance(event, dict):
+                        continue
+                    entity = str(event.get("entity", "") or "").strip()
+                    if entity and entity.casefold() in lowered:
+                        entity_keys.add(EntityResolver.normalize(entity))
+                for event in data.get("state_events") or []:
+                    if not isinstance(event, dict):
+                        continue
+                    if EntityResolver.normalize(event.get("entity")) in entity_keys:
+                        try:
+                            closure.add(int(event.get("scene") or 0))
+                        except (TypeError, ValueError):
+                            pass
+
+        if code == "setup_payoff_map" or "SETUP_PAYOFF_MAP" in text:
+            for pair in data.get("setup_payoff_map") or []:
+                if not isinstance(pair, dict):
+                    continue
+                named = not direct and not str(getattr(finding, "scenes", "") or "")
+                if named:
+                    pair_text = (str(pair.get("plant", "")) + " " + str(pair.get("payoff", ""))).casefold()
+                    words = [w for w in re.findall(r"[a-z]{5,}", text.casefold())]
+                    if not any(w in pair_text for w in words):
+                        continue
+                for key in ("plant_scene", "payoff_scene"):
+                    try:
+                        closure.add(int(pair.get(key)))
+                    except (TypeError, ValueError):
+                        pass
+
+        if code == "state_event":
+            for match in re.finditer(r"state_events\[(\d+)\]", text):
+                index = int(match.group(1))
+                events = data.get("state_events") or []
+                if 0 <= index < len(events) and isinstance(events[index], dict):
+                    try:
+                        closure.add(int(events[index].get("scene") or 0))
+                    except (TypeError, ValueError):
+                        pass
+
+        return {int(n) for n in closure if 1 <= int(n) <= total}
+
+    @staticmethod
     def _patch_affected_scenes(problems: list[str], data: dict) -> list[int]:
         total = int(DIRECTOR_STORY_SCENES)
         affected: set[int] = set()
         for problem in problems:
-            affected.update(QwenDirector._patch_problem_scenes(str(problem)))
-            # Only a causal-handoff finding needs the preceding scene patched as well.
-            # Object-state findings also contain the word "anchored" but must not expand
-            # their scope to the previous scene (e.g. a Scene 09 radiation-badge defect
-            # must not pull Scene 08 into the repair request).
+            affected.update(QwenDirector._dependency_scenes_for_finding(problem, data, total))
             if re.search(
                 r"event is not anchored to the previous scene(?:'s|s)? NEXT_CAUSE|"
                 r"anchored to the previous scene(?:'s|s)? NEXT_CAUSE",
@@ -2525,23 +2539,11 @@ class QwenDirector(
             ):
                 for value in QwenDirector._patch_problem_scenes(str(problem)):
                     affected.add(max(1, value - 1))
-        for pair in data.get("setup_payoff_map") or []:
-            if any("SETUP_PAYOFF_MAP" in str(p) for p in problems) and isinstance(pair, dict):
-                for key in ("plant_scene", "payoff_scene"):
-                    try:
-                        affected.add(int(pair.get(key)))
-                    except (TypeError, ValueError):
-                        pass
         return sorted(n for n in affected if 1 <= n <= total)
 
     @staticmethod
     def _patch_affected_plot_fields(problems: list[str]) -> list[str]:
-        """Select only global fields explicitly reported as missing or underdeveloped.
-
-        A contract finding can mention CLIMAX_CHOICE while describing a Scene 10 EVENT
-        defect. That does not mean the global choice field itself should be rewritten.
-        CONTINUITY_LEDGER is application-derived and is never sent back to Qwen.
-        """
+        """Select only global fields explicitly reported as missing or underdeveloped."""
         mapping = (
             ("LOGLINE", "logline"), ("PROTAGONIST_GOAL", "protagonist_goal"),
             ("OPPOSITION", "opposition"), ("PRESSURE", "pressure"),
@@ -2551,9 +2553,15 @@ class QwenDirector(
             ("KEY_OBJECTS", "key_objects"),
         )
         requested: set[str] = set()
-        for problem in (str(value or "") for value in problems):
+        for original in problems:
+            typed_fields = getattr(original, "fields", ()) or ()
+            for value in typed_fields:
+                upper_field = str(value).strip().upper()
+                for label, key in mapping:
+                    if upper_field == label:
+                        requested.add(key)
+            problem = str(original or "")
             upper = problem.upper()
-            # Normalizer findings name one field directly.
             match = re.search(
                 r"\bSTORY ARCHITECT FIELD\s+(LOGLINE|PROTAGONIST_GOAL|OPPOSITION|PRESSURE|"
                 r"STORY_ENGINE|REVERSAL|CLIMAX_CHOICE|RESOLUTION|RELATIONSHIPS|NAMED_ENTITIES|KEY_OBJECTS)\b"
@@ -2562,7 +2570,6 @@ class QwenDirector(
             )
             if match:
                 requested.add(match.group(1))
-            # Contract validators report genuinely absent global fields as a named list.
             for prefix in ("MISSING PLOT ARCHITECTURE FIELDS:", "MISSING STRUCTURED PLOT/CONTINUITY FIELDS:"):
                 position = upper.find(prefix)
                 if position >= 0:
@@ -2570,13 +2577,9 @@ class QwenDirector(
                     for label, _key in mapping:
                         if re.search(rf"\b{re.escape(label)}\b", tail):
                             requested.add(label)
-            # Older normalizer wording: FIELD is underdeveloped (...).
             for label, _key in mapping:
                 if re.search(rf"\b{re.escape(label)}\s+IS\s+(?:UNDERDEVELOPED|MISSING|INVALID|TOO SHORT)\b", upper):
                     requested.add(label)
-            # A survivor-fate finding means the climax/ending currently imply death despite
-            # CAST saying the character survives. CAST is authoritative; repair both plot fields
-            # in this same bounded Architect request instead of leaving contradictory fatal wording.
             if "SURVIVOR FATE IS UNRESOLVED" in upper:
                 requested.update({"CLIMAX_CHOICE", "RESOLUTION"})
         return [key for label, key in mapping if label in requested]
@@ -2602,10 +2605,10 @@ class QwenDirector(
         names = {"type": "array", "items": text}
         scene_properties = {
             "scene": {"type": "integer", "minimum": 1, "maximum": int(DIRECTOR_STORY_SCENES)},
-            "purpose": {"type": "string", "minLength": 56}, "event": text, "exit_location": text,
+            "purpose": text, "event": text, "exit_location": text,
             "on_screen_present": names, "exit_present": names,
             # Only the final scene may say "none"; every earlier scene needs a real handoff sentence.
-            "next_cause": text if int(DIRECTOR_STORY_SCENES) in scene_numbers else {"type": "string", "minLength": 12},
+            "next_cause": text,
         }
         scene_required = [
             "scene", "purpose", "event", "exit_location", "on_screen_present",
@@ -2657,14 +2660,14 @@ class QwenDirector(
             cast_item = {
                 "type": "object",
                 "properties": {
-                    "name": {"type": "string", "minLength": 1, "maxLength": 80},
-                    "kind": {"type": "string", "enum": ["person", "animal", "embodied agent"]},
-                    "role": {"type": "string", "minLength": 1, "maxLength": 100},
-                    "wants": {"type": "string", "minLength": 1, "maxLength": 200},
-                    "pressure": {"type": "string", "minLength": 1, "maxLength": 200},
-                    "voice": {"type": "string", "minLength": 1, "maxLength": 100},
-                    "aliases": {"type": "array", "items": {"type": "string", "minLength": 1, "maxLength": 80}},
-                    "fate": {"type": "string", "enum": ["survives", "dies"]},
+                    "name": text,
+                    "kind": text,
+                    "role": text,
+                    "wants": text,
+                    "pressure": text,
+                    "voice": text,
+                    "aliases": names,
+                    "fate": text,
                     "death_scene": {"type": "integer", "minimum": 0, "maximum": int(DIRECTOR_STORY_SCENES)},
                 },
                 "required": ["name", "kind", "role", "wants", "pressure", "voice", "aliases", "fate", "death_scene"],
@@ -2674,22 +2677,19 @@ class QwenDirector(
                 "type": "object",
                 "properties": {
                     "scene": {"type": "integer", "minimum": 1, "maximum": int(DIRECTOR_STORY_SCENES)},
-                    "kind": {"type": "string", "enum": [
-                        "object_custody", "object_condition", "knowledge_acquisition",
-                        "character_location", "character_fate", "system_status", "location_condition", "entity_state",
-                    ]},
-                    "entity": {"type": "string", "minLength": 1, "maxLength": 100},
-                    "actor": {"type": "string", "maxLength": 80},
-                    "from_state": {"type": "string", "maxLength": 120},
-                    "to_state": {"type": "string", "minLength": 1, "maxLength": 120},
-                    "cause": {"type": "string", "minLength": 1, "maxLength": 180},
-                    "declared_kind": {"type": "string", "maxLength": 40},
+                    "kind": text,
+                    "entity": text,
+                    "actor": {"type": "string"},
+                    "from_state": {"type": "string"},
+                    "to_state": text,
+                    "cause": text,
+                    "declared_kind": {"type": "string"},
                 },
                 "required": ["scene", "kind", "entity", "actor", "from_state", "to_state", "cause"],
                 "additionalProperties": False,
             }
-            properties["cast"] = {"type": "array", "minItems": 1, "items": cast_item}
-            properties["state_events"] = {"type": "array", "maxItems": STATE_EVENT_LIMIT, "items": state_event_item}
+            properties["cast"] = {"type": "array", "items": cast_item}
+            properties["state_events"] = {"type": "array", "items": state_event_item}
             required.extend(["cast", "state_events"])
         if include_entity_registry:
             # Return only the explicitly targeted registry records. The application merges
@@ -3335,9 +3335,6 @@ class QwenDirector(
                 raise RuntimeError("Lifecycle repair must return complete cast and state_events arrays.")
             if include_entity_registry and not isinstance(entity_registry_patch, list):
                 raise RuntimeError("System lifecycle repair must return the targeted entity_registry patch array.")
-            if len(new_state_events) > STATE_EVENT_LIMIT:
-                raise RuntimeError(f"Lifecycle repair exceeded the {STATE_EVENT_LIMIT}-event state ledger cap.")
-
             old_registry_raw = [item for item in (data.get("entity_registry") or []) if isinstance(item, dict)]
             old_registry_by_name = {normalize_surface(item.get("canonical_name")): item for item in old_registry_raw}
             if len(old_registry_by_name) != len(old_registry_raw):
@@ -3801,15 +3798,9 @@ class QwenDirector(
     _PATCH_BATCH_SCENES = 12  # the single repair request carries every affected scene
 
     def _patch_batches(self, problems: list[str], data: dict) -> list[tuple[list[int], bool]]:
-        """Return ONE repair batch containing only scenes with a diagnosed defect.
-
-        A setup/payoff finding is local to the endpoint it names: a plant finding targets
-        its plant scene; a payoff or plant-to-payoff linkage finding targets the payoff
-        scene. The counterpart remains in the prompt as context through SETUP_PAYOFF_MAP,
-        but is not re-emitted or counted as a repair target unless it has its own finding.
-        This prevents valid plants from being rewritten just because their payoff needs work.
-        """
+        """Return ONE repair batch containing only scenes with a diagnosed defect."""
         total = int(DIRECTOR_STORY_SCENES)
+        fate_codes = {"cast_presence", "character_fate", "state_event", "object_custody"}
         fate_markers = (
             "CAST appearance for", "CAST fate says", "ON_SCREEN_PRESENT includes",
             "physical appearances after their planned death",
@@ -3817,13 +3808,26 @@ class QwenDirector(
             "ENTITY_CLASS_CAST_CONFLICT", "ENTITY_CLASS_PRESENCE_CONFLICT",
             "ENTITY_CLASS_EMBODIMENT_CONFLICT", "non_embodied_system", "STATE_EVENT_CAUSE_ALIGNMENT",
         )
-        fate_problems = [str(p) for p in problems if any(
-            marker.casefold() in str(p).casefold() for marker in fate_markers
-        )]
-        map_problems = [str(p) for p in problems if "SETUP_PAYOFF_MAP" in str(p)]
-        other_problems = [p for p in problems if "SETUP_PAYOFF_MAP" not in str(p)]
+
+        def is_map_finding(item) -> bool:
+            code = str(getattr(item, "code", "") or "")
+            return code == "setup_payoff_map" or "SETUP_PAYOFF_MAP" in str(item)
+
+        def is_fate_finding(item) -> bool:
+            code = str(getattr(item, "code", "") or "")
+            if code in fate_codes:
+                return True
+            return any(marker.casefold() in str(item).casefold() for marker in fate_markers)
+
+        fate_problems = [item for item in problems if is_fate_finding(item)]
+        map_problems = [item for item in problems if is_map_finding(item)]
+        other_problems = [item for item in problems if not is_map_finding(item)]
         map_scenes: set[int] = set()
-        for problem in map_problems:
+        for original in map_problems:
+            problem = str(original)
+            typed_scenes = [int(v) for v in (getattr(original, "scenes", ()) or ()) if int(v) > 0]
+            if typed_scenes:
+                map_scenes.update(n for n in typed_scenes if 1 <= n <= total)
             plant = re.search(r"SETUP_PAYOFF_MAP plant in scene\s+0*(\d+)", problem, re.I)
             if plant:
                 number = int(plant.group(1))
@@ -3834,8 +3838,6 @@ class QwenDirector(
                 number = int(payoff.group(1))
                 if 1 <= number <= total:
                     map_scenes.add(number)
-            # A linked-evidence failure says the payoff EVENT is wrong. Keep the plant
-            # scene untouched unless it also has its own explicit plant finding.
             linked = re.search(
                 r"payoff scene\s+0*(\d+)\s+does not (?:explicitly refer back to the planted evidence from scene|show a named character acting on the distinctive planted evidence from scene)\s+0*(\d+)",
                 problem,
@@ -3845,9 +3847,7 @@ class QwenDirector(
                 number = int(linked.group(1))
                 if 1 <= number <= total:
                     map_scenes.add(number)
-            if not any((plant, payoff, linked)):
-                # Unknown map-level findings have no safe scene-local target. Fall back
-                # only to endpoints named in this individual finding, not every pair.
+            if not any((typed_scenes, plant, payoff, linked)):
                 named = {int(v) for v in re.findall(r"\bscenes?\s+0*(\d+)", problem, re.I)}
                 for pair in (data.get("setup_payoff_map") or []):
                     try:
@@ -3860,37 +3860,20 @@ class QwenDirector(
         if combined:
             return [(combined, bool(map_problems or self._lifecycle_map_needs_patch(data, fate_problems)))]
         if map_problems:
-            # Map-level fields can still be corrected when there is no scene-specific
-            # target. The response schema permits a map-only patch.
             return [(sorted(map_scenes), True)]
         return []
 
-    # Findings that mean the plan itself is unusable. They stay fatal. Every other finding is a narrative or
-    # bookkeeping judgement made by deterministic text rules; after the single repair it is recorded for review and
-    # production continues, so a good story is never discarded over wording.
-    _STRUCTURAL_FINDINGS = (
-        "missing structured plot/continuity fields", "missing plot architecture fields", "missing canonical CAST line",
-        "expected exactly", "CAST contains no named", "CAST line has no valid named people",
-        "duplicate canonical character", "is underdeveloped", "blueprint beat is too short",
-        "repeats the preceding scene beat", "missing state fields", "contains unrostered identity",
-        "event is too thin to dramatize", "Architect dropped source character", "has an out-of-range on-screen scene",
-        "unsupported fate metadata", "CAST appearance for", "ON_SCREEN_PRESENT includes",
-        "CAST fate says", "physical appearances after their planned death",
-        "death scene must be included", "CHARACTER_FATE_ALIGNMENT", "STATE_EVENT_CAUSE_ALIGNMENT",
-    )
-
-    # Narrative/continuity judgements that may be recorded after the single repair. A finding that matches neither list
-    # is treated as structural, so a new kind of defect can never be downgraded by accident.
-    _SEMANTIC_FINDINGS = (
-        "SETUP_PAYOFF_MAP", "CAST fate says", "physical appearances after their planned death",
-        "death scene must be included", "NEXT_CAUSE", "has no planned on-screen scenes", "repeats an on-screen scene",
-    )
+    _BOOKKEEPING_FINDING_CODES = frozenset({
+        "next_cause", "setup_payoff_map", "cast_no_scenes",
+    })
 
     def _is_structural_finding(self, finding) -> bool:
-        text = str(finding)
-        if any(marker in text for marker in self._STRUCTURAL_FINDINGS):
-            return True
-        return not any(marker in text for marker in self._SEMANTIC_FINDINGS)
+        if hasattr(finding, "hard"):
+            code = str(getattr(finding, "code", "") or "")
+            if code in self._BOOKKEEPING_FINDING_CODES:
+                return False
+            return bool(getattr(finding, "hard"))
+        return True
 
     def _only_bookkeeping_left(self) -> bool:
         errors = list(getattr(self, "_last_story_quality_errors", None) or [])
@@ -4297,8 +4280,6 @@ class QwenDirector(
         source_character_names: list[str] | None = None,
     ) -> None:
         """Fail before the long Author pass when the causal plan is incomplete or self-contradictory."""
-        # A new Architect pass starts a new story run. Clear stale Author artifacts and
-        # all diagnostics except those deliberately populated during this same pass.
         self._last_story_blueprint_warnings = []
         self._last_story_contract_warnings = []
         self._last_story_quality_errors = []
@@ -4331,43 +4312,36 @@ class QwenDirector(
         errors: list[str] = []
         missing = [name for name in required if not fields.get(name)]
         if missing:
-            errors.append("missing plot architecture fields: " + ", ".join(missing))
-        for name, value in fields.items():
-            count = len(re.findall(r"\b[\w'’-]+\b", value))
-            if name in {"RELATIONSHIPS", "NAMED_ENTITIES", "KEY_OBJECTS"} and value.casefold() in {"none", "n/a", "-"}:
-                count = 0
-            minimum = blueprint_field_floor(name)
-            if count < minimum and not (name in {"RELATIONSHIPS", "NAMED_ENTITIES", "KEY_OBJECTS"} and value.casefold() == "none"):
-                errors.append(f"{name} is underdeveloped ({count} words; minimum {minimum})")
+            errors.append(structural_finding(
+                "missing plot architecture fields: " + ", ".join(missing),
+                code="missing_plot_fields", fields=missing,
+            ))
         if len(beats) != DIRECTOR_STORY_SCENES or set(beats) != set(range(1, DIRECTOR_STORY_SCENES + 1)):
-            errors.append(f"expected exactly {DIRECTOR_STORY_SCENES} unique scene beats")
+            errors.append(structural_finding(
+                f"expected exactly {DIRECTOR_STORY_SCENES} unique scene beats",
+                code="scene_topology",
+            ))
         else:
-            for number, beat in beats.items():
-                count = len(re.findall(r"\b[\w'’-]+\b", beat.text))
-                if count < blueprint_beat_floor(STORY_PLAN_BEAT_MIN_WORDS):
-                    errors.append(f"scene {number:02d} blueprint beat is too short ({count} words)")
-                # No upper word-count rejection: AI Story and Expand share this validator.
-                # Fuller events and cumulative continuity snapshots are valid when story needs them.
             normalized = [re.sub(r"[^a-z0-9]+", " ", beats[i].text.casefold()).strip() for i in range(1, DIRECTOR_STORY_SCENES + 1)]
             for index in range(1, len(normalized)):
                 a, b = normalized[index - 1], normalized[index]
                 if a and b and a == b:
-                    errors.append(f"scene {index + 1:02d} repeats the preceding scene beat")
-            # Scene-state fields can differ while the actual EVENT is repeated verbatim.
-            # An identical consecutive event is a structural duplicate, especially damaging in S10-S12.
+                    errors.append(structural_finding(
+                        f"scene {index + 1:02d} repeats the preceding scene beat",
+                        code="duplicate_scene", scenes=(index + 1,),
+                    ))
             event_texts = [parse_scene_state(beats[i]).get("EVENT", "") for i in range(1, DIRECTOR_STORY_SCENES + 1)]
             for index in range(1, len(event_texts)):
                 normalize_event = lambda value: re.sub(r"[^a-z0-9]+", " ", str(value).casefold()).strip()
                 left, right = normalize_event(event_texts[index - 1]), normalize_event(event_texts[index])
                 if left and right and left == right:
-                    finding = f"scene {index + 1:02d} repeats the preceding scene beat"
-                    if finding not in errors:
-                        errors.append(finding)
+                    message = f"scene {index + 1:02d} repeats the preceding scene beat"
+                    if not any(str(item) == message for item in errors):
+                        errors.append(structural_finding(
+                            message, code="duplicate_scene", scenes=(index + 1,),
+                        ))
 
         cast_names = self._blueprint_cast_names(blueprint)
-        if not cast_line or not cast_names:
-            errors.append("CAST line has no valid named people")
-        # A source character is a continuity anchor, not an optional suggestion.
         if mode == EXPAND_USER_STORY_MODE:
             known = set()
             for name in cast_names:
@@ -4379,18 +4353,19 @@ class QwenDirector(
                 and EntityResolver.normalize(EntityResolver.strip_honorific(name)) not in known
             ]
             if missing_sources:
-                errors.append("Architect dropped source character(s): " + ", ".join(missing_sources))
+                errors.append(structural_finding(
+                    "Architect dropped source character(s): " + ", ".join(missing_sources),
+                    code="dropped_source_character",
+                ))
         errors.extend(validate_blueprint_state_contract(blueprint, DIRECTOR_STORY_SCENES))
         errors, soft_findings = split_contract_findings(errors)
         if soft_findings:
-            # Full warning details are persisted in story_run_diagnostics.json/.txt and
-            # the existing call trace. Do not leak them into notebook/telemetry stdout.
             self._last_story_blueprint_warnings = list(dict.fromkeys(soft_findings))
         if errors:
             self._last_story_quality_errors = list(dict.fromkeys(errors))
             reason = (
                 f"Story Architect rejected before prose generation [contracts {CONTRACTS_REVISION}]: "
-                + "; ".join(self._last_story_quality_errors[:16])
+                + "; ".join(str(item) for item in self._last_story_quality_errors[:16])
                 + "."
             )
             self._save_story_run_diagnostics(
@@ -4468,47 +4443,32 @@ class QwenDirector(
             )
             raise
 
-    # Hard because they are production limits (scene topology, spoken-line length for the 141-frame shots).
-    _STRUCTURAL_STORY_FINDINGS = (
-        "scene paragraphs", "near-duplicate scene blocks", "spoken quote pairs", "spoken line longer than",
-        "unrostered", "out-of-range",
-    )
-    _SEMANTIC_STORY_FINDINGS = (
-        "CAST continuity", "Author plant in scene", "Author payoff in scene", "climax choice", "does not enact",
-        "substantial dialogue is repeated", "unseeded relationship", "unseeded/altered relationship",
-        "SEMANTIC_AUDIT [",
-        "unseeded named project", "unseeded named person", "title-contaminated identity",
-        "dead character", "does not show",
-    )
-
     def _is_structural_story_finding(self, finding) -> bool:
+        if hasattr(finding, "hard"):
+            code = str(getattr(finding, "code", "") or "")
+            if code == "semantic_audit":
+                return _story_audit_required()
+            return bool(getattr(finding, "hard"))
         text = str(finding)
-        # An evidence-verified audit finding that survives the one Author revision is recorded for review
-        # (the judge is the same 14B model, so a single judgement must not discard a finished story).
-        # With H3_DIRECTOR_STORY_AUDIT_REQUIRED=1 it stays fatal instead, so a known contradiction never reaches H3.
         if "SEMANTIC_AUDIT [" in text:
             return _story_audit_required()
-        if any(marker in text for marker in self._STRUCTURAL_STORY_FINDINGS):
-            return True
-        return not any(marker in text for marker in self._SEMANTIC_STORY_FINDINGS)
+        return True
 
     @staticmethod
     def _author_revision_eligible(problems) -> bool:
-        return any(
-            (
-                "CAST continuity:" in str(problem)
-                and ("disappears from planned scenes" in str(problem) or "never appears in the story" in str(problem))
-            )
-            or "substantial dialogue is repeated across scenes" in str(problem)
-            or "Author plant in scene" in str(problem)
-            or "Author payoff in scene" in str(problem)
-            or "scene 10 climax choice" in str(problem).casefold()
-            or "scene 10 does not enact" in str(problem).casefold()
-            or "dead character" in str(problem)
-            or "unseeded relationship" in str(problem)
-            or "SEMANTIC_AUDIT [" in str(problem)
-            for problem in problems
-        )
+        for problem in problems:
+            code = str(getattr(problem, "code", "") or "")
+            if code in {"cast_continuity", "repeated_dialogue", "semantic_audit"}:
+                return True
+            text = str(problem)
+            if (
+                ("CAST continuity:" in text
+                 and ("disappears from planned scenes" in text or "never appears in the story" in text))
+                or "substantial dialogue is repeated across scenes" in text
+                or "SEMANTIC_AUDIT [" in text
+            ):
+                return True
+        return False
 
     def _run_author_with_one_revision(self, mode, user_input, story_system, story_user, **kwargs):
         """One primary Author pass; allow one revision only for the existing qualifying quality/continuity findings.
@@ -5021,7 +4981,10 @@ class QwenDirector(
             f"{self._last_story_semantic_audit['entity_review_count']}",
             flush=True,
         )
-        return feedback
+        return [
+            advisory_finding(item, code="semantic_audit")
+            for item in feedback
+        ]
 
     def _generate_story_once_impl(
         self,
@@ -5088,7 +5051,6 @@ class QwenDirector(
         if cleanup_reason:
             self._last_story_cleanup_events.append(cleanup_reason)
             print(f"[QWEN] story_cleanup={cleanup_reason}", flush=True)
-        raw = self._reflow_story_paragraphs(raw)
         if locked_text:
             # Continuation revision: accept ONLY the continuation scenes from the model and re-attach the
             # approved first half verbatim, locally (no model call).
@@ -5112,15 +5074,10 @@ class QwenDirector(
             raise RuntimeError(failure_prefix + str(exc)) from exc
         if not str(raw or "").strip():
             raise RuntimeError(failure_prefix + "Qwen returned an empty story after non-prose cleanup.")
-        initial_scene_count = len([part for part in re.split(r"\n\s*\n+", raw) if part.strip()])
+        initial_blocks, initial_block_error = self._story_scene_blocks_for_validation(raw)
         self._last_story_draft = str(raw or "")
-        if initial_scene_count != DIRECTOR_STORY_SCENES:
-            raise RuntimeError(
-                failure_prefix
-                + f"Author returned {initial_scene_count} scene paragraphs; exactly {DIRECTOR_STORY_SCENES} are required. "
-                "Scene boundaries were preserved; no local split, merge, or repair was applied. "
-                "The outer Author policy may issue one conditional revision for this rejected draft."
-            )
+        if initial_block_error:
+            raise RuntimeError(failure_prefix + initial_block_error)
         self._last_story_draft = raw
 
         # Log output length before cleanup. The acceptance floor is checked after cleanup,
@@ -5129,7 +5086,7 @@ class QwenDirector(
         self._last_story_word_counts["after_raw_prose_normalization"] = usable_words
         self._last_story_scene_word_counts = {
             f"scene_{index:02d}": len(re.findall(r"\b[\w'’-]+\b", paragraph))
-            for index, paragraph in enumerate(re.split(r"\n\s*\n+", raw), 1) if paragraph.strip()
+            for index, paragraph in enumerate(initial_blocks, 1) if paragraph.strip()
         }
         print(
             f"[QWEN] story_length words={usable_words} "
@@ -5161,16 +5118,6 @@ class QwenDirector(
             self._last_story_cleanup_events.append("removed exact duplicate terminal sentence")
             print("[QWEN] story_cleanup=removed_exact_duplicate_terminal_sentence", flush=True)
 
-        candidate = self._normalize_story_quotes(candidate)
-        candidate, duplicate_block_events = self._remove_repeated_adjacent_scene_block(
-            candidate, minimum_words=self._story_min_words,
-        )
-        if duplicate_block_events:
-            self._last_story_cleanup_events.extend(duplicate_block_events)
-            for event in duplicate_block_events:
-                print(f"[QWEN] story_cleanup={event}", flush=True)
-        candidate = self._scrub_stock_phrases(candidate)
-        candidate = re.sub(r"\s*[:;]\s*(?=[.!?])", "", self._scrub_unsourced_years(candidate, user_input))
         self._last_story_draft = str(candidate or "")
         word_count = len(re.findall(r"\b[\w'’-]+\b", candidate))
         self._last_story_word_counts["after_cleanup"] = word_count
@@ -5186,9 +5133,12 @@ class QwenDirector(
             candidate = trimmed
             self._last_story_draft = str(candidate or "")
             word_count = len(re.findall(r"\b[\w'’-]+\b", candidate))
+        final_blocks, final_block_error = self._story_scene_blocks_for_validation(candidate)
+        if final_block_error:
+            raise RuntimeError(failure_prefix + final_block_error)
         self._last_story_scene_word_counts = {
             f"scene_{index:02d}": len(re.findall(r"\b[\w'’-]+\b", paragraph))
-            for index, paragraph in enumerate(re.split(r"\n\s*\n+", candidate), 1) if paragraph.strip()
+            for index, paragraph in enumerate(final_blocks, 1) if paragraph.strip()
         }
         if word_count < self._story_min_words:
             reason = (
@@ -5198,14 +5148,11 @@ class QwenDirector(
             )
             self._last_story_quality_errors = [reason]
             raise RuntimeError(failure_prefix + reason)
-        paragraph_count = len([
-            part for part in re.split(r"\n\s*\n+", candidate) if part.strip()
-        ])
-        if paragraph_count != DIRECTOR_STORY_SCENES:
+        if len(final_blocks) != DIRECTOR_STORY_SCENES:
             raise RuntimeError(
                 failure_prefix
-                + f"Final story topology must contain exactly {DIRECTOR_STORY_SCENES} scene paragraphs "
-                f"(got {paragraph_count}). No local paragraph reshaping was attempted; "
+                + f"Final story topology must contain exactly {DIRECTOR_STORY_SCENES} scene blocks "
+                f"(got {len(final_blocks)}). No local paragraph reshaping was attempted; "
                 "the outer Author revision policy may issue one conditional revision."
             )
         # Run the completion contract again after deterministic quote/stock cleanup.
@@ -5283,18 +5230,13 @@ class QwenDirector(
         story_blueprint: StoryPlan | None,
         source_story: str = "",
     ) -> list[str]:
-        """Deterministic hard gates for duplication, dialogue fit and grounding.
-
-        Only production limits and exact roster facts are checked here. Style is never a gate, and whether the prose
-        carries the plan's events, setups, payoffs and movements is judged by the Qwen semantic audit.
-        """
-        paragraphs = [p.strip() for p in re.split(r"\n\s*\n+", str(story or "")) if p.strip()]
+        """Deterministic hard gates for duplication, dialogue fit and grounding."""
+        paragraphs, block_error = self._story_scene_blocks_for_validation(story)
         errors: list[str] = []
         advisories: list[str] = []
-        if len(paragraphs) != DIRECTOR_STORY_SCENES:
-            return [f"expected {DIRECTOR_STORY_SCENES} scene paragraphs, got {len(paragraphs)}"]
+        if block_error:
+            return [structural_finding(str(block_error), code="scene_topology")]
 
-        # A scene copied into another numbered slot is a structural failure, not a stylistic motif.
         scene_norms = [re.sub(r"[^a-z0-9]+", " ", p.casefold()).strip() for p in paragraphs]
         scene_counts = [len(re.findall(r"\b[\w'’-]+\b", p)) for p in paragraphs]
         for left in range(len(scene_norms)):
@@ -5303,13 +5245,12 @@ class QwenDirector(
                     continue
                 similarity = SequenceMatcher(None, scene_norms[left], scene_norms[right]).ratio()
                 if similarity >= 0.90:
-                    errors.append(
+                    errors.append(structural_finding(
                         f"scenes {left + 1:02d} and {right + 1:02d} are near-duplicate scene blocks "
-                        f"({similarity:.0%} similarity); each scene must dramatize its own planned event"
-                    )
+                        f"({similarity:.0%} similarity); each scene must dramatize its own planned event",
+                        code="duplicate_scene", scenes=(left + 1, right + 1),
+                    ))
 
-        # Repeated substantial dialogue is a story-level defect, not a prose-style preference.
-        # Short catchphrases/motifs remain allowed; compare only spoken lines with 5+ words.
         quote_pattern_for_repetition = re.compile(r'"([^"\n]+)"|“([^”\n]+)”')
         quoted_lines = []
         for scene_index, paragraph in enumerate(paragraphs, 1):
@@ -5326,31 +5267,34 @@ class QwenDirector(
                 if SequenceMatcher(None, left_quote, right_quote).ratio() >= 0.92:
                     repeated_dialogue_pairs.add((left_scene, right_scene))
         for left_scene, right_scene in sorted(repeated_dialogue_pairs):
-            errors.append(
+            errors.append(advisory_finding(
                 f"substantial dialogue is repeated across scenes {left_scene:02d} and {right_scene:02d}; "
-                "each warning or instruction must advance or change rather than repeat"
-            )
+                "each warning or instruction must advance or change rather than repeat",
+                code="repeated_dialogue", scenes=(left_scene, right_scene),
+            ))
 
-        # Dialogue should fit the available shot time: no more than two concise spoken lines per scene.
         quote_pattern = re.compile(r'"([^"\n]+)"|“([^”\n]+)”')
         for scene_index, paragraph in enumerate(paragraphs, 1):
             quotes = [next((g for g in match.groups() if g is not None), "") for match in quote_pattern.finditer(paragraph)]
             if len(quotes) > 2:
-                errors.append(f"scene {scene_index:02d} has {len(quotes)} spoken quote pairs (maximum 2)")
+                errors.append(structural_finding(
+                    f"scene {scene_index:02d} has {len(quotes)} spoken quote pairs (maximum 2)",
+                    code="dialogue_limit", scenes=(scene_index,),
+                ))
             if any(len(re.findall(r"[\w'’-]+", quote)) > 9 for quote in quotes):
-                errors.append(f"scene {scene_index:02d} contains a spoken line longer than 9 words")
+                errors.append(structural_finding(
+                    f"scene {scene_index:02d} contains a spoken line longer than 9 words",
+                    code="dialogue_limit", scenes=(scene_index,),
+                ))
 
-        # Entity, relationship, scene-event, and state-transition grounding are hard contracts.
         if story_blueprint is not None:
             prose_findings = audit_story_against_blueprint(
                 story, story_blueprint, source_story, DIRECTOR_STORY_SCENES
             )
-            prose_fatal, prose_soft = split_contract_findings(prose_findings, HARD_PROSE_MARKERS)
+            prose_fatal, prose_soft = split_contract_findings(prose_findings)
             errors.extend(prose_fatal)
             advisories = list(prose_soft) + advisories
 
-        # Only embodied characters returned by the canonical parser are checked here.
-        # Remote speakers are excluded by parse_cast and are never required to appear on screen.
         cast = parse_cast(story_blueprint) if story_blueprint is not None else []
         for item in cast:
             name = str(item.get("name", "") or "").strip()
@@ -5370,83 +5314,19 @@ class QwenDirector(
                 )
             ]
             if not appearances:
-                # _name_surfaces includes canonical/full, title-stripped and first-name forms, plus declared aliases.
-                # If none occurs anywhere in the prose, this is a truly missing cast member, not a one-scene alias gap.
-                errors.append(
+                errors.append(advisory_finding(
                     f"CAST continuity: planned on-screen character {name!r} never appears in the story under any "
-                    "canonical, first-name or declared alias form"
-                )
+                    "canonical, first-name or declared alias form",
+                    code="cast_continuity", scenes=tuple(planned),
+                ))
                 continue
-
-        # Setup/payoff and climax execution are judged semantically by the batched Qwen auditor.
-        # The canonical plan keeps typed setup_payoff_map records; Python has already checked their
-        # scene references/order. Do not reconstruct them from rendered blueprint text or reject
-        # natural-language realizations with sentence-window regexes.
 
         if advisories:
             self._last_story_contract_warnings = list(dict.fromkeys(advisories))
         if advisories:
             existing = list(getattr(self, "_last_story_quality_warnings", []) or [])
             self._last_story_quality_warnings = list(dict.fromkeys([*existing, *advisories]))
-            # Keep the complete advisory list in diagnostics; do not print to stdout.
         return list(dict.fromkeys(errors))
-
-    @staticmethod
-    def _restore_source_places(mode: str, source: str, blueprint: "StoryPlan | None") -> "StoryPlan | None":
-        """Expand mode: if the Architect renamed a source place (abandoned station -> rusted train station), restore it in scene 01.
-
-        The plan is immutable: a restoration returns a new plan built through ``with_scene_state``.
-        """
-        try:
-            if mode != EXPAND_USER_STORY_MODE or blueprint is None or 1 not in blueprint.scenes:
-                return blueprint
-            skip = {"the", "a", "an", "his", "her", "their", "its", "into", "in", "of", "at", "to", "through", "and",
-                    "from", "inside", "entered", "reached", "stood", "by", "near", "outside", "enters", "entering"}
-            state = dict(blueprint.scenes[1].state)
-            keys, lines = list(state), list(state.values())
-            early = [v for n in (1, 2) if n in blueprint.scenes for v in blueprint.scenes[n].state.values()]
-            for adj, noun in re.findall(r"\b(abandoned|ruined|derelict|forgotten|collapsed|frozen)\s+([A-Za-z]{4,})\b", str(source or ""), re.IGNORECASE):
-                phrase = f"{adj} {noun}".lower()
-                if any(phrase in l.lower() for l in early):
-                    continue
-                for i, line in enumerate(lines):
-                    m = re.search(r"\b" + re.escape(noun) + r"\b", line, re.IGNORECASE)
-                    if not m:
-                        continue
-                    pre = line[:m.start()]
-                    for _ in range(2):
-                        mm = re.search(r"([A-Za-z-]+)\s+$", pre)
-                        if not mm or mm.group(1).lower() in skip:
-                            break
-                        pre = pre[:mm.start()]
-                    lines[i] = pre + adj.lower() + " " + line[m.start():]
-                    break
-            restored = dict(zip(keys, lines))
-            return blueprint if restored == state else blueprint.with_scene_state(1, restored)
-        except Exception:
-            return blueprint
-
-    @staticmethod
-    def _scrub_stock_phrases(story: str) -> str:
-        """Deterministic, no model call: drop worn-out trailing body-sensation clauses from narration (never inside quotes)."""
-        patterns = [
-            r",\s+(?:his|her|their|my)\s+(?:breath|heart|pulse|heartbeat|mind)\s+(?:fogging|visible|pounding|racing|hammering|quickening|thudding|drumming)\b[^,.;!?\u201c\u201d]*?(?=\s+(?:as|while|and|but|before|when|then)\b|[,.;!?\u201c\u201d]|$)",
-            r",\s+casting\s+long\s+shadows\b[^,.;!?\u201c\u201d]*?(?=\s+(?:as|while|and|but|before|when|then)\b|[,.;!?\u201c\u201d]|$)",
-            r",\s+(?:sending|sent)\s+a\s+shiver\s+down\b[^,.;!?\u201c\u201d]*?(?=\s+(?:as|while|and|but|before|when|then)\b|[,.;!?\u201c\u201d]|$)",
-            r",\s+(?:his|her)\s+eyes\s+narrowed\b[^,.;!?\u201c\u201d]*?(?=\s+(?:as|while|and|but|before|when|then)\b|[,.;!?\u201c\u201d]|$)",
-        ]
-        try:
-            parts = re.split(r'(\u201c[^\u201d]*\u201d|"[^"]*")', str(story or ""))
-            removed = 0
-            for i in range(0, len(parts), 2):
-                for pat in patterns:
-                    parts[i], n = re.subn(pat, "", parts[i], flags=re.IGNORECASE)
-                    removed += n
-            if removed:
-                print(f"[QWEN] story_cleanup=removed {removed} stock body-sensation clause(s); no model call", flush=True)
-            return "".join(parts)
-        except Exception:
-            return str(story or "")
 
     @staticmethod
     def _blueprint_scene_beats(story_blueprint: StoryPlan | None) -> dict[int, SceneRecord]:
@@ -5553,54 +5433,6 @@ class QwenDirector(
         head = paragraphs[:DIRECTOR_STORY_SCENES]
         return "\n\n".join(head)
 
-    def _reflow_story_paragraphs(self, text: str) -> str:
-        """Deterministic, prose-preserving paragraph repair (no model call, no word changes).
-
-        Qwen sometimes writes screenplay-style output with every spoken line on its own
-        line, which yields 10 to 15 "paragraphs". A scene paragraph is about 80 words, so
-        a short paragraph, or a short one that opens with a quotation mark, is a dialogue
-        fragment that belongs to the scene paragraph before it.
-        """
-        value = str(text or "").replace("\r\n", "\n").replace("\r", "\n").strip()
-        if re.search(r"(?im)^\s*\[\[SCENE_\d{2}\]\]", value):
-            # Numbered markers are scene boundaries, not prose fragments. Leave them
-            # untouched so the strict parser below can validate order and coverage.
-            return value
-        paragraphs = [
-            re.sub(r"[ \t\n]+", " ", part).strip()
-            for part in re.split(r"\n\s*\n+", value)
-            if part.strip()
-        ]
-        if len(paragraphs) < 2 or len(paragraphs) == DIRECTOR_STORY_SCENES:
-            return text
-        if len(paragraphs) > DIRECTOR_STORY_SCENES and self._trim_runaway_tail(text) != text:
-            return text  # a finished story followed by surplus text: handled by the tail trim
-
-        def words(part: str) -> int:
-            return len(re.findall(r"\b[\w'’-]+\b", part))
-
-        def opens_with_quote(part: str) -> bool:
-            return part[:1] in "\"“‘'"
-
-        merged: list[str] = []
-        for part in paragraphs:
-            fragment = words(part) < 28 or (opens_with_quote(part) and words(part) < 45)
-            if fragment and merged:
-                merged[-1] = merged[-1] + " " + part
-            else:
-                merged.append(part)
-        if len(merged) > 1 and words(merged[0]) < 28:
-            merged[1] = merged[0] + " " + merged[1]
-            del merged[0]
-
-        if len(merged) != len(paragraphs):
-            print(
-                f"[DIRECTOR] story reflow: {len(paragraphs)} -> {len(merged)} paragraphs "
-                "(dialogue fragments merged into their scene; prose unchanged)",
-                flush=True,
-            )
-        return "\n\n".join(merged)
-
     @staticmethod
     def _coerce_story_to_scene_paragraphs(text: str) -> str:
         """Remove explicit scene markers without inventing, merging, or splitting beats.
@@ -5660,18 +5492,6 @@ class QwenDirector(
             )
         return "\n\n".join(paragraphs)
 
-    _STOCK_PHRASES = re.compile(
-        r"\b(?:heart (?:pounded|pounding|thudded|thudding|hammered|hammering|raced|racing)|"
-        r"(?:her|his|their) pulse (?:quickened|roared|pounded|raced)|breath hitch(?:ed|ing)|"
-        r"(?:the )?weight of (?:what|his|her|the|their)|knuckles (?:white|whitened|turned white)|"
-        r"jaw (?:tightened|clenched|set)|voice (?:steady|steadier|sharp over)|jagged shadows|"
-        r"trembl(?:ed|ing) hands|(?:reeked|reeking) of|eerie glow|skeletal (?:hands|fingers|remains)|"
-        r"(?:shadows|shapes) (?:clawing|danced|dancing|crawled)|mask of (?:fury|rage|calm)|"
-        r"sent a shiver|chill ran down|ice in (?:his|her) veins|time bomb|"
-        r"choices? that could never be undone|only the weight of|carried no answers)\b",
-        flags=re.IGNORECASE,
-    )
-
     @staticmethod
     def _apply_scene_metadata(scene: dict, metadata: dict) -> None:
         """Apply Qwen-authored scene semantics while keeping structural IDs deterministic."""
@@ -5697,142 +5517,14 @@ class QwenDirector(
                 value = ""
             if value:
                 scene[field] = value
-        for field, limit in (("environment_details", 4), ("key_props", 6)):
+        for field in ("environment_details", "key_props"):
             raw_values = metadata.get(field)
             if isinstance(raw_values, list):
                 scene[field] = list(dict.fromkeys(
                     re.sub(r"\s+", " ", str(value or "")).strip()
                     for value in raw_values
                     if re.sub(r"\s+", " ", str(value or "")).strip()
-                ))[:limit]
-
-    @staticmethod
-    def _filter_quote_only_character_bindings(
-        scenes: list[dict],
-        shots: list[dict],
-        characters: list[dict],
-    ) -> None:
-        """Remove a visible shot binding when the only source mention is another character's quoted words.
-
-        This is a conservative validation rule, not cast discovery: it never adds a character and only
-        removes a shot/scene binding contradicted by the scene's source text.
-        """
-        quote_pattern = re.compile(r'"[^"\n]*"|“[^”\n]*”|‘[^’\n]*’')
-        scene_by_id = {
-            str(scene.get("scene_id", "") or "").strip(): scene
-            for scene in (scenes or [])
-            if isinstance(scene, dict) and str(scene.get("scene_id", "") or "").strip()
-        }
-
-        def _contains_surface(text: str, surface: str) -> bool:
-            value = str(surface or "").strip()
-            if not value:
-                return False
-            return re.search(r"(?<!\w)" + re.escape(value) + r"(?!\w)", text, re.IGNORECASE) is not None
-
-        def _quote_only(name: str, source_text: str, aliases: list[str]) -> bool:
-            quotes = " ".join(match.group(0) for match in quote_pattern.finditer(source_text))
-            if not any(_contains_surface(quotes, surface) for surface in [name, *aliases] if surface):
-                return False
-            unquoted = quote_pattern.sub(" ", source_text)
-            return not any(_contains_surface(unquoted, surface) for surface in [name, *aliases] if surface)
-
-        remote_context_re = re.compile(
-            r"\b(?:radio|walkie-talkie|intercom|comms|communications? relay|phone|telephone|"
-            r"transmission|communicator|speaker|terminal|loudspeaker|console)\b[^.!?]{0,90}"
-            r"\b(?:crackled|hissed|buzzed|played|transmitted|relayed|repeated|announced|said|"
-            r"spoke|came through|was heard|sounded)\b|"
-            r"\b(?:voice|words|message|signal)\b[^.!?]{0,90}"
-            r"\b(?:came|crackled|hissed|buzzed|played|transmitted|relayed|announced|said|"
-            r"spoke|was heard|sounded)\b[^.!?]{0,90}\b(?:through|over|from|on)\s+"
-            r"(?:the|a|an)?\s*(?:radio|walkie-talkie|intercom|comms|phone|telephone|"
-            r"transmission|communicator|speaker|terminal|loudspeaker|console)\b|"
-            r"\b(?:through|over|from|on)\s+(?:the|a|an)?\s*(?:radio|walkie-talkie|"
-            r"intercom|comms|phone|telephone|transmission|communicator|speaker|terminal|"
-            r"loudspeaker|console)\b|\bover the line\b",
-            re.IGNORECASE,
-        )
-        physical_action_re = _PHYSICAL_SHOT_ACTION_RE
-
-        def _remote_only_visible_mention(name: str, source_text: str, aliases: list[str]) -> bool:
-            surfaces = [value for value in [name, *aliases] if value]
-            unquoted = quote_pattern.sub(" ", source_text)
-            remote_seen = False
-            for surface in surfaces:
-                for match in re.finditer(r"(?<!\w)" + re.escape(surface) + r"(?!\w)", unquoted, re.IGNORECASE):
-                    left = max(unquoted.rfind(".", 0, match.start()), unquoted.rfind("?", 0, match.start()), unquoted.rfind("!", 0, match.start())) + 1
-                    ends = [x for x in (unquoted.find(".", match.end()), unquoted.find("?", match.end()), unquoted.find("!", match.end())) if x >= 0]
-                    right = min(ends) + 1 if ends else len(unquoted)
-                    sentence = unquoted[left:right]
-                    if not remote_context_re.search(sentence):
-                        continue
-                    remote_seen = True
-                    local_window = sentence[max(0, match.start() - left - 90):match.start() - left] + " " + sentence[match.end() - left:match.end() - left + 90]
-                    if physical_action_re.search(local_window):
-                        return False
-            return remote_seen
-
-        aliases_by_name = {}
-        for item in (characters or []):
-            if not isinstance(item, dict):
-                continue
-            name = str(item.get("name", "") or "").strip()
-            if not name:
-                continue
-            aliases = item.get("semantic_aliases", item.get("aliases", [])) or []
-            if not isinstance(aliases, (list, tuple, set)):
-                aliases = []
-            aliases_by_name[EntityResolver.normalize(name)] = [str(v).strip() for v in aliases if str(v).strip()]
-
-        removed = 0
-        for scene_id, scene in scene_by_id.items():
-            source_text = str(scene.get("description", "") or scene.get("story_summary", "") or "")
-            if not source_text:
-                continue
-            scene_names = scene.get("characters", [])
-            if isinstance(scene_names, list):
-                kept_scene_names = []
-                for value in scene_names:
-                    name = str(value or "").strip()
-                    aliases = aliases_by_name.get(EntityResolver.normalize(name), [])
-                    physically_staged = any(
-                        isinstance(shot, dict)
-                        and str(shot.get("scene_id", "") or "").strip() == scene_id
-                        and _shot_has_physical_anchor(name, shot, aliases)
-                        for shot in (shots or [])
-                    )
-                    if name and not physically_staged and (
-                        _quote_only(name, source_text, aliases)
-                        or _remote_only_visible_mention(name, source_text, aliases)
-                    ):
-                        removed += 1
-                        continue
-                    kept_scene_names.append(value)
-                scene["characters"] = kept_scene_names
-
-            for shot in (shots or []):
-                if not isinstance(shot, dict) or str(shot.get("scene_id", "") or "").strip() != scene_id:
-                    continue
-                names = shot.get("characters", [])
-                if not isinstance(names, list):
-                    continue
-                kept = []
-                for value in names:
-                    name = str(value or "").strip()
-                    aliases = aliases_by_name.get(EntityResolver.normalize(name), [])
-                    if name and not _shot_has_physical_anchor(name, shot, aliases) and (
-                        _quote_only(name, source_text, aliases)
-                        or _remote_only_visible_mention(name, source_text, aliases)
-                    ):
-                        removed += 1
-                        continue
-                    kept.append(value)
-                shot["characters"] = kept
-        if removed:
-            print(
-                f"[DIRECTOR] removed {removed} unsupported visible character binding(s); no cast was added",
-                flush=True,
-            )
+                ))
 
     @staticmethod
     def _enforce_scene_coherence(
@@ -6448,22 +6140,17 @@ class QwenDirector(
         allowed_speakers: set[str] | list[str] | None = None,
         speaker_aliases: dict[str, str] | None = None,
     ) -> list[dict]:
-        """Extract direct spoken source segments from one semantic dialogue contract.
+        """Build source dialogue spans from Qwen's semantic extraction.
 
-        Creative modes pass the `spoken_dialogue` field returned by the existing single Qwen
-        semantic extraction call. Deterministic parsing only reconciles those semantic spans to
-        exact source occurrences; it does not maintain a speech-verb, machine-word, or domain-word list.
-        When no semantic result is available (for example, a legacy caller or checkpoint), only
-        explicit screenplay-style `Name: line` labels are accepted, which is deliberately conservative.
+        Qwen owns the semantic decisions (spoken vs written, speaker, delivery).
+        Python only locates each attributed utterance in the source text for exact
+        offset binding and canonical alias spelling. No regex speech-verb,
+        physical-presence, remote-channel, remembered, or written-text classifier
+        overrides Qwen.
         """
         text = str(story or "")
         segments: list[dict] = []
 
-        alias_map = {
-            EntityResolver.normalize(str(key)): str(value).strip()
-            for key, value in (speaker_aliases or {}).items()
-            if str(key or "").strip() and str(value or "").strip()
-        }
         allowed_surface_map = {
             EntityResolver.normalize(str(value)): str(value).strip()
             for value in (allowed_speakers or [])
@@ -6473,445 +6160,161 @@ class QwenDirector(
             EntityResolver.normalize(EntityResolver.strip_honorific(normalized)): display
             for normalized, display in allowed_surface_map.items()
         }
+        display_alias_map: dict[str, str] = {}
+        for key, value in (speaker_aliases or {}).items():
+            raw_key = EntityResolver.normalize(str(key))
+            raw_value = str(value or "").strip()
+            if not raw_key or not raw_value:
+                continue
+            canonical = EntityResolver.normalize(raw_value)
+            display = (
+                allowed_surface_map.get(canonical)
+                or allowed_titleless_map.get(EntityResolver.normalize(EntityResolver.strip_honorific(canonical)))
+                or allowed_surface_map.get(raw_key)
+                or raw_value
+            )
+            display_alias_map[raw_key] = display
 
         def canonicalize_speaker(surface: str) -> str:
             normalized = EntityResolver.normalize(surface)
-            # Prefer exact approved roster spelling; only strip an honorific when
-            # that title-free surface is itself in the approved roster or alias map.
-            # This avoids dropping a valid "Dr. Elias" speaker by comparing "Elias"
-            # against an allowed-speaker set that contains only "Dr. Elias".
             if normalized in allowed_surface_map:
-                return EntityResolver.normalize(allowed_surface_map[normalized])
+                return allowed_surface_map[normalized]
             titleless = EntityResolver.normalize(EntityResolver.strip_honorific(normalized))
             if titleless in allowed_titleless_map:
-                return EntityResolver.normalize(allowed_titleless_map[titleless])
-            resolved = alias_map.get(normalized) or alias_map.get(titleless)
-            # Preserve the source spelling for an unrostered speaker so a valid
-            # explicitly-remote audio source can remain named without becoming a
-            # visual character. Such surfaces are admitted below only for remote turns.
-            return EntityResolver.normalize(resolved) if resolved else str(surface or "").strip()
-
-        # A device noun by itself is not evidence that the quoted character is
-        # off-screen: a radio or phone may simply be a prop in the room. Require
-        # an audio-route phrase or an explicit audio action on the device.
-        remote_device = (
-            r"radio|walkie-talkie|intercom|comms|communications? relay|"
-            r"phone|telephone|transmission|communicator|speaker|"
-            r"terminal|loudspeaker|console"
-        )
-        remote_context_re = re.compile(
-            rf"\b(?:{remote_device})\b[^.!?]{{0,80}}"
-            r"\b(?:crackled|hissed|buzzed|played|transmitted|relayed|repeated|"
-            r"announced|said|spoke|came through|was heard|sounded)\b|"
-            rf"\b(?:voice|words|message|signal|someone|he|she|they)\b[^.!?]{{0,80}}"
-            r"\b(?:came|crackled|hissed|buzzed|played|transmitted|relayed|repeated|"
-            r"announced|said|spoke|was heard|sounded)\b[^.!?]{{0,80}}"
-            rf"\b(?:through|over|from|on)\s+(?:the|a|an)?\s*(?:{remote_device})\b|"
-            rf"\b(?:through|over|from|on)\s+(?:the|a|an)?\s*(?:{remote_device})\b|"
-            r"\b(?:in|through|amid|from)\s+(?:the\s+)?static\b|"
-            r"\bover the line\b",
-            flags=re.IGNORECASE,
-        )
-        remote_speaker_phrase_re = re.compile(
-            r"\b(?:through|from|over)\s+(?:(?:a|the)\s+)?(?:long-dead\s+)?speaker\b",
-            flags=re.IGNORECASE,
-        )
-        anonymous_voice_re = re.compile(
-            r"\b(?:a|an|the)\s+(?:unseen|unidentified|disembodied|unknown\s+)?voice\s+"
-            r"(?:boomed|echoed|rang\s+out|called\s+out|announced|spoke|said)\b",
-            flags=re.IGNORECASE,
-        )
-        remembered_context_re = re.compile(
-            r"\b(?:memory surfaced|a memory (?:of|came|returned)|remembered|recalled|"
-            r"replaying|replayed|mind replayed|mind replaying|words echoed\s*:|"
-            r"(?:last|final|previous|earlier|remembered|recorded)\s+(?:words|messages?|voice|line|advice|warning)|"
-            r"(?:voice|words|advice|warning) echoed in (?:his|her|their) (?:mind|head|skull))",
-            flags=re.IGNORECASE,
-        )
-        written_before_re = re.compile(
-            r"\b(?:screen|monitor|terminal)\s+(?:showed|displayed|flashed|read|was frozen on)\b[^.!?]{0,80}$|"
-            r"\b(?:written|scrawled|inscribed|printed|displayed)\s+(?:in|on|beneath)\b[^.!?]{0,60}$|"
-            r"\b(?:journal|diary|note|letter|dossier|file|document|log|margin|entry|handwriting|label|sign|recording|message)"
-            r"\s+(?:read|reads|wrote|had written|scrawled|stated|said|showed|displayed|revealed|listed|contained|recorded|filled)"
-            r"\b[^.!?]{0,90}$|"
-            r"\b(?:journal|diary|note|letter|dossier|file|document|log|margin|entry|handwriting|label|sign|recording|message)"
-            r"\s*[:—-]\s*$",
-            flags=re.IGNORECASE,
-        )
-        named_reader = r"[A-Z][A-Za-z0-9.'’\-]*(?:\s+[A-Z][A-Za-z0-9.'’\-]*){0,3}"
-        written_after_re = re.compile(
-            r"^\s*[,;:—-]?\s*(?:(?:she|he|they)\s+(?:read|reads|had read|wrote|had written)\b|"
-            + named_reader + r"\s+(?:read|reads|had read|wrote|had written)\b|"
-            r"(?:a|the|his|her|their)\s+(?:note|journal|diary|letter|dossier|file|document|log|label|screen|monitor)"
-            r"\b.{0,70}\b(?:read|reads|said|stated|showed|displayed|revealed)\b)",
-            flags=re.IGNORECASE,
-        )
-        written_reader_before_re = re.compile(
-            r"(?:\b(?:she|he|they)\s+(?:read|reads|had read|wrote|had written)|"
-            + named_reader + r"\s+(?:read|reads|had read|wrote|had written))\s*[,;:]?\s*$",
-            flags=re.IGNORECASE,
-        )
-        physical_presence_re = re.compile(
-            r"\b(?:appeared|arrived|entered|stood|stepped|walked|emerged|joined|"
-            r"came in|came closer|was standing|standing beside|standing at|stood beside|stood at|in person|"
-            r"gripped|grabbed|took her arm|took his arm)\b|"
-            r"\bfound\s+(?:a|an|the)\s+(?:man|woman|person|figure|scientist|stranger|doctor)\b",
-            flags=re.IGNORECASE,
-        )
-        # Carry an explicitly established off-screen audio source across dialogue
-        # turns in the same paragraph, but stop carrying it as soon as narration
-        # places a character physically in the scene. Arbitrary earlier device nouns
-        # do not establish this state.
-        remote_channel_end_by_paragraph: dict[int, int] = {}
-        local_speech_attribution_re = re.compile(
-            r"\b(?:[A-Z][A-Za-z\u2019'’-]*(?:\s+[A-Z][A-Za-z\u2019'’-]*)?|he|she|they)\s+"
-            r"(?:said|says|asked|asks|replied|replies|whispered|whispers|shouted|shouts|"
-            r"muttered|mutters|answered|answers|warned|warns|hissed|hisses|snapped|snaps|"
-            r"called|calls|barked|barks|added|adds|insisted|insists|demanded|demands)\b",
-            re.IGNORECASE,
-        )
-
-        def quote_delivery(position: int, end_position: int, semantic_delivery: str = "") -> str:
-            """Classify a quote as visible in-person audio, live remote audio, or excluded.
-
-            Remote speech stays available to the audio/compiler path while its source is
-            not automatically made a visible character. Remembered and written quotations
-            take precedence over a nearby device noun or remote-channel carry state.
-            """
-            paragraph_break = text.rfind("\n\n", 0, position)
-            paragraph_start = paragraph_break + 2 if paragraph_break >= 0 else 0
-            paragraph_end = text.find("\n\n", end_position)
-            if paragraph_end < 0:
-                paragraph_end = len(text)
-            before = text[paragraph_start:position]
-            after = text[end_position:paragraph_end]
-
-            prior_boundary = max(before.rfind("."), before.rfind("?"), before.rfind("!"))
-            local_before = before[prior_boundary + 1:][-260:]
-            next_boundaries = [index for index in (after.find("."), after.find("?"), after.find("!")) if index >= 0]
-            local_after = after[:min(next_boundaries) + 1] if next_boundaries else after[:180]
-
-            # These exclusions win over remote context; a device nearby does not turn
-            # a journal, memory, archive, or anonymous voice into present-time dialogue.
-            if remembered_context_re.search(local_before) or remembered_context_re.search(local_after):
-                return "excluded"
-            if (written_before_re.search(local_before) or written_reader_before_re.search(local_before)
-                    or written_after_re.search(local_after)):
-                return "excluded"
-            if anonymous_voice_re.search(local_before):
-                return "excluded"
-
-            active_remote_end = remote_channel_end_by_paragraph.get(paragraph_start)
-            if active_remote_end is not None and active_remote_end <= position:
-                intervening_text = text[active_remote_end:position]
-                # A fresh local speaker attribution ends the prior remote channel.
-                local_attributions = list(local_speech_attribution_re.finditer(intervening_text))
-                local_turn = False
-                if local_attributions:
-                    last_attr = local_attributions[-1]
-                    sentence_start = max(
-                        intervening_text.rfind(".", 0, last_attr.start()),
-                        intervening_text.rfind("?", 0, last_attr.start()),
-                        intervening_text.rfind("!", 0, last_attr.start()),
-                    ) + 1
-                    sentence_end_candidates = [
-                        x for x in (
-                            intervening_text.find(".", last_attr.end()),
-                            intervening_text.find("?", last_attr.end()),
-                            intervening_text.find("!", last_attr.end()),
-                        ) if x >= 0
-                    ]
-                    sentence_end = min(sentence_end_candidates) + 1 if sentence_end_candidates else len(intervening_text)
-                    attribution_sentence = intervening_text[sentence_start:sentence_end]
-                    local_turn = not bool(remote_context_re.search(attribution_sentence))
-                if physical_presence_re.search(intervening_text) or local_turn:
-                    remote_channel_end_by_paragraph.pop(paragraph_start, None)
-                else:
-                    return "remote"
-
-            remote_positions = [match.start() for match in remote_context_re.finditer(local_before)]
-            physical_positions = [match.start() for match in physical_presence_re.finditer(local_before)]
-            local_speaker_positions = [match.start() for match in remote_speaker_phrase_re.finditer(local_before)]
-            local_physical_positions = [match.start() for match in physical_presence_re.finditer(local_before)]
-            remote_evidence = bool(
-                (local_speaker_positions and (
-                    not local_physical_positions or max(local_speaker_positions) > max(local_physical_positions)
-                ))
-                or (remote_positions and (
-                    not physical_positions or max(remote_positions) > max(physical_positions)
-                ))
-            )
-
-            # With no local lead-in, check only the immediately preceding sentence.
-            if not remote_evidence and not local_before.strip() and before.strip():
-                prior_sentence_match = re.search(r"([^.!?]+[.!?])\s*$", before.strip())
-                if prior_sentence_match:
-                    prior_sentence = prior_sentence_match.group(1)
-                    prior_remote = list(remote_context_re.finditer(prior_sentence))
-                    prior_speaker = list(remote_speaker_phrase_re.finditer(prior_sentence))
-                    prior_physical = list(physical_presence_re.finditer(prior_sentence))
-                    remote_evidence = bool((prior_remote or prior_speaker) and (
-                        not prior_physical
-                        or max((m.start() for m in prior_remote + prior_speaker), default=-1) > prior_physical[-1].start()
-                    ))
-
-            if remote_evidence or str(semantic_delivery or "").strip().lower() == "remote":
-                remote_channel_end_by_paragraph[paragraph_start] = end_position
-                return "remote"
-            return "in_person"
-
-        remote_excluded = 0
-        semantic_items: list[dict] = []
-        semantic_by_quote_id: dict[int, dict] = {}
-        for item in (semantic_spoken_dialogue or []):
-            if not isinstance(item, dict):
-                continue
-            spoken = str(item.get("text", "") or "").strip()
-            speaker = str(item.get("speaker", "") or "").strip()
-            key = cls._dialogue_anchor_key(spoken)
-            if not speaker:
-                continue
-            quote_id = item.get("quote_id")
-            canonical_speaker = canonicalize_speaker(speaker)
-            if isinstance(quote_id, int) and quote_id > 0:
-                semantic_by_quote_id[quote_id] = {"key": key, "speaker": canonical_speaker, "delivery": "remote" if str(item.get("delivery", "in_person")).strip().lower() == "remote" else "in_person"}
-            # ID-addressed items are consumed only by their exact source occurrence.
-            # Text-only legacy items use the fuzzy compatibility path below.
-            if key and not (isinstance(quote_id, int) and quote_id > 0):
-                semantic_items.append({"key": key, "speaker": canonical_speaker, "quote_id": None, "delivery": "remote" if str(item.get("delivery", "in_person")).strip().lower() == "remote" else "in_person"})
-
-        allowed = set(allowed_surface_map) | {
-            EntityResolver.normalize(EntityResolver.strip_honorific(value))
-            for value in allowed_surface_map.values()
-            if str(value or "").strip()
-        }
-        remote_only_speaker_keys = set()
-        for item in (semantic_spoken_dialogue or []):
-            if not isinstance(item, dict) or str(item.get("delivery", "in_person")).strip().lower() != "remote":
-                continue
-            surface = str(item.get("speaker", "") or "").strip()
-            if not surface:
-                continue
-            resolved_surface = canonicalize_speaker(surface)
-            resolved_key = EntityResolver.normalize(resolved_surface)
-            raw_key = EntityResolver.normalize(surface)
-            titleless_key = EntityResolver.normalize(EntityResolver.strip_honorific(surface))
-            if resolved_key not in allowed and raw_key not in allowed and titleless_key not in allowed:
-                remote_only_speaker_keys.add(resolved_key or raw_key)
-
-        # Deterministic fallback only for an explicit local attribution that names an
-        # already-approved canonical person. It does not classify arbitrary quotations.
-        speech_cue_re = re.compile(
-            r"\b(?:said|says|asked|asks|replied|replies|whispered|whispers|shouted|shouts|"
-            r"muttered|mutters|answered|answers|warned|warns|told|tells|cried|cries|"
-            r"yelled|yells|barked|barks|called|calls|snapped|snaps|added|adds|"
-            r"insisted|insists|admitted|admits|demanded|demands|repeated|repeats)\b",
-            re.IGNORECASE,
-        )
-        speaker_surfaces: list[tuple[str, str]] = []
-        for canonical in dict.fromkeys(allowed_surface_map.values()):
-            for surface in cls._name_surfaces(canonical):
-                speaker_surfaces.append((surface, canonical))
-        for alias, canonical in alias_map.items():
-            resolved = str(canonical or "").strip()
-            if resolved:
-                speaker_surfaces.append((str(alias), resolved))
-
-        def explicit_local_speaker(position: int, end_position: int) -> str | None:
-            before = text[max(0, position - 130):position]
-            after = text[end_position:min(len(text), end_position + 130)]
-            before_clause = re.split(r"(?<=[.!?])[\"\u201d\u2019']?\s+", before)[-1]
-            after_clause = re.split(r"[.!?](?:[\"\u201d\u2019']?\s+|$)", after, maxsplit=1)[0]
-            matches = set()
-            for surface, canonical in speaker_surfaces:
-                if not surface or len(surface) < 2:
-                    continue
-                surface_re = r"(?<!\w)" + re.escape(surface) + r"(?!\w)"
-                if re.search(surface_re, before_clause, re.IGNORECASE) and speech_cue_re.search(before_clause):
-                    matches.add(canonical)
-                if re.search(surface_re, after_clause, re.IGNORECASE) and speech_cue_re.search(after_clause):
-                    matches.add(canonical)
-            return next(iter(matches)) if len(matches) == 1 else None
-
-        semantic_consumed: set[int] = set()
-
-        def consume_semantic_speaker(key: str) -> tuple[set[str], str]:
-            for index, item in enumerate(semantic_items):
-                if index in semantic_consumed or item["key"] != key:
-                    continue
-                semantic_consumed.add(index)
-                return {item["speaker"]}, str(item.get("delivery", "in_person"))
-            return set(), "in_person"
+                return allowed_titleless_map[titleless]
+            if normalized in display_alias_map:
+                return display_alias_map[normalized]
+            if titleless in display_alias_map:
+                return display_alias_map[titleless]
+            return str(surface or "").strip()
 
         quote_pattern = re.compile(
             r'"([^"\n]+)"|“([^”\n]+)”|‘([^’\n]+)’|(?<!\w)\'([^\'\n]+)\'(?!\w)',
             flags=re.UNICODE,
         )
-        quote_spans: list[tuple[int, int]] = []
-        quote_matches = list(quote_pattern.finditer(text))
-        previous_quote_match = None
-        previous_quote_speakers: set[str] = set()
-        previous_quote_delivery = "in_person"
-        pronoun_attribution_only_re = re.compile(
-            r"\s*[\"\u201d\u2019\u00bb]?\s*(?:and\s+)?(?:he|she|they)\s+"
-            r"(?:said|says|asked|asks|replied|replies|whispered|whispers|shouted|shouts|screamed|screams|"
-            r"muttered|mutters|answered|answers|warned|warns|cried|cries|yelled|yells|"
-            r"barked|barks|called|calls|snapped|snaps|insisted|insists|demanded|demands)"
-            r"\s*[,;.!?…\u2014\u2013-]*\s*[\"\u201c\u2018\u00ab]?\s*\Z",
-            re.IGNORECASE,
+        label_pattern = re.compile(
+            r"(?m)^\s*([A-Z][A-Za-z0-9.'’\-]*(?:\s+[A-Z][A-Za-z0-9.'’\-]*){0,4})\s*(?::|—|–)\s*([^\n]+?)\s*$"
         )
-
-        for quote_id, match in enumerate(quote_matches, start=1):
+        inventory_spans: list[tuple[int, int, str]] = []
+        for match in quote_pattern.finditer(text):
             value = next((part for part in match.groups() if part is not None), "")
-            key = cls._dialogue_anchor_key(value)
-            if not key:
+            inventory_spans.append((match.start(), match.end(), value.strip()))
+        for match in label_pattern.finditer(text):
+            inventory_spans.append((match.start(2), match.end(2), match.group(2).strip()))
+        inventory_spans.sort(key=lambda span: (span[0], -(span[1] - span[0])))
+        deduped_spans: list[tuple[int, int, str]] = []
+        occupied = -1
+        for span in inventory_spans:
+            if span[0] < occupied:
                 continue
+            occupied = span[1]
+            deduped_spans.append(span)
 
-            semantic_quote = semantic_by_quote_id.get(quote_id)
-            if semantic_quote and semantic_quote.get("speaker"):
-                speakers = {semantic_quote["speaker"]}
-                semantic_delivery = str(semantic_quote.get("delivery", "in_person"))
-            else:
-                speakers, semantic_delivery = consume_semantic_speaker(key)
-
-            # A short pronoun attribution belongs to the preceding quotation. If the next
-            # quotation starts immediately afterward and no new named attribution appears,
-            # preserve that speaker across the continuing turn instead of trusting a
-            # contradictory per-quote extraction label. This is intentionally narrow:
-            # it does not infer a speaker from a reaction or from a bare character mention.
-            if previous_quote_match is not None and previous_quote_speakers:
-                between_quotes = text[previous_quote_match.end():match.start()]
-                if pronoun_attribution_only_re.fullmatch(between_quotes):
-                    speakers = set(previous_quote_speakers)
-                    semantic_delivery = previous_quote_delivery
-
-            if not speakers:
-                previous_quote_match = match
-                previous_quote_speakers = set()
-                previous_quote_delivery = "in_person"
-                explicit_hint = explicit_local_speaker(match.start(), match.end())
-                if explicit_hint:
-                    speakers = {canonicalize_speaker(explicit_hint)}
-            if not speakers:
-                continue
-
-            if allowed:
-                is_remote_turn = str(semantic_delivery or "in_person").strip().lower() == "remote"
-                speakers = {
-                    speaker for speaker in speakers
-                    if speaker in allowed
-                    or (is_remote_turn and EntityResolver.normalize(speaker) in remote_only_speaker_keys)
-                }
-                if not speakers:
-                    quote_spans.append((match.start(), match.end()))
+        def find_span(item: dict, key: str) -> tuple[int, int, str] | None:
+            # Exact source offsets supplied by the semantic extractor win.
+            for start_key, end_key in (("source_start", "source_end"), ("start", "end")):
+                try:
+                    start = int(item.get(start_key))
+                    end = int(item.get(end_key))
+                except (TypeError, ValueError):
                     continue
+                if 0 <= start < end <= len(text):
+                    span_text = text[start:end]
+                    if not key or cls._dialogue_anchor_key(span_text) == key or key in cls._dialogue_anchor_key(span_text):
+                        return start, end, span_text
+            try:
+                quote_id = int(item.get("quote_id"))
+            except (TypeError, ValueError):
+                quote_id = None
+            if quote_id is not None and 1 <= quote_id <= len(deduped_spans):
+                start, end, value = deduped_spans[quote_id - 1]
+                if cls._dialogue_anchor_key(value) == key or key in cls._dialogue_anchor_key(value):
+                    return start, end, value
+            matching_spans = [span for span in deduped_spans if cls._dialogue_anchor_key(span[2]) == key]
+            if matching_spans:
+                start, end, value = matching_spans[0]
+                return start, end, value
+            display = str(item.get("text", "") or "").strip()
+            if display:
+                word_pattern = r"\s+".join(re.escape(part) for part in display.split())
+                match = re.search(word_pattern, text, re.IGNORECASE)
+                if match:
+                    return match.start(), match.end(), match.group(0)
+            return None
 
-            display = cls._normalize_dialogue_text(value, keep_case=True).strip()
-            quote_spans.append((match.start(), match.end()))
-            if not display or len(re.findall(r"[A-Za-z]", display)) < 2:
-                continue
-            delivery = quote_delivery(match.start(), match.end(), semantic_delivery)
-            if delivery == "excluded":
-                remote_excluded += 1
-                previous_quote_match = match
-                previous_quote_speakers = set()
-                previous_quote_delivery = "in_person"
-                continue
+        semantic_items = [item for item in (semantic_spoken_dialogue or []) if isinstance(item, dict)]
+        if semantic_items:
+            for item in semantic_items:
+                speaker = str(item.get("speaker", "") or "").strip()
+                display = str(item.get("text", "") or "").strip()
+                if not speaker or not display:
+                    continue
+                key = cls._dialogue_anchor_key(display)
+                span = find_span(item, key)
+                if span is None:
+                    # Keep Qwen's semantic dialogue even without an exact source span;
+                    # it may have paraphrased a source line after a revision.
+                    start = end = -1
+                    source_display = display
+                else:
+                    start, end, source_display = span
+                canonical_speaker = canonicalize_speaker(speaker)
+                delivery = str(item.get("delivery", "in_person") or "in_person").strip() or "in_person"
+                segments.append({
+                    "text": key or cls._dialogue_anchor_key(source_display),
+                    "display": source_display,
+                    "source_speakers": {canonical_speaker},
+                    "start": start,
+                    "end": end,
+                    "semantic": True,
+                    "delivery": delivery,
+                    "quote_id": item.get("quote_id"),
+                })
+            segments.sort(key=lambda item: (item.get("start", -1) < 0, item.get("start", 0), item.get("end", 0)))
+            return segments
 
-            segments.append({
-                "text": key,
-                "display": display,
-                "source_speakers": speakers,
-                "start": match.start(),
-                "end": match.end(),
-                "semantic": True,
-                "delivery": delivery,
-            })
-            previous_quote_match = match
-            previous_quote_speakers = set(speakers)
-            previous_quote_delivery = delivery
-
-        # Explicit screenplay/script labels can be recovered deterministically even when a
-        # semantic payload is unavailable. This path uses only the speaker surface, not a
-        # hand-maintained speech vocabulary.
+        # Legacy compatibility without a semantic payload: explicit screenplay
+        # `Name: line` labels only. No regex delivery or attribution inference.
         label_pattern = re.compile(
             r"(?m)^\s*([A-Z][A-Za-z0-9.'’\-]*(?:\s+[A-Z][A-Za-z0-9.'’\-]*){0,4})\s*(?::|—|–)\s*([^\n]+?)\s*$"
         )
         for match in label_pattern.finditer(text):
-            if any(
-                start <= match.start() < end
-                or start < match.end() <= end
-                for start, end in quote_spans
-            ):
-                continue
             speaker = canonicalize_speaker(match.group(1).strip())
-            if allowed and speaker not in allowed:
-                continue
             display = cls._normalize_dialogue_text(match.group(2), keep_case=True).rstrip(",;: ").strip()
             key = cls._dialogue_anchor_key(display)
             if not key or len(re.findall(r"[A-Za-z]", display)) < 2:
                 continue
-            semantic_speakers, semantic_delivery = consume_semantic_speaker(key)
-            if semantic_speakers:
-                # The explicit screenplay label and Qwen's semantic speaker must agree.
-                # This prevents a malformed model response from reassigning a source line.
-                if speaker not in semantic_speakers:
-                    continue
-                speaker_set = {speaker}
-            elif semantic_items:
-                # A semantic payload exists and did not bless this line, so do not override Qwen.
-                continue
-            else:
-                speaker_set = {speaker}
-                semantic_delivery = "in_person"
-            delivery = quote_delivery(match.start(), match.end(), semantic_delivery)
-            if delivery == "excluded":
-                remote_excluded += 1
-                continue
             segments.append({
                 "text": key,
                 "display": display,
-                "source_speakers": speaker_set,
-                "start": match.start(),
-                "end": match.end(),
-                "semantic": bool(semantic_speakers),
-                "delivery": delivery,
+                "source_speakers": {speaker},
+                "start": match.start(2),
+                "end": match.end(2),
+                "semantic": False,
+                "delivery": "in_person",
             })
-
-        segments.sort(key=lambda item: (item.get("start", 0), item.get("end", 0)))
-        # Keep source offsets for exact source-to-scene recovery without another model call.
-        if remote_excluded:
-            print(
-                f"[DIRECTOR] dialogue source filter excluded {remote_excluded} remembered/written/anonymous utterance(s); "
-                "explicit live remote dialogue is retained as off-screen audio",
-                flush=True,
-            )
         return segments
 
     def _remote_only_dialogue_speakers(self, characters: list[dict]) -> list[str]:
-        """Return explicit remote speakers not represented in the visual/canonical cast.
-
-        This is a derived audio whitelist, not a character-discovery path: it never
-        mutates or supplements ``characters``. Only the one semantic extraction's
-        explicitly remote, source-anchored speaker labels can enter this list.
-        """
-        canonical = {
+        """Return explicit remote speakers outside the visual roster (derived only)."""
+        known = {
             EntityResolver.normalize(str(item.get("name", "")))
             for item in (characters or [])
             if isinstance(item, dict) and str(item.get("name", "")).strip()
         }
-        canonical |= {
+        known |= {
             EntityResolver.normalize(EntityResolver.strip_honorific(str(item.get("name", ""))))
             for item in (characters or [])
             if isinstance(item, dict) and str(item.get("name", "")).strip()
         }
         aliases = EntityResolver.build_character_alias_map(characters or [])
-        known = canonical | set(aliases) | {
-            EntityResolver.normalize(value) for value in aliases.values() if str(value).strip()
-        }
-        remote = {}
+        known |= set(aliases) | {EntityResolver.normalize(value) for value in aliases.values() if str(value).strip()}
+        remote: dict[str, str] = {}
         for item in (getattr(self, "_semantic_spoken_dialogue", []) or []):
-            if not isinstance(item, dict) or str(item.get("delivery", "in_person")).strip().lower() != "remote":
+            if not isinstance(item, dict):
+                continue
+            delivery = str(item.get("delivery", "in_person") or "in_person").strip().lower()
+            if delivery == "in_person":
                 continue
             speaker = str(item.get("speaker", "") or "").strip()
             if not speaker:
@@ -6929,615 +6332,224 @@ class QwenDirector(
         shots: list[dict],
         characters: list[dict],
     ) -> None:
-        """Canonicalize speakers and remove dialogue not anchored in explicit speech."""
+        """Canonicalize Qwen-attributed dialogue without semantic overrides.
+
+        Every Qwen-supplied shot dialogue event is retained. Speaker strings are
+        canonicalized only through the approved roster/alias map; unrostered and
+        remote/system speakers keep Qwen's exact label and delivery. A shot event
+        whose text is a Qwen semantic span belonging to a different source scene is
+        relocated to that scene. Omitted semantic spans are attached exactly once in
+        their source scene without rewriting action or visual prompts.
+        """
         allowed_names = [
             str(value.get("name", "")).strip()
             for value in characters
-            if isinstance(value, dict)
-            and str(value.get("name", "")).strip()
+            if isinstance(value, dict) and str(value.get("name", "")).strip()
         ]
-        if not allowed_names:
-            return
-
-        scene_by_id = {
-            str(scene.get("scene_id", "") or "").strip(): scene
-            for scene in (scenes or [])
-            if isinstance(scene, dict) and str(scene.get("scene_id", "") or "").strip()
+        alias_map = EntityResolver.character_display_alias_map(characters)
+        display_by_norm = {
+            EntityResolver.normalize(name): name for name in allowed_names if EntityResolver.normalize(name)
         }
 
-        canonical_by_norm = {name.lower(): name for name in allowed_names}
-        for remote_name in self._remote_only_dialogue_speakers(characters):
-            canonical_by_norm.setdefault(remote_name.lower(), remote_name)
-            canonical_by_norm.setdefault(EntityResolver.normalize(remote_name), remote_name)
-        aliases = EntityResolver.build_character_alias_map(characters)
+        def resolve_speaker(value: str) -> str:
+            raw = str(value or "").strip()
+            if not raw:
+                return raw
+            resolved = EntityResolver.resolve_character_name(raw, characters, alias_map=alias_map)
+            if resolved:
+                return resolved
+            key = EntityResolver.normalize(raw)
+            if key in display_by_norm:
+                return display_by_norm[key]
+            return raw
+
         spoken_segments = self._extract_story_spoken_segments(
             story,
             getattr(self, "_semantic_spoken_dialogue", None),
             allowed_speakers=allowed_names,
-            speaker_aliases=aliases,
+            speaker_aliases=EntityResolver.build_character_alias_map(characters),
         )
-        # Progress is measured in normalized word tokens, not characters, so curly
-        # quotes, ellipses, and punctuation changes cannot corrupt the source cursor.
         story_paragraphs = [part for part in re.split(r"\n\s*\n+", str(story or "")) if part.strip()]
-        # Scene units may join source paragraphs with spaces during deterministic rebalancing.
-        # Map original source offsets into a whitespace-collapsed coordinate space so long
-        # Preserve Story inputs still bind each quote to the exact source-derived scene.
-        collapsed_chars = []
-        original_to_collapsed = [0] * (len(str(story or "")) + 1)
-        in_whitespace = False
-        for original_index, character in enumerate(str(story or "")):
-            if character.isspace():
-                if collapsed_chars and not in_whitespace:
-                    collapsed_chars.append(" ")
-                original_to_collapsed[original_index] = max(0, len(collapsed_chars) - 1)
-                in_whitespace = True
-            else:
-                collapsed_chars.append(character)
-                original_to_collapsed[original_index] = len(collapsed_chars) - 1
-                in_whitespace = False
-        collapsed_story = "".join(collapsed_chars).strip()
-        scene_ranges = []
-        cursor = 0
-        for scene in scenes:
-            if not isinstance(scene, dict):
-                continue
-            scene_id = str(scene.get("scene_id", "") or "").strip()
-            description = str(scene.get("description", "") or scene.get("story_summary", "") or "").strip()
-            normalized_description = re.sub(r"\s+", " ", description).strip()
-            start_at = collapsed_story.find(normalized_description, cursor) if normalized_description else -1
-            if start_at < 0 and normalized_description:
-                start_at = collapsed_story.find(normalized_description)
-            if start_at >= 0:
-                scene_ranges.append((start_at, start_at + len(normalized_description), scene_id))
-                cursor = max(cursor, start_at + len(normalized_description))
-        segment_scene_ids = []
-        for segment in spoken_segments:
-            source_position = int(segment.get("start", -1))
-            collapsed_position = original_to_collapsed[source_position] if 0 <= source_position < len(original_to_collapsed) else -1
-            scene_id = next((sid for lo, hi, sid in scene_ranges if lo <= collapsed_position < hi), None)
-            if not scene_id and len(story_paragraphs) == len(scenes) and source_position >= 0:
-                paragraph_index = len(re.findall(r"\n\s*\n+", story[:source_position]))
+
+        def scene_for_offset(position: int) -> str | None:
+            if 0 <= position < len(str(story or "")) and len(story_paragraphs) == len(scenes):
+                paragraph_index = len(re.findall(r"\n\s*\n+", str(story)[:position]))
                 if 0 <= paragraph_index < len(scenes):
-                    scene_id = str(scenes[paragraph_index].get("scene_id", "") or "").strip()
-            segment_scene_ids.append(scene_id)
+                    scene = scenes[paragraph_index]
+                    if isinstance(scene, dict):
+                        return str(scene.get("scene_id", "") or "").strip() or None
+            return None
 
-        segment_progress = [0 for _ in spoken_segments]
-        segment_first_shot: dict[int, str] = {}
-        segment_last_shot: dict[int, str] = {}
-        last_source_index: list[int | None] = [None]
-        last_display: list[str] = [""]
-        dialogue_counts = {
-            "input": 0,
-            "kept": 0,
-            "empty": 0,
-            "no_source_anchor": 0,
-            "unmatched_text": 0,
-        }
-
-        def _consume_source_dialogue(normalized_text: str, shot_scene_id: str):
-            last_display[0] = ""
-            last_source_index[0] = None
-            candidate_key = self._dialogue_anchor_key(normalized_text)
-            candidate_tokens = candidate_key.split()
-            if not candidate_tokens:
+        def scene_for_text(display: str) -> str | None:
+            key = self._dialogue_anchor_key(display)
+            if not key:
                 return None
-
-            for index, segment in enumerate(spoken_segments):
-                if segment_scene_ids[index] and segment_scene_ids[index] != shot_scene_id:
-                    continue
-                if not segment_scene_ids[index]:
-                    # Do not permit an unassigned utterance to drift into an arbitrary scene.
-                    continue
-                source_tokens = str(segment.get("text", "") or "").split()
-                progress = segment_progress[index]
-                remaining_tokens = source_tokens[progress:]
-                if not remaining_tokens or len(candidate_tokens) > len(remaining_tokens):
-                    continue
-                if remaining_tokens[:len(candidate_tokens)] != candidate_tokens:
-                    continue
-
-                new_progress = progress + len(candidate_tokens)
-                segment_progress[index] = new_progress
-                display_text = str(segment.get("display", "") or "")
-                display_spans = list(re.finditer(r"[\w]+(?:['’][\w]+)*", display_text, flags=re.UNICODE))
-                if display_spans and len(display_spans) >= new_progress:
-                    start_char = display_spans[progress].start() if progress < len(display_spans) else 0
-                    end_char = len(display_text) if new_progress == len(source_tokens) else display_spans[new_progress - 1].end()
-                    last_display[0] = display_text[start_char:end_char].strip()
-                elif new_progress == len(source_tokens):
-                    last_display[0] = display_text
-                last_source_index[0] = index
-                return set(segment.get("source_speakers", set()) or set())
-            return None
-
-        def _resolve(value: str) -> str | None:
-            normalized = EntityResolver.normalize(value)
-            if normalized in canonical_by_norm:
-                return canonical_by_norm[normalized]
-            resolved = aliases.get(normalized)
-            if resolved and resolved in canonical_by_norm:
-                return canonical_by_norm[resolved]
-            stripped = EntityResolver.strip_honorific(normalized)
-            resolved = aliases.get(stripped)
-            if resolved and resolved in canonical_by_norm:
-                return canonical_by_norm[resolved]
-            contextual = EntityResolver.contextual_generic_alias(
-                value,
-                characters,
-                bound_names=None,
-                story=story,
-            )
-            if contextual and contextual.lower() in canonical_by_norm:
-                return canonical_by_norm[contextual.lower()]
-            return None
-
-        for shot in shots:
-            if not isinstance(shot, dict):
-                continue
-
-            shot_id = str(shot.get("shot_id", "")).strip()
-            bound = {
-                canonical.lower()
-                for canonical in (
-                    _resolve(str(name))
-                    for name in (shot.get("characters", []) or [])
+            candidates = [
+                str(scene.get("scene_id", "") or "").strip()
+                for scene in (scenes or [])
+                if isinstance(scene, dict)
+                and key in self._dialogue_anchor_key(
+                    str(scene.get("description", "") or scene.get("story_summary", "") or "")
                 )
-                if canonical
-            }
+            ]
+            return candidates[0] if len(candidates) == 1 else None
 
-            raw_events = shot.get("dialogue_events", [])
-            events = raw_events if isinstance(raw_events, list) else []
-            repaired_events = []
+        def segment_scene_id(segment: dict) -> str | None:
+            position = segment.get("start", -1)
+            try:
+                position = int(position) if position is not None else -1
+            except (TypeError, ValueError):
+                position = -1
+            return scene_for_offset(position) or scene_for_text(str(segment.get("display", "") or ""))
 
-            for event in events:
-                if not isinstance(event, dict):
-                    dialogue_counts["empty"] += 1
-                    continue
-                dialogue_counts["input"] += 1
-                speaker = str(event.get("speaker", "") or "").strip()
-                text = str(event.get("text", "") or "").strip()
-                if not speaker or not text:
-                    dialogue_counts["empty"] += 1
-                    continue
+        segment_scene_by_key: dict[str, set[str]] = {}
+        segment_delivery_by_key: dict[str, str] = {}
+        for segment in spoken_segments:
+            key = self._dialogue_anchor_key(str(segment.get("display", "") or segment.get("text", "") or ""))
+            scene_id = segment_scene_id(segment)
+            if key and scene_id:
+                segment_scene_by_key.setdefault(key, set()).add(scene_id)
+            if key:
+                delivery = str(segment.get("delivery", "in_person") or "in_person").strip() or "in_person"
+                segment_delivery_by_key.setdefault(key, delivery)
 
-                # When the source story contains explicit speech anchors, only
-                # anchored speech can become audio. Substring matching supports
-                # a quoted line split into multiple valid events while still
-                # rejecting whole narrative/action sentences.
-                normalized_text = self._normalize_dialogue_text(text)
-                if not spoken_segments:
-                    dialogue_counts["no_source_anchor"] += 1
-                    continue
-
-                matched_source_speakers = _consume_source_dialogue(
-                    normalized_text, str(shot.get("scene_id", "") or "").strip()
-                )
-                if matched_source_speakers is not None and last_source_index[0] is not None:
-                    segment_first_shot.setdefault(last_source_index[0], shot_id)
-                    segment_last_shot[last_source_index[0]] = shot_id
-                if matched_source_speakers is None:
-                    # Qwen sometimes emits a narrative sentence or repeats a source
-                    # line in multiple shots. Neither is valid audio. Drop it before
-                    # any timing/compilation stage can treat it as speech, and count
-                    # the reason so dialogue loss is no longer silent.
-                    dialogue_counts["unmatched_text"] += 1
-                    continue
-
-                explicit_source_canonicals = {
-                    resolved.lower()
-                    for source_speaker in matched_source_speakers
-                    if (resolved := _resolve(source_speaker)) is not None
-                }
-                canonical = _resolve(speaker)
-                if canonical is None:
-                    contextual = EntityResolver.contextual_generic_alias(
-                        speaker,
-                        characters,
-                        bound_names=bound,
-                        story=story,
-                    )
-                    if contextual and contextual.lower() in canonical_by_norm:
-                        canonical = canonical_by_norm[contextual.lower()]
-                if canonical is None and len(explicit_source_canonicals) == 1:
-                    # The exact source utterance and its canonical speaker outrank an
-                    # unresolvable generic/alias label emitted by the shot model.
-                    source_canonical = next(iter(explicit_source_canonicals))
-                    canonical = canonical_by_norm.get(source_canonical, source_canonical)
-                    self._record_recovery(
-                        "dialogue_speaker_restored_from_source",
-                        f"shot={shot_id} speaker={speaker!r} -> {canonical!r}",
-                    )
-                if canonical is None:
-                    self._record_recovery(
-                        "dialogue_speaker_unresolved",
-                        f"shot={shot_id} speaker={speaker!r}",
-                    )
-                    raise RuntimeError(
-                        "Explicit dialogue speaker could not be canonically resolved from the source: "
-                        f"shot={shot_id} speaker={speaker!r}"
-                    )
-
-                if matched_source_speakers and not explicit_source_canonicals:
-                    # Explicit source attribution is authoritative enough to reject
-                    # an unsafe remap, but not to justify deleting the spoken line.
-                    # Stop production so the caller can surface the exact semantic
-                    # conflict instead of silently losing dialogue.
-                    self._record_recovery(
-                        "dialogue_source_speaker_unresolved",
-                        f"shot={shot_id} speaker={speaker!r} source={sorted(matched_source_speakers)!r}",
-                    )
-                    raise RuntimeError(
-                        "Explicit dialogue source speaker could not be resolved: "
-                        f"shot={shot_id} speaker={speaker!r} source={sorted(matched_source_speakers)!r}"
-                    )
-
-                normalized_speaker = canonical.lower()
-                if explicit_source_canonicals and normalized_speaker not in explicit_source_canonicals:
-                    # The source gives explicit speaker provenance that conflicts
-                    # with Qwen's attribution. Never silently delete or remap the
-                    # line; fail closed so the semantic conflict is visible.
-                    # The shot director sees one scene; the source attribution comes from the whole
-                    # story. The line and its text are kept; only the speaker label is corrected to
-                    # the attributed speaker (preferring one already bound to this shot).
-                    corrected = sorted(
-                        explicit_source_canonicals,
-                        key=lambda name: (name not in bound, name),
-                    )[0]
-                    self._record_recovery(
-                        "dialogue_speaker_source_mismatch",
-                        f"shot={shot_id} speaker={speaker!r} -> {canonical_by_norm.get(corrected, corrected)!r} "
-                        f"(source={sorted(explicit_source_canonicals)!r})",
-                    )
-                    canonical = canonical_by_norm.get(corrected, canonical)
-                    normalized_speaker = canonical.lower()
-
-                source_delivery = (
-                    str(spoken_segments[last_source_index[0]].get("delivery", "in_person"))
-                    if last_source_index[0] is not None else str(event.get("delivery", "in_person"))
-                ).strip().lower()
-                is_remote = source_delivery == "remote"
-                if is_remote:
-                    scene = scene_by_id.get(str(shot.get("scene_id", "") or "").strip())
-                    scene_names = {
-                        _resolve(str(value)).lower()
-                        for value in (scene.get("characters", []) or [])
-                        if _resolve(str(value))
-                    } if scene else set()
-                    if canonical.lower() in scene_names:
-                        speaker_surfaces = [canonical, EntityResolver.strip_honorific(canonical)]
-                        for character in characters or []:
-                            if isinstance(character, dict) and EntityResolver.normalize(character.get("name", "")) == EntityResolver.normalize(canonical):
-                                speaker_surfaces.extend(
-                                    str(value).strip() for value in (character.get("semantic_aliases", character.get("aliases", [])) or [])
-                                    if str(value).strip()
-                                )
-                        if _shot_has_physical_anchor(canonical, shot, speaker_surfaces[1:]):
-                            is_remote = False
-                if normalized_speaker not in bound and not is_remote:
-                    # Only in-person source speech may justify restoring a visible
-                    # shot/scene binding. Remote speakers remain canonical audio sources.
-                    shot_characters = shot.get("characters")
-                    if not isinstance(shot_characters, list):
-                        shot_characters = list(shot_characters or [])
-                        shot["characters"] = shot_characters
-                    existing_norm = {
-                        EntityResolver.normalize(str(value or ""))
-                        for value in shot_characters
-                        if str(value or "").strip()
-                    }
-                    if EntityResolver.normalize(canonical) not in existing_norm:
-                        shot_characters.append(canonical)
-                    bound.add(normalized_speaker)
-
-                    scene_id = str(shot.get("scene_id", "") or "").strip()
-                    scene = scene_by_id.get(scene_id)
-                    if scene is not None:
-                        scene_characters = scene.get("characters", [])
-                        if not isinstance(scene_characters, list):
-                            scene_characters = list(scene_characters or [])
-                            scene["characters"] = scene_characters
-                        scene_norms = {
-                            EntityResolver.normalize(str(value or ""))
-                            for value in scene_characters
-                            if str(value or "").strip()
-                        }
-                        if EntityResolver.normalize(canonical) not in scene_norms:
-                            scene_characters.append(canonical)
-
-                repaired = dict(event)
-                repaired["speaker"] = canonical
-                if is_remote:
-                    repaired["delivery"] = "remote"
-                else:
-                    repaired.pop("delivery", None)
-                if last_source_index[0] is not None:
-                    repaired["_source_segment_index"] = last_source_index[0]
-                # Dialogue text must be the exact source span (original casing and
-                # punctuation), never a lower-cased matching key.
-                if last_display[0]:
-                    repaired["text"] = last_display[0]
-                repaired_events.append(repaired)
-                dialogue_counts["kept"] += 1
-
-            shot["dialogue_events"] = repaired_events
-            shot["speaking_characters"] = list(dict.fromkeys(
-                str(event["speaker"]).strip()
-                for event in repaired_events
-                if str(event.get("speaker", "")).strip()
-            ))
-            shot["speech_text"] = " ".join(
-                str(event.get("text", "")).strip()
-                for event in repaired_events
-                if str(event.get("text", "")).strip()
-            )
-
-        # Conservation pass: any source utterance that Qwen's shot output omitted (or
-        # only partially emitted) is restored from the exact source span. This is a
-        # deterministic assignment, not a model retry, and never invents dialogue.
-        shot_by_id = {str(shot.get("shot_id", "") or "").strip(): shot for shot in shots if isinstance(shot, dict)}
         shots_by_scene: dict[str, list[dict]] = {}
         for shot in shots:
             if isinstance(shot, dict):
                 shots_by_scene.setdefault(str(shot.get("scene_id", "") or "").strip(), []).append(shot)
-        restored_count = 0
-        restored_partial_count = 0
-        for index, segment in enumerate(spoken_segments):
-            source_tokens = str(segment.get("text", "") or "").split()
-            progress = segment_progress[index]
-            if not source_tokens or progress >= len(source_tokens):
-                continue
-            display = str(segment.get("display", "") or "").strip()
-            spans = list(re.finditer(r"[\w]+(?:['’][\w]+)*", display, flags=re.UNICODE))
-            if progress <= 0:
-                missing_text = display
-            elif spans and progress < len(spans):
-                missing_text = display[spans[progress].start():].strip()
-                restored_partial_count += 1
-            else:
-                # A punctuation-only tail is not a separate spoken event.
-                continue
-            source_speakers = list(segment.get("source_speakers", set()) or set())
-            resolved_speakers = [_resolve(value) for value in source_speakers]
-            canonical_speaker = next((value for value in resolved_speakers if value), None)
-            if not canonical_speaker:
-                raise RuntimeError(
-                    "Source dialogue conservation failed: cannot resolve source speaker "
-                    + repr(source_speakers)
-                )
 
-            source_position = int(segment.get("start", -1))
-            scene_id = segment_scene_ids[index]
-            if not scene_id:
-                # Exact source quote in a scene description is a safe fallback. If the
-                # same line occurs multiple times, source offsets/ranges above take precedence.
-                key = self._dialogue_anchor_key(display)
-                candidates = []
-                for scene in scenes:
-                    if not isinstance(scene, dict):
-                        continue
-                    text_value = str(scene.get("description", "") or scene.get("story_summary", "") or "")
-                    if key and key in self._dialogue_anchor_key(text_value):
-                        candidates.append(str(scene.get("scene_id", "") or "").strip())
-                if len(candidates) == 1:
-                    scene_id = candidates[0]
-                elif len(story_paragraphs) == len(scenes) and source_position >= 0:
-                    paragraph_index = len(re.findall(r"\n\s*\n+", story[:source_position]))
-                    if 0 <= paragraph_index < len(scenes):
-                        scene_id = str(scenes[paragraph_index].get("scene_id", "") or "").strip()
+        def append_event_to_scene(scene_id: str, event: dict) -> bool:
             scene_shots = shots_by_scene.get(scene_id or "", [])
             if not scene_shots:
-                raise RuntimeError(
-                    "Source dialogue conservation failed: no production shot could be mapped to "
-                    f"utterance {display!r} (scene={scene_id!r}). No retry was attempted."
-                )
-
-            previous_shot_id = segment_last_shot.get(index)
-            target = None
-            scene_shot_index = {str(item.get("shot_id", "") or "").strip(): pos for pos, item in enumerate(scene_shots)}
-            if progress > 0 and previous_shot_id:
-                previous_pos = scene_shot_index.get(previous_shot_id, -1)
-                target = scene_shots[previous_pos + 1] if 0 <= previous_pos + 1 < len(scene_shots) else scene_shots[max(0, previous_pos)]
-            else:
-                next_index = next((j for j in range(index + 1, len(spoken_segments))
-                                   if segment_scene_ids[j] == scene_id and j in segment_first_shot), None)
-                previous_index = next((j for j in range(index - 1, -1, -1)
-                                       if segment_scene_ids[j] == scene_id and j in segment_last_shot), None)
-                if next_index is not None:
-                    next_pos = scene_shot_index.get(segment_first_shot[next_index], 0)
-                    target = scene_shots[max(0, next_pos - 1)]
-                elif previous_index is not None:
-                    previous_pos = scene_shot_index.get(segment_last_shot[previous_index], len(scene_shots) - 1)
-                    target = scene_shots[min(len(scene_shots) - 1, previous_pos + 1)]
-            is_remote = str(segment.get("delivery", "in_person")).strip().lower() == "remote"
-            if target is None:
-                # Remote audio belongs to a shot grounded in the established receiver,
-                # channel, or listener reaction—not a fabricated visible speaker.
-                speech_action_re = re.compile(r"\b(?:say|says|said|speak|speaks|speaking|ask|asks|asked|reply|replies|replied|shout|shouts|shouted|whisper|whispers|whispered|call|calls|called|tell|tells|told|listen|listens|turned|startled|reacted|flinched|heard|crackled|intercom|radio|terminal|speaker)\b", re.IGNORECASE)
-                target = min(
-                    scene_shots,
-                    key=lambda item: (
-                        not bool(speech_action_re.search(str(item.get("action", "") or "") + " " + str(item.get("visual_prompt", "") or ""))),
-                        len(item.get("dialogue_events", []) or []),
-                    ) if is_remote else (
-                        EntityResolver.normalize(canonical_speaker) not in {
-                            EntityResolver.normalize(str(name)) for name in (item.get("characters", []) or [])
-                        },
-                        not bool(speech_action_re.search(str(item.get("action", "") or ""))),
-                        len(item.get("dialogue_events", []) or []),
-                    ),
-                )
-
+                return False
+            target = min(scene_shots, key=lambda item: len(item.get("dialogue_events", []) or []))
             target_events = target.get("dialogue_events", [])
             if not isinstance(target_events, list):
                 target_events = []
-            event = {"speaker": canonical_speaker, "text": missing_text, "_source_segment_index": index}
-            if is_remote:
-                event["delivery"] = "remote"
-            if progress > 0 and previous_shot_id:
-                event["continues_from_previous_shot"] = True
-                previous_events = shot_by_id[previous_shot_id].get("dialogue_events", [])
-                if previous_events and isinstance(previous_events[-1], dict):
-                    previous_events[-1]["continues_to_next_shot"] = True
             target_events.append(event)
             target["dialogue_events"] = target_events
+            self._refresh_dialogue_summary(target)
+            return True
 
-            speech_action_re = re.compile(r"\b(?:say|says|said|speak|speaks|speaking|ask|asks|asked|reply|replies|replied|shout|shouts|shouted|whisper|whispers|whispered|call|calls|called|tell|tells|told|listen|listens|heard|hears|crackled|transmitted)\b", re.IGNORECASE)
-            action_text = str(target.get("action", "") or "").strip()
-            if is_remote:
-                remote_clause = f"The established in-world channel carries {canonical_speaker}'s voice; keep the source off-screen."
-                channel_re = r"\b(?:radio|intercom|terminal|speaker|receiver|transmission|communicator|phone|channel|voice|heard|listening)\b"
-                visual_text = str(target.get("visual_prompt", "") or "").strip()
-                if not re.search(channel_re, action_text + " " + visual_text, re.IGNORECASE):
-                    target["action"] = ((action_text.rstrip(" .;,:—–-") + "; ") if action_text else "") + remote_clause
-                if not re.search(channel_re, visual_text, re.IGNORECASE):
-                    target["visual_prompt"] = " ".join((visual_text + " A receiver or established channel carries the off-screen voice; the source is not visible.").split())
-            else:
-                speaker_surface_present = any(
-                    re.search(r"(?<!\w)" + re.escape(surface) + r"(?!\w)", action_text, re.IGNORECASE)
-                    for surface in self._name_surfaces(canonical_speaker)
-                )
-                if not speech_action_re.search(action_text) or not speaker_surface_present:
-                    speaking_clause = f"{canonical_speaker} visibly speaks the source line to the listener."
-                    if action_text:
-                        action_base = " ".join(action_text.split()[:22]).rstrip(" .;,:—–-")
-                        target["action"] = f"{action_base}; {speaking_clause}" if action_base else speaking_clause
-                    else:
-                        target["action"] = f"{canonical_speaker} speaks the source line, with their face and mouth clearly visible to the listener."
-                visual_text = str(target.get("visual_prompt", "") or "").strip()
-                visual_speaker_present = any(
-                    re.search(r"(?<!\w)" + re.escape(surface) + r"(?!\w)", visual_text, re.IGNORECASE)
-                    for surface in self._name_surfaces(canonical_speaker)
-                )
-                if not speech_action_re.search(visual_text) or not visual_speaker_present:
-                    visual_base = " ".join(visual_text.split()[:30])
-                    target["visual_prompt"] = (visual_base + " " if visual_base else "") + f"{canonical_speaker} visibly speaking, mouth and expression clear in frame."
-                    target["visual_prompt"] = " ".join(target["visual_prompt"].split())
-
-                target_chars = target.get("characters", [])
-                if not isinstance(target_chars, list):
-                    target_chars = list(target_chars or [])
-                    target["characters"] = target_chars
-                if not any(EntityResolver.normalize(str(name)) == EntityResolver.normalize(canonical_speaker) for name in target_chars):
-                    target_chars.append(canonical_speaker)
-            target["speaking_characters"] = list(dict.fromkeys(
-                str(item.get("speaker", "") or "").strip()
-                for item in target_events if isinstance(item, dict) and str(item.get("speaker", "") or "").strip()
-            ))
-            target["speech_text"] = " ".join(str(item.get("text", "") or "").strip() for item in target_events if isinstance(item, dict) and str(item.get("text", "") or "").strip())
-            scene = scene_by_id.get(scene_id or "")
-            if scene is not None and not is_remote:
-                scene_chars = scene.get("characters", [])
-                if not isinstance(scene_chars, list):
-                    scene_chars = list(scene_chars or [])
-                    scene["characters"] = scene_chars
-                if not any(EntityResolver.normalize(str(name)) == EntityResolver.normalize(canonical_speaker) for name in scene_chars):
-                    scene_chars.append(canonical_speaker)
-            segment_progress[index] = len(source_tokens)
-            restored_count += 1
-
+        present_pairs: set[tuple[str, str]] = set()
+        moved_count = 0
         for shot in shots:
             if not isinstance(shot, dict):
                 continue
-            events = shot.get("dialogue_events", [])
-            if not isinstance(events, list):
-                continue
-            if any(isinstance(event, dict) and "_source_segment_index" in event for event in events):
-                events.sort(key=lambda event: int(event.get("_source_segment_index", 10**9)) if isinstance(event, dict) else 10**9)
+            shot_id = str(shot.get("shot_id", "") or "").strip()
+            shot_scene_id = str(shot.get("scene_id", "") or "").strip()
+            raw_events = shot.get("dialogue_events", [])
+            events = raw_events if isinstance(raw_events, list) else []
+            repaired_events: list[dict] = []
             for event in events:
-                if isinstance(event, dict):
-                    event.pop("_source_segment_index", None)
-            shot["dialogue_events"] = events
-            shot["speaking_characters"] = list(dict.fromkeys(
-                str(event.get("speaker", "") or "").strip()
-                for event in events if isinstance(event, dict) and str(event.get("speaker", "") or "").strip()
-            ))
-            shot["speech_text"] = " ".join(
-                str(event.get("text", "") or "").strip()
-                for event in events if isinstance(event, dict) and str(event.get("text", "") or "").strip()
-            )
+                if not isinstance(event, dict):
+                    continue
+                speaker = str(event.get("speaker", "") or "").strip()
+                text = str(event.get("text", "") or "").strip()
+                if not speaker or not text:
+                    continue
+                repaired = dict(event)
+                canonical = resolve_speaker(speaker)
+                if canonical != speaker:
+                    self._record_recovery(
+                        "dialogue_speaker_canonicalized",
+                        f"shot={shot_id} speaker={speaker!r} -> {canonical!r}",
+                    )
+                repaired["speaker"] = canonical
+                repaired["text"] = text
+                repaired.setdefault("continues_from_previous_shot", False)
+                repaired.setdefault("continues_to_next_shot", False)
+                key = self._dialogue_anchor_key(text)
+                if "delivery" in repaired:
+                    delivery = str(repaired.get("delivery", "") or "").strip()
+                    if delivery:
+                        repaired["delivery"] = delivery
+                    else:
+                        repaired.pop("delivery", None)
+                if not repaired.get("delivery") and key in segment_delivery_by_key:
+                    repaired["delivery"] = segment_delivery_by_key[key]
+                expected_scenes = segment_scene_by_key.get(key, set())
+                if expected_scenes and shot_scene_id not in expected_scenes and len(expected_scenes) == 1:
+                    target_scene = next(iter(expected_scenes))
+                    if append_event_to_scene(target_scene, repaired):
+                        present_pairs.add((target_scene, key))
+                        moved_count += 1
+                        continue
+                present_pairs.add((shot_scene_id, key))
+                repaired_events.append(repaired)
+            shot["dialogue_events"] = repaired_events
+            self._refresh_dialogue_summary(shot)
 
-        if restored_count:
+        # Restore source dialogue spans omitted by the shot stage, exactly once per
+        # source scene. Only Qwen's semantic spans are used; no regex reclassification.
+        restored_count = 0
+        for segment in spoken_segments:
+            display = str(segment.get("display", "") or segment.get("text", "") or "").strip()
+            key = self._dialogue_anchor_key(display)
+            if not key:
+                continue
+            expected_scene = segment_scene_id(segment)
+            if expected_scene and (expected_scene, key) in present_pairs:
+                continue
+            if not expected_scene:
+                if any(pair_key == key for _sid, pair_key in present_pairs):
+                    continue
+            source_speakers = list(segment.get("source_speakers", set()) or set())
+            canonical_speaker = resolve_speaker(source_speakers[0] if source_speakers else "")
+            if not canonical_speaker:
+                continue
+            restored_event = {
+                "speaker": canonical_speaker,
+                "text": display,
+                "continues_from_previous_shot": False,
+                "continues_to_next_shot": False,
+            }
+            delivery = str(segment.get("delivery", "in_person") or "in_person").strip()
+            if delivery and delivery != "in_person":
+                restored_event["delivery"] = delivery
+            if not append_event_to_scene(expected_scene or "", restored_event):
+                continue
+            present_pairs.add((expected_scene or "", key))
+            restored_count += 1
+
+        if restored_count or moved_count:
             print(
-                f"[DIRECTOR] dialogue source conservation restored={restored_count} "
-                f"(partial_tails={restored_partial_count}); no extra Qwen call",
+                f"[DIRECTOR] dialogue source binding restored={restored_count} relocated={moved_count} "
+                "from Qwen semantic spans; no extra Qwen call",
                 flush=True,
             )
 
-        dropped = dialogue_counts["input"] - dialogue_counts["kept"]
-        if dialogue_counts["input"] and dropped:
-            reasons = ", ".join(
-                f"{key}={value}"
-                for key, value in dialogue_counts.items()
-                if key not in {"input", "kept"} and value
-            )
-            print(
-                f"[DIRECTOR] dialogue reconciliation kept={dialogue_counts['kept']}/{dialogue_counts['input']} "
-                f"dropped={dropped} ({reasons or 'unclassified'})",
-                flush=True,
-            )
+        for shot in shots:
+            if isinstance(shot, dict):
+                self._refresh_dialogue_summary(shot)
 
     def _validate_dialogue_speaker_contract(
         self,
         shots: list[dict],
         characters: list[dict],
     ) -> None:
-        """Pure post-normalization dialogue contract validation."""
-        allowed_names = {
-            str(value.get("name", "")).strip().lower()
-            for value in characters
-            if isinstance(value, dict)
-            and str(value.get("name", "")).strip()
-        }
-        remote_only_names = {
-            str(value).strip().lower()
-            for value in self._remote_only_dialogue_speakers(characters)
-            if str(value).strip()
-        }
-        allowed_names |= remote_only_names
-        if not allowed_names:
-            return
+        """Pure structural consistency validation of shot dialogue events.
 
+        Speaker membership, delivery and visibility are Qwen semantic decisions;
+        Python checks only that the dialogue/summary fields are internally
+        consistent and that no empty event is emitted.
+        """
         for shot in shots:
             if not isinstance(shot, dict):
                 continue
             shot_id = str(shot.get("shot_id", "")).strip()
-            bound = {
-                str(name).strip().lower()
-                for name in (shot.get("characters", []) or [])
-                if str(name).strip()
-            }
             events = shot.get("dialogue_events", [])
             if not isinstance(events, list):
-                raise RuntimeError(
-                    f"Shot {shot_id} dialogue_events must be a list."
-                )
+                raise RuntimeError(f"Shot {shot_id} dialogue_events must be a list.")
             expected_speakers = []
             for event in events:
                 if not isinstance(event, dict):
-                    raise RuntimeError(
-                        f"Shot {shot_id} contains a non-object dialogue event."
-                    )
-                speaker = str(event.get("speaker", "") or "").strip().lower()
+                    raise RuntimeError(f"Shot {shot_id} contains a non-object dialogue event.")
+                speaker = str(event.get("speaker", "") or "").strip()
                 text = str(event.get("text", "") or "").strip()
                 if not speaker or not text:
-                    raise RuntimeError(
-                        f"Shot {shot_id} contains an empty dialogue speaker/text."
-                    )
-                remote_delivery = str(event.get("delivery", "in_person")).strip().lower() == "remote"
-                if speaker not in allowed_names:
-                    raise RuntimeError(
-                        f"Shot {shot_id} contains unknown dialogue speaker '{event.get('speaker', '')}'."
-                    )
-                if speaker in remote_only_names and not remote_delivery:
-                    raise RuntimeError(
-                        f"Shot {shot_id} uses audio-only remote speaker '{event.get('speaker', '')}' for in-person dialogue."
-                    )
-                if speaker not in bound and not remote_delivery:
-                    raise RuntimeError(
-                        f"Shot {shot_id} has in-person dialogue speaker '{event.get('speaker', '')}' not present in its character bindings."
-                    )
-                expected_speakers.append(event["speaker"])
-
+                    raise RuntimeError(f"Shot {shot_id} contains an empty dialogue speaker/text.")
+                expected_speakers.append(speaker)
             actual_speakers = [
                 str(name).strip()
                 for name in (shot.get("speaking_characters", []) or [])
@@ -7547,7 +6559,6 @@ class QwenDirector(
                 raise RuntimeError(
                     f"Shot {shot_id} speaking_characters is inconsistent with dialogue_events."
                 )
-
             expected_speech_text = " ".join(
                 str(event.get("text", "")).strip()
                 for event in events
@@ -7591,10 +6602,8 @@ class QwenDirector(
                         continue
                     if dialogue_id in seen_ids:
                         raise ValueError(f"Duplicate source dialogue ID {dialogue_id!r} in shot batch.")
-                    delivery = str(entry.get("delivery", "in_person") or "in_person").strip().lower()
-                    if delivery not in {"in_person", "remote"}:
-                        delivery = "in_person"
-                    local[dialogue_id] = {"speaker": speaker, "text": text, "delivery": delivery}
+                    delivery = str(entry.get("delivery", "in_person") or "in_person").strip()
+                    local[dialogue_id] = {"speaker": speaker, "text": text, "delivery": delivery or "in_person"}
                     seen_ids.add(dialogue_id)
             result[scene_id] = local
         return result

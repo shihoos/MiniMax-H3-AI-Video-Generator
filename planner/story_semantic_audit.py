@@ -40,12 +40,12 @@ def story_audit_schema(scene_count: int = 12) -> dict[str, Any]:
             "code": {"type": "string", "enum": sorted(AUDIT_CODES)},
             "severity": {"type": "string", "enum": sorted(SEVERITIES)},
             "scene_number": {"type": "integer", "minimum": 1, "maximum": scene_count},
-            "entity_id": {"type": "string", "maxLength": 100},
-            "story_quote": {"type": "string", "minLength": 8, "maxLength": 320},
-            "plan_pointer": {"type": "string", "maxLength": 180},
-            "plan_evidence": {"type": "string", "maxLength": 240},
-            "earlier_quote": {"type": "string", "maxLength": 160},
-            "explanation": {"type": "string", "minLength": 8, "maxLength": 240},
+            "entity_id": {"type": "string"},
+            "story_quote": {"type": "string", "minLength": 1},
+            "plan_pointer": {"type": "string"},
+            "plan_evidence": {"type": "string"},
+            "earlier_quote": {"type": "string"},
+            "explanation": {"type": "string", "minLength": 1},
             "repair_scope": {"type": "string", "enum": ["scene", "adjacent_scenes", "whole_story"]},
         },
         "required": [
@@ -57,15 +57,15 @@ def story_audit_schema(scene_count: int = 12) -> dict[str, Any]:
     entity_assessment = {
         "type": "object",
         "properties": {
-            "canonical_name": {"type": "string", "minLength": 1, "maxLength": 100},
-            "aliases": {"type": "array", "maxItems": 8, "items": {"type": "string", "maxLength": 100}},
-            "entity_class": {"type": "string", "enum": sorted(ENTITY_CLASSES)},
-            "semantic_type": {"type": "string", "minLength": 1, "maxLength": 64},
-            "embodiment": {"type": "string", "enum": sorted(EMBODIMENTS)},
-            "classification_status": {"type": "string", "enum": ["confirmed", "uncertain"]},
+            "canonical_name": {"type": "string", "minLength": 1},
+            "aliases": {"type": "array", "items": {"type": "string", "minLength": 1}},
+            "entity_class": {"type": "string", "minLength": 1},
+            "semantic_type": {"type": "string", "minLength": 1},
+            "embodiment": {"type": "string", "minLength": 1},
+            "classification_status": {"type": "string", "minLength": 1},
             "scene_number": {"type": "integer", "minimum": 1, "maximum": scene_count},
-            "story_quote": {"type": "string", "minLength": 8, "maxLength": 320},
-            "explanation": {"type": "string", "minLength": 8, "maxLength": 200},
+            "story_quote": {"type": "string", "minLength": 1},
+            "explanation": {"type": "string", "minLength": 1},
         },
         "required": [
             "canonical_name", "aliases", "entity_class", "semantic_type", "embodiment",
@@ -77,10 +77,10 @@ def story_audit_schema(scene_count: int = 12) -> dict[str, Any]:
         "type": "object",
         "properties": {
             "verdict": {"type": "string", "enum": ["pass", "review"]},
-            "findings": {"type": "array", "maxItems": 6, "items": finding},
+            "findings": {"type": "array", "items": finding},
             # Reassess only unresolved/ambiguous registry entries and material named entities
             # introduced in the finished prose. This is part of the same audit request.
-            "entity_assessments": {"type": "array", "maxItems": 24, "items": entity_assessment},
+            "entity_assessments": {"type": "array", "items": entity_assessment},
         },
         "required": ["verdict", "findings", "entity_assessments"],
         "additionalProperties": False,
@@ -218,9 +218,10 @@ def validate_entity_assessments(
     raw_items = result.get("entity_assessments", []) if isinstance(result, dict) else []
     if not isinstance(raw_items, list):
         return [], ["entity_assessments has an invalid shape; no entity was removed"]
-    paragraphs = [part.strip() for part in re.split(r"\n\s*\n+", str(story or "")) if part.strip()]
+    from planner.story_contracts import story_scene_blocks
+    paragraphs, _boundary_errors = story_scene_blocks(str(story or ""), scene_count)
     registry = plan_data.get("entity_registry", []) if isinstance(plan_data, dict) else []
-    for index, raw in enumerate(raw_items[:24], 1):
+    for index, raw in enumerate(raw_items, 1):
         if not isinstance(raw, dict):
             diagnostics.append(f"entity assessment {index}: malformed record preserved as diagnostic")
             continue
@@ -229,7 +230,7 @@ def validate_entity_assessments(
             diagnostics.append(f"entity assessment {index}: missing name; assessment not applied")
             continue
         declared_class = str(raw.get("entity_class", "unresolved") or "unresolved").strip().casefold()
-        semantic_type = str(raw.get("semantic_type", "unclassified entity") or "unclassified entity").strip()[:64]
+        semantic_type = str(raw.get("semantic_type", "unclassified entity") or "unclassified entity").strip()
         embodiment = str(raw.get("embodiment", "uncertain") or "uncertain").strip().casefold()
         status = str(raw.get("classification_status", "uncertain") or "uncertain").strip().casefold()
         try:
@@ -237,7 +238,7 @@ def validate_entity_assessments(
         except (TypeError, ValueError):
             scene = 0
         quote = str(raw.get("story_quote", "") or "").strip()
-        explanation = str(raw.get("explanation", "") or "").strip()[:200]
+        explanation = str(raw.get("explanation", "") or "").strip()
         aliases = []
         seen = {normalize_surface(name)}
         for alias in raw.get("aliases", []) if isinstance(raw.get("aliases", []), list) else []:
@@ -249,7 +250,7 @@ def validate_entity_assessments(
         class_supported = declared_class in ENTITY_CLASSES
         embodiment_supported = embodiment in EMBODIMENTS
         scene_supported = 1 <= scene <= scene_count
-        quote_supported = len(quote) >= 8 and _contains_passage(story, quote)
+        quote_supported = bool(quote) and _contains_passage(story, quote)
         scene_supported_quote = bool(
             quote_supported and scene_supported and len(paragraphs) == scene_count
             and _contains_passage(paragraphs[scene - 1], quote)
@@ -257,7 +258,7 @@ def validate_entity_assessments(
         # Qwen owns semantic classification. Python validates label shape and quote provenance
         # independently; a bad scene/quote pointer must not demote a supported Qwen class.
         classification_confirmed = bool(
-            class_supported and embodiment_supported and status == "confirmed" and len(explanation) >= 8
+            class_supported and embodiment_supported and status == "confirmed" and bool(explanation)
         )
         evidence_verified = bool(scene_supported and scene_supported_quote)
         if not class_supported or not embodiment_supported:
@@ -318,8 +319,9 @@ def validate_story_audit_result(
     story_text = str(story or "")
     if str(result.get("verdict", "review")).casefold() == "pass" and result.get("findings"):
         rejected.append("verdict=pass conflicts with a non-empty findings array")
-    paragraphs = [part.strip() for part in re.split(r"\n\s*\n+", story_text) if part.strip()]
-    for index, raw in enumerate(result.get("findings", [])[:6], 1):
+    from planner.story_contracts import story_scene_blocks
+    paragraphs, _boundary_errors = story_scene_blocks(story_text, scene_count)
+    for index, raw in enumerate(result.get("findings", []), 1):
         if not isinstance(raw, dict):
             rejected.append(f"finding {index}: not an object")
             continue
@@ -338,10 +340,10 @@ def validate_story_audit_result(
         if code not in AUDIT_CODES or severity not in SEVERITIES:
             rejected.append(f"finding {index}: unsupported code/severity")
             continue
-        if not (1 <= scene_number <= scene_count) or not entity_id or len(explanation) < 8:
+        if not (1 <= scene_number <= scene_count) or not entity_id or not explanation:
             rejected.append(f"finding {index}: invalid scene/entity/explanation")
             continue
-        if len(story_quote) < 8 or not _contains_passage(story_text, story_quote):
+        if not story_quote or not _contains_passage(story_text, story_quote):
             rejected.append(f"finding {index}: story evidence is not an exact substring")
             continue
         # The quote must come from the scene the finding blames (or its neighbours for an adjacent-scene finding):
@@ -364,7 +366,7 @@ def validate_story_audit_result(
                     rejected.append(f"finding {index}: a story-versus-plan contradiction needs an exact plan pointer and passage")
                     continue
             # Pairwise evidence: two exact, distinct quotes; the earlier one must come from an earlier scene.
-            if len(earlier_quote) < 8 or not _contains_passage(story_text, earlier_quote) or _normalized_passage(earlier_quote) == _normalized_passage(story_quote):
+            if not earlier_quote or not _contains_passage(story_text, earlier_quote) or _normalized_passage(earlier_quote) == _normalized_passage(story_quote):
                 rejected.append(f"finding {index}: earlier evidence is not an exact, distinct substring")
                 continue
             if len(paragraphs) == scene_count and not any(

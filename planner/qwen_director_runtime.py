@@ -1922,9 +1922,17 @@ class QwenDirectorRuntimeMixin:
     def _extract_json(
         text: str,
     ) -> dict:
+        """Strictly decode one complete JSON object/array from a model reply.
+
+        A fenced block or surrounding whitespace is accepted. Partial,
+        unterminated, or trailing-garbage JSON is rejected instead of being
+        silently salvaged into a misleading incomplete payload.
+        """
         value = QwenDirectorRuntimeMixin._strip_thinking(text)
         value = re.sub(r"^```(?:json)?\s*", "", value, flags=re.IGNORECASE)
         value = re.sub(r"\s*```$", "", value).strip()
+        if not value:
+            raise RuntimeError("Qwen director returned an empty JSON response.")
 
         try:
             result = json.loads(value)
@@ -1933,45 +1941,159 @@ class QwenDirectorRuntimeMixin:
             if isinstance(result, list):
                 return {"items": result}
             raise RuntimeError("Qwen director output must be a JSON object or array.")
-        except json.JSONDecodeError:
-            pass
+        except json.JSONDecodeError as initial_error:
+            first_error = initial_error
 
-        for start_index, char in enumerate(value):
-            if char not in "{[":
+        start_index = next((index for index, char in enumerate(value) if char in "{["), -1)
+        if start_index < 0:
+            raise RuntimeError("Qwen director returned invalid JSON: no object or array found.") from first_error
+        opening = value[start_index]
+        close_char = "}" if opening == "{" else "]"
+        depth = 0
+        in_string = False
+        escaped = False
+        end_index = -1
+        for index in range(start_index, len(value)):
+            current = value[index]
+            if in_string:
+                if escaped:
+                    escaped = False
+                elif current == "\\":
+                    escaped = True
+                elif current == '"':
+                    in_string = False
                 continue
-            close_char = "}" if char == "{" else "]"
-            depth = 0
-            in_string = False
-            escaped = False
-            for index in range(start_index, len(value)):
-                current = value[index]
-                if in_string:
-                    if escaped:
-                        escaped = False
-                    elif current == "\\":
-                        escaped = True
-                    elif current == '"':
-                        in_string = False
-                    continue
-                if current == '"':
-                    in_string = True
-                    continue
-                if current == char:
-                    depth += 1
-                elif current == close_char:
-                    depth -= 1
-                    if depth == 0:
-                        candidate = value[start_index:index + 1]
-                        try:
-                            result = json.loads(candidate)
-                        except json.JSONDecodeError:
-                            break
-                        if isinstance(result, dict):
-                            return result
-                        if isinstance(result, list):
-                            return {"items": result}
+            if current == '"':
+                in_string = True
+                continue
+            if current == opening:
+                depth += 1
+            elif current == close_char:
+                depth -= 1
+                if depth == 0:
+                    end_index = index
+                    break
+        if end_index < 0:
+            raise QwenJsonTruncated(
+                "Qwen director JSON response is incomplete or unterminated "
+                f"(finish_reason not reported as length; opening {opening!r} at offset {start_index}).",
+                partial=value,
+            )
+        trailing = value[end_index + 1:].strip()
+        if trailing:
+            raise RuntimeError(
+                "Qwen director returned trailing content after the JSON value; "
+                f"refusing partial extraction ({trailing[:120]!r})."
+            )
+        candidate = value[start_index:end_index + 1]
+        try:
+            result = json.loads(candidate)
+        except json.JSONDecodeError as exc:
+            raise RuntimeError(
+                f"Qwen director returned invalid JSON ({exc.msg} at pos {exc.pos})."
+            ) from exc
+        if isinstance(result, dict):
+            return result
+        if isinstance(result, list):
+            return {"items": result}
+        raise RuntimeError("Qwen director output must be a JSON object or array.")
+
+    @classmethod
+    def _validate_json_schema(cls, payload, schema: dict, path: str = "$") -> None:
+        """Validate a decoded payload against the JSON-Schema subset used by the Director.
+
+        This catches schema-violating but syntactically valid Qwen output before
+        downstream code treats a missing field as an empty value.
+        """
+        if not isinstance(schema, dict):
+            return
+        expected_type = schema.get("type")
+        def type_ok(value, kind):
+            if kind == "object":
+                return isinstance(value, dict)
+            if kind == "array":
+                return isinstance(value, list)
+            if kind == "string":
+                return isinstance(value, str)
+            if kind == "integer":
+                return isinstance(value, int) and not isinstance(value, bool)
+            if kind == "number":
+                return isinstance(value, (int, float)) and not isinstance(value, bool)
+            if kind == "boolean":
+                return isinstance(value, bool)
+            if kind == "null":
+                return value is None
+            return True
+        if expected_type:
+            kinds = expected_type if isinstance(expected_type, list) else [expected_type]
+            if not any(type_ok(payload, kind) for kind in kinds):
+                raise RuntimeError(
+                    f"Qwen JSON schema violation at {path}: expected {expected_type}, "
+                    f"got {type(payload).__name__}."
+                )
+        if "enum" in schema and payload not in schema["enum"]:
+            raise RuntimeError(
+                f"Qwen JSON schema violation at {path}: value {payload!r} not in {schema['enum']!r}."
+            )
+        if "const" in schema and payload != schema["const"]:
+            raise RuntimeError(f"Qwen JSON schema violation at {path}: value must be {schema['const']!r}.")
+        if isinstance(payload, str):
+            if "minLength" in schema and len(payload) < int(schema["minLength"]):
+                raise RuntimeError(
+                    f"Qwen JSON schema violation at {path}: string shorter than {schema['minLength']}."
+                )
+            if "maxLength" in schema and len(payload) > int(schema["maxLength"]):
+                raise RuntimeError(
+                    f"Qwen JSON schema violation at {path}: string longer than {schema['maxLength']}."
+                )
+        if isinstance(payload, (int, float)) and not isinstance(payload, bool):
+            if "minimum" in schema and payload < schema["minimum"]:
+                raise RuntimeError(f"Qwen JSON schema violation at {path}: {payload} < minimum {schema['minimum']}.")
+            if "maximum" in schema and payload > schema["maximum"]:
+                raise RuntimeError(f"Qwen JSON schema violation at {path}: {payload} > maximum {schema['maximum']}.")
+        if isinstance(payload, list):
+            if "minItems" in schema and len(payload) < int(schema["minItems"]):
+                raise RuntimeError(
+                    f"Qwen JSON schema violation at {path}: array has {len(payload)} items; minItems={schema['minItems']}."
+                )
+            if "maxItems" in schema and len(payload) > int(schema["maxItems"]):
+                raise RuntimeError(
+                    f"Qwen JSON schema violation at {path}: array has {len(payload)} items; maxItems={schema['maxItems']}."
+                )
+            item_schema = schema.get("items")
+            if isinstance(item_schema, dict):
+                for index, item in enumerate(payload):
+                    cls._validate_json_schema(item, item_schema, f"{path}[{index}]")
+        if isinstance(payload, dict):
+            for required in schema.get("required", []) or []:
+                if required not in payload:
+                    raise RuntimeError(
+                        f"Qwen JSON schema violation at {path}: missing required property {required!r}."
+                    )
+            properties = schema.get("properties", {}) or {}
+            for key, value in payload.items():
+                if key in properties:
+                    cls._validate_json_schema(value, properties[key], f"{path}.{key}")
+                elif schema.get("additionalProperties") is False:
+                    raise RuntimeError(
+                        f"Qwen JSON schema violation at {path}: unexpected property {key!r}."
+                    )
+        for subkey in ("anyOf", "oneOf"):
+            options = schema.get(subkey)
+            if isinstance(options, list) and options:
+                failures = []
+                for option in options:
+                    try:
+                        cls._validate_json_schema(payload, option, path)
+                        failures = []
                         break
-        raise RuntimeError("Qwen director returned invalid JSON.")
+                    except RuntimeError as exc:
+                        failures.append(str(exc))
+                if failures:
+                    raise RuntimeError(
+                        f"Qwen JSON schema violation at {path}: payload matched no {subkey} option "
+                        f"({failures[0]})."
+                    )
 
     @_with_faulthandler_watchdog
     def _post_chat(
@@ -2119,6 +2241,16 @@ class QwenDirectorRuntimeMixin:
         if max_tokens <= 0:
             raise RuntimeError(
                 f"No completion budget remains for {call_name}."
+            )
+        required_completion = (
+            min(int(minimum_completion), int(max_completion))
+            if max_completion is not None else int(minimum_completion)
+        )
+        if int(max_tokens) < required_completion:
+            raise RuntimeError(
+                f"Qwen Director preflight failed for {call_name}: effective completion budget "
+                f"{max_tokens} is below the required minimum {required_completion} "
+                f"(prompt_tokens={preflight_prompt_tokens} context={int(DIRECTOR_VLLM_MAX_MODEL_LEN)})."
             )
 
         print(
@@ -2301,12 +2433,27 @@ class QwenDirectorRuntimeMixin:
         ):
             content = self._strip_thinking(content)
 
-        parsed = self._extract_json(content)
+        try:
+            parsed = self._extract_json(content)
+        except QwenJsonTruncated:
+            raise
+        except RuntimeError as exc:
+            raise RuntimeError(
+                f"Qwen JSON decode failed for {call_name} "
+                f"(finish_reason={finish_reason or 'unknown'}, completion_tokens={completion_tokens}): {exc}"
+            ) from exc
 
         if not parsed:
             raise RuntimeError(
                 f"Qwen returned an empty JSON object for {call_name}."
             )
+        if response_schema is not None:
+            try:
+                self._validate_json_schema(parsed, response_schema)
+            except RuntimeError as exc:
+                raise RuntimeError(
+                    f"Qwen response for {call_name} did not match the requested JSON schema: {exc}"
+                ) from exc
 
         if cache_key is not None:
             self._cache_write(

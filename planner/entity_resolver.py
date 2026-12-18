@@ -236,13 +236,7 @@ class EntityResolver:
         return aliases
 
     @classmethod
-    def build_character_alias_map(cls, characters) -> dict[str, str]:
-        """Build a deterministic semantic alias map from approved character payloads.
-
-        Generic labels are never canonical identities. They may be aliases only for
-        an already-grounded relational character, and only when exactly one owner
-        claims the alias.
-        """
+    def _character_payloads(cls, characters) -> list[dict]:
         payloads = []
         for item in characters or []:
             if isinstance(item, dict):
@@ -254,57 +248,52 @@ class EntityResolver:
                     continue
                 if isinstance(value, dict):
                     payloads.append(value)
+        return payloads
 
-        named_names = []
-        relational_names = []
-        descriptive_names = []
+    @classmethod
+    def build_character_alias_map(cls, characters) -> dict[str, str]:
+        """Build an alias map from the approved character payloads.
+
+        Every canonical character name is retained exactly as the authoritative
+        roster authored it; Qwen semantic aliases are trusted except for bare
+        pronouns, which are structurally ambiguous and can never bind an identity.
+        """
+        payloads = cls._character_payloads(characters)
+        canonical_names: list[str] = []
         semantic_alias_owners: dict[str, set[str]] = {}
 
         for item in payloads:
             name = str(item.get("name", "") or "").strip()
             if not name:
                 continue
-            profile = item.get("identity_profile") if isinstance(item.get("identity_profile"), dict) else {}
-            identity_type = str(
-                item.get("identity_type", profile.get("identity_type", "named_character"))
-                or "named_character"
-            ).strip().lower()
             normalized_name = cls.normalize(name)
-            is_relational = identity_type == "relational_character"
-            is_descriptive = identity_type == "descriptive_character"
-            if is_relational:
-                relational_names.append(name)
-            elif is_descriptive:
-                descriptive_names.append(name)
-            elif normalized_name not in cls.GENERIC_ROLE_ALIASES and normalized_name not in cls.GENERIC_REFERENCES:
-                named_names.append(name)
-            else:
+            if not normalized_name:
                 continue
+            if normalized_name not in {cls.normalize(value) for value in canonical_names}:
+                canonical_names.append(name)
 
-            raw_aliases = item.get("semantic_aliases")
-            if raw_aliases is None:
-                raw_aliases = profile.get("semantic_aliases", [])
-            if isinstance(raw_aliases, str):
-                raw_aliases = [raw_aliases]
-            for raw_alias in raw_aliases or []:
+            profile = item.get("identity_profile") if isinstance(item.get("identity_profile"), dict) else {}
+            raw_aliases = []
+            for source in (
+                item.get("semantic_aliases"),
+                profile.get("semantic_aliases"),
+                item.get("aliases"),
+            ):
+                if source is None:
+                    continue
+                if isinstance(source, str):
+                    raw_aliases.append(source)
+                elif isinstance(source, (list, tuple, set)):
+                    raw_aliases.extend(source)
+            for raw_alias in raw_aliases:
                 alias = cls.normalize(str(raw_alias or ""))
                 if not alias or alias == normalized_name:
                     continue
                 if alias in cls.PRONOUNS:
                     continue
-                generic_surface = cls.generic_role_surface(alias)
-                if not cls.is_safe_semantic_reference(alias) and not ((is_relational or is_descriptive) and generic_surface):
-                    continue
-                if generic_surface and not (is_relational or is_descriptive):
-                    continue
                 semantic_alias_owners.setdefault(alias, set()).add(normalized_name)
 
-        aliases = cls.build_alias_map(named_names)
-        for name in [*relational_names, *descriptive_names]:
-            normalized = cls.normalize(name)
-            if normalized:
-                aliases[normalized] = normalized
-
+        aliases = cls.build_alias_map(canonical_names)
         for alias, owners in semantic_alias_owners.items():
             if len(owners) != 1:
                 continue
@@ -313,6 +302,90 @@ class EntityResolver:
             if existing is None or existing == owner:
                 aliases[alias] = owner
         return aliases
+
+    @classmethod
+    def character_display_alias_map(cls, characters) -> dict[str, str]:
+        """Return normalized alias -> canonical display spelling for a roster."""
+        payloads = cls._character_payloads(characters)
+        display_by_norm: dict[str, str] = {}
+        for item in payloads:
+            name = str(item.get("name", "") or "").strip()
+            key = cls.normalize(name)
+            if key and key not in display_by_norm:
+                display_by_norm[key] = name
+        alias_map = cls.build_character_alias_map(payloads)
+        result: dict[str, str] = {}
+        for alias, canonical in alias_map.items():
+            result[alias] = display_by_norm.get(canonical, canonical)
+        # Preserve the exact canonical display spelling as the primary key.
+        for key, display in display_by_norm.items():
+            result[key] = display
+        return result
+
+    @classmethod
+    def character_identity_index(cls, characters) -> dict[str, object]:
+        """Build normalized lookup tables for canonical names, aliases and character IDs."""
+        payloads = cls._character_payloads(characters)
+        by_display: dict[str, dict] = {}
+        by_key: dict[str, dict] = {}
+        for item in payloads:
+            name = str(item.get("name", "") or "").strip()
+            if not name:
+                continue
+            key = cls.normalize(name)
+            by_display[key] = item
+            by_key.setdefault(key, item)
+            character_id = str(item.get("character_id", "") or item.get("id", "") or "").strip()
+            if character_id:
+                by_key.setdefault(cls.normalize(character_id), item)
+                by_key.setdefault(character_id, item)
+        alias_map = cls.character_display_alias_map(payloads)
+        for alias, display in alias_map.items():
+            item = by_display.get(cls.normalize(display))
+            if item is not None:
+                by_key.setdefault(alias, item)
+        return {"by_key": by_key, "by_display": by_display, "alias_map": alias_map}
+
+    @classmethod
+    def resolve_character_item(cls, value, characters):
+        """Resolve an ID, canonical name or alias to its character payload."""
+        text = str(value or "").strip()
+        if not text:
+            return None
+        index = cls.character_identity_index(characters)
+        by_key = index["by_key"]
+        for candidate in (text, cls.normalize(text), cls.normalize(cls.strip_honorific(text))):
+            if candidate in by_key:
+                return by_key[candidate]
+            if candidate in {str(k) for k in by_key if str(k).isupper()}:
+                return by_key[candidate]
+        # Exact original character_id comparison (case-sensitive IDs).
+        for item in cls._character_payloads(characters):
+            cid = str(item.get("character_id", "") or item.get("id", "") or "").strip()
+            if cid and cid == text:
+                return item
+        return None
+
+    @classmethod
+    def resolve_character_name(cls, value, characters, alias_map: dict[str, str] | None = None) -> str | None:
+        """Resolve a surface string to a canonical roster display name, else None."""
+        text = str(value or "").strip()
+        if not text:
+            return None
+        item = cls.resolve_character_item(text, characters)
+        if item is not None:
+            return str(item.get("name", "") or "").strip() or None
+        aliases = alias_map if alias_map is not None else cls.character_display_alias_map(characters)
+        key = cls.normalize(text)
+        resolved = aliases.get(key)
+        if resolved:
+            return resolved
+        titleless = cls.normalize(cls.strip_honorific(text))
+        if titleless:
+            resolved = aliases.get(titleless)
+            if resolved:
+                return resolved
+        return None
 
     @classmethod
     def contextual_generic_alias(

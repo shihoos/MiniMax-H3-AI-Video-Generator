@@ -4,6 +4,50 @@ from dataclasses import dataclass
 from typing import Any
 
 
+IN_PERSON_DELIVERIES = {"in_person", "on_screen", "onscreen", "visible", "live"}
+DELIVERY_ALIASES = {
+    "in-person": "in_person",
+    "in person": "in_person",
+    "onscreen": "in_person",
+    "on_screen": "in_person",
+    "visible": "in_person",
+    "live": "in_person",
+    "off_screen": "remote",
+    "offscreen": "remote",
+    "off-screen": "remote",
+    "voice_over": "voice_over",
+    "voiceover": "voice_over",
+    "radio": "remote",
+    "intercom": "remote",
+    "phone": "remote",
+    "hologram": "remote",
+    "recording": "recorded",
+    "recorded": "recorded",
+    "playback": "recorded",
+    "inner_monologue": "inner_monologue",
+    "internal": "inner_monologue",
+}
+
+
+def normalize_delivery(value: Any) -> str:
+    """Normalize a Qwen-authored delivery label without discarding unknown values."""
+    raw = str(value or "in_person").strip()
+    if not raw:
+        return "in_person"
+    key = raw.casefold().replace(" ", "_")
+    if key in {"in_person"}:
+        return "in_person"
+    aliased = DELIVERY_ALIASES.get(key) or DELIVERY_ALIASES.get(raw.casefold())
+    if aliased:
+        return aliased
+    return key
+
+
+def is_remote_delivery(value: Any) -> bool:
+    """True when a typed delivery describes non-in-person/audio-only speech."""
+    return normalize_delivery(value) not in IN_PERSON_DELIVERIES
+
+
 @dataclass
 class DialogueEvent:
     """Production-owned dialogue event.
@@ -25,6 +69,10 @@ class DialogueEvent:
     expected_duration_ms: int | None = None
     duration_source: str = "wpm_estimate"
     delivery: str = "in_person"
+    delivery_channel: str = ""
+    quote_id: int | None = None
+    source_start: int | None = None
+    source_end: int | None = None
 
     def __post_init__(self) -> None:
         self.dialogue_id = str(self.dialogue_id or "").strip()
@@ -56,9 +104,15 @@ class DialogueEvent:
             if self.expected_duration_ms <= 0:
                 raise ValueError("expected_duration_ms must be greater than zero.")
         self.duration_source = str(self.duration_source or "wpm_estimate").strip()
-        self.delivery = str(self.delivery or "in_person").strip().lower()
-        if self.delivery not in {"in_person", "remote"}:
-            raise ValueError("delivery must be either 'in_person' or 'remote'.")
+        self.delivery = normalize_delivery(self.delivery)
+        self.delivery_channel = str(self.delivery_channel or "").strip()
+        for name in ("quote_id", "source_start", "source_end"):
+            value = getattr(self, name)
+            if value is not None:
+                try:
+                    setattr(self, name, int(value))
+                except (TypeError, ValueError):
+                    setattr(self, name, None)
 
     @property
     def duration_seconds(self) -> float:
@@ -79,6 +133,10 @@ class DialogueEvent:
             "expected_duration_ms": self.expected_duration_ms,
             "duration_source": self.duration_source,
             "delivery": self.delivery,
+            "delivery_channel": self.delivery_channel,
+            "quote_id": self.quote_id,
+            "source_start": self.source_start,
+            "source_end": self.source_end,
         }
 
     @staticmethod
@@ -90,7 +148,11 @@ class DialogueEvent:
                 "text": {"type": "string"},
                 "continues_from_previous_shot": {"type": "boolean"},
                 "continues_to_next_shot": {"type": "boolean"},
-                "delivery": {"type": "string", "enum": ["in_person", "remote"]},
+                "delivery": {"type": "string", "minLength": 1},
+                "delivery_channel": {"type": "string"},
+                "quote_id": {"type": "integer"},
+                "source_start": {"type": "integer"},
+                "source_end": {"type": "integer"},
             },
             "required": [
                 "speaker",

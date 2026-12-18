@@ -9,8 +9,9 @@ from pipeline.dialogue_duration import (
     DialogueDurationProvider,
     ExplicitOrWPMDurationProvider,
 )
-from schemas.dialogue import DialogueEvent
+from schemas.dialogue import DialogueEvent, is_remote_delivery, normalize_delivery
 from planner.config import H3_FPS, H3_FRAMES_PER_SHOT
+from planner.entity_resolver import EntityResolver
 
 
 class DialogueTimeline:
@@ -44,6 +45,18 @@ class DialogueTimeline:
             for c in self.characters
             if isinstance(c, dict) and self._norm(c.get("name", ""))
         }
+        for c in self.characters:
+            if not isinstance(c, dict):
+                continue
+            for key in (
+                c.get("name", ""),
+                c.get("character_id", ""),
+                *(c.get("aliases", []) or []),
+                *(c.get("semantic_aliases", []) or []),
+            ):
+                normalized = self._norm(key)
+                if normalized:
+                    self._by_name.setdefault(normalized, c)
         self._by_id = {
             str(c.get("character_id", "")).strip(): c
             for c in self.characters
@@ -178,7 +191,30 @@ class DialogueTimeline:
             return normalized
         return DialogueTimeline._legacy_events(shot)
 
-    def _resolve_speaker(self, name_or_id: str, shot_characters: list[str], *, allow_unbound: bool = False) -> dict:
+    def _identity_keys(self, value: str) -> set[str]:
+        keys = {self._norm(value)} if self._norm(value) else set()
+        item = self._by_name.get(self._norm(value))
+        if item is None:
+            item = self._by_id.get(str(value or "").strip())
+        if isinstance(item, dict):
+            for field in (
+                "name", "character_id", "id",
+                *(item.get("aliases", []) or []),
+                *(item.get("semantic_aliases", []) or []),
+            ):
+                normalized = self._norm(field)
+                if normalized:
+                    keys.add(normalized)
+        return keys
+
+    def _resolve_speaker(
+        self,
+        name_or_id: str,
+        shot_characters: list[str],
+        *,
+        allow_unbound: bool = False,
+        delivery: str = "in_person",
+    ) -> dict:
         key = self._norm(name_or_id)
         if key in self._by_name:
             candidate = self._by_name[key]
@@ -186,15 +222,28 @@ class DialogueTimeline:
             candidate = self._by_id[str(name_or_id).strip()]
         else:
             candidate = None
-            for name in shot_characters:
-                if self._norm(name) == key:
-                    candidate = self._by_name.get(key)
-                    break
         if candidate is None:
-            raise ValueError(f"Unknown dialogue speaker: {name_or_id!r}")
+            if not allow_unbound:
+                raise ValueError(f"Unknown dialogue speaker: {name_or_id!r}")
+            # Preserve Qwen-attributed dialogue whose speaker is outside the
+            # visual roster (remote voice, system, or unrostered speaker). It is
+            # represented as a dialogue-only identity rather than dropped.
+            raw = str(name_or_id or "").strip()
+            prefix = "remote_voice" if is_remote_delivery(delivery) else "unrostered_voice"
+            digest = hashlib.sha1(self._norm(raw).encode("utf-8")).hexdigest()[:10]
+            return {
+                "character_id": f"{prefix}_{digest}",
+                "name": raw,
+                "aliases": [],
+                "semantic_aliases": [],
+                "dialogue_only": True,
+            }
         if shot_characters and not allow_unbound:
-            allowed = {self._norm(v) for v in shot_characters}
-            if self._norm(candidate.get("name", "")) not in allowed:
+            target_keys = self._identity_keys(str(candidate.get("name", "")))
+            allowed: set[str] = set()
+            for value in shot_characters:
+                allowed |= self._identity_keys(str(value))
+            if not (target_keys & allowed):
                 raise ValueError(
                     f"Speaker {candidate.get('name', '')!r} is not bound to this shot."
                 )
@@ -235,11 +284,13 @@ class DialogueTimeline:
         count = len(raw_events)
 
         for index, raw in enumerate(raw_events, start=1):
-            remote_delivery = str(raw.get("delivery", "in_person")).strip().lower() == "remote"
+            delivery = normalize_delivery(raw.get("delivery", "in_person"))
+            remote_delivery = is_remote_delivery(delivery)
             speaker = self._resolve_speaker(
                 str(raw.get("speaker", "")).strip(),
                 shot_characters,
-                allow_unbound=remote_delivery,
+                allow_unbound=True,
+                delivery=delivery,
             )
             text = str(raw.get("text", ""))
             if not text.strip():
@@ -385,7 +436,7 @@ class DialogueTimeline:
                     else None
                 ),
                 duration_source=estimate.source,
-                delivery="remote" if remote_delivery else "in_person",
+                delivery=delivery,
             )
             events.append(event)
             cursor = end + post
@@ -489,7 +540,7 @@ class DialogueTimeline:
             if not isinstance(shot, dict):
                 continue
             for event in (shot.get("dialogue_events", []) or []):
-                if not isinstance(event, dict) or str(event.get("delivery", "in_person")).strip().lower() != "remote":
+                if not isinstance(event, dict):
                     continue
                 name = str(event.get("speaker", "") or event.get("speaker_name", "") or "").strip()
                 key = self._norm(name)
@@ -497,12 +548,14 @@ class DialogueTimeline:
                     continue
                 digest = hashlib.sha1(key.encode("utf-8")).hexdigest()[:10]
                 slug = re.sub(r"[^a-z0-9]+", "_", key).strip("_")[:32] or "voice"
-                speaker_id = f"remote_voice_{slug}_{digest}"
+                remote = is_remote_delivery(event.get("delivery", "in_person"))
+                speaker_id = f"{'remote' if remote else 'unrostered'}_voice_{slug}_{digest}"
                 candidate = {
                     "character_id": speaker_id,
                     "name": name,
-                    "role": "remote_dialogue_source",
-                    "description": "Audio-only source for explicitly remote dialogue; not a visible character.",
+                    "role": "remote_dialogue_source" if remote else "unrostered_dialogue_source",
+                    "description": ("Audio-only source for explicitly remote dialogue; not a visible character."
+                                    if remote else "Qwen-attributed dialogue source outside the visible roster."),
                 }
                 self._by_name[key] = candidate
                 self._by_id[speaker_id] = candidate
