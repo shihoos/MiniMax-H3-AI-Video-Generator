@@ -530,11 +530,21 @@ def _validate_single_pass_story_writer(runtime: dict) -> None:
     if int(contract.get("target_words", 0) or 0) != int(contract.get("scene_count", 0) or 0) * int(contract.get("words_per_scene", 0) or 0):
         raise RuntimeError("Story target must equal scene count multiplied by per-scene guidance.")
 
-    director_path = ROOT / "planner/qwen_director.py"
-    director_source = director_path.read_text(encoding="utf-8")
-    tree = ast.parse(director_source, filename=str(director_path))
+    director_paths = sorted((ROOT / "planner").glob("qwen_director*.py"))
+    trees = []
+    for path in director_paths:
+        source = path.read_text(encoding="utf-8")
+        trees.append(ast.parse(source, filename=str(path)))
+
     def _method(name: str):
-        return next((n for n in ast.walk(tree) if isinstance(n, ast.FunctionDef) and n.name == name), None)
+        for tree in trees:
+            found = next(
+                (n for n in ast.walk(tree) if isinstance(n, ast.FunctionDef) and n.name == name),
+                None,
+            )
+            if found is not None:
+                return found
+        return None
 
     author = _method("_generate_story_once_impl")
     part = _method("_author_write_part")

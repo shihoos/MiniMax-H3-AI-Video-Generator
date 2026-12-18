@@ -1990,6 +1990,7 @@ def test_story_completion_contract_reports_an_unresolved_final_hook_as_a_warning
 def test_story_pipeline_uses_two_bounded_stages_and_only_conditional_revisions():
     from planner.config import STORY_ARCHITECT_REVISION_RETRIES, STORY_AUTHOR_REVISION_RETRIES
     source = (ROOT / "planner/qwen_director.py").read_text(encoding="utf-8")
+    story_source = (ROOT / "planner/qwen_director_story.py").read_text(encoding="utf-8")
     generate_start = source.index("story_blueprint = self._generate_story_blueprint(", source.index("def generate("))
     normal_path_end = source.index("# PASS 1B: deterministic production foundation", generate_start)
     normal_path = source[generate_start:normal_path_end]
@@ -2001,17 +2002,24 @@ def test_story_pipeline_uses_two_bounded_stages_and_only_conditional_revisions()
             "Author must receive the validated Architect blueprint and CAST line")
     _assert(STORY_ARCHITECT_REVISION_RETRIES == 1 and STORY_AUTHOR_REVISION_RETRIES == 1,
             "production policy must allow at most one conditional revision for each hard-gated stage")
-    architect_wrapper = source[source.index("def _generate_story_blueprint("):source.index("def _generate_story_blueprint_attempt(")]
-    author_wrapper = source[source.index("def _run_author_with_one_revision("):source.index("@staticmethod\n    def _story_expansion_user")]
+    architect_wrapper = story_source[story_source.index("def _generate_story_blueprint("):story_source.index("def _generate_story_blueprint_attempt(")]
+    author_wrapper = story_source[story_source.index("def _run_author_with_one_revision("):story_source.index("@staticmethod\n    def _story_expansion_user")]
     _assert("range(int(STORY_ARCHITECT_REVISION_RETRIES) + 1)" in architect_wrapper
             and "except self._BlueprintRejected" in architect_wrapper,
             "Architect revision must be conditional on a returned blueprint being rejected by its hard gate")
     _assert("STORY_AUTHOR_REVISION_RETRIES" in author_wrapper and "_last_story_draft" in author_wrapper
             and "StoryTruncated" in author_wrapper and "vLLM request failed" in author_wrapper,
             "Author revision must require a returned draft and exclude truncation/transport failures")
-    _assert("_story_single_call_system" not in source and "single_call=True" not in source,
+    combined_source = "\n".join(
+        (ROOT / "planner" / name).read_text(encoding="utf-8")
+        for name in (
+            "qwen_director.py", "qwen_director_story.py", "qwen_director_repair.py",
+            "qwen_director_shots.py", "qwen_director_dialogue.py", "qwen_director_critic.py",
+        )
+    )
+    _assert("_story_single_call_system" not in combined_source and "single_call=True" not in combined_source,
             "combined thinking/write call must not remain")
-    _assert("_rescue_short_scenes" not in source, "no rescue calls may exist")
+    _assert("_rescue_short_scenes" not in combined_source, "no rescue calls may exist")
     _assert("_repair_story_if_needed(" not in normal_path and "story_repair_pass" not in normal_path,
             "normal path must not perform a separate repair stage")
     _assert("_resample_for_audit(" not in normal_path and "_pairwise_story_judgment(" not in normal_path,
@@ -2019,9 +2027,9 @@ def test_story_pipeline_uses_two_bounded_stages_and_only_conditional_revisions()
     runtime_source = (ROOT / "planner/qwen_director_runtime.py").read_text(encoding="utf-8")
     _assert("candidates: int = 1" in runtime_source and "H3_STORY_WRITER_SAMPLES" not in runtime_source
             and "_h3_pick_best_story" not in runtime_source
-            and "candidates=" not in (ROOT / "planner/qwen_director.py").read_text(encoding="utf-8").split("def _generate_story_once_impl")[1].split("def ")[0],
+            and "candidates=" not in story_source.split("def _generate_story_once_impl")[1].split("def ")[0],
             "each Author attempt must return one completion, not fan out and rank multiple stories")
-    _assert("_revise_story_once" not in source and "story_revision_pass" not in source,
+    _assert("_revise_story_once" not in combined_source and "story_revision_pass" not in combined_source,
             "legacy unbounded revision paths must remain absent")
 
 
@@ -2631,7 +2639,13 @@ def test_declared_emergency_oxygen_canister_is_not_a_person_name():
 
 
 def test_studio_progress_uses_real_director_stages_not_generic_heartbeat():
-    director_source = (ROOT / "planner/qwen_director.py").read_text(encoding="utf-8")
+    director_source = "\n".join(
+        (ROOT / "planner" / name).read_text(encoding="utf-8")
+        for name in (
+            "qwen_director.py", "qwen_director_shots.py", "qwen_director_repair.py",
+            "qwen_director_dialogue.py", "qwen_director_critic.py",
+        )
+    )
     ui_source = (ROOT / "ui/storyboard_gradio.py").read_text(encoding="utf-8")
     for stage in ("Architect", "Author", "Character extraction", "Shot planning"):
         _assert(f'"{stage}"' in director_source,
@@ -2651,7 +2665,13 @@ def test_shot_batching_tries_four_scenes_without_exceeding_completion_cap():
     budget = QwenDirector._shot_batch_completion_budget(4)
     _assert(budget <= DIRECTOR_MAX_TOKENS and budget >= 350 * DIRECTOR_SHOTS_PER_SCENE * 4,
             f"four-scene shot batch must fit the global completion ceiling, got {budget}")
-    source = (ROOT / "planner/qwen_director.py").read_text(encoding="utf-8")
+    source = "\n".join(
+        (ROOT / "planner" / name).read_text(encoding="utf-8")
+        for name in (
+            "qwen_director.py", "qwen_director_shots.py", "qwen_director_repair.py",
+            "qwen_director_dialogue.py", "qwen_director_critic.py",
+        )
+    )
     _assert("batch_context_fits = False" in source and "if len(batch_scenes) == 1" in source
             and "batch_scenes = batch_scenes[:-1]" in source,
             "exact context preflight must shrink an oversized four-scene batch rather than risk truncation")
@@ -2719,7 +2739,10 @@ def test_author_prompt_scene_budget_and_architect_reasoning_budgets_are_trace_al
         STORY_WORDS_PER_SCENE,
         STORY_WRITER_WORDS_PER_SCENE,
     )
-    source = (ROOT / "planner/qwen_director.py").read_text(encoding="utf-8")
+    source = "\n".join(
+        (ROOT / "planner" / name).read_text(encoding="utf-8")
+        for name in ("qwen_director.py", "qwen_director_repair.py")
+    )
     _assert(
         DIRECTOR_STORY_PLAN_THINKING_BUDGET == 1280
         and STORY_WRITER_WORDS_PER_SCENE >= STORY_WORDS_PER_SCENE,
@@ -2763,11 +2786,13 @@ def test_camera_vocabulary_is_enforced_and_aliases_are_normalized():
     _assert(all(item["camera_movement"] in CAMERA_MOVEMENT_OPTIONS for item in sanitized), "sanitizer emitted illegal camera movement")
 
 
-def test_duplicate_adjacent_scene_block_is_cleaned_without_retry_and_isolated_repetition_is_advisory():
+def test_duplicate_adjacent_scene_block_is_a_hard_gate_without_prose_rewriting():
     from planner.qwen_director import QwenDirector
     director = QwenDirector.__new__(QwenDirector)
     director._last_story_contract_warnings = []
     director._last_story_quality_warnings = []
+    _assert(not hasattr(director, "_remove_repeated_adjacent_scene_block"),
+            "Python must not rewrite/delete prose blocks from a returned draft")
     paragraphs = _story_test_paragraphs(125)
     copied = (
         "The emergency exit remained blocked by frozen debris across the station. "
@@ -2776,22 +2801,18 @@ def test_duplicate_adjacent_scene_block_is_cleaned_without_retry_and_isolated_re
         "The storm had passed, leaving the station silent beneath the snow. "
         "She understood that the choice had cost her any chance of returning home."
     )
-    paragraphs[9] += " " + copied
+    paragraphs[9] = "Elara reached the emergency exit. " + copied
     paragraphs[10] = "Elara reached the emergency exit. " + copied + " The control lights faded beyond the sealed door."
+    source = "\n\n".join(paragraphs)
+    errors = director._story_hard_quality_errors(source, None, "")
+    _assert(any("near-duplicate scene blocks" in str(error) for error in errors),
+            f"a copied adjacent scene must be rejected by the hard duplicate gate: {errors!r}")
     isolated = "The white station lights flickered above the empty harbor archive."
+    paragraphs = _story_test_paragraphs(125)
     paragraphs[0] += " " + isolated
     paragraphs[1] += " " + isolated
-    source = "\n\n".join(paragraphs)
-    cleaned, events = director._remove_repeated_adjacent_scene_block(source, minimum_words=1400)
-    count = len(re.findall(r"\b[\w'’-]+\b", cleaned))
-    scenes = [part for part in re.split(r"\n\s*\n+", cleaned) if part.strip()]
-    _assert(len(scenes) == 12, "duplicate-block cleanup must preserve all twelve scene paragraphs")
-    _assert(count >= 1400, f"duplicate-block cleanup must preserve the hard story floor, got {count}")
-    _assert(any("5 sentences" in event and "scene 11" in event for event in events),
-            f"the exact copied five-sentence block should be removed deterministically: {events!r}")
-    _assert(copied not in scenes[10], "the later scene must not retain the copied passage")
-    errors = director._story_hard_quality_errors(cleaned, None, "")
-    _assert(not errors, f"an isolated exact sentence repetition must not fail the one-pass draft: {errors!r}")
+    isolated_errors = director._story_hard_quality_errors("\n\n".join(paragraphs), None, "")
+    _assert(not isolated_errors, f"an isolated exact sentence repetition must not fail the draft: {isolated_errors!r}")
 
 
 def test_story_run_diagnostics_and_rejected_draft_are_in_trace_bundle():
@@ -4285,7 +4306,10 @@ def test_fate_repair_preserves_non_fate_state_events_and_canonical_cast_identity
     from planner.qwen_director import QwenDirector
     director = QwenDirector.__new__(QwenDirector)
     # The patch response contract is tested separately; this guards the deterministic policy markers that route it.
-    source = (ROOT / "planner/qwen_director.py").read_text(encoding="utf-8")
+    source = "\n".join(
+        (ROOT / "planner" / name).read_text(encoding="utf-8")
+        for name in ("qwen_director.py", "qwen_director_repair.py")
+    )
     _assert("Fate repair modified unrelated state_events item" in source,
             "fate repair must reject edits to unrelated ledger entries")
     _assert("Fate repair changed locked CAST field" in source,
@@ -4996,7 +5020,7 @@ def main():
         test_fate_repair_preserves_non_fate_state_events_and_canonical_cast_identity,
         test_second_real_failure_surnames_call_signs_final_cause_and_connectors,
         test_third_real_failure_semantic_handoffs_block_and_death_scene_is_kept,
-        test_duplicate_adjacent_scene_block_is_cleaned_without_retry_and_isolated_repetition_is_advisory,
+        test_duplicate_adjacent_scene_block_is_a_hard_gate_without_prose_rewriting,
         test_story_run_diagnostics_and_rejected_draft_are_in_trace_bundle,
         test_successful_architect_plan_uses_one_native_bounded_thinking_call,
         test_structured_architect_json_round_trips_through_every_contract,
