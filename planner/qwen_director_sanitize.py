@@ -416,43 +416,56 @@ class QwenDirectorSanitizeMixin:
             seen_selected: set[str] = set()
             unresolved_scene_characters = []
             payload_roster = [item for item in (roster or []) if isinstance(item, dict)]
+            payload_by_id = {
+                EntityResolver.normalize(item.get("character_id")): item
+                for item in payload_roster
+                if str(item.get("character_id", "") or "").strip()
+            }
             raw_ids = self._coerce_list(value.get("character_ids", []))
-            for cid in raw_ids:
-                resolved_item = EntityResolver.resolve_character_item(cid, payload_roster) if payload_roster else None
-                if not isinstance(resolved_item, dict):
-                    unresolved_scene_characters.append(str(cid))
-                    continue
-                resolved = str(resolved_item.get("name", "") or "").strip()
-                resolved_id = str(resolved_item.get("character_id", "") or "").strip()
-                if not resolved or not resolved_id:
-                    unresolved_scene_characters.append(str(cid))
-                    continue
-                key = EntityResolver.normalize(resolved_id)
-                if key in seen_selected:
-                    continue
-                seen_selected.add(key)
-                selected.append(resolved)
-                selected_ids.append(resolved_id)
-            for name in self._coerce_list(value.get("characters", [])):
-                resolved = EntityResolver.resolve_character_name(
-                    name,
-                    roster,
-                    alias_map=alias_map,
-                )
-                if not resolved:
-                    if raw_ids:
+            if payload_roster:
+                # Live Qwen path: stable character_id is the only identity source.
+                for cid in raw_ids:
+                    resolved_item = payload_by_id.get(EntityResolver.normalize(cid))
+                    if not isinstance(resolved_item, dict):
+                        unresolved_scene_characters.append(str(cid))
+                        continue
+                    resolved = str(resolved_item.get("name", "") or "").strip()
+                    resolved_id = str(resolved_item.get("character_id", "") or "").strip()
+                    if not resolved or not resolved_id:
+                        unresolved_scene_characters.append(str(cid))
+                        continue
+                    key = EntityResolver.normalize(resolved_id)
+                    if key in seen_selected:
+                        continue
+                    seen_selected.add(key)
+                    selected.append(resolved)
+                    selected_ids.append(resolved_id)
+                selected_names = {EntityResolver.normalize(name) for name in selected}
+                for name in self._coerce_list(value.get("characters", [])):
+                    key = EntityResolver.normalize(name)
+                    if key and key in selected_names:
                         continue
                     unresolved_scene_characters.append(str(name))
-                    continue
-                resolved_item = EntityResolver.resolve_character_item(resolved, payload_roster) if payload_roster else None
-                resolved_id = str((resolved_item or {}).get("character_id", "") or "").strip()
-                key = EntityResolver.normalize(resolved_id or resolved)
-                if key in seen_selected:
-                    continue
-                seen_selected.add(key)
-                selected.append(resolved)
-                if resolved_id:
-                    selected_ids.append(resolved_id)
+            else:
+                # Legacy non-Qwen roster path: display names only, never synthesized IDs.
+                for name in self._coerce_list(value.get("characters", [])):
+                    resolved = EntityResolver.resolve_character_name(
+                        name,
+                        roster,
+                        alias_map=alias_map,
+                    )
+                    if not resolved:
+                        unresolved_scene_characters.append(str(name))
+                        continue
+                    key = EntityResolver.normalize(resolved)
+                    if key in seen_selected:
+                        continue
+                    seen_selected.add(key)
+                    selected.append(resolved)
+                for cid in raw_ids:
+                    if not str(cid).strip():
+                        continue
+                    unresolved_scene_characters.append(str(cid))
             if unresolved_scene_characters:
                 raise RuntimeError(
                     f"Scene {index} contains unresolved character reference(s): {', '.join(unresolved_scene_characters)}."
@@ -744,89 +757,94 @@ class QwenDirectorSanitizeMixin:
                 _value, _status = _normalizer(str(candidate.get(_field, "") or "").strip())
                 candidate[_field] = _value
 
-            # Character binding resolves Qwen's supplied references against the
-            # approved roster through the canonical alias map. No scene-cast
-            # inheritance, lexical inference, or fixed-size truncation occurs.
+            # Character binding requires Qwen-authored stable character_ids in the live
+            # payload path. Python never converts display names or aliases into IDs.
             selected_characters: list[str] = []
             selected_character_ids: list[str] = []
             seen_characters: set[str] = set()
             payload_roster = [item for item in (character_payloads or []) if isinstance(item, dict)]
+            payload_by_id = {
+                EntityResolver.normalize(item.get("character_id")): item
+                for item in payload_roster
+                if str(item.get("character_id", "") or "").strip()
+            }
             unresolved_characters = []
             raw_ids = candidate.get("character_ids", [])
             if isinstance(raw_ids, str):
                 raw_ids = [raw_ids]
             if not isinstance(raw_ids, (list, tuple, set)):
                 raw_ids = []
-            for cid in raw_ids:
-                resolved_item = EntityResolver.resolve_character_item(cid, payload_roster) if payload_roster else None
-                if not isinstance(resolved_item, dict):
-                    unresolved_characters.append(str(cid))
-                    continue
-                resolved = str(resolved_item.get("name", "") or "").strip()
-                resolved_id = str(resolved_item.get("character_id", "") or "").strip()
-                if not resolved or not resolved_id:
-                    unresolved_characters.append(str(cid))
-                    continue
-                key = EntityResolver.normalize(resolved_id)
-                if key in seen_characters:
-                    continue
-                seen_characters.add(key)
-                selected_characters.append(resolved)
-                selected_character_ids.append(resolved_id)
             raw_characters = candidate.get("characters", [])
             if isinstance(raw_characters, str):
                 raw_characters = [raw_characters]
             if not isinstance(raw_characters, (list, tuple, set)):
                 raw_characters = []
-            for name in raw_characters:
-                resolved = EntityResolver.resolve_character_name(
-                    name,
-                    character_names,
-                    alias_map=alias_map,
-                )
-                if not resolved:
-                    if raw_ids:
+            if payload_roster:
+                for cid in raw_ids:
+                    resolved_item = payload_by_id.get(EntityResolver.normalize(cid))
+                    if not isinstance(resolved_item, dict):
+                        unresolved_characters.append(str(cid))
+                        continue
+                    resolved = str(resolved_item.get("name", "") or "").strip()
+                    resolved_id = str(resolved_item.get("character_id", "") or "").strip()
+                    if not resolved or not resolved_id:
+                        unresolved_characters.append(str(cid))
+                        continue
+                    key = EntityResolver.normalize(resolved_id)
+                    if key in seen_characters:
+                        continue
+                    seen_characters.add(key)
+                    selected_characters.append(resolved)
+                    selected_character_ids.append(resolved_id)
+                selected_name_keys = {EntityResolver.normalize(name) for name in selected_characters}
+                for name in raw_characters:
+                    key = EntityResolver.normalize(name)
+                    if key and key in selected_name_keys:
                         continue
                     unresolved_characters.append(str(name))
-                    continue
-                resolved_item = EntityResolver.resolve_character_item(resolved, payload_roster) if payload_roster else None
-                resolved_id = str((resolved_item or {}).get("character_id", "") or "").strip()
-                key = EntityResolver.normalize(resolved_id or resolved)
-                if key in seen_characters:
-                    continue
-                seen_characters.add(key)
-                selected_characters.append(resolved)
-                if resolved_id:
-                    selected_character_ids.append(resolved_id)
+            else:
+                # Legacy base-planner payload path: display names only; no IDs can be
+                # fabricated from names and no scene-wide cast inheritance occurs.
+                for name in raw_characters:
+                    resolved = EntityResolver.resolve_character_name(
+                        name,
+                        character_names,
+                        alias_map=alias_map,
+                    )
+                    if not resolved:
+                        unresolved_characters.append(str(name))
+                        continue
+                    key = EntityResolver.normalize(resolved)
+                    if key in seen_characters:
+                        continue
+                    seen_characters.add(key)
+                    selected_characters.append(resolved)
+                for cid in raw_ids:
+                    if str(cid).strip():
+                        unresolved_characters.append(str(cid))
             # Scene-specific presence contract: a shot may contain only IDs that Qwen
             # authored as physically present in that scene. Empty scene presence means
             # an environment/detail/remote-audio shot (empty shot binding required).
             scene_presence_declared = ("character_ids" in scene) or ("characters" in scene)
             allowed_scene_ids: set[str] = set()
             allowed_scene_names: set[str] = set()
-            for scene_cid in self._coerce_list(scene.get("character_ids", [])):
-                scene_item = EntityResolver.resolve_character_item(scene_cid, payload_roster) if payload_roster else None
-                if isinstance(scene_item, dict):
-                    scene_id_value = str(scene_item.get("character_id", "") or "").strip()
-                    scene_name = str(scene_item.get("name", "") or "").strip()
-                    if scene_id_value:
-                        allowed_scene_ids.add(scene_id_value)
-                    if scene_name:
-                        allowed_scene_names.add(EntityResolver.normalize(scene_name))
-            for scene_name in self._coerce_list(scene.get("characters", [])):
-                resolved_scene_name = EntityResolver.resolve_character_name(
-                    scene_name, character_names, alias_map=alias_map,
-                )
-                if resolved_scene_name:
-                    allowed_scene_names.add(EntityResolver.normalize(resolved_scene_name))
-                scene_item = (
-                    EntityResolver.resolve_character_item(resolved_scene_name, payload_roster)
-                    if payload_roster and resolved_scene_name else None
-                )
-                if isinstance(scene_item, dict):
-                    scene_id_value = str(scene_item.get("character_id", "") or "").strip()
-                    if scene_id_value:
-                        allowed_scene_ids.add(scene_id_value)
+            if payload_roster:
+                for scene_cid in self._coerce_list(scene.get("character_ids", [])):
+                    scene_item = payload_by_id.get(EntityResolver.normalize(scene_cid))
+                    if isinstance(scene_item, dict):
+                        scene_id_value = str(scene_item.get("character_id", "") or "").strip()
+                        scene_name = str(scene_item.get("name", "") or "").strip()
+                        if scene_id_value:
+                            allowed_scene_ids.add(scene_id_value)
+                        if scene_name:
+                            allowed_scene_names.add(EntityResolver.normalize(scene_name))
+            else:
+                for scene_name in self._coerce_list(scene.get("characters", [])):
+                    resolved_scene_name = EntityResolver.resolve_character_name(
+                        scene_name, character_names, alias_map=alias_map,
+                    )
+                    if resolved_scene_name:
+                        allowed_scene_names.add(EntityResolver.normalize(resolved_scene_name))
             out_of_scene = [
                 cid for cid in selected_character_ids
                 if scene_presence_declared and cid not in allowed_scene_ids
@@ -1270,7 +1288,11 @@ class QwenDirectorSanitizeMixin:
         if not characters:
             return
         payloads = [value for value in characters if isinstance(value, dict)]
-        alias_map = EntityResolver.character_display_alias_map(payloads)
+        id_by_key = {
+            EntityResolver.normalize(value.get("character_id")): value
+            for value in payloads
+            if str(value.get("character_id", "") or "").strip()
+        }
         allowed = {
             str(value.get("name", "")).strip().casefold()
             for value in payloads
@@ -1298,7 +1320,7 @@ class QwenDirectorSanitizeMixin:
                 scene_allowed_ids = set()
                 scene_allowed_names = set()
                 for cid in self._coerce_list(scene.get("character_ids", [])):
-                    item = EntityResolver.resolve_character_item(cid, payloads)
+                    item = id_by_key.get(EntityResolver.normalize(cid))
                     if isinstance(item, dict):
                         resolved_cid = str(item.get("character_id", "") or "").strip()
                         resolved_name = str(item.get("name", "") or "").strip()
@@ -1306,18 +1328,21 @@ class QwenDirectorSanitizeMixin:
                             scene_allowed_ids.add(resolved_cid)
                         if resolved_name:
                             scene_allowed_names.add(resolved_name.casefold())
-                for cid in list(scene_allowed_ids):
-                    item = EntityResolver.resolve_character_item(cid, payloads)
-                    if isinstance(item, dict) and str(item.get("name", "") or "").strip():
-                        scene_allowed_names.add(str(item.get("name", "")).strip().casefold())
-                for name in self._coerce_list(scene.get("characters", [])):
-                    resolved_name = EntityResolver.resolve_character_name(name, payloads, alias_map=alias_map)
-                    if resolved_name:
-                        scene_allowed_names.add(resolved_name.casefold())
-                        item = EntityResolver.resolve_character_item(resolved_name, payloads)
-                        if isinstance(item, dict) and str(item.get("character_id", "") or "").strip():
-                            scene_allowed_ids.add(str(item.get("character_id", "")).strip())
-            for name in (shot.get("characters", []) or []):
+            shot_ids = [str(cid).strip() for cid in (shot.get("character_ids", []) or []) if str(cid).strip()]
+            shot_names = [str(name).strip() for name in (shot.get("characters", []) or []) if str(name).strip()]
+            if shot_names and not shot_ids:
+                raise RuntimeError(
+                    f"Shot {shot.get('shot_id', '')} lists character names without Qwen-authored character_ids."
+                )
+            shot_id_names = {
+                EntityResolver.normalize(str(id_by_key.get(EntityResolver.normalize(cid), {}).get("name", "")))
+                for cid in shot_ids
+            }
+            for name in shot_names:
+                if EntityResolver.normalize(name) not in shot_id_names and shot_ids:
+                    raise RuntimeError(
+                        f"Shot {shot.get('shot_id', '')} character '{name}' does not match its character_ids."
+                    )
                 if str(name).strip().casefold() not in allowed:
                     raise RuntimeError(
                         f"Shot {shot.get('shot_id', '')} contains unknown character '{name}'."
@@ -1326,7 +1351,7 @@ class QwenDirectorSanitizeMixin:
                     raise RuntimeError(
                         f"Shot {shot.get('shot_id', '')} contains character '{name}' not present in scene {shot_scene_id} presence."
                     )
-            for cid in (shot.get("character_ids", []) or []):
+            for cid in shot_ids:
                 if str(cid).strip() not in allowed_ids:
                     raise RuntimeError(
                         f"Shot {shot.get('shot_id', '')} contains unknown character_id '{cid}'."

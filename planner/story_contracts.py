@@ -395,18 +395,22 @@ def build_plan(
         setup_payoff_map.append(record)
 
     state_events = []
-    cast_canonical = {
-        normalize_surface(surface): record["name"]
-        for record in cast
-        for surface in [record.get("character_id"), record["name"], *record.get("aliases", [])]
-        if normalize_surface(surface)
-    }
     seen_events = set()
-    cast_id_by_surface = {
-        normalize_surface(surface): record["character_id"]
+    # Stable references only: missing state-event entity_id/actor_id must never be
+    # reconstructed from display names, aliases, CAST surfaces or registry surface keys.
+    registry_by_stable_id = {
+        normalize_surface(record.get("entity_id")): record
+        for record in entity_registry
+        if isinstance(record, Mapping) and str(record.get("entity_id", "") or "").strip()
+    }
+    cast_by_stable_id = {
+        normalize_surface(record.get("character_id")): record
         for record in cast
-        for surface in [record.get("character_id"), record["name"], *record.get("aliases", [])]
-        if normalize_surface(surface)
+        if isinstance(record, Mapping) and str(record.get("character_id", "") or "").strip()
+    }
+    cast_display_keys = {
+        normalize_surface(record.get("name")) for record in cast
+        if isinstance(record, Mapping) and normalize_surface(record.get("name"))
     }
     for index, item in enumerate(data.get("state_events") or [], 1):
         if not isinstance(item, dict):
@@ -424,32 +428,26 @@ def build_plan(
             "cause": _clean(item.get("cause")),
         }
         declared_kind = _clean(item.get("declared_kind")).casefold()
-        # Stable references own identity resolution; display names are fallback only for legacy data.
-        registry_record = (
-            resolve_entity(event["entity_id"], entity_registry)
-            if event["entity_id"] else None
-        ) or resolve_entity(event["entity"], entity_registry)
-        registry_class = effective_entity_class(registry_record)
-        if not event["entity_id"] and isinstance(registry_record, Mapping):
-            event["entity_id"] = str(registry_record.get("entity_id", "") or "").strip()
-        if not event["entity_id"]:
-            event["entity_id"] = cast_id_by_surface.get(normalize_surface(event["entity"]), "")
-        if not event["actor_id"] and event["actor"]:
-            event["actor_id"] = cast_id_by_surface.get(normalize_surface(event["actor"]), "")
-        if not event["actor_id"] and event["actor"]:
-            actor_record_for_id = resolve_entity(event["actor"], entity_registry)
-            if isinstance(actor_record_for_id, Mapping):
-                event["actor_id"] = str(actor_record_for_id.get("entity_id", "") or "").strip()
-        if registry_record:
-            event["entity"] = str(registry_record.get("canonical_name", event["entity"]))
-            if registry_class == "unresolved":
-                diagnostic = (
-                    f"ENTITY_EVENT_ENTITY_UNRESOLVED: scene {event['scene']:02d} state_events[{index - 1}].entity="
-                    f"{event['entity']!r} kind={event['kind']!r}; entity and transition preserved for Qwen semantic classification"
-                )
-                plan_entity_diagnostics.append(diagnostic)
-                if event_diagnostics is not None:
-                    event_diagnostics.append(diagnostic)
+        # Identity resolution uses only explicit stable IDs. Display strings are preserved
+        # verbatim so the structural validator can reject any ID/display mismatch.
+        entity_key = normalize_surface(event["entity_id"])
+        registry_record = registry_by_stable_id.get(entity_key) if entity_key else None
+        cast_entity_record = cast_by_stable_id.get(entity_key) if entity_key else None
+        if registry_record is not None:
+            registry_class = effective_entity_class(registry_record)
+        elif cast_entity_record is not None:
+            embodiment = str(cast_entity_record.get("embodiment", "") or "").strip().casefold()
+            registry_class = "non_embodied_system" if embodiment == "non_embodied" else "physical_character"
+        else:
+            registry_class = "unresolved"
+        if registry_class == "unresolved" and event["entity"]:
+            diagnostic = (
+                f"ENTITY_EVENT_ENTITY_UNRESOLVED: scene {event['scene']:02d} state_events[{index - 1}].entity="
+                f"{event['entity']!r} kind={event['kind']!r}; entity and transition preserved for Qwen semantic classification"
+            )
+            plan_entity_diagnostics.append(diagnostic)
+            if event_diagnostics is not None:
+                event_diagnostics.append(diagnostic)
         original_kind = event["kind"]
         if original_kind in {"character_fate", "character_location"}:
             if registry_class == "non_embodied_system":
@@ -466,10 +464,7 @@ def build_plan(
                 event["kind"] = "location_condition"
                 event["declared_kind"] = original_kind
             elif registry_class == "physical_character":
-                canonical_character = cast_canonical.get(normalize_surface(event["entity"]))
-                if canonical_character:
-                    event["entity"] = canonical_character
-                else:
+                if not (cast_entity_record is not None or normalize_surface(event["entity"]) in cast_display_keys):
                     event["kind"] = "entity_state"
                     event["declared_kind"] = original_kind
                     diagnostic = (
@@ -481,7 +476,7 @@ def build_plan(
                     if event_diagnostics is not None:
                         event_diagnostics.append(diagnostic)
             elif registry_class == "non_present_person":
-                event["entity"] = str(registry_record.get("canonical_name", event["entity"]))
+                pass
             else:
                 event["kind"] = "entity_state"
                 event["declared_kind"] = original_kind
@@ -499,17 +494,11 @@ def build_plan(
             raise RuntimeError(f"state_events item {index} has no kind.")
         if not (1 <= event["scene"] <= scene_count) or not event["entity"] or not event["to_state"] or not event["cause"]:
             raise RuntimeError(f"state_events item {index} is missing a valid scene, entity, resulting state or cause.")
-        actor_record = (
-            resolve_entity(event["actor_id"], entity_registry)
-            if event["actor_id"] else None
-        ) or (resolve_entity(event["actor"], entity_registry) if event["actor"] else None)
-        if actor_record:
-            actor_surface = str(actor_record.get("canonical_name", event["actor"]))
-            actor_class = effective_entity_class(actor_record)
-            event["actor"] = (
-                cast_canonical.get(normalize_surface(actor_surface), actor_surface)
-                if actor_class == "physical_character" else actor_surface
-            )
+        actor_key = normalize_surface(event["actor_id"]) if event["actor_id"] else ""
+        actor_registry_record = registry_by_stable_id.get(actor_key) if actor_key else None
+        actor_cast_record = cast_by_stable_id.get(actor_key) if actor_key else None
+        if actor_registry_record is not None:
+            actor_class = effective_entity_class(actor_registry_record)
             if actor_class == "unresolved":
                 diagnostic = (
                     f"ENTITY_ACTOR_UNRESOLVED: scene {event['scene']:02d} state_events[{index - 1}].actor="
@@ -518,18 +507,16 @@ def build_plan(
                 plan_entity_diagnostics.append(diagnostic)
                 if event_diagnostics is not None:
                     event_diagnostics.append(diagnostic)
+        elif actor_cast_record is not None:
+            pass
         elif event["actor"]:
-            cast_actor = cast_canonical.get(normalize_surface(event["actor"]))
-            if cast_actor:
-                event["actor"] = cast_actor
-            else:
-                diagnostic = (
-                    f"ENTITY_ACTOR_UNRESOLVED: scene {event['scene']:02d} state_events[{index - 1}].actor="
-                    f"{event['actor']!r}; attribution preserved verbatim"
-                )
-                plan_entity_diagnostics.append(diagnostic)
-                if event_diagnostics is not None:
-                    event_diagnostics.append(diagnostic)
+            diagnostic = (
+                f"ENTITY_ACTOR_UNRESOLVED: scene {event['scene']:02d} state_events[{index - 1}].actor="
+                f"{event['actor']!r}; attribution preserved verbatim"
+            )
+            plan_entity_diagnostics.append(diagnostic)
+            if event_diagnostics is not None:
+                event_diagnostics.append(diagnostic)
         for state_key in ("from_state", "to_state"):
             state_record = resolve_entity(event[state_key], entity_registry)
             if state_record:
@@ -876,13 +863,23 @@ def validate_blueprint_state_contract(blueprint: StoryPlan, expected_scenes: int
                 f"STATE_EVENT_INVALID: state_events[{event_index}] actor_id {actor_ref!r} does not match display actor {actor_display!r}",
                 "state_event", scenes=(scene_number,), event_ids=event_refs, entity_ids=(actor_ref,), fields_=("actor_id", "actor"),
             )
-        if kind in {"character_fate", "system_status"} or str(event.get("declared_kind", "")).casefold() in {"character_fate", "system_status"}:
-            cause = str(event.get("cause", "") or "").strip()
-            scene_event = parse_scene_state(beats[scene_number]).get("EVENT", "") if scene_number in beats else ""
-            if cause and cause not in scene_event:
+        from_state_value = str(event.get("from_state", "") or "").strip()
+        to_state_value = str(event.get("to_state", "") or "").strip()
+        if from_state_value and to_state_value and normalize_surface(from_state_value) == normalize_surface(to_state_value):
+            add(
+                f"STATE_EVENT_INVALID: state_events[{event_index}] {kind} for {entity!r} has identical "
+                f"from_state and to_state {from_state_value!r}",
+                "state_event", scenes=(scene_number,), event_ids=(event_id,) if event_id else (),
+                fields_=("from_state", "to_state"),
+            )
+        cause = str(event.get("cause", "") or "").strip()
+        scene_event = parse_scene_state(beats[scene_number]).get("EVENT", "") if scene_number in beats else ""
+        declared_kind = str(event.get("declared_kind", "") or "").casefold()
+        if kind in {"character_fate", "system_status"} or declared_kind in {"character_fate", "system_status"}:
+            if not cause or cause not in scene_event:
                 other_scenes = [
                     number for number, beat in beats.items()
-                    if number != scene_number and cause in parse_scene_state(beat).get("EVENT", "")
+                    if number != scene_number and cause and cause in parse_scene_state(beat).get("EVENT", "")
                 ]
                 relocation = (
                     "; exact cause text appears in scene(s) [" + ", ".join(f"{n:02d}" for n in other_scenes) + "]"
@@ -893,6 +890,7 @@ def validate_blueprint_state_contract(blueprint: StoryPlan, expected_scenes: int
                     f"cause is not an exact contiguous substring of EVENT in scene {scene_number:02d}{relocation}",
                     "state_event", scenes=(scene_number, *other_scenes),
                     event_ids=(event_id,) if event_id else (),
+                    fields_=("cause",),
                 )
         if kind == "object_custody":
             key = (entity_ref or entity).casefold()
@@ -968,9 +966,7 @@ def validate_blueprint_state_contract(blueprint: StoryPlan, expected_scenes: int
         member = cast_by_identity.get(normalize_surface(target_ref)) if target_ref else None
         if member is None and target_ref in registry_id_to_cast_id:
             member = cast_by_id_ref.get(registry_id_to_cast_id[target_ref])
-        if member is None and not target_ref:
-            # Legacy plans without stable refs may still use exact authored identity keys.
-            member = cast_by_identity.get(normalize_surface(target))
+        # Missing stable refs fail closed; Python never infers fate identity from display names.
         scene_number = int(event.get("scene", 0) or 0)
         event_id = str(event.get("state_event_id", "") or "").strip()
         if member is None:

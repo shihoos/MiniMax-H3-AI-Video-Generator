@@ -191,9 +191,7 @@ class CinematicCompiler:
     def _canonical_characters(
         self,
         values: Any,
-        scene_characters: list[str],
-        *,
-        inherit_scene: bool = True,
+        _scene_characters: list[str] | None = None,
     ) -> list[str]:
 
         canonical_names = [
@@ -238,21 +236,6 @@ class CinematicCompiler:
                 if EntityResolver.normalize(value) == canonical_key
                 else canonical
             )
-
-        if not result and inherit_scene:
-            for value in (
-                scene_characters
-                or []
-            ):
-                key = EntityResolver.normalize(value)
-                canonical = allowed.get(key)
-                if canonical is None:
-                    continue
-                canonical_key = EntityResolver.normalize(canonical)
-                if canonical_key in seen:
-                    continue
-                seen.add(canonical_key)
-                result.append(canonical)
 
         return result
 
@@ -643,13 +626,11 @@ class CinematicCompiler:
                     ),
                     "scene_id": scene_id,
                     "duration_seconds": 5.2,
-                    "characters": self._list(
-                        scene.get(
-                            "characters",
-                            [],
-                        )
-                    ),
-                    "character_ids": self._list(scene.get("character_ids", [])),
+                    # Deterministic fallback shots never invent or inherit scene-wide
+                    # visibility. An explicit empty binding is an environment/detail shot;
+                    # shot-specific Qwen character bindings are preserved on Qwen shots.
+                    "characters": [],
+                    "character_ids": [],
                     "location": location,
                     "action": description,
                     "camera_shot": template[
@@ -745,6 +726,14 @@ class CinematicCompiler:
             shot
         )
 
+        if "character_ids" not in shot and "characters" not in shot:
+            raise ValueError(
+                "Cinematic shot must provide explicit Qwen-authored character_ids; scene-character inheritance is disabled."
+            )
+        if "character_ids" not in shot:
+            raise ValueError(
+                "Cinematic shot must declare character_ids explicitly (use [] for an empty shot binding)."
+            )
         raw_character_ids = self._list(shot.get("character_ids", []))
         if raw_character_ids and self._character_names_by_id:
             unknown_ids = [cid for cid in raw_character_ids if cid not in self._character_names_by_id]
@@ -752,18 +741,6 @@ class CinematicCompiler:
                 raise ValueError(
                     "Cinematic shot contains unknown character_ids: " + ", ".join(unknown_ids)
                 )
-        scene_characters = self._list(
-            scene.get(
-                "characters",
-                [],
-            )
-        )
-        if not scene_characters:
-            scene_characters = [
-                self._character_names_by_id[cid]
-                for cid in self._list(scene.get("character_ids", []))
-                if cid in self._character_names_by_id
-            ]
         shot_characters = self._list(shot.get("characters", []))
         if not shot_characters:
             shot_characters = [
@@ -771,22 +748,12 @@ class CinematicCompiler:
                 for cid in raw_character_ids
                 if cid in self._character_names_by_id
             ]
-
-        # An explicitly authored empty shot binding (environment/detail/remote-audio
-        # shot) must stay empty. Only legacy payloads that omit BOTH character fields
-        # may fall back to scene-level display names.
-        explicit_shot_binding = ("characters" in shot) or ("character_ids" in shot)
-        characters = (
-            self._canonical_characters(
-                shot_characters,
-                scene_characters,
-                inherit_scene=not explicit_shot_binding,
+        elif not raw_character_ids:
+            raise ValueError(
+                "Cinematic shot lists characters without their Qwen-authored character_ids; Python will not infer IDs from names."
             )
-        )
-
-        self._validate_characters(
-            characters
-        )
+        characters = self._canonical_characters(shot_characters)
+        self._validate_characters(characters)
         compiled_character_ids: list[str] = []
         if raw_character_ids:
             compiled_name_keys = {EntityResolver.normalize(name) for name in characters}
@@ -797,11 +764,6 @@ class CinematicCompiler:
                         f"Cinematic shot character_id {cid!r} does not match compiled characters {characters!r}."
                     )
                 if cid not in compiled_character_ids:
-                    compiled_character_ids.append(cid)
-        else:
-            for name in characters:
-                cid = self._character_ids_by_name.get(EntityResolver.normalize(name), "")
-                if cid and cid not in compiled_character_ids:
                     compiled_character_ids.append(cid)
         shot_id = self._string(
             shot.get(

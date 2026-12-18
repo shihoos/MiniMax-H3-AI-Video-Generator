@@ -2422,7 +2422,8 @@ class QwenDirectorRuntimeMixin:
         if finish_reason == "length":
             raise QwenJsonTruncated(
                 f"Qwen structured output hit the completion limit for {call_name} "
-                "before producing a complete JSON response.",
+                f"(finish_reason=length; completion_limit={max_tokens} tokens; "
+                f"output_chars={len(content)}) before producing a complete JSON response.",
                 partial=content,
             )
 
@@ -2666,9 +2667,12 @@ class QwenDirectorRuntimeMixin:
             ) from exc
 
         if finish_reason == "length":
+            partial_content = str(content or "")
             raise StoryTruncated(
-                f"Qwen text generation hit the completion limit for {call_name} before producing a complete response.",
-                partial=str(content or ""),
+                f"Qwen text generation hit the completion limit for {call_name} "
+                f"(finish_reason=length; completion_limit={max_tokens} tokens; "
+                f"output_chars={len(partial_content)}) before producing a complete response.",
+                partial=partial_content,
             )
 
         content = str(

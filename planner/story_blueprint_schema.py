@@ -28,6 +28,11 @@ APPEARANCE_CONTEXTS = frozenset({
     "physical", "flashback", "recording", "hologram", "memory", "remote_voice",
 })
 CAST_EMBODIMENTS = frozenset({"embodied", "non_embodied", "uncertain"})
+EVIDENCE_FIELDS = frozenset({
+    "event", "purpose", "next_cause", "entry_location", "entry_character_ids",
+    "on_screen_character_ids", "exit_location", "exit_present_ids", "scene_location",
+    "opening", "state_event", "plot_field", "cast",
+})
 SCENE_ORDER = (
     "purpose", "entry_location", "entry_present", "on_screen_present",
     "event", "exit_location", "exit_present", "next_cause",
@@ -55,7 +60,7 @@ def entity_registry_schema(scene_count: int) -> dict:
         "type": "object",
         "properties": {
             "scene": {"type": "integer", "minimum": 0, "maximum": int(scene_count)},
-            "field": {"type": "string", "minLength": 1},
+            "field": {"type": "string", "enum": sorted(EVIDENCE_FIELDS)},
             "quote": {"type": "string", "minLength": 1},
         },
         "required": ["scene", "field", "quote"],
@@ -549,16 +554,19 @@ def render_blueprint_text(data: dict, scene_count: int, dropped: list[str] | Non
     states = {number: scene_state(scene) for number, scene in enumerate(scenes, 1)}
     declared_member = resolve_cast_member(data, data.get("protagonist")) if _clean(data.get("protagonist")) else None
     protagonist = declared_member["name"] if declared_member else ""
-    cast_canonical = {
-        normalize_surface(surface): record["name"]
-        for record in records
-        for surface in [record["character_id"], record["name"], *record["aliases"]]
+    registry_by_stable_id = {
+        normalize_surface(record.get("entity_id")): record
+        for record in entity_registry
+        if isinstance(record, dict) and str(record.get("entity_id", "") or "").strip()
     }
-    cast_id_by_surface = {
-        normalize_surface(surface): record["character_id"]
+    cast_by_stable_id = {
+        normalize_surface(record.get("character_id")): record
         for record in records
-        for surface in [record["character_id"], record["name"], *record["aliases"]]
-        if normalize_surface(surface)
+        if isinstance(record, dict) and str(record.get("character_id", "") or "").strip()
+    }
+    cast_display_keys = {
+        normalize_surface(record.get("name")) for record in records
+        if isinstance(record, dict) and normalize_surface(record.get("name"))
     }
     normalized_events = []
     for raw in data.get("state_events") or []:
@@ -566,15 +574,20 @@ def render_blueprint_text(data: dict, scene_count: int, dropped: list[str] | Non
             continue
         kind = _clean(raw.get("kind")).casefold()
         entity = _clean(raw.get("entity"))
-        registry_record = resolve_entity(entity, entity_registry)
         entity_id = _clean(raw.get("entity_id"))
-        if not entity_id and registry_record:
-            entity_id = str(registry_record.get("entity_id", "") or "").strip()
-        if not entity_id:
-            entity_id = cast_id_by_surface.get(normalize_surface(entity), "")
-        registry_class = effective_entity_class(registry_record)
-        if registry_record:
-            entity = str(registry_record.get("canonical_name", entity))
+        entity_key = normalize_surface(entity_id)
+        registry_record = registry_by_stable_id.get(entity_key) if entity_key else None
+        cast_entity_record = cast_by_stable_id.get(entity_key) if entity_key else None
+        if registry_record is not None:
+            registry_class = effective_entity_class(registry_record)
+        elif cast_entity_record is not None:
+            registry_class = (
+                "non_embodied_system"
+                if str(cast_entity_record.get("embodiment", "") or "").casefold() == "non_embodied"
+                else "physical_character"
+            )
+        else:
+            registry_class = "unresolved"
         declared_kind = _clean(raw.get("declared_kind")).casefold()
         original_kind = kind
         if kind in {"character_fate", "character_location"}:
@@ -585,22 +598,14 @@ def render_blueprint_text(data: dict, scene_count: int, dropped: list[str] | Non
                 kind = "location_condition"
                 declared_kind = original_kind
             elif registry_class == "physical_character":
-                entity = cast_canonical.get(normalize_surface(entity), entity)
+                if not (cast_entity_record is not None or normalize_surface(entity) in cast_display_keys):
+                    kind = "entity_state"
+                    declared_kind = original_kind
             else:
                 kind = "entity_state"
                 declared_kind = original_kind
         actor = _clean(raw.get("actor"))
         actor_id = _clean(raw.get("actor_id"))
-        actor_record = resolve_entity(actor, entity_registry) if actor else None
-        if actor_record:
-            actor_surface = str(actor_record.get("canonical_name", actor))
-            actor = cast_canonical.get(normalize_surface(actor_surface), actor_surface) if effective_entity_class(actor_record) == "physical_character" else actor_surface
-        else:
-            actor = cast_canonical.get(normalize_surface(actor), actor)
-        if not actor_id and actor:
-            actor_id = cast_id_by_surface.get(normalize_surface(actor), "")
-        if not actor_id and actor_record:
-            actor_id = str(actor_record.get("entity_id", "") or "").strip()
         from_state = _clean(raw.get("from_state"))
         to_state = _clean(raw.get("to_state"))
         for state_value in (from_state, to_state):
@@ -642,11 +647,6 @@ ENTITY_CLASSES = frozenset({
 })
 EMBODIMENTS = frozenset({"embodied", "non_embodied", "not_applicable", "uncertain"})
 CLASSIFICATION_STATUSES = frozenset({"confirmed", "uncertain"})
-EVIDENCE_FIELDS = frozenset({
-    "event", "purpose", "next_cause", "entry_location", "entry_character_ids",
-    "on_screen_character_ids", "exit_location", "exit_present_ids", "scene_location",
-    "opening", "state_event", "plot_field", "cast",
-})
 
 
 def normalize_surface(value: Any) -> str:

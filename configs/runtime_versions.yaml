@@ -79,7 +79,7 @@ director:
   speculative_tokens: 2
   generation_config: vllm
   story_architecture:
-    max_tokens: 3600
+    max_tokens: 5400
     thinking_token_budget: 1280
     beat_words_min: 55
     beat_words_max: 120

@@ -29,24 +29,56 @@ class QwenDirectorShotMixin:
         action: str,
         fallback_index: int,
         assigned_dialogue: list[dict],
+        reference_shot: dict | None = None,
+        character_ids: list[str] | None = None,
+        characters: list[str] | None = None,
     ) -> dict:
-        """Build a deterministic fallback shot using only Qwen-authored scene presence."""
+        """Build a deterministic fallback shot without inventing scene-wide visibility.
+
+        Visibility is copied only from an explicitly supplied Qwen-authored shot
+        framing (``reference_shot``/``character_ids``/``characters``). With no such
+        source the fallback is an explicit empty environment/detail binding.
+        """
+        source = reference_shot if isinstance(reference_shot, dict) else {}
+        source_ids = character_ids if character_ids is not None else source.get("character_ids", [])
+        source_names = characters if characters is not None else source.get("characters", [])
         fallback_character_ids = [
-            str(value).strip()
-            for value in (scene.get("character_ids", []) or [])
+            str(value).strip() for value in (source_ids or [])
             if str(value or "").strip()
         ]
         fallback_characters = [
-            str(value).strip()
-            for value in (scene.get("characters", []) or [])
+            str(value).strip() for value in (source_names or [])
             if str(value or "").strip()
         ]
+        dialogue_events = []
+        for item in assigned_dialogue:
+            if not isinstance(item, dict):
+                continue
+            dialogue_id = str(
+                item.get("source_dialogue_id") or item.get("dialogue_id") or ""
+            ).strip()
+            speaker = str(item.get("speaker", "")).strip()
+            text = str(item.get("text", "")).strip()
+            if not dialogue_id or not speaker or not text:
+                continue
+            event = {
+                "source_dialogue_id": dialogue_id,
+                "speaker": speaker,
+                "text": text,
+                "delivery": str(item.get("delivery", "in_person") or "in_person").strip().lower(),
+                "continues_from_previous_shot": False,
+                "continues_to_next_shot": False,
+            }
+            speaker_id = str(item.get("speaker_id", "") or "").strip()
+            if speaker_id:
+                event["speaker_id"] = speaker_id
+            dialogue_events.append(event)
         return {
             "scene_id": sid,
             "shot_id": f"{sid}_shot_fallback_{fallback_index + 1}",
             "duration_seconds": float(H3_FRAMES_PER_SHOT) / float(H3_FPS),
-            "characters": list(fallback_characters),
-            "character_ids": list(fallback_character_ids),
+            "characters": fallback_characters,
+            "character_ids": fallback_character_ids,
             "action": action,
             "camera_shot": ("wide", "medium", "close-up")[fallback_index % 3],
             "camera_movement": "static",
@@ -54,16 +86,7 @@ class QwenDirectorShotMixin:
             "composition_notes": "Clear subject separation and readable spatial depth.",
             "mood": str(scene.get("mood", "") or "grounded").strip(),
             "visual_prompt": (scene_text or action) + " The visible action stays consistent with the established scene and its motivated lighting.",
-            "dialogue_events": [
-                {
-                    "speaker": str(item.get("speaker", "")).strip(),
-                    "text": str(item.get("text", "")).strip(),
-                    "delivery": str(item.get("delivery", "in_person") or "in_person").strip().lower(),
-                    "continues_from_previous_shot": False,
-                    "continues_to_next_shot": False,
-                }
-                for item in assigned_dialogue
-            ],
+            "dialogue_events": dialogue_events,
         }
 
     def _repair_shot_character_bindings(
@@ -78,17 +101,14 @@ class QwenDirectorShotMixin:
         """One bounded Qwen request to repair unresolved/out-of-scene shot character IDs."""
         scene_id = str(scene.get("scene_id", "") or "").strip()
         payloads = [item for item in (characters or []) if isinstance(item, dict)]
+        payload_by_id = {
+            EntityResolver.normalize(item.get("character_id")): item
+            for item in payloads
+            if str(item.get("character_id", "") or "").strip()
+        }
         allowed_scene_ids: list[str] = []
         for raw_id in (scene.get("character_ids", []) or []):
-            item = EntityResolver.resolve_character_item(raw_id, payloads)
-            if isinstance(item, dict):
-                cid = str(item.get("character_id", "") or "").strip()
-                if cid and cid not in allowed_scene_ids:
-                    allowed_scene_ids.append(cid)
-        alias_map = EntityResolver.character_display_alias_map(payloads)
-        for raw_name in (scene.get("characters", []) or []):
-            resolved = EntityResolver.resolve_character_name(raw_name, payloads, alias_map=alias_map)
-            item = EntityResolver.resolve_character_item(resolved, payloads) if resolved else None
+            item = payload_by_id.get(EntityResolver.normalize(raw_id))
             if isinstance(item, dict):
                 cid = str(item.get("character_id", "") or "").strip()
                 if cid and cid not in allowed_scene_ids:
@@ -290,6 +310,7 @@ class QwenDirectorShotMixin:
 
         all_shots: list[dict] = []
         repaired_binding_scenes: set[str] = set()
+        source_dialogue_by_scene: dict[str, list[dict]] = {}
         shot_temperature, shot_top_p = self._shot_sampling()
 
         scene_id = ""
@@ -504,6 +525,12 @@ class QwenDirectorShotMixin:
                         batch_dialogue_index = self._shot_batch_dialogue_index(
                             batch_user
                         )
+                        for source_scene_id, source_entries in batch_dialogue_index.items():
+                            source_dialogue_by_scene[source_scene_id] = [
+                                {"dialogue_id": dialogue_id, **dict(entry)}
+                                for dialogue_id, entry in source_entries.items()
+                                if isinstance(entry, dict)
+                            ]
                         try:
                             batch_response = self._chat_json(
                                 self._shot_director_batch_system(),
@@ -779,8 +806,12 @@ class QwenDirectorShotMixin:
                     candidate = deepcopy(fallback)
 
                     # Never let fallback structural identity conflict with
-                    # the canonical scene.
+                    # the canonical scene. Base-plan templates are not Qwen-authored
+                    # shot bindings: clear scene-wide cast so fallback cannot invent
+                    # visible characters; Qwen shot-specific bindings remain untouched.
                     candidate["scene_id"] = sid
+                    candidate["characters"] = []
+                    candidate["character_ids"] = []
 
                     existing_ids = {
                         str(
@@ -859,12 +890,15 @@ class QwenDirectorShotMixin:
                 if not action_parts:
                     action_parts = ["The established scene state remains visible without introducing a new event."]
 
-                source_dialogue = scene.get("source_dialogue", [])
+                source_dialogue = source_dialogue_by_scene.get(sid)
+                if not isinstance(source_dialogue, list):
+                    source_dialogue = scene.get("source_dialogue", [])
                 if not isinstance(source_dialogue, list):
                     source_dialogue = []
                 clean_dialogue = [
                     item for item in source_dialogue
                     if isinstance(item, dict)
+                    and str(item.get("dialogue_id", "") or item.get("source_dialogue_id", "") or "").strip()
                     and str(item.get("speaker", "") or "").strip()
                     and str(item.get("text", "") or "").strip()
                 ]
@@ -876,6 +910,11 @@ class QwenDirectorShotMixin:
                         item for item_index, item in enumerate(clean_dialogue)
                         if item_index % self.SHOTS_PER_SCENE == fallback_index
                     ]
+                    reference_shot = (
+                        current[fallback_index % len(current)]
+                        if current and isinstance(current[fallback_index % len(current)], dict)
+                        else None
+                    )
                     candidate = self._build_grounded_fallback_shot(
                         scene=scene,
                         sid=sid,
@@ -883,6 +922,7 @@ class QwenDirectorShotMixin:
                         action=action,
                         fallback_index=fallback_index,
                         assigned_dialogue=assigned_dialogue,
+                        reference_shot=reference_shot,
                     )
                     sanitized = self._sanitize_shots([candidate], scene, character_names, character_payloads=characters)
                     if not sanitized:

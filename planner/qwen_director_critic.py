@@ -14,6 +14,8 @@ CRITIC_QUALITY_DIMENSIONS = (
     "story_fidelity",
     "setup_payoff",
 )
+FINDING_SOURCE_QWEN = "qwen_semantic"
+FINDING_SOURCE_STRUCTURAL = "deterministic_structural"
 CRITIC_FINDING_CODES = (
     "ROSTER_IDENTITY",
     "STORY_FIDELITY",
@@ -108,6 +110,7 @@ class QwenDirectorCriticMixin:
                 "story_evidence": story_evidence,
                 "plan_evidence": plan_evidence,
                 "explanation": explanation,
+                "source": FINDING_SOURCE_QWEN,
             }
             if shot_scoped:
                 result["shot_id"] = str(raw.get("shot_id", "") or "").strip()
@@ -144,7 +147,8 @@ class QwenDirectorCriticMixin:
                 key = _norm(event.get("text", ""))
                 if key and key in seen_dialogue and not event.get("continues_from_previous_shot"):
                     deterministic_shot_findings.append({
-                        "shot_id": sid, "finding_code": "DIALOGUE_MISMATCH", "severity": "warning",
+                        "shot_id": sid, "source": FINDING_SOURCE_STRUCTURAL,
+                        "finding_code": "DIALOGUE_MISMATCH", "severity": "warning",
                         "story_evidence": "", "plan_evidence": str(event.get("text", "") or ""),
                         "finding": f"Dialogue line repeats a line already assigned to {seen_dialogue[key]}.",
                         "explanation": f"Dialogue line repeats a line already assigned to {seen_dialogue[key]}.",
@@ -160,6 +164,7 @@ class QwenDirectorCriticMixin:
             if len(lights) > 1:
                 deterministic_shot_findings.append({
                     "shot_id": str(group[0].get("shot_id", "") or scene_id),
+                    "source": FINDING_SOURCE_STRUCTURAL,
                     "finding_code": "CONTINUITY", "severity": "warning",
                     "story_evidence": "", "plan_evidence": "",
                     "finding": f"Scene {scene_id} changes lighting between shots.",
@@ -170,6 +175,7 @@ class QwenDirectorCriticMixin:
             if len(places) > 1:
                 deterministic_shot_findings.append({
                     "shot_id": str(group[0].get("shot_id", "") or scene_id),
+                    "source": FINDING_SOURCE_STRUCTURAL,
                     "finding_code": "CONTINUITY", "severity": "warning",
                     "story_evidence": "", "plan_evidence": "",
                     "finding": f"Scene {scene_id} changes location between shots.",
@@ -182,6 +188,7 @@ class QwenDirectorCriticMixin:
             if len(pairs) > 1 and len(set(pairs)) == 1:
                 deterministic_shot_findings.append({
                     "shot_id": str(group[0].get("shot_id", "") or scene_id),
+                    "source": FINDING_SOURCE_STRUCTURAL,
                     "finding_code": "FRAMING_DIVERSITY", "severity": "warning",
                     "story_evidence": "", "plan_evidence": "",
                     "finding": f"Scene {scene_id} repeats the same framing and movement.",
@@ -254,6 +261,7 @@ class QwenDirectorCriticMixin:
                     "scene_ids": [], "shot_ids": [],
                     "story_evidence": "", "plan_evidence": "",
                     "explanation": f"Critic returned a low overall score ({score:g}) without an actionable finding.",
+                    "source": FINDING_SOURCE_STRUCTURAL,
                 })
                 critique["findings"] = findings
                 critique["status"] = "review"
@@ -264,6 +272,12 @@ class QwenDirectorCriticMixin:
             ceiling = max(1.0, 10.0 - 1.5 * len(shot_findings) - len(findings))
             critique["overall_score"] = round(min(score or ceiling, ceiling), 1)
         critique["findings"] = findings
+        critique["finding_sources"] = {
+            "qwen_semantic": len(verified_findings) + len(verified_shot_findings),
+            "deterministic_structural": len(deterministic_shot_findings) + (
+                1 if any(item.get("finding_code") == "CRITIC_SELF_INCONSISTENCY" for item in findings) else 0
+            ),
+        }
         return critique
 
     def critique_plan(self, *, mode: str, user_input: str, plan: dict) -> dict | None:

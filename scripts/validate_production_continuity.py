@@ -54,6 +54,7 @@ def qwen_shot(
         "scene_id": scene_id,
         "duration_seconds": 5.0,
         "characters": ["Alex"],
+        "character_ids": ["char_alex"],
         "location": "station" if scene_id == "scene_001" else "alley",
         "action": "Alex moves through the scene.",
         "camera_shot": "wide",
@@ -101,6 +102,7 @@ def main() -> None:
     scene = {
         "scene_id": "scene_001",
         "characters": ["Alex"],
+        "character_ids": ["char_alex"],
         "location": "station",
         "description": "Alex moves through the station.",
         "scene_objective": "Reach the platform door.",

@@ -348,6 +348,11 @@ def validate_entity_assessments(
             )
         finalized_confirmed = bool(classification_confirmed and not conflict and not discovered_material)
         effective = assessment_class if finalized_confirmed else "unresolved"
+        resolution_status = (
+            "requires_registry_repair_or_story_rejection"
+            if discovered_material else
+            "resolved" if finalized_confirmed else "requires_review"
+        )
         accepted.append({
             "entity_id": entity_id,
             "canonical_name": name,
@@ -368,9 +373,50 @@ def validate_entity_assessments(
             "registry_match": bool(registry_match),
             "registry_class": registry_class,
             "classification_conflict": conflict,
+            "resolution_required": bool(discovered_material or conflict),
+            "resolution_status": resolution_status,
+            "resolution_action": (
+                "repair_canonical_registry_or_reject_story"
+                if discovered_material else
+                "none" if finalized_confirmed else "semantic_review"
+            ),
             "source": "qwen_semantic_audit",
         })
     return accepted, diagnostics
+
+
+def resolve_material_discoveries(assessments: list[dict[str, Any]]) -> dict[str, Any]:
+    """Bound the disposition of material entities discovered by the semantic audit.
+
+    Python never invents a registry record or silently classifies a discovered entity.
+    The only valid outcomes are an explicit canonical registry repair (owned by Qwen) or
+    a fail-closed rejection of the story. This helper records that bounded decision so
+    callers cannot mistake a diagnostic-only flag for an accepted entity.
+    """
+    discovered = [
+        item for item in (assessments or [])
+        if isinstance(item, dict) and item.get("discovered_material")
+    ]
+    entity_ids = sorted({
+        str(item.get("entity_id", "") or "").strip()
+        for item in discovered
+        if str(item.get("entity_id", "") or "").strip()
+    })
+    if not discovered:
+        return {
+            "status": "none",
+            "resolution": "no_material_discovered_entities",
+            "entity_ids": [],
+            "bounded_attempts": 0,
+            "required_action": "none",
+        }
+    return {
+        "status": "rejected",
+        "resolution": "canonical_registry_repair_required_before_production",
+        "entity_ids": entity_ids,
+        "bounded_attempts": 0,
+        "required_action": "repair_canonical_registry_or_reject_story",
+    }
 
 
 def validate_story_audit_coverage(

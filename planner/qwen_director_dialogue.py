@@ -1,9 +1,13 @@
 from __future__ import annotations
 
+import io
 import json
 import re
+from contextlib import redirect_stdout
+from copy import deepcopy
 
 from planner.entity_resolver import EntityResolver
+from pipeline.dialogue_timeline import DialogueTimeline
 
 
 class QwenDirectorDialogueMixin:
@@ -715,19 +719,20 @@ class QwenDirectorDialogueMixin:
         ]
         alias_map = EntityResolver.character_display_alias_map(characters)
         speaker_identity = EntityResolver.character_identity_index(characters)
-        id_by_key = {
+        ids_by_exact_character_id = {
             key: str(item.get("character_id", "") or "").strip()
             for key, item in speaker_identity.get("by_key", {}).items()
-            if isinstance(item, dict) and str(item.get("character_id", "") or "").strip()
+            if isinstance(item, dict)
+            and key == EntityResolver.normalize(str(item.get("character_id", "") or ""))
+            and str(item.get("character_id", "") or "").strip()
         }
 
         def resolve_speaker_id(value: str, speaker: str = "") -> str:
+            # Stable speaker IDs come only from Qwen-authored exact character_id values;
+            # display names are never converted into IDs here.
             raw_key = EntityResolver.normalize(value)
-            if raw_key and raw_key in id_by_key:
-                return id_by_key[raw_key]
-            if speaker:
-                resolved_speaker = resolve_speaker(speaker)
-                return id_by_key.get(EntityResolver.normalize(resolved_speaker), "")
+            if raw_key and raw_key in ids_by_exact_character_id:
+                return ids_by_exact_character_id[raw_key]
             return ""
 
         def resolve_speaker(value: str) -> str:
@@ -834,10 +839,8 @@ class QwenDirectorDialogueMixin:
                     else:
                         canonical = resolve_speaker(speaker)
                 else:
+                    # Preserve display speaker only; never synthesize speaker_id from a name.
                     canonical = resolve_speaker(speaker)
-                    bound_id = resolve_speaker_id("", canonical)
-                    if bound_id:
-                        repaired["speaker_id"] = bound_id
                 if canonical != speaker:
                     self._record_recovery(
                         "dialogue_speaker_canonicalized",
@@ -995,7 +998,11 @@ class QwenDirectorDialogueMixin:
                     if dialogue_id in seen_ids:
                         raise ValueError(f"Duplicate source dialogue ID {dialogue_id!r} in shot batch.")
                     delivery = str(entry.get("delivery", "in_person") or "in_person").strip()
-                    local[dialogue_id] = {"speaker": speaker, "text": text, "delivery": delivery or "in_person"}
+                    item = {"speaker": speaker, "text": text, "delivery": delivery or "in_person"}
+                    speaker_id = str(entry.get("speaker_id", "") or "").strip()
+                    if speaker_id:
+                        item["speaker_id"] = speaker_id
+                    local[dialogue_id] = item
                     seen_ids.add(dialogue_id)
             result[scene_id] = local
         return result

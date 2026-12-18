@@ -444,10 +444,29 @@ class QwenDirectorRepairMixin:
             for event in old_events if str(event.get("state_event_id", "") or "").strip()
         }
         target_event_ids: list[str] = []
+        allowed_event_fields: dict[str, set[str]] = {}
+        mutable_event_fields = {
+            "scene", "kind", "entity", "entity_id", "actor", "actor_id",
+            "from_state", "to_state", "cause",
+        }
         for finding in problem_list:
+            code = self._finding_code(finding)
+            explicit_event_fields = {
+                str(name).strip().lower()
+                for name in self._finding_fields(finding)
+                if str(name or "").strip()
+            } & mutable_event_fields
+            if not explicit_event_fields and code in {
+                "state_event", "character_fate", "object_custody",
+            }:
+                # Generic lifecycle/state findings may repair transition content but never
+                # stable reference IDs unless the finding explicitly authorizes that field.
+                explicit_event_fields = mutable_event_fields - {"entity_id", "actor_id"}
             for event_id in self._finding_event_ids(finding):
                 if event_id in event_by_id and event_id not in target_event_ids:
                     target_event_ids.append(event_id)
+                if event_id in event_by_id:
+                    allowed_event_fields.setdefault(event_id, set()).update(explicit_event_fields)
         # Fail-closed: only explicit stable event IDs from typed findings authorize state-event
         # edits. Never infer event targets from scene proximity or name/alias matches.
         include_events = bool(target_event_ids)
@@ -518,6 +537,7 @@ class QwenDirectorRepairMixin:
             "affected_setup_payoff_ids": target_pair_ids,
             "affected_entity_ids": target_entity_ids,
             "allowed_cast_fields": {key: sorted(value) for key, value in sorted(allowed_cast_fields.items()) if value},
+            "allowed_state_event_fields": {key: sorted(value) for key, value in sorted(allowed_event_fields.items()) if value},
             "allowed_entity_fields": {key: sorted(value) for key, value in sorted(allowed_entity_fields.items())},
             "rules": [
                 "Change only the listed stable IDs and their allowed fields; preserve every unrelated record verbatim.",
@@ -538,7 +558,8 @@ class QwenDirectorRepairMixin:
             "supplied schema. Repair only the explicitly listed records and fields. Do not rewrite unrelated "
             "scenes, characters, plot fields or events. Preserve every character_id; never infer identity or "
             "presence from names or name parts. All scene presence fields are character_id lists. Keep typed "
-            "fate/status/appearance consistency. Do not include prose outside JSON."
+            "fate/status/appearance consistency. Return ONE minified single-line JSON object with no "
+            "indentation, newlines or whitespace outside string values; do not include prose outside JSON."
         )
         user_prompt = json.dumps(payload, ensure_ascii=False, separators=(",", ":"))
         max_completion = min(
@@ -748,8 +769,24 @@ class QwenDirectorRepairMixin:
                 if event_id not in returned_by_id:
                     continue
                 if event_id in target_event_ids:
-                    revised = dict(returned_by_id[event_id])
+                    revised = copy.deepcopy(returned_by_id[event_id])
                     revised["state_event_id"] = event_id
+                    allowed_fields = allowed_event_fields.get(event_id, set())
+                    for field_name in mutable_event_fields:
+                        old_value = old_event.get(field_name)
+                        new_value = revised.get(field_name)
+                        if field_name == "scene":
+                            try:
+                                same = int(old_value or 0) == int(new_value or 0)
+                            except (TypeError, ValueError):
+                                same = old_value == new_value
+                        else:
+                            same = str(old_value or "").strip() == str(new_value or "").strip()
+                        if not same and field_name not in allowed_fields:
+                            raise RuntimeError(
+                                f"Repair changed state-event field {field_name!r} for state_event_id {event_id!r}, "
+                                "outside the typed field scope; stable reference IDs require explicit authorization."
+                            )
                     old_event.clear()
                     old_event.update(revised)
                 elif _event_core(old_event) != _event_core(returned_by_id[event_id]):

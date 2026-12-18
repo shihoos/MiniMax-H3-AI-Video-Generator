@@ -339,6 +339,42 @@ class QwenDirectorStoryMixin:
         )
 
     @staticmethod
+    def _partial_blueprint_scene_count(raw: str) -> int:
+        """Count complete scene objects in a truncated JSON prefix (diagnostic only)."""
+        text = str(raw or "")
+        marker = text.find('"scenes"')
+        if marker < 0:
+            return 0
+        array_start = text.find("[", marker)
+        if array_start < 0:
+            return 0
+        depth = 0
+        in_string = False
+        escaped = False
+        completed = 0
+        for char in text[array_start:]:
+            if in_string:
+                if escaped:
+                    escaped = False
+                elif char == "\\":
+                    escaped = True
+                elif char == '"':
+                    in_string = False
+                continue
+            if char == '"':
+                in_string = True
+            elif char == "{":
+                depth += 1
+            elif char == "}":
+                if depth > 0:
+                    depth -= 1
+                    if depth == 0:
+                        completed += 1
+            elif char == "]" and depth == 0:
+                break
+        return completed
+
+    @staticmethod
     def _plan_from_raw(raw: str) -> StoryPlan:
         data = QwenDirectorStoryMixin._prepare_blueprint_json_data(raw)
         if data is None:
@@ -460,10 +496,17 @@ class QwenDirectorStoryMixin:
                 )
                 return blueprint
             except RuntimeError as plan_error:
+                ceiling = min(
+                    int(DIRECTOR_STORY_PLAN_MAX_TOKENS),
+                    int(DIRECTOR_STORY_MAX_TOKENS),
+                )
+                completed_scenes = self._partial_blueprint_scene_count(raw)
                 reason = (
-                    f"{call_name} hit its token ceiling and the partial output was not a complete "
-                    f"{DIRECTOR_STORY_SCENES}-scene blueprint. This infrastructure/truncation failure "
-                    f"is not eligible for a content revision. Underlying validation: {plan_error}"
+                    f"{call_name} hit its token ceiling (finish_reason=length; "
+                    f"completion_limit={ceiling} tokens; output_chars={len(raw)}; "
+                    f"completed_scenes={completed_scenes}/{DIRECTOR_STORY_SCENES}) before a complete "
+                    f"{DIRECTOR_STORY_SCENES}-scene blueprint was returned. This infrastructure/truncation "
+                    f"failure is not eligible for a content revision. Partial JSON/validation detail: {plan_error}"
                 )
                 self._last_story_quality_errors = [reason]
                 try:
@@ -1071,6 +1114,16 @@ class QwenDirectorStoryMixin:
             for note in part["entity_review_notes"]:
                 if note not in notes:
                     notes.append(note)
+        from planner.story_semantic_audit import resolve_material_discoveries
+        material_resolution = resolve_material_discoveries(assessments)
+        if material_resolution["status"] == "rejected":
+            material_note = (
+                "ENTITY_AUDIT_DISCOVERED_MATERIAL: material discovered entity id(s) "
+                + ", ".join(repr(value) for value in material_resolution["entity_ids"])
+                + " require canonical registry repair or story rejection; production cannot proceed"
+            )
+            if material_note not in rejected:
+                rejected.append(material_note)
         merged_coverage = {
             "scene_numbers": sorted({n for part in parts for n in part["coverage"]["scene_numbers"]}),
             "character_ids": sorted({c for part in parts for c in part["coverage"]["character_ids"]}),
@@ -1097,7 +1150,7 @@ class QwenDirectorStoryMixin:
             raise RuntimeError("Qwen semantic audit merged coverage is incomplete: " + "; ".join(coverage_issues))
         feedback = format_story_audit_feedback(findings)
         raw_verdict = "pass" if all(part["verdict"] == "pass" for part in parts) else "review"
-        if rejected:
+        if rejected or material_resolution["status"] == "rejected":
             audit_status = "unverified_findings"
         elif findings:
             audit_status = "review"
@@ -1122,6 +1175,7 @@ class QwenDirectorStoryMixin:
             "blocking_finding_count": len(feedback),
             "entity_assessments": assessments,
             "entity_review_notes": notes,
+            "material_discovery_resolution": material_resolution,
             "entity_assessment_count": len(assessments),
             "entity_review_count": sum(
                 1 for item in assessments
@@ -1149,6 +1203,7 @@ class QwenDirectorStoryMixin:
                     int(item.get("scene_number", 0) or 0)
                     for item in findings if isinstance(item, dict) and item.get("scene_number")
                 })),
+                entity_ids=tuple(material_resolution.get("entity_ids", ())),
             )]
         return []
 
