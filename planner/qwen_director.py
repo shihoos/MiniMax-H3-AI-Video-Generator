@@ -1,4 +1,8 @@
 from __future__ import annotations
+from planner.text_ops import (
+    collapse_ws, find_scene_markers, identifier_slug, split_paragraph_parts, split_paragraphs,
+    strip_emphasis_marker, trailing_digits, word_count,
+)
 
 from copy import deepcopy
 import hashlib
@@ -7,7 +11,6 @@ from pathlib import Path
 import json
 import random
 from datetime import datetime, timezone
-import re
 import time
 import uuid
 
@@ -255,8 +258,8 @@ class QwenDirector(
         )
         print(f"[DIRECTOR] run_seed={self._run_seed}")
         source_run_id = str(checkpoint_session_id or "production").strip()
-        safe_mode = re.sub(r"[^a-z0-9_-]+", "_", str(mode).casefold()).strip("_") or "story"
-        safe_run_id = re.sub(r"[^a-zA-Z0-9_-]+", "_", source_run_id).strip("_") or "production"
+        safe_mode = identifier_slug(mode, strip_chars="_") or "story"
+        safe_run_id = identifier_slug(source_run_id, strip_chars="_") or "production"
         self._story_run_id = f"{safe_run_id}_{datetime.now(timezone.utc).strftime('%Y%m%dT%H%M%S')}_{uuid.uuid4().hex[:8]}"
         self._architect_patch_calls = 0
         self._shot_batch_number = 0
@@ -518,11 +521,7 @@ class QwenDirector(
             # Resume/checkpoint safety only: generated stories have already passed the
             # authoritative raw-story validation above. Older checkpoints may predate
             # the configured scene-paragraph contract; repair without changing prose.
-            paragraphs = [
-                part.strip()
-                for part in re.split(r"\n\s*\n+", story)
-                if part.strip()
-            ]
+            paragraphs = split_paragraphs(story)
             if len(paragraphs) != DIRECTOR_STORY_SCENES:
                 story = self._coerce_story_to_scene_paragraphs(story)
             if mode == EXPAND_USER_STORY_MODE:
@@ -704,8 +703,8 @@ class QwenDirector(
                 )
             for scene_index, raw_scene in enumerate(raw_scene_dicts, start=1):
                 raw_scene_id = str(raw_scene.get("scene_id", "") or "").strip()
-                id_match = re.search(r"(\d+)$", raw_scene_id)
-                if not id_match or int(id_match.group(1)) != scene_index:
+                scene_number = trailing_digits(raw_scene_id)
+                if scene_number is None or scene_number != scene_index:
                     raise RuntimeError(
                         "ProductionPlanner scene IDs are not sequential; refusing to bind Architect PURPOSE by position."
                     )
@@ -840,8 +839,8 @@ class QwenDirector(
     def _strip_story_markdown_emphasis(raw: str) -> str:
         """Remove leaked Markdown emphasis without rewriting narrative wording."""
         value = str(raw or "").replace("\r\n", "\n").replace("\r", "\n")
-        value = re.sub(r"(?<!\w)(\*{1,2})([^*\n]+?)\1(?!\w)", r"\2", value)
-        value = re.sub(r"(?<!\w)(_{1,2})([^_\n]+?)\1(?!\w)", r"\2", value)
+        value = strip_emphasis_marker(value, "*")
+        value = strip_emphasis_marker(value, "_")
         return value
 
     @staticmethod
@@ -853,41 +852,72 @@ class QwenDirector(
         repeated run of three or more whole paragraphs. It never rewrites story prose.
         """
         value = str(raw or "").replace("\r\n", "\n").replace("\r", "\n").strip()
-        paragraphs = [part.strip() for part in re.split(r"\n\s*\n+", value) if part.strip()]
+        paragraphs = split_paragraphs(value)
         if not paragraphs:
             return "", ""
 
+        def _is_separator_postscript(part: str) -> bool:
+            stripped = part.strip()
+            return len(stripped) >= 3 and any(
+                all(char == marker for char in stripped)
+                for marker in ("-", "_", "*")
+            )
+
+        def _is_meta_postscript(part: str) -> bool:
+            low = collapse_ws(part).casefold()
+            if low.startswith("("):
+                low = low[1:].lstrip()
+            if low.startswith(("word count", "paragraph count", "final word count")):
+                return True
+            if low.startswith("note") and "this story" in low[:48]:
+                colon = low.find(":")
+                if colon >= 0 and "this story" in low[colon + 1:colon + 30]:
+                    return True
+            if low.startswith(("story complete", "all requirements met")):
+                return True
+            if low.startswith("this concludes the ai-generated story") or low.startswith("this concludes the ai generated story"):
+                return True
+            if low.startswith("here is the "):
+                rest = low[len("here is the "):]
+                if rest.startswith(("story", "completed story")):
+                    return True
+            if low.startswith("["):
+                close = low.find("]")
+                if close > 0:
+                    inner = collapse_ws(low[1:close])
+                    if inner in {"end of story", "word count check"}:
+                        return True
+            if low.startswith("total"):
+                colon = low.find(":")
+                if 0 <= colon <= 8:
+                    rest = low[colon + 1:].lstrip(" *_`")
+                    digits = ""
+                    for char in rest:
+                        if char.isdigit():
+                            digits += char
+                        else:
+                            break
+                    if digits and rest[len(digits):].lstrip().startswith("words"):
+                        return True
+            return False
+
         kept: list[str] = []
-        word_count = 0
-        meta_start = re.compile(
-            r"(?ix)^\s*(?:"
-            r"\(?\s*(?:word|paragraph)\s+count\b|"
-            r"final\s+word\s+count\b|"
-            r"note\s*:\s*this\s+story\b|"
-            r"story\s+complete\b|"
-            r"this\s+concludes\s+the\s+ai[- ]generated\s+story\b|"
-            r"\[\s*(?:end\s+of\s+story|word\s+count\s+check)\s*\]|"
-            r"total\s*:\s*[*_`]*\d+\s+words\b|"
-            r"all\s+requirements\s+met\b|"
-            r"here\s+is\s+the\s+(?:completed\s+)?story\b"
-            r")"
-        )
-        separator = re.compile(r"^(?:-{3,}|_{3,}|\*{3,})$")
+        kept_word_count = 0
         for part in paragraphs:
             # Only treat a separator/checklist as a postscript after a meaningful story body.
-            if len(kept) >= 6 and word_count >= 350 and separator.fullmatch(part.strip()):
+            if len(kept) >= 6 and kept_word_count >= 350 and _is_separator_postscript(part):
                 return "\n\n".join(kept), "removed_nonprose_postscript"
-            if len(kept) >= 6 and word_count >= 350 and meta_start.match(part):
+            if len(kept) >= 6 and kept_word_count >= 350 and _is_meta_postscript(part):
                 return "\n\n".join(kept), "removed_nonprose_postscript"
             kept.append(part)
-            word_count += len(re.findall(r"\b[\w'’-]+\b", part))
+            kept_word_count += word_count(part)
 
         # Catch runaway exact duplication, e.g. multiple scenes emitted a second time
         # instead of completing distinct narrative events. Require >=3 repeated whole paragraphs.
-        normalized = [re.sub(r"\s+", " ", part).strip().casefold() for part in kept]
+        normalized = [collapse_ws(part).casefold() for part in kept]
         prefix_words = [0]
         for part in kept:
-            prefix_words.append(prefix_words[-1] + len(re.findall(r"\b[\w'’-]+\b", part)))
+            prefix_words.append(prefix_words[-1] + word_count(part))
         for second in range(6, len(kept) - 2):
             if prefix_words[second] < 350:
                 continue
@@ -916,11 +946,10 @@ class QwenDirector(
         if not value:
             return ""
 
-        marker_pattern = re.compile(r"(?im)^[ \t]*\[\[SCENE_(\d{2})\]\][ \t]*(?:\n|[ \t]+|$)")
-        markers = list(marker_pattern.finditer(value))
+        markers = find_scene_markers(value)
         if markers:
             expected = list(range(1, DIRECTOR_STORY_SCENES + 1))
-            actual = [int(match.group(1)) for match in markers]
+            actual = [marker["number"] for marker in markers]
             if actual != expected:
                 raise ValueError(
                     "Story scene markers must appear exactly once and in order as "
@@ -929,9 +958,9 @@ class QwenDirector(
                 )
             scenes: list[str] = []
             for index, marker in enumerate(markers):
-                content_start = marker.end()
-                content_end = markers[index + 1].start() if index + 1 < len(markers) else len(value)
-                scene = re.sub(r"[ \t\n]+", " ", value[content_start:content_end]).strip()
+                content_start = marker["end"]
+                content_end = markers[index + 1]["start"] if index + 1 < len(markers) else len(value)
+                scene = collapse_ws(value[content_start:content_end])
                 if not scene:
                     raise ValueError(
                         f"Story scene marker [[SCENE_{index + 1:02d}]] has no prose. "
@@ -946,8 +975,8 @@ class QwenDirector(
             return "\n\n".join(scenes)
 
         paragraphs = [
-            re.sub(r"[ \t\n]+", " ", part).strip()
-            for part in re.split(r"\n\s*\n+", value)
+            collapse_ws(part)
+            for part in split_paragraph_parts(value)
             if part.strip()
         ]
         # A legacy story can be normalized for whitespace only. Scene count is a hard
@@ -979,7 +1008,7 @@ class QwenDirector(
             raw = metadata.get(field)
             if not isinstance(raw, str):
                 continue
-            value = re.sub(r"\s+", " ", raw).strip()
+            value = collapse_ws(raw)
             if field in {"time_of_day", "weather"} and value.casefold() in unset_values:
                 value = "unspecified"
             elif value.casefold() in unset_values:
@@ -990,9 +1019,9 @@ class QwenDirector(
             raw_values = metadata.get(field)
             if isinstance(raw_values, list):
                 scene[field] = list(dict.fromkeys(
-                    re.sub(r"\s+", " ", str(value or "")).strip()
+                    collapse_ws(value)
                     for value in raw_values
-                    if re.sub(r"\s+", " ", str(value or "")).strip()
+                    if collapse_ws(value)
                 ))
 
     @staticmethod

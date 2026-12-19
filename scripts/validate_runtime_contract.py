@@ -2,7 +2,6 @@ from __future__ import annotations
 
 import ast
 import json
-import re
 from pathlib import Path
 import sys
 
@@ -11,13 +10,14 @@ import yaml
 ROOT = Path(__file__).resolve().parents[1]
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
+from planner.text_ops import (
+    cuda_tag_digits, is_hex_string, read_numeric_version, read_semver,
+)
 
 # ---------------------------------------------------------------------------
 # Version consistency: configs/runtime_versions.yaml + requirements.txt own every
 # version. Code derives from them; these checks never repeat a version literal.
 # ---------------------------------------------------------------------------
-_LOCK_SEMVER = re.compile(r"\d+\.\d+\.\d+")
-_LOCK_CUDA_TAG = re.compile(r"cu(\d{2})(\d)")
 _LOCK_STRATEGIES = {"eager", "lazy", "prefetch", "torchao"}
 
 # Code that must read versions from the manifests instead of embedding them.
@@ -38,10 +38,18 @@ def _lock_load_runtime(root: Path) -> dict:
 
 
 def _lock_cuda_runtime_from_tag(tag: str) -> str:
-    match = _LOCK_CUDA_TAG.fullmatch(str(tag).strip().lower())
-    if not match:
+    digits = cuda_tag_digits(tag)
+    if digits is None or len(digits) != 3:
         raise RuntimeError(f"CUDA wheel tag must look like cu132, got {tag!r}.")
-    return f"{match.group(1)}.{match.group(2)}"
+    return f"{digits[:2]}.{digits[2]}"
+
+
+def _semver_with_cuda(value: str, cuda: str) -> bool:
+    text = str(value)
+    if "+" not in text:
+        return False
+    base, suffix = text.rsplit("+", 1)
+    return suffix == cuda and read_semver(base)
 
 
 def _lock_requirement_pins(root: Path) -> dict[str, str]:
@@ -81,43 +89,54 @@ def _lock_check_manifests(root: Path, runtime: dict | None = None) -> list[str]:
 
     pytorch = runtime.get("pytorch", {}) or {}
     cuda = str(pytorch.get("cuda", "")).strip().lower()
-    if not _LOCK_CUDA_TAG.fullmatch(cuda):
+    if cuda_tag_digits(cuda) is None:
         problems.append(f"pytorch.cuda must be a cuNNN wheel tag, got {cuda!r}")
-    if not _LOCK_SEMVER.fullmatch(str(pytorch.get("version", ""))):
+    if not read_semver(pytorch.get("version", "")):
         problems.append(f"pytorch.version must be X.Y.Z, got {pytorch.get('version')!r}")
     index = str(pytorch.get("index", "")).rstrip("/")
     if not index.endswith(f"/{cuda}"):
         problems.append(f"pytorch.index must end with /{cuda}, got {index!r}")
     for key in ("torchvision_version", "torchaudio_version"):
         value = str(pytorch.get(key, ""))
-        if not re.fullmatch(rf"\d+\.\d+\.\d+\+{re.escape(cuda)}", value):
+        if not _semver_with_cuda(value, cuda):
             problems.append(f"pytorch.{key} must be X.Y.Z+{cuda} (same CUDA build as torch), got {value!r}")
     driver = str(pytorch.get("minimum_driver_version", ""))
-    if not re.fullmatch(r"\d+(\.\d+)*", driver):
+    if not read_numeric_version(driver):
         problems.append(f"pytorch.minimum_driver_version must be numeric, got {driver!r}")
 
     cuda_cfg = runtime.get("cuda_runtime", {}) or {}
-    tag_match = _LOCK_CUDA_TAG.fullmatch(cuda)
-    if tag_match:
-        digits = cuda[2:]
+    digits = cuda_tag_digits(cuda)
+    if digits is not None and len(digits) == 3:
         tag_major, tag_minor = digits[:2], digits[2:]
         runtime_version = str(cuda_cfg.get("runtime_version", ""))
-        if not re.fullmatch(rf"{tag_major}\.{int(tag_minor)}\.\d+", runtime_version):
+        runtime_parts = runtime_version.split(".")
+        if not (
+            len(runtime_parts) == 3
+            and runtime_parts[0] == tag_major
+            and runtime_parts[1].isdigit()
+            and int(runtime_parts[1]) == int(tag_minor)
+            and runtime_parts[2].isdigit()
+        ):
             problems.append(
                 f"cuda_runtime.runtime_version must be a {tag_major}.{int(tag_minor)}.x release "
                 f"(the CUDA library build PyTorch {cuda} depends on), got {runtime_version!r}"
             )
         cublas_version = str(cuda_cfg.get("cublas_version", ""))
-        if not re.fullmatch(rf"{tag_major}\.\d+(\.\d+)+", cublas_version):
+        cublas_parts = cublas_version.split(".")
+        if not (
+            len(cublas_parts) >= 3
+            and cublas_parts[0] == tag_major
+            and all(part.isdigit() and part for part in cublas_parts[1:])
+        ):
             problems.append(f"cuda_runtime.cublas_version must start with CUDA major {tag_major}, got {cublas_version!r}")
 
     director = runtime.get("director", {}) or {}
     for key in ("vllm_version", "vllm_torch_version"):
-        if not _LOCK_SEMVER.fullmatch(str(director.get(key, ""))):
+        if not read_semver(director.get(key, "")):
             problems.append(f"director.{key} must be X.Y.Z, got {director.get(key)!r}")
-    if not _LOCK_CUDA_TAG.fullmatch(str(director.get("vllm_cuda", "")).strip().lower()):
+    if cuda_tag_digits(str(director.get("vllm_cuda", "")).strip().lower()) is None:
         problems.append(f"director.vllm_cuda must be a cuNNN wheel tag, got {director.get('vllm_cuda')!r}")
-    if not _LOCK_CUDA_TAG.fullmatch(str(director.get("vllm_wheel_build_cuda", "")).strip().lower()):
+    if cuda_tag_digits(str(director.get("vllm_wheel_build_cuda", "")).strip().lower()) is None:
         problems.append("director.vllm_wheel_build_cuda must be a cuNNN tag")
     if str(director.get("vllm_install_mode", "")).strip().lower() != "stable_abi_no_deps":
         problems.append("director.vllm_install_mode must be stable_abi_no_deps (one clean install, no older torch)")
@@ -137,10 +156,10 @@ def _lock_check_manifests(root: Path, runtime: dict | None = None) -> list[str]:
         )
 
     for name in ("transformers", "tokenizers", "psutil", "pyyaml", "gradio"):
-        if not _LOCK_SEMVER.fullmatch(pins.get(name, "")):
+        if not read_semver(pins.get(name, "")):
             problems.append(f"requirements.txt must contain one exact {name}==X.Y.Z pin")
     env_dir = str(director.get("vllm_env_dir", "")).strip()
-    if pins.get("transformers") and pins.get("tokenizers") and _LOCK_SEMVER.fullmatch(str(director.get("vllm_version", ""))):
+    if pins.get("transformers") and pins.get("tokenizers") and read_semver(director.get("vllm_version", "")):
         expected_name = _lock_expected_director_env_name(runtime, pins)
         if Path(env_dir).name != expected_name:
             problems.append(
@@ -154,15 +173,15 @@ def _lock_check_manifests(root: Path, runtime: dict | None = None) -> list[str]:
             f"storyboard.gradio_version={storyboard.get('gradio_version')!r} must equal "
             f"requirements.txt gradio=={pins.get('gradio')!r}"
         )
-    if not _LOCK_SEMVER.fullmatch(str(storyboard.get("pillow_version", ""))):
+    if not read_semver(storyboard.get("pillow_version", "")):
         problems.append(f"storyboard.pillow_version must be X.Y.Z, got {storyboard.get('pillow_version')!r}")
     if "pillow" in pins and pins["pillow"] != str(storyboard.get("pillow_version", "")):
         problems.append("requirements.txt Pillow pin must equal storyboard.pillow_version (or be omitted)")
 
     comfy = runtime.get("comfyui", {}) or {}
-    if not _LOCK_SEMVER.fullmatch(str(comfy.get("expected_version", ""))):
+    if not read_semver(comfy.get("expected_version", "")):
         problems.append(f"comfyui.expected_version must be X.Y.Z, got {comfy.get('expected_version')!r}")
-    if not re.fullmatch(r"[0-9a-f]{40}", str(comfy.get("revision", ""))):
+    if not is_hex_string(comfy.get("revision", ""), 40):
         problems.append("comfyui.revision must be a full 40-character commit SHA")
     return problems
 
@@ -207,9 +226,30 @@ def _lock_check_no_repinned_versions(root: Path, runtime: dict | None = None) ->
                 problems.append(
                     f"{relative}:{node.lineno} hard-codes {node.value!r}; read {literals[node.value]} instead"
                 )
-        for match in re.finditer(r"torch\.version\.cuda == '\d+\.\d+'", source):
-            line = source.count("\n", 0, match.start()) + 1
-            problems.append(f"{relative}:{line} hard-codes a CUDA runtime version; derive it from the cu tag")
+        needle = "torch.version.cuda == '"
+        for line_number, line in enumerate(source.splitlines(), 1):
+            search_from = 0
+            while True:
+                position = line.find(needle, search_from)
+                if position < 0:
+                    break
+                rest = line[position + len(needle):]
+                digits = ""
+                dots = 0
+                for char in rest:
+                    if char.isdigit():
+                        digits += char
+                    elif char == "." and digits and not digits.endswith("."):
+                        digits += char
+                        dots += 1
+                    else:
+                        break
+                if dots == 1 and digits.endswith("'") is False and rest[len(digits):len(digits) + 1] == "'":
+                    problems.append(
+                        f"{relative}:{line_number} hard-codes a CUDA runtime version; derive it from the cu tag"
+                    )
+                    break
+                search_from = position + 1
     return problems
 
 
@@ -255,7 +295,7 @@ def _validate_custom_node_contract(manifest: dict, model_inventory: dict) -> Non
         if name in names:
             raise RuntimeError(f"Duplicate custom node declaration: {name}")
         names[name] = node
-        if not re.fullmatch(r"[0-9a-fA-F]{40}", revision):
+        if not is_hex_string(revision, 40, allow_upper=True):
             raise RuntimeError(
                 f"Custom node {name!r} must use a full 40-character revision SHA."
             )
@@ -315,7 +355,7 @@ def _validate_control_plane_requirements() -> None:
     # requirements.txt owns these versions; they only have to be exact pins here.
     # _lock_require_consistent() checks them against runtime_versions.yaml.
     for name in ("transformers", "tokenizers", "psutil"):
-        if not _LOCK_SEMVER.fullmatch(requirements.get(name, "")):
+        if not read_semver(requirements.get(name, "")):
             raise RuntimeError(f"requirements.txt must contain one exact {name}==X.Y.Z pin; got {requirements.get(name)!r}.")
 
     # The warm probe must enforce the same package pins as the cold install.
@@ -599,8 +639,14 @@ def _validate_bootstrap_upgrade_source() -> None:
     ):
         if forbidden in source:
             raise RuntimeError(f"Bootstrap contains obsolete H3 compatibility logic: {forbidden}")
-    if "import re\n" not in source:
-        raise RuntimeError("Bootstrap uses regular expressions and must import re explicitly.")
+    bootstrap_tree = ast.parse(source, filename=str(path))
+    for node in ast.walk(bootstrap_tree):
+        if isinstance(node, ast.Import) and any(alias.name == "re" for alias in node.names):
+            raise RuntimeError("Bootstrap must not use regular expressions.")
+        if isinstance(node, ast.ImportFrom) and node.module == "re":
+            raise RuntimeError("Bootstrap must not use regular expressions.")
+        if isinstance(node, ast.Attribute) and isinstance(node.value, ast.Name) and node.value.id == "re":
+            raise RuntimeError("Bootstrap must not use regular expressions.")
     if "def _validate_h3_vae_decoder_source" not in source:
         raise RuntimeError("Bootstrap is missing the AST-level H3 VAE decoder postcondition.")
     # One clean Director install: project torch first, vLLM with --no-deps, its other requirements under constraints.

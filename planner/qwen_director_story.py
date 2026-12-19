@@ -1,9 +1,12 @@
 from __future__ import annotations
+from planner.text_ops import (
+    collapse_ws, find_quote_spans, greedy_token_count, identifier_slug, normalize_ascii_phrase,
+    split_paragraphs, trim_to_last_sentence, word_count as count_words, word_tokens,
+)
 
 import hashlib
 import json
 from pathlib import Path
-import re
 
 from planner.config import (
     AI_STORY_MODE, STORY_PLAN_BEAT_MIN_WORDS, DIRECTOR_STORY_MAX_TOKENS,
@@ -119,12 +122,7 @@ class QwenDirectorStoryMixin:
     # ------------------------------------------------------------------
     def _trim_to_last_sentence(self, text: str) -> str:
         """Cut a draft back to its last complete sentence; return empty if none exists."""
-        value = str(text or "").replace("\r\n", "\n").strip()
-        matches = list(re.finditer(r"[.!?][\"'\u2019\u201d\u00bb)\]]*(?=\s|$)", value))
-        if not matches:
-            return ""
-        value = value[: matches[-1].end()].strip()
-        return value
+        return trim_to_last_sentence(text)
 
     @staticmethod
     def _trim_repeated_terminal_sentence(story: str) -> tuple[str, bool]:
@@ -135,7 +133,7 @@ class QwenDirectorStoryMixin:
         never triggers a second model call. Ambiguous or quoted boundaries fail closed.
         """
         value = str(story or "").replace("\r\n", "\n").replace("\r", "\n").strip()
-        paragraphs = [part.strip() for part in re.split(r"\n\s*\n+", value) if part.strip()]
+        paragraphs = split_paragraphs(value)
         if not paragraphs:
             return value, False
         paragraph = paragraphs[-1]
@@ -179,7 +177,7 @@ class QwenDirectorStoryMixin:
 
         def normalized(sentence: str) -> str:
             # Ignore only whitespace and capitalization; punctuation/content must match.
-            return re.sub(r"\s+", " ", sentence.strip()).casefold()
+            return collapse_ws(sentence).casefold()
 
         final_key = normalized(spans[-1])
         if len(final_key.split()) < 5 or not any(normalized(item) == final_key for item in spans[:-1]):
@@ -267,8 +265,20 @@ class QwenDirectorStoryMixin:
                 "ENTITY_CLASS_CAST_CONFLICT:", "ENTITY_CLASS_EMBODIMENT_CONFLICT:",
                 "ENTITY_CLASS_REVIEW_CONFLICT:",
             )):
-                match = re.match(r"^[^:]+:\s*['\"](.+)['\"]\s+(?:is\b|registry=)", text)
-                review_entities.add(match.group(1) if match else text)
+                review_name = text
+                if ":" in text:
+                    remainder = text.split(":", 1)[1].lstrip()
+                    if remainder[:1] in {"'", '"'}:
+                        quote_char = remainder[0]
+                        cursor = 1
+                        while cursor < len(remainder):
+                            if remainder[cursor] == quote_char:
+                                after = remainder[cursor + 1:].lstrip()
+                                if after.startswith("registry=") or after.startswith("is ") or after == "is":
+                                    review_name = remainder[1:cursor]
+                                    break
+                            cursor += 1
+                review_entities.add(review_name)
             elif text.startswith(("ENTITY_EVENT_ENTITY_UNRESOLVED:", "ENTITY_REFERENCE_UNRESOLVED:")):
                 counts["unresolved_entities"] += 1
             elif text.startswith("ENTITY_ACTOR_UNRESOLVED:"):
@@ -294,7 +304,7 @@ class QwenDirectorStoryMixin:
         trace_dir = getattr(self, "_trace_dir", None)
         if trace_dir is None:
             root = Path(getattr(self, "project_root", None) or Path.cwd()) / "diagnostics" / "entity_reference"
-            safe_run = re.sub(r"[^A-Za-z0-9_-]+", "_", str(getattr(self, "_story_run_id", "run_unknown")))
+            safe_run = identifier_slug(str(getattr(self, "_story_run_id", "run_unknown")), strip_chars="_")
             trace_dir = root / (safe_run or "run_unknown")
         trace_dir = Path(trace_dir)
         trace_dir.mkdir(parents=True, exist_ok=True)
@@ -615,25 +625,9 @@ class QwenDirectorStoryMixin:
                 f"expected exactly {DIRECTOR_STORY_SCENES} unique scene beats",
                 code="scene_topology",
             ))
-        else:
-            normalized = [re.sub(r"[^a-z0-9]+", " ", beats[i].text.casefold()).strip() for i in range(1, DIRECTOR_STORY_SCENES + 1)]
-            for index in range(1, len(normalized)):
-                a, b = normalized[index - 1], normalized[index]
-                if a and b and a == b:
-                    errors.append(structural_finding(
-                        f"scene {index + 1:02d} repeats the preceding scene beat",
-                        code="duplicate_scene", scenes=(index + 1,),
-                    ))
-            event_texts = [parse_scene_state(beats[i]).get("EVENT", "") for i in range(1, DIRECTOR_STORY_SCENES + 1)]
-            for index in range(1, len(event_texts)):
-                normalize_event = lambda value: re.sub(r"[^a-z0-9]+", " ", str(value).casefold()).strip()
-                left, right = normalize_event(event_texts[index - 1]), normalize_event(event_texts[index])
-                if left and right and left == right:
-                    message = f"scene {index + 1:02d} repeats the preceding scene beat"
-                    if not any(str(item) == message for item in errors):
-                        errors.append(structural_finding(
-                            message, code="duplicate_scene", scenes=(index + 1,),
-                        ))
+        # Narrative redundancy / duplicate scene judgement is owned by Qwen's
+        # semantic audit and typed critique. Python validates only structural
+        # topology, IDs, evidence and mechanical production constraints here.
 
         if mode == EXPAND_USER_STORY_MODE:
             known = set()
@@ -713,7 +707,7 @@ class QwenDirectorStoryMixin:
             )
             self._save_story_run_diagnostics(
                 status="passed", stage="ai_story_author_validation" if mode == AI_STORY_MODE else "expand_story_author_validation",
-                word_count=len(re.findall(r"\b[\w'’-]+\b", result[0] or "")),
+                word_count=count_words(result[0] or ""),
             )
             return result
         except Exception as exc:
@@ -727,13 +721,13 @@ class QwenDirectorStoryMixin:
                     raw_story=raw_text,
                     processed_story=processed_text,
                     reason=f"{type(exc).__name__}: {exc}",
-                    word_count=len(re.findall(r"\b[\w'’-]+\b", processed_text or raw_text)),
+                    word_count=count_words(processed_text or raw_text),
                     stage="author_post_generation_rejection",
                 )
             self._save_story_run_diagnostics(
                 status="failed", stage="ai_story_author_validation" if mode == AI_STORY_MODE else "expand_story_author_validation",
                 reason=f"{type(exc).__name__}: {exc}",
-                word_count=len(re.findall(r"\b[\w'’-]+\b", processed_text or raw_text)),
+                word_count=count_words(processed_text or raw_text),
             )
             raise
 
@@ -791,7 +785,7 @@ class QwenDirectorStoryMixin:
             try:
                 self._save_failed_story_draft(
                     original, raw_story=original, processed_story="", reason=reason,
-                    word_count=len(re.findall(r"\b[\w'’-]+\b", original)), stage="author_truncated_output",
+                    word_count=count_words(original), stage="author_truncated_output",
                 )
             except Exception:
                 pass
@@ -864,19 +858,27 @@ class QwenDirectorStoryMixin:
 
         def assignment_for(assigned: list[int]) -> dict:
             assigned_set = set(assigned)
-            event_indices = [
-                index for index, event in enumerate(state_events_data)
+            assigned_events = [
+                event for event in state_events_data
                 if int(event.get("scene", 0) or 0) in assigned_set
             ]
-            payoff_indices = [
-                index for index, pair in enumerate(pair_records_data)
+            event_ids = [
+                str(event.get("state_event_id", "") or "").strip()
+                for event in assigned_events
+            ]
+            pair_ids = [
+                str(pair.get("pair_id", "") or "").strip()
+                for pair in pair_records_data
                 if int(pair.get("plant_scene", 0) or 0) in assigned_set
                 or int(pair.get("payoff_scene", 0) or 0) in assigned_set
             ]
+            if any(not value for value in event_ids):
+                raise RuntimeError("Canonical StoryPlan state_events require stable state_event_id values for audit coverage.")
+            if any(not value for value in pair_ids):
+                raise RuntimeError("Canonical StoryPlan setup_payoff_map entries require stable pair_id values for audit coverage.")
             assigned_event_entity_ids: set[str] = set()
             assigned_event_actor_ids: set[str] = set()
-            for index in event_indices:
-                event = state_events_data[index]
+            for event in assigned_events:
                 entity_ref = str(event.get("entity_id", "") or "").strip()
                 actor_ref = str(event.get("actor_id", "") or "").strip()
                 if entity_ref:
@@ -956,8 +958,8 @@ class QwenDirectorStoryMixin:
             return {
                 "scene_numbers": sorted(assigned),
                 "character_ids": sorted(set(character_ids)),
-                "state_event_indices": sorted(set(event_indices)),
-                "setup_payoff_indices": sorted(set(payoff_indices)),
+                "state_event_ids": sorted(set(event_ids)),
+                "pair_ids": sorted(set(pair_ids)),
                 "entity_ids": sorted(set(entity_ids)),
             }
 
@@ -975,7 +977,7 @@ class QwenDirectorStoryMixin:
                     "parts": parts_total,
                     "scenes": assigned,
                     **{key: assignment[key] for key in (
-                        "character_ids", "state_event_indices", "setup_payoff_indices", "entity_ids",
+                        "character_ids", "state_event_ids", "pair_ids", "entity_ids",
                     )},
                 },
                 "completed_story": story_assigned,
@@ -1006,8 +1008,8 @@ class QwenDirectorStoryMixin:
             coverage_ok, coverage_issues, coverage = validate_story_audit_coverage(
                 result, plan_data, DIRECTOR_STORY_SCENES, assigned,
                 assigned_character_ids=assignment["character_ids"],
-                assigned_state_event_indices=assignment["state_event_indices"],
-                assigned_setup_payoff_indices=assignment["setup_payoff_indices"],
+                assigned_state_event_ids=assignment["state_event_ids"],
+                assigned_pair_ids=assignment["pair_ids"],
                 assigned_entity_ids=assignment["entity_ids"],
             )
             if not coverage_ok:
@@ -1127,8 +1129,8 @@ class QwenDirectorStoryMixin:
         merged_coverage = {
             "scene_numbers": sorted({n for part in parts for n in part["coverage"]["scene_numbers"]}),
             "character_ids": sorted({c for part in parts for c in part["coverage"]["character_ids"]}),
-            "state_event_indices": sorted({i for part in parts for i in part["coverage"]["state_event_indices"]}),
-            "setup_payoff_indices": sorted({i for part in parts for i in part["coverage"]["setup_payoff_indices"]}),
+            "state_event_ids": sorted({i for part in parts for i in part["coverage"]["state_event_ids"]}),
+            "pair_ids": sorted({i for part in parts for i in part["coverage"]["pair_ids"]}),
             "entity_ids": sorted({e for part in parts for e in part["coverage"].get("entity_ids", [])}),
         }
         merged_result = {"coverage": merged_coverage}
@@ -1279,10 +1281,10 @@ class QwenDirectorStoryMixin:
 
         # Log output length before cleanup. The acceptance floor is checked after cleanup,
         # so harmless deterministic cleanup cannot leave a too-short story marked successful.
-        usable_words = len(re.findall(r"\b[\w'’-]+\b", raw))
+        usable_words = count_words(raw)
         self._last_story_word_counts["after_raw_prose_normalization"] = usable_words
         self._last_story_scene_word_counts = {
-            f"scene_{index:02d}": len(re.findall(r"\b[\w'’-]+\b", paragraph))
+            f"scene_{index:02d}": count_words(paragraph)
             for index, paragraph in enumerate(initial_blocks, 1) if paragraph.strip()
         }
         print(
@@ -1316,7 +1318,7 @@ class QwenDirectorStoryMixin:
             print("[QWEN] story_cleanup=removed_exact_duplicate_terminal_sentence", flush=True)
 
         self._last_story_draft = str(candidate or "")
-        word_count = len(re.findall(r"\b[\w'’-]+\b", candidate))
+        word_count = count_words(candidate)
         self._last_story_word_counts["after_cleanup"] = word_count
         print(f"[QWEN] story_length_after_cleanup words={word_count}", flush=True)
         if candidate and not self._ends_cleanly(candidate):
@@ -1329,12 +1331,12 @@ class QwenDirectorStoryMixin:
                 )
             candidate = trimmed
             self._last_story_draft = str(candidate or "")
-            word_count = len(re.findall(r"\b[\w'’-]+\b", candidate))
+            word_count = count_words(candidate)
         final_blocks, final_block_error = self._story_scene_blocks_for_validation(candidate)
         if final_block_error:
             raise RuntimeError(failure_prefix + final_block_error)
         self._last_story_scene_word_counts = {
-            f"scene_{index:02d}": len(re.findall(r"\b[\w'’-]+\b", paragraph))
+            f"scene_{index:02d}": count_words(paragraph)
             for index, paragraph in enumerate(final_blocks, 1) if paragraph.strip()
         }
         if word_count < self._story_min_words:
@@ -1404,15 +1406,17 @@ class QwenDirectorStoryMixin:
         if block_error:
             return [structural_finding(str(block_error), code="scene_topology")]
 
-        quote_pattern = re.compile(r'"([^"\n]+)"|“([^”\n]+)”')
         for scene_index, paragraph in enumerate(paragraphs, 1):
-            quotes = [next((g for g in match.groups() if g is not None), "") for match in quote_pattern.finditer(paragraph)]
+            quotes = [
+                span["content"] for span in find_quote_spans(paragraph)
+                if span["full_start"] < len(paragraph) and paragraph[span["full_start"]] in ('"', '“')
+            ]
             if len(quotes) > 2:
                 errors.append(structural_finding(
                     f"scene {scene_index:02d} has {len(quotes)} spoken quote pairs (maximum 2)",
                     code="dialogue_limit", scenes=(scene_index,),
                 ))
-            if any(len(re.findall(r"[\w'’-]+", quote)) > 9 for quote in quotes):
+            if any(greedy_token_count(quote) > 9 for quote in quotes):
                 errors.append(structural_finding(
                     f"scene {scene_index:02d} contains a spoken line longer than 9 words",
                     code="dialogue_limit", scenes=(scene_index,),

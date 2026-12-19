@@ -1,7 +1,6 @@
 from __future__ import annotations
 
 import json
-import re
 from dataclasses import dataclass, field
 from typing import Any, Optional
 
@@ -266,7 +265,8 @@ class Shot:
             self.semantic_content_digest or ""
         ).strip().lower()
         if self.semantic_content_digest:
-            if not re.fullmatch(r"[0-9a-f]{64}", self.semantic_content_digest):
+            digest = self.semantic_content_digest
+            if len(digest) != 64 or any(ch not in "0123456789abcdef" for ch in digest):
                 raise ValueError(
                     "semantic_content_digest must be a 64-character SHA-256 hex digest when provided."
                 )

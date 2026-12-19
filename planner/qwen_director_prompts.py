@@ -1,9 +1,13 @@
 from __future__ import annotations
+from planner.text_ops import (
+    collapse_ws, count_paragraph_separators, find_quote_spans, find_screenplay_label_spans,
+    normalize_ascii_phrase, normalize_word_space, split_paragraphs, split_protected_sentences,
+    trailing_digits, word_tokens,
+)
 
 import json
 from copy import deepcopy
 import os
-import re
 import textwrap
 
 from planner.config import (
@@ -73,9 +77,8 @@ def _camera_key(value: object) -> str:
     text = str(value or "").strip().casefold()
     text = text.replace("‐", "-").replace("‑", "-").replace("‒", "-")
     text = text.replace("–", "-").replace("—", "-").replace("−", "-")
-    text = re.sub(r"\s+", " ", text)
-    text = re.sub(r"[.!;,]+$", "", text).strip()
-    return text
+    text = collapse_ws(text)
+    return text.rstrip(".!;, ").strip()
 
 
 def normalize_camera_shot(value: object) -> tuple[str, str]:
@@ -425,7 +428,7 @@ class QwenDirectorPromptMixin:
             - Do NOT emit `continuity_ledger`; the application derives it after decoding.
             - `setup_payoff_map`: each pair has unique stable `pair_id`, plant_scene, plant, payoff_scene, payoff; may be empty. Plant must be observable in its scene; payoff must reuse it in a consequential action in payoff_scene. A realization/decision pays off in the scene where reached, not later execution. Both plant and payoff wording must correspond to the referenced scene EVENT, not an adjacent/later scene. A mention, warning or repeated topic is not a payoff.
             - `protagonist`: exact canonical CAST name.
-            - `entity_registry`: one record with unique stable `entity_id` for EVERY plot-relevant person, animal, embodied agent, remote system, non-present person, location, object, organization, force or consequential knowledge referenced anywhere in the plan, including places/forces such as storms/stations; do not omit plot-relevant entities. Store aliases; classify from whole-story actions/relations, never from names or spelling. `location` means place/area/building/room; weather/forces like storms are `other`, not location. Do not invent objects from resource/pressure phrases. `other` is valid for clear uncommon types; `unresolved` only for genuine ambiguity. Preserve every entity, alias and state even when evidence is uncertain. Each `evidence` item is {{scene, field, quote}}: global fields `cast`, `opening`, `plot_field` use scene=0 (never an individual plot key like `reversal` as `field`); scene numbers are one-based (scene=1 is first, scene={n} is last); scene-local fields use that one-based number and field exactly one of `purpose`, `event`, `next_cause`, `entry_location`, `entry_character_ids`, `on_screen_character_ids`, `exit_location`, `exit_present_ids`, `scene_location` or `state_event`. Never use zero-based list indices. `quote` must be an exact contiguous substring from that single field/item (presence fields quote one character_id); never combine fields/items, paraphrase or cite another scene. Case/whitespace differences are immaterial; invalid evidence means unverified, not an invalid Qwen class.
+            - `entity_registry`: one record with unique stable `entity_id` for EVERY plot-relevant person, animal, embodied agent, remote system, non-present person, location, object, organization, force or consequential knowledge referenced anywhere in the plan, including places/forces such as storms/stations; do not omit plot-relevant entities. Every CAST identity must have one linked registry record whose `character_id` exactly equals its CAST `character_id`; records for entities not in CAST set `character_id` to null. Python validates this stable link and never links registry records to CAST by name or alias. Store aliases; classify from whole-story actions/relations, never from names or spelling. `location` means place/area/building/room; weather/forces like storms are `other`, not location. Do not invent objects from resource/pressure phrases. `other` is valid for clear uncommon types; `unresolved` only for genuine ambiguity. Preserve every entity, alias and state even when evidence is uncertain. Each `evidence` item is {{scene, field, quote}}: global fields `cast`, `opening`, `plot_field` use scene=0 (never an individual plot key like `reversal` as `field`); scene numbers are one-based (scene=1 is first, scene={n} is last); scene-local fields use that one-based number and field exactly one of `purpose`, `event`, `next_cause`, `entry_location`, `entry_character_ids`, `on_screen_character_ids`, `exit_location`, `exit_present_ids`, `scene_location` or `state_event`. Never use zero-based list indices. `quote` must be an exact contiguous substring from that single field/item (presence fields quote one character_id); never combine fields/items, paraphrase or cite another scene. Case/whitespace differences are immaterial; invalid evidence means unverified, not an invalid Qwen class.
             - `state_events`: every plot-critical transition; there is no fixed cap. Each has unique stable `state_event_id`, `entity_id` (registry ID), `actor_id` (CAST character_id or registry ID, or empty), scene, kind, entity, actor, from_state, to_state, cause. Preserve IDs on repair. `entity` must exactly match the canonical name/alias of `entity_id`; `actor` must exactly match `actor_id` when non-empty; never omit stable IDs. Typical kinds: object_custody, object_condition, knowledge_acquisition, character_location, character_fate, system_status, location_condition, entity_state. Use character_fate/location for physical characters, system_status for non-embodied systems, location_condition for places; otherwise entity_state or clearer kind. `scene` is where the transition occurs; for character_fate and system_status events `cause` must be copied verbatim as an exact contiguous substring of that same scene's EVENT; for other kinds give a concrete grounded cause. Cause must express the from_state→to_state change. `from_state` and `to_state` must differ and reflect the actual transition; do not emit character_fate alive→alive. Do not move an event to a discussion scene, infer room entry from a doorway, open an object early, or treat a system shutdown as death. A character death must be represented consistently in CAST, state_events and the death scene EVENT.
             - `opening`: location and present_character_ids. `scenes`: exactly {n} ordered objects with purpose, on_screen_character_ids, event, exit_location, exit_present_ids, next_cause. Keep presence/location snapshots complete. No extra properties, scenes or prose; no semicolons or pipes in strings.
 
@@ -646,8 +649,9 @@ class QwenDirectorPromptMixin:
                             "quote_id": {"type": "integer", "minimum": 1},
                             "classification": {"type": "string"},
                             "speaker": {"type": "string"},
+                            "speaker_id": {"type": "string", "minLength": 1},
                         },
-                        "required": ["quote_id", "classification", "speaker"],
+                        "required": ["quote_id", "classification", "speaker", "speaker_id"],
                         "additionalProperties": False,
                     },
                 },
@@ -664,33 +668,25 @@ class QwenDirectorPromptMixin:
         em-dash dialogue lines so unquoted dialogue is not invisible to Qwen.
         """
         text = str(story or "")
-        quote_pattern = re.compile(
-            r'"([^"\n]+)"|“([^”\n]+)”|‘([^’\n]+)’|(?<!\w)\'([^\'\n]+)\'(?!\w)',
-            flags=re.UNICODE,
-        )
-        label_pattern = re.compile(
-            r"(?m)^[ \t]*(?:\[)?([A-Z][A-Za-z0-9.'’\-]*(?:[ \t]+[A-Z][A-Za-z0-9.'’\-]*){0,4})(?:\])?[ \t]*:[ \t]*(\S[^\n]*?)[ \t]*$"
-        )
-        dash_pattern = re.compile(r"(?m)^[ \t]*[—–][ \t]*(\S[^\n]*?)[ \t]*$")
         reserved_labels = {
             "scene", "location", "time", "int", "ext", "note", "cut to", "fade in", "fade out",
             "chapter", "part", "act", "date", "day", "night", "morning", "evening",
         }
         spans: list[tuple[int, int, str]] = []
-        for match in quote_pattern.finditer(text):
-            value = next((part for part in match.groups() if part is not None), "")
+        for span in find_quote_spans(text):
+            value = span["content"]
             if value.strip():
-                spans.append((match.start(), match.end(), value))
-        for match in label_pattern.finditer(text):
-            label = re.sub(r"\s+", " ", match.group(1)).strip()
-            value = match.group(2).strip()
+                spans.append((span["full_start"], span["full_end"], value))
+        for span in find_screenplay_label_spans(text, allow_brackets=True, colon_only=True):
+            label = collapse_ws(span["label"])
+            value = span["content"].strip()
             if label.casefold() in reserved_labels or not value:
                 continue
-            spans.append((match.start(), match.end(), value))
-        for match in dash_pattern.finditer(text):
-            value = match.group(1).strip()
+            spans.append((span["full_start"], span["full_end"], value))
+        for span in find_screenplay_label_spans(text, dash_only=True):
+            value = span["content"].strip()
             if value:
-                spans.append((match.start(), match.end(), value))
+                spans.append((span["full_start"], span["full_end"], value))
         spans.sort(key=lambda item: (item[0], -(item[1] - item[0])))
         result = []
         occupied_end = -1
@@ -705,7 +701,7 @@ class QwenDirectorPromptMixin:
             result.append({
                 "quote_id": quote_id,
                 "text": value,
-                "context": re.sub(r"\s+", " ", text[context_start:context_end]).strip(),
+                "context": collapse_ws(text[context_start:context_end]),
                 "start": start,
                 "end": end,
             })
@@ -767,7 +763,7 @@ class QwenDirectorPromptMixin:
 
     Author a stable `character_id` for every accepted candidate (for example `char_001`) and preserve it for the same identity. Use grounded canonical names and aliases from the story; aliases are explicit alternate names only. Never invent names, relationships, or identities. Read the complete story evidence and quote inventory yourself; no source name index is supplied.
 
-    The payload includes a numbered `quotes` inventory. Return exactly one `quote_classifications` item for EVERY supplied `quote_id`, with the same ID, one classification, and a speaker. Use `in_person_spoken` for direct speech from a speaker physically present in the current scene; use `remote_or_offscreen_spoken` for an explicitly attributed, live, diegetic voice over radio/intercom/phone/terminal/loudspeaker or another in-world channel when the source remains off-screen; use `written_or_displayed` for notes, journals, signs, screens, labels, messages or documents; use `remembered_or_recalled` for remembered or archival speech; use `inner_monologue` for thoughts; and `other` when no listed category applies. Do not promote narration, generic voice-over, written text, or a recording merely being read to spoken dialogue. For both spoken classifications, provide the speaker exactly as the source grounds it. The speaker may be a cast member, a remote-only identity, or a system voice; do not silently reassign the line to a different character. Resolve consecutive dialogue turns from grammar: when a quote is followed by an attribution such as “she shouted” and the next quote follows without a new named-speaker attribution, carry the same speaker forward unless source text clearly signals a speaker change. Do not reassign a continuing multi-quote turn merely because another character is mentioned or reacts between lines. A remote speaker is audible but is not thereby a visible shot character. Do not return quote text: the application restores it exactly from the source.
+    The payload includes a numbered `quotes` inventory. Return exactly one `quote_classifications` item for EVERY supplied `quote_id`, with the same ID, one classification, a speaker, and a stable `speaker_id`. For a CAST speaker, `speaker_id` must exactly equal that candidate's `character_id`; for a remote-only, system, or other non-CAST voice, author a stable `speaker_id` (for example `voice_001` or a registry entity_id) and reuse the same ID for every line spoken by that identity. Never leave `speaker_id` empty and never substitute the display name for the ID. Use `in_person_spoken` for direct speech from a speaker physically present in the current scene; use `remote_or_offscreen_spoken` for an explicitly attributed, live, diegetic voice over radio/intercom/phone/terminal/loudspeaker or another in-world channel when the source remains off-screen; use `written_or_displayed` for notes, journals, signs, screens, labels, messages or documents; use `remembered_or_recalled` for remembered or archival speech; use `inner_monologue` for thoughts; and `other` when no listed category applies. Do not promote narration, generic voice-over, written text, or a recording merely being read to spoken dialogue. For both spoken classifications, provide the speaker exactly as the source grounds it. The speaker may be a cast member, a remote-only identity, or a system voice; do not silently reassign the line to a different character. Resolve consecutive dialogue turns from grammar: when a quote is followed by an attribution such as “she shouted” and the next quote follows without a new named-speaker attribution, carry the same speaker forward unless source text clearly signals a speaker change. Do not reassign a continuing multi-quote turn merely because another character is mentioned or reacts between lines. A remote speaker is audible but is not thereby a visible shot character. Do not return quote text: the application restores it exactly from the source.
 
     The quote inventory is an exhaustive coverage checklist. Do not omit, duplicate, or invent quote IDs. If unsure whether a quote is speech, classify it explicitly rather than omitting it. Return compact JSON on one line: no indentation, pretty-printing, or optional whitespace between JSON fields. Return exactly `candidates` and `quote_classifications`, with no prose outside JSON.
     """).strip()
@@ -814,11 +810,23 @@ class QwenDirectorPromptMixin:
                 return None
             return str(item.get("name", "") or "").strip() or None
 
-        def resolve_roster_speaker_id(surface: str) -> str:
-            item = EntityResolver.resolve_character_item(surface, accepted_candidates)
-            if not isinstance(item, dict):
-                return ""
-            return str(item.get("character_id", "") or "").strip()
+        def bind_stable_speaker(surface: str, declared_speaker_id: str) -> tuple[str, str] | None:
+            """Return (canonical display, stable speaker_id) or None when invalid.
+
+            CAST speakers must provide the exact Qwen candidate character_id. A non-CAST
+            remote/system voice keeps its Qwen-authored stable speaker_id verbatim.
+            """
+            speaker = str(surface or "").strip()
+            speaker_id = str(declared_speaker_id or "").strip()
+            if not speaker or not speaker_id:
+                return None
+            item = EntityResolver.resolve_character_item(speaker, accepted_candidates)
+            if isinstance(item, dict):
+                candidate_id = str(item.get("character_id", "") or "").strip()
+                if not candidate_id or speaker_id != candidate_id:
+                    return None
+                return str(item.get("name", "") or "").strip() or speaker, candidate_id
+            return speaker, speaker_id
 
         quote_by_id = {int(item["quote_id"]): item for item in quote_inventory}
         raw_classifications = result.get("quote_classifications")
@@ -846,18 +854,17 @@ class QwenDirectorPromptMixin:
                     continue
 
                 source_quote = quote_by_id[quote_id]
-                speaker = str(item.get("speaker", "") or "").strip()
-                # Qwen's speaker/delivery decision is authoritative. Only canonicalize
-                # a surface that unambiguously matches the Qwen-approved roster; keep
-                # unrostered/remote/system speakers verbatim rather than dropping them.
-                canonical_speaker = resolve_roster_speaker(speaker) if speaker else None
-                if canonical_speaker:
-                    speaker = canonical_speaker
-                speaker_id = resolve_roster_speaker_id(speaker)
+                bound = bind_stable_speaker(
+                    str(item.get("speaker", "") or "").strip(),
+                    str(item.get("speaker_id", "") or "").strip(),
+                )
+                if bound is None:
+                    continue
+                speaker, speaker_id = bound
                 normalized_dialogue.append({
                     "text": str(source_quote["text"]),
                     "speaker": speaker,
-                    **({"speaker_id": speaker_id} if speaker_id else {}),
+                    "speaker_id": speaker_id,
                     "quote_id": quote_id,
                     "delivery": delivery,
                     **({"source_start": int(source_quote["start"]), "source_end": int(source_quote["end"])}
@@ -890,11 +897,11 @@ class QwenDirectorPromptMixin:
                         continue
                     seen_quote_ids.add(quote_id)
                 delivery = str(item.get("delivery", "in_person") or "in_person").strip() or "in_person"
-                canonical_speaker = resolve_roster_speaker(speaker)
-                if canonical_speaker:
-                    speaker = canonical_speaker
-                speaker_id = resolve_roster_speaker_id(speaker)
-                entry = {"text": text_value, "speaker": speaker, **({"speaker_id": speaker_id} if speaker_id else {})}
+                bound = bind_stable_speaker(speaker, str(item.get("speaker_id", "") or "").strip())
+                if bound is None:
+                    continue
+                speaker, speaker_id = bound
+                entry = {"text": text_value, "speaker": speaker, "speaker_id": speaker_id}
                 if delivery and delivery != "in_person":
                     entry["delivery"] = delivery
                 if quote_id is not None:
@@ -950,6 +957,7 @@ class QwenDirectorPromptMixin:
             if isinstance(item, dict)
             and str(item.get("text", "") or "").strip()
             and str(item.get("speaker", "") or "").strip()
+            and str(item.get("speaker_id", "") or "").strip()
         ]
 
         self._semantic_spoken_dialogue = self._anchor_semantic_dialogue_to_story(
@@ -975,20 +983,13 @@ class QwenDirectorPromptMixin:
         rejected from verified production (never retained as ordinary warnings).
         """
         text = str(story or "")
-        quote_pattern = re.compile(
-            r'"([^"\n]+)"|“([^”\n]+)”|‘([^’\n]+)’|(?<!\w)\'([^\'\n]+)\'(?!\w)',
-            flags=re.UNICODE,
-        )
-        label_pattern = re.compile(
-            r"(?m)^\s*([A-Z][A-Za-z0-9.'’\-]*(?:\s+[A-Z][A-Za-z0-9.'’\-]*){0,4})\s*(?::|—|–)\s*([^\n]+?)\s*$"
-        )
         anchors: set[str] = set()
-        for match in quote_pattern.finditer(text):
-            key = self._dialogue_anchor_key(next((p for p in match.groups() if p), ""))
+        for span in find_quote_spans(text):
+            key = self._dialogue_anchor_key(span["content"])
             if key:
                 anchors.add(key)
-        for match in label_pattern.finditer(text):
-            display = self._normalize_dialogue_text(match.group(2), keep_case=True).rstrip(",;: ").strip()
+        for span in find_screenplay_label_spans(text):
+            display = self._normalize_dialogue_text(span["content"], keep_case=True).rstrip(",;: ").strip()
             key = self._dialogue_anchor_key(display)
             if key:
                 anchors.add(key)
@@ -998,7 +999,8 @@ class QwenDirectorPromptMixin:
             if not isinstance(item, dict):
                 continue
             key = self._dialogue_anchor_key(str(item.get("text", "") or ""))
-            if key and (key in anchors or key in self._dialogue_anchor_key(text)):
+            speaker_id = str(item.get("speaker_id", "") or "").strip()
+            if key and speaker_id and key in anchors:
                 retained.append(item)
                 continue
             rejected.append(item)
@@ -1036,12 +1038,18 @@ class QwenDirectorPromptMixin:
                 if not isinstance(entry, dict):
                     continue
                 speaker = str(entry.get("speaker", "") or "").strip()
+                speaker_id = str(entry.get("speaker_id", "") or "").strip()
                 text = str(entry.get("text", "") or "").strip()
                 if not speaker or not text:
                     continue
+                if not speaker_id:
+                    raise RuntimeError(
+                        f"Source dialogue entry {index} in scene {scene_id!r} is missing its stable Qwen speaker_id."
+                    )
                 clean = dict(entry)
                 clean["dialogue_id"] = f"{scene_id}_d{index:03d}"
                 clean["speaker"] = speaker
+                clean["speaker_id"] = speaker_id
                 clean["text"] = text
                 clean_entries.append(clean)
             scene["source_dialogue"] = clean_entries
@@ -1386,36 +1394,20 @@ class QwenDirectorPromptMixin:
 
     @staticmethod
     def _compact_story_context(story: str, max_chars: int = DIRECTOR_SHOT_STORY_CONTEXT_CHARS) -> str:
-        """Compact by paragraph while retaining a causal/action-bearing sentence.
+        """Structurally compact story paragraphs to a character budget.
 
-        The old first+last-only strategy removed the middle actions that explained
-        why a scene changed, leaving shot batches to invent visual bridges. This
-        version preserves paragraph boundaries and selects first, last, and the
-        strongest interior action/cause sentence when the character budget allows.
+        Python applies only a mechanical budget: preserve paragraph anchors and
+        complete sentence boundaries, favoring the opening and closing sentence
+        and then filling remaining complete sentences in source order. Narrative
+        importance and action ranking belong to Qwen, never a Python word list.
         """
         value = str(story or "").strip()
         if len(value) <= max_chars:
             return value
-        paragraphs = [
-            part.strip()
-            for part in re.split(r"\n\s*\n+", value)
-            if part.strip()
-        ]
+        paragraphs = split_paragraphs(value)
         if not paragraphs:
             return value[:max_chars].rstrip() + "…"
 
-        action_cues = re.compile(
-            r"\b(?:but|because|when|until|after|before|then|instead|therefore|so|"
-            r"decided|realized|refused|grabbed|pressed|opened|revealed|triggered|broke|"
-            r"sealed|injected|activated|destroyed|fled|escaped|chose|lunged|snapped|"
-            r"warned|shouted|slid|turned|reached|failed|collapsed|leaked|mutated|"
-            r"stopped|followed|handed|pulled|cut|locked|unlocked|answered|lied|"
-            r"admitted|betrayed|offered|threatened|confronted|blocked|struck|switched|"
-            r"pocketed|pockets|tucked|dropped|stowed|carried|retrieved|returned|placed|"
-            r"removed|held|took|kept|stored|transferred|hid|hidden|recovered|picked)\b",
-            re.IGNORECASE,
-        )
-        quote_cue = re.compile(r"[\"“”‘’]")
         separator_cost = max(0, len(paragraphs) - 1) * 2
         prefix_cost = sum(len(f"P{i + 1}: ") for i in range(len(paragraphs)) if len(paragraphs) <= 12)
         budget_each = max(24, (max_chars - separator_cost - prefix_cost) // len(paragraphs))
@@ -1446,86 +1438,38 @@ class QwenDirectorPromptMixin:
                 head = head[:open_at].rstrip()
             return head.rstrip() + "…"
 
+        def total_len(items: list[str]) -> int:
+            return sum(len(x) for x in items) + max(0, len(items) - 1)
+
         selected: list[str] = []
         for index, paragraph in enumerate(paragraphs):
-            # Protect common honorifics before sentence splitting: without this,
-            # "Dr. Lena Voss" can become a standalone first sentence and the
-            # compactor may keep "Dr." while dropping the identity that follows.
-            protected = re.sub(
-                r"\b(Dr|Mr|Mrs|Ms|Prof|Capt|Cmdr|Lt|Sgt|St|Rev|Hon|Sr|Jr)\.(?=\s)",
-                lambda match: match.group(1) + "\u2024",
-                paragraph,
-            )
-            # Split on whitespace after sentence punctuation, allowing a closing
-            # quote to remain attached to the preceding span. The old regex consumed
-            # the quote as part of the separator, corrupting dialogue in the shot
-            # context. Also avoid splitting between a quoted line and its explicit
-            # speech attribution when a second quote immediately follows.
-            attribution_before_next_quote = (
-                r"(?![A-Z][A-Za-z0-9.'’\-]*(?:\s+[A-Z][A-Za-z0-9.'’\-]*)?\s+"
-                r"(?:said|say|says|asked|asks|replied|replies|whispered|whispers|shouted|shouts|"
-                r"screamed|screams|muttered|mutters|answered|answers|warned|warns|"
-                r"told|tells|cried|cries|yelled|yells|barked|barks|called|calls|"
-                r"snapped|snaps|continued|continues|declared|declares)\b"
-                r"[^.!?\n]{0,28}[,;:—–-]?\s*[\"\u201c\u2018])"
-            )
-            sentence_boundary = (
-                r'(?:(?<=[.!?])|(?<=[.!?]["\u201d\u2019\']))\s+'
-                + attribution_before_next_quote
-                + r'(?=[A-Z"\u201c\u2018])'
-            )
-            sentences = [
-                part.strip().replace("\u2024", ".")
-                for part in re.split(sentence_boundary, protected)
-                if part.strip()
-            ]
+            sentences = split_protected_sentences(paragraph)
             if not sentences:
                 continue
-            chosen_indexes = {0, len(sentences) - 1}
-            if len(sentences) > 2:
-                middles = list(range(1, len(sentences) - 1))
-                center = (len(sentences) - 1) / 2
-                def sentence_score(i: int) -> tuple[int, float, int]:
-                    sentence = sentences[i]
-                    score = len(action_cues.findall(sentence)) * 3
-                    score += 2 if quote_cue.search(sentence) else 0
-                    score += 1 if len(sentence.split()) >= 9 else 0
-                    return (score, -abs(i - center), -i)
-                best_middle = max(middles, key=sentence_score)
-                chosen_indexes.add(best_middle)
+            if total_len(sentences) <= budget_each:
+                chosen = sentences
+            else:
+                chosen_indexes = {0}
+                if len(sentences) > 1 and total_len([sentences[0], sentences[-1]]) <= budget_each:
+                    chosen_indexes.add(len(sentences) - 1)
+                for middle_index in range(1, len(sentences) - 1):
+                    trial_indexes = sorted(chosen_indexes | {middle_index})
+                    if total_len([sentences[i] for i in trial_indexes]) <= budget_each:
+                        chosen_indexes = set(trial_indexes)
+                chosen = [sentences[i] for i in sorted(chosen_indexes)]
 
             # Keep only complete sentence spans. Never slice through a quoted
             # line or sentence to satisfy a context budget; omission is safer than
             # corrupting speaker text or feeding the shot writer a broken quote.
-            chosen = [sentences[i] for i in sorted(chosen_indexes)]
-            def total_len(items: list[str]) -> int:
-                return sum(len(x) for x in items) + max(0, len(items) - 1)
-            if total_len(chosen) > budget_each:
-                opening = sentences[0]
-                ending = sentences[-1] if len(sentences) > 1 else ""
-                middle_candidates = [sentences[i] for i in sorted(chosen_indexes)
-                                     if i not in {0, len(sentences) - 1}]
-                compact_choice = []
-                for sentence in [opening, *middle_candidates, ending]:
-                    if not sentence:
-                        continue
-                    trial = compact_choice + [sentence]
-                    if total_len(trial) <= budget_each:
-                        compact_choice = trial
-                if not compact_choice:
-                    compact_choice = [sentence for sentence in sentences if len(sentence) <= budget_each][:1]
-                chosen = compact_choice
             snippet = " ".join(chosen)
             prefix = f"P{index + 1}: " if len(paragraphs) <= 12 else ""
             available = max(1, budget_each)
             body_budget = max(1, available - len(prefix))
             if len(snippet) > body_budget:
                 snippet = quote_safe_truncate(snippet, body_budget)
-            candidate = prefix + snippet
-            selected.append(candidate)
+            selected.append(prefix + snippet)
 
         compact = "\n\n".join(selected).strip()
-        # Ensure strict cap under unusual paragraph counts or very short caps.
         if len(compact) > max_chars:
             compact = quote_safe_truncate(compact, max_chars)
         return compact or (value[:max_chars].rstrip() + "…")
@@ -1705,11 +1649,13 @@ class QwenDirectorPromptMixin:
 
             # scene_objective / obligatory_moment are truncated copies of `description` when the
             # planner had nothing better. Sending them again triples the prompt for no signal.
-            description_key = re.sub(r"\W+", " ", str(scene.get("description", "") or "").lower()).strip()
+            description_key = normalize_word_space(scene.get("description", ""), casefold=False, keep_underscore=True)
             for duplicate_key in ("scene_objective", "obligatory_moment"):
-                duplicate_value = re.sub(
-                    r"\W+", " ", str(scene_payload.get(duplicate_key, "") or "").lower().replace("…", "")
-                ).strip()
+                duplicate_value = normalize_word_space(
+                    str(scene_payload.get(duplicate_key, "") or "").replace("…", ""),
+                    casefold=False,
+                    keep_underscore=True,
+                )
                 if duplicate_value and description_key.startswith(duplicate_value[:120]):
                     scene_payload.pop(duplicate_key, None)
 
@@ -1756,15 +1702,9 @@ class QwenDirectorPromptMixin:
                 ]
 
             def _dialogue_phrase_key(value):
-                return re.sub(
-                    r"[^a-z0-9]+", " ", str(value or "").casefold()
-                ).strip()
+                return normalize_ascii_phrase(value)
 
-            _story_paragraphs = [
-                _part.strip()
-                for _part in re.split(r"\n\s*\n+", str(story or ""))
-                if _part.strip()
-            ]
+            _story_paragraphs = split_paragraphs(story)
 
             # Canonical speaker map includes only unambiguous roster identities.
             _speaker_identity = EntityResolver.character_identity_index(characters)
@@ -1840,7 +1780,7 @@ class QwenDirectorPromptMixin:
                 _source_position = int(_segment.get("start", -1))
                 _story_text_full = str(story or "")
                 if 0 <= _source_position < len(_story_text_full):
-                    _source_paragraph_index = len(re.findall(r"\n\s*\n+", _story_text_full[:_source_position]))
+                    _source_paragraph_index = count_paragraph_separators(_story_text_full[:_source_position])
                     if 0 <= _source_paragraph_index < len(_story_paragraphs):
                         _source_scene_number = _source_paragraph_index + 1
                         _target_scene = None
@@ -1848,8 +1788,8 @@ class QwenDirectorPromptMixin:
                             if not isinstance(_candidate_scene, dict):
                                 continue
                             _candidate_id = str(_candidate_scene.get("scene_id", "") or "").strip()
-                            _candidate_number = re.search(r"(\d+)$", _candidate_id)
-                            if _candidate_number and int(_candidate_number.group(1)) == _source_scene_number:
+                            _candidate_number = trailing_digits(_candidate_id)
+                            if _candidate_number is not None and _candidate_number == _source_scene_number:
                                 _target_scene = _candidate_scene
                                 break
                         # This quote belongs to another batch; that is expected, not an unmatched dialogue error.
@@ -1861,8 +1801,12 @@ class QwenDirectorPromptMixin:
                         _already_used = _used_phrases.get(_use_key, 0)
                         _available = (" " + _target_paragraph_key + " ").count(" " + _phrase + " ")
                         if _available > _already_used:
+                            _stable_speaker_id = str(_segment.get("speaker_id", "") or "").strip() or _speaker_id_by_norm.get(EntityResolver.normalize(_canonical_speaker), "")
+                            if not _stable_speaker_id:
+                                _unmapped_speakers.add(_canonical_speaker)
+                                continue
                             _target_scene["source_dialogue"].append({
-                                **({"speaker_id": _speaker_id_by_norm.get(EntityResolver.normalize(_canonical_speaker), "")} if _speaker_id_by_norm.get(EntityResolver.normalize(_canonical_speaker)) else {}),
+                                "speaker_id": _stable_speaker_id,
                                 "speaker": _canonical_speaker,
                                 "text": _display,
                                 **({"delivery": "remote"} if str(_segment.get("delivery", "in_person")).lower() == "remote" else {}),
@@ -1889,8 +1833,13 @@ class QwenDirectorPromptMixin:
                     if _available <= _already_used:
                         continue
 
+                    _stable_speaker_id = str(_segment.get("speaker_id", "") or "").strip() or _speaker_id_by_norm.get(EntityResolver.normalize(_canonical_speaker), "")
+                    if not _stable_speaker_id:
+                        _unmapped_speakers.add(_canonical_speaker)
+                        _attached = False
+                        break
                     _scene_payload["source_dialogue"].append({
-                        **({"speaker_id": _speaker_id_by_norm.get(EntityResolver.normalize(_canonical_speaker), "")} if _speaker_id_by_norm.get(EntityResolver.normalize(_canonical_speaker)) else {}),
+                        "speaker_id": _stable_speaker_id,
                         "speaker": _canonical_speaker,
                         "text": _display,
                         **({"delivery": "remote"} if str(_segment.get("delivery", "in_person")).lower() == "remote" else {}),
@@ -1916,10 +1865,10 @@ class QwenDirectorPromptMixin:
 
                     batch_matches = []
                     for _scene_payload in scene_payloads:
-                        _scene_match = re.search(r"(\d+)$", str(_scene_payload.get("scene_id", "")))
-                        if not _scene_match:
+                        _scene_number = trailing_digits(_scene_payload.get("scene_id", ""))
+                        if _scene_number is None:
                             continue
-                        _paragraph_index = int(_scene_match.group(1)) - 1
+                        _paragraph_index = _scene_number - 1
                         if _paragraph_index in story_paragraph_matches:
                             batch_matches.append((_paragraph_index, _scene_payload))
 
@@ -1930,8 +1879,12 @@ class QwenDirectorPromptMixin:
                         _target_paragraph_key = _dialogue_phrase_key(_story_paragraphs[_paragraph_index])
                         _available = (" " + _target_paragraph_key + " ").count(" " + _phrase + " ")
                         if _already_used < _available:
+                            _stable_speaker_id = str(_segment.get("speaker_id", "") or "").strip() or _speaker_id_by_norm.get(EntityResolver.normalize(_canonical_speaker), "")
+                            if not _stable_speaker_id:
+                                _unmapped_speakers.add(_canonical_speaker)
+                                continue
                             _target_scene["source_dialogue"].append({
-                                **({"speaker_id": _speaker_id_by_norm.get(EntityResolver.normalize(_canonical_speaker), "")} if _speaker_id_by_norm.get(EntityResolver.normalize(_canonical_speaker)) else {}),
+                                "speaker_id": _stable_speaker_id,
                                 "speaker": _canonical_speaker,
                                 "text": _display,
                                 **({"delivery": "remote"} if str(_segment.get("delivery", "in_person")).lower() == "remote" else {}),

@@ -1,7 +1,7 @@
 from __future__ import annotations
+from planner.text_ops import split_paragraphs
 
 import json
-import re
 
 from planner.config import DIRECTOR_N_CTX, director_critic_enabled
 from planner.qwen_director_runtime import _with_faulthandler_watchdog
@@ -135,65 +135,11 @@ class QwenDirectorCriticMixin:
             else:
                 verified_shot_findings.append(normalized)
 
-        # Deterministic structural continuity checks derived from structured plan fields
-        # (not semantic prose regexes). These are reported as typed findings too.
-        seen_dialogue: dict[str, str] = {}
+        # Semantic redundancy, action importance, repeated dialogue and deliberate
+        # lighting/location changes are evaluated by Qwen's typed critique only.
+        # Python validates finding IDs/evidence and mechanical contracts elsewhere;
+        # it does not manufacture semantic continuity findings from text equality.
         deterministic_shot_findings: list[dict] = []
-        for shot in shots:
-            sid = str(shot.get("shot_id", "") or "")
-            for event in shot.get("dialogue_events") or []:
-                if not isinstance(event, dict):
-                    continue
-                key = _norm(event.get("text", ""))
-                if key and key in seen_dialogue and not event.get("continues_from_previous_shot"):
-                    deterministic_shot_findings.append({
-                        "shot_id": sid, "source": FINDING_SOURCE_STRUCTURAL,
-                        "finding_code": "DIALOGUE_MISMATCH", "severity": "warning",
-                        "story_evidence": "", "plan_evidence": str(event.get("text", "") or ""),
-                        "finding": f"Dialogue line repeats a line already assigned to {seen_dialogue[key]}.",
-                        "explanation": f"Dialogue line repeats a line already assigned to {seen_dialogue[key]}.",
-                    })
-                elif key:
-                    seen_dialogue[key] = sid
-        by_scene: dict[str, list[dict]] = {}
-        for shot in shots:
-            by_scene.setdefault(str(shot.get("scene_id", "") or ""), []).append(shot)
-        for scene_id, group in by_scene.items():
-            lights = {str(s.get("lighting", "") or "").strip().lower() for s in group}
-            lights.discard("")
-            if len(lights) > 1:
-                deterministic_shot_findings.append({
-                    "shot_id": str(group[0].get("shot_id", "") or scene_id),
-                    "source": FINDING_SOURCE_STRUCTURAL,
-                    "finding_code": "CONTINUITY", "severity": "warning",
-                    "story_evidence": "", "plan_evidence": "",
-                    "finding": f"Scene {scene_id} changes lighting between shots.",
-                    "explanation": f"Scene {scene_id} changes lighting between shots.",
-                })
-            places = {str(s.get("location", "") or "").strip().lower() for s in group}
-            places.discard("")
-            if len(places) > 1:
-                deterministic_shot_findings.append({
-                    "shot_id": str(group[0].get("shot_id", "") or scene_id),
-                    "source": FINDING_SOURCE_STRUCTURAL,
-                    "finding_code": "CONTINUITY", "severity": "warning",
-                    "story_evidence": "", "plan_evidence": "",
-                    "finding": f"Scene {scene_id} changes location between shots.",
-                    "explanation": f"Scene {scene_id} changes location between shots.",
-                })
-            pairs = [
-                (str(s.get("camera_shot", "")).strip().lower(), str(s.get("camera_movement", "")).strip().lower())
-                for s in group
-            ]
-            if len(pairs) > 1 and len(set(pairs)) == 1:
-                deterministic_shot_findings.append({
-                    "shot_id": str(group[0].get("shot_id", "") or scene_id),
-                    "source": FINDING_SOURCE_STRUCTURAL,
-                    "finding_code": "FRAMING_DIVERSITY", "severity": "warning",
-                    "story_evidence": "", "plan_evidence": "",
-                    "finding": f"Scene {scene_id} repeats the same framing and movement.",
-                    "explanation": f"Scene {scene_id} repeats the same framing and movement.",
-                })
         shot_findings = verified_shot_findings + deterministic_shot_findings
         if dropped_count:
             print(
@@ -381,7 +327,7 @@ class QwenDirectorCriticMixin:
         for shot in shots:
             shots_by_scene.setdefault(str(shot.get("scene_id", "") or "").strip(), []).append(shot)
         story_text = str(plan.get("story", user_input) or "")
-        story_paragraphs = [part.strip() for part in re.split(r"\n\s*\n+", story_text) if part.strip()]
+        story_paragraphs = split_paragraphs(story_text)
 
         roster = []
         for character in (plan.get("characters", []) or []):
@@ -538,6 +484,8 @@ class QwenDirectorCriticMixin:
                 )
 
         windows: list[dict] = []
+        retry_index = max(0, int(getattr(self, "_critique_retry_attempt", 0) or 0))
+        attempt_suffix = "" if retry_index == 0 else f"_retry{retry_index + 1}"
 
         def _run_window(scene_ids: list[str], part_number: int, parts_total: int) -> dict:
             scene_ids = [sid for sid in scene_ids if sid in scene_order]
@@ -581,14 +529,17 @@ class QwenDirectorCriticMixin:
                 minimum_completion=300,
                 temperature=0.10,
                 top_p=0.75,
-                call_name="director_critique" if parts_total == 1 else f"director_critique_part_{part_number}_of_{parts_total}",
+                call_name=(
+                    ("director_critique" if parts_total == 1 else f"director_critique_part_{part_number}_of_{parts_total}")
+                    + attempt_suffix
+                ),
                 max_completion=critic_completion,
                 json_mode=True,
                 disable_thinking=True,
                 response_schema=_critic_schema(scene_ids, expected_shot_ids),
                 seed=self._stage_seed(
                     mode,
-                    "production_critique" if parts_total == 1 else f"production_critique_{part_number}",
+                    ("production_critique" if parts_total == 1 else f"production_critique_{part_number}") + attempt_suffix,
                 ),
             )
             if not isinstance(result, dict):

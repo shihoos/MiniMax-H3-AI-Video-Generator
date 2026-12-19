@@ -4,7 +4,6 @@ import base64
 import json
 import logging
 import os
-import re
 import hashlib
 from pathlib import Path
 from typing import Any
@@ -180,10 +179,11 @@ class VLMAnalyzer:
         try:
             parsed = json.loads(content)
         except json.JSONDecodeError:
-            match = re.search(r"\{.*\}", content, flags=re.DOTALL)
-            if match:
+            from planner.text_ops import first_json_object
+            candidate = first_json_object(content)
+            if candidate:
                 try:
-                    parsed = json.loads(match.group(0))
+                    parsed = json.loads(candidate)
                 except json.JSONDecodeError as exc:
                     raise RuntimeError("VLM returned malformed JSON content.") from exc
             else:

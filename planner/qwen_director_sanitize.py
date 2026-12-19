@@ -1,7 +1,11 @@
 from __future__ import annotations
+from planner.text_ops import (
+    collapse_ws, ends_cleanly, find_scene_markers, split_char_runs, strip_markdown_emphasis,
+    split_paragraph_parts, split_paragraphs, split_sentence_terminators, strip_emoji_pictographs,
+    strip_orphan_space_before_period, word_count,
+)
 
 import json
-import re
 from copy import deepcopy
 
 from pipeline.production_checkpoint import ProductionCheckpoint
@@ -305,10 +309,7 @@ class QwenDirectorSanitizeMixin:
         ):
             items = [
                 item.strip()
-                for item in re.split(
-                    r"[\n,;]+",
-                    value,
-                )
+                for item in split_char_runs(value, "\n,;")
                 if item.strip()
             ]
         elif isinstance(
@@ -845,12 +846,21 @@ class QwenDirectorSanitizeMixin:
                     )
                     if resolved_scene_name:
                         allowed_scene_names.add(EntityResolver.normalize(resolved_scene_name))
+            missing_scene_presence = bool(
+                payload_roster and not scene_presence_declared and selected_character_ids
+            )
             out_of_scene = [
                 cid for cid in selected_character_ids
                 if scene_presence_declared and cid not in allowed_scene_ids
             ]
             binding_issues: list[dict] = []
             shot_id = str(candidate.get("shot_id", "") or "").strip()
+            if missing_scene_presence:
+                binding_issues.append({
+                    "shot_id": shot_id,
+                    "reason": "missing_scene_presence",
+                    "invalid_values": list(selected_character_ids),
+                })
             if unresolved_characters:
                 binding_issues.append({
                     "shot_id": shot_id,
@@ -865,7 +875,12 @@ class QwenDirectorSanitizeMixin:
                 })
             if binding_issues:
                 issue = binding_issues[0]
-                if issue["reason"] == "unresolved_character_binding":
+                if issue["reason"] == "missing_scene_presence":
+                    detail = (
+                        f"Scene {scene_id or 'unknown'} has no Qwen-authored scene presence map "
+                        f"('character_ids' is missing); shot {shot_id or 'unknown'} bindings cannot be validated and fail closed."
+                    )
+                elif issue["reason"] == "unresolved_character_binding":
                     detail = (
                         f"Shot character binding(s) in scene {scene_id or 'unknown'} could not be resolved against the "
                         f"approved Qwen roster: {', '.join(issue['invalid_values'])}; original bindings were preserved, not dropped."
@@ -893,10 +908,14 @@ class QwenDirectorSanitizeMixin:
                 text = str(event.get("text", "") or "")
                 if not speaker or not text.strip():
                     continue
+                speaker_id = str(event.get("speaker_id", "") or "").strip()
+                if not speaker_id:
+                    raise RuntimeError(
+                        f"Shot {candidate.get('shot_id', '')} dialogue event {speaker!r} is missing its mandatory stable Qwen speaker_id."
+                    )
                 normalized_event = dict(event)
                 normalized_event["speaker"] = speaker
-                if str(event.get("speaker_id", "") or "").strip():
-                    normalized_event["speaker_id"] = str(event.get("speaker_id", "")).strip()
+                normalized_event["speaker_id"] = speaker_id
                 normalized_event["text"] = text
                 normalized_event.setdefault("continues_from_previous_shot", False)
                 normalized_event.setdefault("continues_to_next_shot", False)
@@ -1099,21 +1118,15 @@ class QwenDirectorSanitizeMixin:
         # Story text is plain prose. Qwen sometimes wraps sign/label text in markdown
         # emphasis (*"..."*) or adds bold headings; those markers would otherwise leak
         # into scene descriptions, prompts, and the dialogue extractor.
-        value = re.sub(r"\*\*([^*\n]+)\*\*", r"\1", value)
-        value = re.sub(r"(?<![\w*])\*([^*\n]+)\*(?![\w*])", r"\1", value)
-
+        value = strip_markdown_emphasis(value)
         # Emoji / pictographs are never part of the story prose; strip them and any
         # orphaned " ." they leave behind.
-        value = re.sub(
-            "[\U0001F000-\U0001FAFF\u2600-\u27BF\u2B00-\u2BFF\uFE0F\u200D]+",
-            "",
-            value,
-        )
-        value = re.sub(r"\s+\.(?=\s|$)", ".", value)
+        value = strip_emoji_pictographs(value)
+        value = strip_orphan_space_before_period(value)
 
         paragraphs = []
-        for paragraph in re.split(r"\n\s*\n+", value):
-            normalized = re.sub(r"[ \t\n]+", " ", paragraph).strip()
+        for paragraph in split_paragraph_parts(value):
+            normalized = collapse_ws(paragraph)
             if normalized:
                 paragraphs.append(normalized)
 
@@ -1128,7 +1141,7 @@ class QwenDirectorSanitizeMixin:
         # straight/curly closing quote, apostrophe, bracket, or guillemet.
         # This is syntax normalization only; it does not forgive an actually
         # unfinished final clause.
-        return bool(re.search(r"[.!?][\"'\u2019\u201d\u00bb\u203a\)\]\}]*$", value))
+        return ends_cleanly(value)
 
     @staticmethod
     def _story_scene_blocks_for_validation(result: str) -> tuple[list[str], str]:
@@ -1142,10 +1155,9 @@ class QwenDirectorSanitizeMixin:
         value = str(result or "").replace("\r\n", "\n").replace("\r", "\n").strip()
         if not value:
             return [], "Generated story is empty."
-        marker_pattern = re.compile(r"(?im)^[ \t]*\[\[SCENE_(\d{2})\]\][ \t]*(?:\n|[ \t]+|$)")
-        markers = list(marker_pattern.finditer(value))
+        markers = find_scene_markers(value)
         if markers:
-            actual = [int(match.group(1)) for match in markers]
+            actual = [marker["number"] for marker in markers]
             expected = list(range(1, DIRECTOR_STORY_SCENES + 1))
             if actual != expected:
                 return [], (
@@ -1154,17 +1166,13 @@ class QwenDirectorSanitizeMixin:
                 )
             blocks: list[str] = []
             for index, marker in enumerate(markers):
-                end = markers[index + 1].start() if index + 1 < len(markers) else len(value)
-                block = value[marker.end():end].strip()
+                end = markers[index + 1]["start"] if index + 1 < len(markers) else len(value)
+                block = value[marker["end"]:end].strip()
                 if not block:
                     return [], f"Story scene marker [[SCENE_{index + 1:02d}]] has no prose."
                 blocks.append(block)
             return blocks, ""
-        paragraphs = [
-            part.strip()
-            for part in re.split(r"\n\s*\n+", value)
-            if part.strip()
-        ]
+        paragraphs = split_paragraphs(value)
         if len(paragraphs) != DIRECTOR_STORY_SCENES:
             return [], (
                 f"Generated story must contain {DIRECTOR_STORY_SCENES} scene blocks "
@@ -1185,15 +1193,15 @@ class QwenDirectorSanitizeMixin:
         # A minimum length is a hard lower acceptance boundary, not an exact target.
         # It must not cause trimming or padding; a short draft fails this attempt and may receive
         # the one configured conditional Author revision from the outer wrapper.
-        word_count = len(re.findall(r"\b[\w'’-]+\b", str(result or "")))
+        total_word_count = word_count(result)
         minimum_words = int(getattr(self, "_story_min_words", STORY_ACCEPT_MIN_WORDS))
-        if word_count < minimum_words:
+        if total_word_count < minimum_words:
             errors.append(
-                f"Generated story has {word_count} words, below the minimum accepted length of {minimum_words}."
+                f"Generated story has {total_word_count} words, below the minimum accepted length of {minimum_words}."
             )
 
         scene_words = {
-            f"scene_{index:02d}": len(re.findall(r"\b[\w'’-]+\b", block))
+            f"scene_{index:02d}": word_count(block)
             for index, block in enumerate(blocks, 1)
         }
         self._last_story_scene_word_counts = dict(scene_words)
@@ -1257,7 +1265,7 @@ class QwenDirectorSanitizeMixin:
                 )
             # Source-event preservation is a semantic question owned by the Qwen
             # semantic audit. Python keeps only structural completeness checks.
-            sentences = [value for value in re.split(r"[.!?]+", result) if value.strip()]
+            sentences = [value for value in split_sentence_terminators(result) if value.strip()]
             if len(sentences) < 3:
                 raise RuntimeError(
                     "Expand Story mode did not "
@@ -1283,11 +1291,10 @@ class QwenDirectorSanitizeMixin:
 
         Every shot character_id must exist in the canonical roster and in the
         Qwen-authored presence list of the scene that owns the shot. Dialogue
-        speakers and delivery never authorize visibility.
+        speakers and delivery never authorize visibility. Missing roster/scene
+        prerequisites fail closed whenever bindings require validation.
         """
-        if not characters:
-            return
-        payloads = [value for value in characters if isinstance(value, dict)]
+        payloads = [value for value in (characters or []) if isinstance(value, dict)]
         id_by_key = {
             EntityResolver.normalize(value.get("character_id")): value
             for value in payloads
@@ -1301,33 +1308,47 @@ class QwenDirectorSanitizeMixin:
         allowed_ids = {
             str(value.get("character_id", "")).strip()
             for value in payloads
-            if str(value.get("character_id", "")).strip()
+            if str(value.get("character_id", "") or "").strip()
         }
+        if not payloads:
+            for shot in shots or []:
+                if not isinstance(shot, dict):
+                    continue
+                if (shot.get("character_ids") or []) or (shot.get("characters") or []):
+                    raise RuntimeError(
+                        "Shot character validation requires a non-empty canonical character roster."
+                    )
+        if scenes is None or not isinstance(scenes, list):
+            if shots:
+                raise RuntimeError("Shot character validation requires the canonical scene map.")
+            return
         scene_map: dict[str, dict] = {}
-        for scene in scenes or []:
+        for scene in scenes:
             if isinstance(scene, dict):
                 sid = str(scene.get("scene_id", "") or "").strip()
                 if sid:
                     scene_map[sid] = scene
-        for shot in shots:
+        for shot in shots or []:
             if not isinstance(shot, dict):
                 continue
             shot_scene_id = str(shot.get("scene_id", "") or "").strip()
-            scene = scene_map.get(shot_scene_id)
-            scene_allowed_ids = set(allowed_ids)
-            scene_allowed_names = set(allowed)
-            if scene is not None:
-                scene_allowed_ids = set()
-                scene_allowed_names = set()
-                for cid in self._coerce_list(scene.get("character_ids", [])):
-                    item = id_by_key.get(EntityResolver.normalize(cid))
-                    if isinstance(item, dict):
-                        resolved_cid = str(item.get("character_id", "") or "").strip()
-                        resolved_name = str(item.get("name", "") or "").strip()
-                        if resolved_cid:
-                            scene_allowed_ids.add(resolved_cid)
-                        if resolved_name:
-                            scene_allowed_names.add(resolved_name.casefold())
+            if not shot_scene_id or shot_scene_id not in scene_map:
+                raise RuntimeError(
+                    f"Shot {shot.get('shot_id', '')} references scene {shot_scene_id or 'unknown'!r} "
+                    "missing from the canonical scene map."
+                )
+            scene = scene_map[shot_scene_id]
+            scene_allowed_ids = set()
+            scene_allowed_names = set()
+            for cid in self._coerce_list(scene.get("character_ids", [])):
+                item = id_by_key.get(EntityResolver.normalize(cid))
+                if isinstance(item, dict):
+                    resolved_cid = str(item.get("character_id", "") or "").strip()
+                    resolved_name = str(item.get("name", "") or "").strip()
+                    if resolved_cid:
+                        scene_allowed_ids.add(resolved_cid)
+                    if resolved_name:
+                        scene_allowed_names.add(resolved_name.casefold())
             shot_ids = [str(cid).strip() for cid in (shot.get("character_ids", []) or []) if str(cid).strip()]
             shot_names = [str(name).strip() for name in (shot.get("characters", []) or []) if str(name).strip()]
             if shot_names and not shot_ids:
@@ -1347,7 +1368,7 @@ class QwenDirectorSanitizeMixin:
                     raise RuntimeError(
                         f"Shot {shot.get('shot_id', '')} contains unknown character '{name}'."
                     )
-                if scene is not None and str(name).strip().casefold() not in scene_allowed_names:
+                if str(name).strip().casefold() not in scene_allowed_names:
                     raise RuntimeError(
                         f"Shot {shot.get('shot_id', '')} contains character '{name}' not present in scene {shot_scene_id} presence."
                     )
@@ -1356,7 +1377,7 @@ class QwenDirectorSanitizeMixin:
                     raise RuntimeError(
                         f"Shot {shot.get('shot_id', '')} contains unknown character_id '{cid}'."
                     )
-                if scene is not None and str(cid).strip() not in scene_allowed_ids:
+                if str(cid).strip() not in scene_allowed_ids:
                     raise RuntimeError(
                         f"Shot {shot.get('shot_id', '')} contains character_id '{cid}' not present in scene {shot_scene_id} presence."
                     )

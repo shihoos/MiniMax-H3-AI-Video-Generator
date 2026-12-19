@@ -69,6 +69,7 @@ def qwen_shot(
         "speech_text": 'Alex: "We have to go now."',
         "dialogue_events": [
             {
+                "speaker_id": "char_alex",
                 "speaker": "Alex",
                 "text": '"We have to go now."',
                 "continues_from_previous_shot": False,

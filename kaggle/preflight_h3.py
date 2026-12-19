@@ -3,7 +3,6 @@ from __future__ import annotations
 import importlib.metadata as importlib_metadata
 import json
 import os
-import re
 import subprocess
 import sys
 from pathlib import Path
@@ -18,6 +17,9 @@ ROOT = (
 )
 
 COMFY = ROOT / "ComfyUI"
+if str(ROOT) not in sys.path:
+    sys.path.insert(0, str(ROOT))
+from planner.text_ops import cuda_tag_digits, is_hex_string, pyvenv_include_system_site_false, read_semver
 
 _configured_input_root = os.getenv("H3_INPUT_ROOT", "").strip()
 if _configured_input_root:
@@ -148,7 +150,7 @@ def check_main_pytorch() -> None:
     config = runtime.get("pytorch", {}) or {}
     version = str(config.get("version", "") or "").strip()
     cuda_tag = str(config.get("cuda", "") or "").strip().lower()
-    if not re.fullmatch(r"\d+\.\d+\.\d+", version) or not re.fullmatch(r"cu\d{3}", cuda_tag):
+    if not read_semver(version) or cuda_tag_digits(cuda_tag) is None:
         raise RuntimeError("runtime_versions.yaml pytorch.version must be X.Y.Z and pytorch.cuda a cuNNN tag.")
     for key in ("torchvision_version", "torchaudio_version"):
         if not str(config.get(key, "") or "").strip().endswith(f"+{cuda_tag}"):
@@ -319,7 +321,7 @@ def check_director() -> None:
     runtime = load_yaml(RUNTIME_MANIFEST)
     director = runtime.get("director", {}) or {}
     version = str(director.get("vllm_version", "") or "").strip()
-    if not re.fullmatch(r"\d+\.\d+\.\d+", version):
+    if not read_semver(version):
         raise RuntimeError(f"runtime_versions.yaml director.vllm_version must be X.Y.Z, got {version!r}.")
     loader_strategy = str(director.get("safetensors_load_strategy", "") or "").strip().lower()
     if loader_strategy not in {"eager", "lazy", "prefetch", "torchao"}:
@@ -347,7 +349,7 @@ def check_director() -> None:
     if not version or not venv_python.is_file() or not pyvenv_cfg.is_file():
         raise RuntimeError("Pinned isolated vLLM environment is missing; run bootstrap first.")
     pyvenv_text = pyvenv_cfg.read_text(encoding="utf-8", errors="replace").lower()
-    if not re.search(r"(?m)^\s*include-system-site-packages\s*=\s*false\s*$", pyvenv_text):
+    if not pyvenv_include_system_site_false(pyvenv_text):
         raise RuntimeError("Director venv must set include-system-site-packages=false.")
     pytorch = runtime.get("pytorch", {}) or {}
     torch_version = str(director.get("vllm_torch_version", "") or "").strip()
@@ -356,7 +358,7 @@ def check_director() -> None:
     install_mode = str(director.get("vllm_install_mode", "") or "").strip().lower()
     if torch_version != str(pytorch.get("version", "") or "").strip() or cuda_tag != str(pytorch.get("cuda", "") or "").strip().lower():
         raise RuntimeError("Director final Torch/CUDA pins must match the main pytorch.version/pytorch.cuda pins.")
-    if not re.fullmatch(r"cu\d{3}", wheel_build_cuda):
+    if cuda_tag_digits(wheel_build_cuda) is None:
         raise RuntimeError("Director vLLM wheel-build CUDA tag is missing or invalid.")
     if install_mode != "stable_abi_no_deps":
         raise RuntimeError("Director vLLM install mode must be stable_abi_no_deps (no temporary Torch 2.14 stack).")
@@ -365,7 +367,7 @@ def check_director() -> None:
     expected_torchvision = str(pytorch.get("torchvision_version", "") or "").strip()
     expected_torchaudio = str(pytorch.get("torchaudio_version", "") or "").strip()
     tensor_parallel = int(director.get("tensor_parallel_size", 0) or 0)
-    if not re.fullmatch(r"cu\d{3}", cuda_tag) or not torch_version:
+    if cuda_tag_digits(cuda_tag) is None or not torch_version:
         raise RuntimeError("runtime_versions.yaml must lock director.vllm_torch_version and a cuNNN director.vllm_cuda tag.")
     if not expected_torchvision.endswith(f"+{cuda_tag}") or not expected_torchaudio.endswith(f"+{cuda_tag}"):
         raise RuntimeError("Director TorchVision/TorchAudio locks must match the configured main CUDA stack.")
@@ -449,7 +451,7 @@ def check_comfyui() -> None:
         raise RuntimeError(f"ComfyUI is not installed: {main_py}")
     expected_version = str(config.get("expected_version", "") or "").strip()
     revision = str(config.get("revision", "") or "").strip()
-    if not re.fullmatch(r"\d+\.\d+\.\d+", expected_version) or not re.fullmatch(r"[0-9a-f]{40}", revision):
+    if not read_semver(expected_version) or not is_hex_string(revision, 40):
         raise RuntimeError("Runtime manifest must lock a ComfyUI release version to its exact 40-character commit.")
     if not (COMFY / ".git").is_dir():
         raise RuntimeError(f"ComfyUI is not a git checkout: {COMFY}")

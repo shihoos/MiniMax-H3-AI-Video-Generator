@@ -5,11 +5,11 @@ exact story/plan evidence and points to a valid canonical plan location. It does
 regex to decide whether prose semantically proves a transition or payoff.
 """
 from __future__ import annotations
+from planner.text_ops import collapse_ws, word_tokens
 
 from typing import Any
-import re
 
-from planner.story_blueprint_schema import ENTITY_CLASSES, EMBODIMENTS, normalize_surface, resolve_entity
+from planner.story_blueprint_schema import ENTITY_CLASSES, EMBODIMENTS, normalize_surface
 
 
 AUDIT_CODES = {
@@ -61,6 +61,12 @@ def story_audit_schema(scene_count: int = 12) -> dict[str, Any]:
         "type": "object",
         "properties": {
             "entity_id": {"type": "string", "minLength": 1},
+            "character_id": {
+                "anyOf": [
+                    {"type": "string", "minLength": 1},
+                    {"type": "null"},
+                ]
+            },
             "canonical_name": {"type": "string", "minLength": 1},
             "aliases": {"type": "array", "items": {"type": "string", "minLength": 1}},
             "entity_class": {"type": "string", "minLength": 1},
@@ -73,7 +79,7 @@ def story_audit_schema(scene_count: int = 12) -> dict[str, Any]:
             "explanation": {"type": "string", "minLength": 1},
         },
         "required": [
-            "entity_id", "canonical_name", "aliases", "entity_class", "semantic_type",
+            "entity_id", "character_id", "canonical_name", "aliases", "entity_class", "semantic_type",
             "embodiment", "classification_status", "material", "scene_number",
             "story_quote", "explanation",
         ],
@@ -87,11 +93,11 @@ def story_audit_schema(scene_count: int = 12) -> dict[str, Any]:
                 "items": {"type": "integer", "minimum": 1, "maximum": int(scene_count)},
             },
             "character_ids": {"type": "array", "items": {"type": "string", "minLength": 1}},
-            "state_event_indices": {"type": "array", "items": {"type": "integer", "minimum": 0}},
-            "setup_payoff_indices": {"type": "array", "items": {"type": "integer", "minimum": 0}},
+            "state_event_ids": {"type": "array", "items": {"type": "string", "minLength": 1}},
+            "pair_ids": {"type": "array", "items": {"type": "string", "minLength": 1}},
             "entity_ids": {"type": "array", "items": {"type": "string", "minLength": 1}},
         },
-        "required": ["scene_numbers", "character_ids", "state_event_indices", "setup_payoff_indices", "entity_ids"],
+        "required": ["scene_numbers", "character_ids", "state_event_ids", "pair_ids", "entity_ids"],
         "additionalProperties": False,
     }
     return {
@@ -166,7 +172,8 @@ CHECK:
 10. Entity identity/type review: inspect the canonical entity registry. For each entry marked uncertain/unresolved,
     each material entity whose registry class conflicts with its story role, and each newly introduced plot-relevant
     named entity, provide an entity_assessment. Use the assigned registry `entity_id` verbatim for existing entries.
-    For a newly discovered entity absent from the registry, author a new unique stable id beginning `ent_` and report
+    Set `character_id` to the exact linked CAST character_id for a CAST identity (matching the registry record), or
+    null for non-CAST entities; never derive links from display names. For a newly discovered entity absent from the registry, author a new unique stable id beginning `ent_` and report
     `material: true` if it materially affects the plot; the run remains unverified/materially rejected until Qwen
     resolves it through registry repair. Non-material incidental discoveries must set `material: false`. Never match
     entities to registry records by name. Classify from the complete story context, not from its name.
@@ -179,13 +186,13 @@ CHECK:
     assessments are supplemental findings for diagnostics/review, not a second plan generator.
 
 COVERAGE CONTRACT:
-- `audit_assignment` explicitly assigns this audit part its scene numbers, character_ids, state_event_indices,
-  setup_payoff_indices and entity_ids from the canonical plan. `completed_story` contains those assigned scene
+- `audit_assignment` explicitly assigns this audit part its scene numbers, character_ids, state_event_ids,
+  pair_ids and entity_ids from the canonical plan. `completed_story` contains those assigned scene
   blocks. Review every assigned scene and every assigned record before deciding the verdict.
 - `coverage` must exactly equal `audit_assignment` for these five lists; do not omit assigned records and do not
   claim coverage of records assigned to another part. Send partial split assignments without outside findings.
-- `coverage.scene_numbers` lists each assigned scene exactly once; character_ids/entity_ids are stable plan IDs;
-  state_event_indices/setup_payoff_indices are zero-based array indices.
+- `coverage.scene_numbers` lists each assigned scene exactly once; character_ids/state_event_ids/pair_ids/entity_ids
+  are stable Qwen-authored plan IDs, never array positions.
 - An incomplete or mismatched coverage object is an invalid audit; the story is unverified and cannot pass production.
 
 EVIDENCE REQUIREMENTS:
@@ -209,7 +216,7 @@ Return only the JSON object required by the response schema."""
 
 
 def _normalized_passage(value: Any) -> str:
-    return re.sub(r"\s+", " ", str(value or "")).strip().casefold()
+    return collapse_ws(value).casefold()
 
 
 def _contains_passage(source: Any, quote: Any) -> bool:
@@ -275,8 +282,24 @@ def validate_entity_assessments(
             continue
         entity_id = str(raw.get("entity_id", "") or "").strip()
         name = str(raw.get("canonical_name", "") or "").strip()
+        if "character_id" not in raw:
+            diagnostics.append(
+                f"entity assessment {index} {name!r}: missing stable character_id link field; assessment rejected"
+            )
+            continue
+        character_id = str(raw.get("character_id", "") or "").strip()
         if not entity_id or not name:
             diagnostics.append(f"entity assessment {index}: missing stable entity_id or name; assessment rejected")
+            continue
+        cast_ids = {
+            str(item.get("character_id", "") or "").strip()
+            for item in (plan_data.get("cast", []) or [])
+            if isinstance(item, dict) and str(item.get("character_id", "") or "").strip()
+        }
+        if character_id and character_id not in cast_ids:
+            diagnostics.append(
+                f"entity assessment {index} {name!r}: character_id {character_id!r} is absent from CAST; assessment rejected"
+            )
             continue
         material = bool(raw.get("material", False))
         declared_class = str(raw.get("entity_class", "unresolved") or "unresolved").strip().casefold()
@@ -328,6 +351,14 @@ def validate_entity_assessments(
                 "assessment rejected from this part"
             )
         registry_class = str(registry_match.get("entity_class", "unresolved")) if registry_match else "unregistered"
+        if registry_match is not None:
+            linked_character_id = str(registry_match.get("character_id", "") or "").strip()
+            if linked_character_id != character_id:
+                diagnostics.append(
+                    f"entity assessment {index} {name!r}: character_id {character_id!r} does not match registry link "
+                    f"{linked_character_id!r}; assessment rejected"
+                )
+                continue
         assessment_class = declared_class if class_supported else "unresolved"
         conflict = bool(registry_match and registry_class not in {"unresolved", assessment_class})
         discovered_material = bool(registry_match is None and material)
@@ -355,6 +386,7 @@ def validate_entity_assessments(
         )
         accepted.append({
             "entity_id": entity_id,
+            "character_id": character_id or None,
             "canonical_name": name,
             "aliases": aliases,
             "entity_class": declared_class,
@@ -426,8 +458,8 @@ def validate_story_audit_coverage(
     assigned_scenes: list[int] | None = None,
     *,
     assigned_character_ids: list[str] | None = None,
-    assigned_state_event_indices: list[int] | None = None,
-    assigned_setup_payoff_indices: list[int] | None = None,
+    assigned_state_event_ids: list[str] | None = None,
+    assigned_pair_ids: list[str] | None = None,
     assigned_entity_ids: list[str] | None = None,
 ) -> tuple[bool, list[str], dict[str, Any]]:
     """Validate that Qwen explicitly covered the exact records assigned to this audit part."""
@@ -442,8 +474,22 @@ def validate_story_audit_coverage(
         if isinstance(item, dict) and str(item.get("character_id", "") or "").strip()
     ]
     expected_chars = sorted(set(cast_ids if assigned_character_ids is None else assigned_character_ids))
-    expected_events = list(range(len(plan_data.get("state_events", []) or []))) if assigned_state_event_indices is None else list(assigned_state_event_indices)
-    expected_payoffs = list(range(len(plan_data.get("setup_payoff_map", []) or []))) if assigned_setup_payoff_indices is None else list(assigned_setup_payoff_indices)
+    state_event_ids = [
+        str(item.get("state_event_id", "") or "").strip()
+        for item in (plan_data.get("state_events", []) or [])
+        if isinstance(item, dict) and str(item.get("state_event_id", "") or "").strip()
+    ]
+    pair_ids = [
+        str(item.get("pair_id", "") or "").strip()
+        for item in (plan_data.get("setup_payoff_map", []) or [])
+        if isinstance(item, dict) and str(item.get("pair_id", "") or "").strip()
+    ]
+    if len(state_event_ids) != len(plan_data.get("state_events", []) or []):
+        issues.append("canonical plan state_events must all carry stable state_event_id values")
+    if len(pair_ids) != len(plan_data.get("setup_payoff_map", []) or []):
+        issues.append("canonical plan setup_payoff_map entries must all carry stable pair_id values")
+    expected_events = sorted(set(state_event_ids if assigned_state_event_ids is None else assigned_state_event_ids))
+    expected_payoffs = sorted(set(pair_ids if assigned_pair_ids is None else assigned_pair_ids))
     registry_ids = [
         str(item.get("entity_id", "") or "").strip()
         for item in (plan_data.get("entity_registry", []) or [])
@@ -475,15 +521,19 @@ def validate_story_audit_coverage(
     if chars is not None and len(chars) != len(set(chars)):
         issues.append("coverage.character_ids contains duplicates")
 
-    raw_events = raw.get("state_event_indices")
-    events = _int_list(raw_events)
-    if events is None or sorted(events) != expected_events or len(events) != len(set(events)):
-        issues.append(f"coverage.state_event_indices must equal assigned {expected_events!r}; got {raw_events!r}")
+    raw_events = raw.get("state_event_ids")
+    events = _str_list(raw_events)
+    if events is None or sorted(set(events)) != expected_events:
+        issues.append(f"coverage.state_event_ids must equal assigned stable IDs {expected_events!r}; got {raw_events!r}")
+    elif len(events) != len(set(events)):
+        issues.append("coverage.state_event_ids contains duplicates")
 
-    raw_payoffs = raw.get("setup_payoff_indices")
-    payoffs = _int_list(raw_payoffs)
-    if payoffs is None or sorted(payoffs) != expected_payoffs or len(payoffs) != len(set(payoffs)):
-        issues.append(f"coverage.setup_payoff_indices must equal assigned {expected_payoffs!r}; got {raw_payoffs!r}")
+    raw_payoffs = raw.get("pair_ids")
+    payoffs = _str_list(raw_payoffs)
+    if payoffs is None or sorted(set(payoffs)) != expected_payoffs:
+        issues.append(f"coverage.pair_ids must equal assigned stable IDs {expected_payoffs!r}; got {raw_payoffs!r}")
+    elif len(payoffs) != len(set(payoffs)):
+        issues.append("coverage.pair_ids contains duplicates")
 
     raw_entities = raw.get("entity_ids")
     entities = _str_list(raw_entities)
@@ -495,9 +545,9 @@ def validate_story_audit_coverage(
     normalized = {
         "scene_numbers": expected_scenes if scenes is None else scenes,
         "character_ids": expected_chars if chars is None else chars,
-        "state_event_indices": expected_events if events is None else events,
-        "setup_payoff_indices": expected_payoffs if payoffs is None else payoffs,
-        "entity_ids": expected_entities if entities is None else entities,
+        "state_event_ids": expected_events if events is None else sorted(set(events)),
+        "pair_ids": expected_payoffs if payoffs is None else sorted(set(payoffs)),
+        "entity_ids": expected_entities if entities is None else sorted(set(entities)),
     }
     return not issues, issues, normalized
 
@@ -556,7 +606,8 @@ def validate_story_audit_result(
             continue
         earlier_quote = str(raw.get("earlier_quote", "") or "").strip()
         if code == "STORY_CONTRADICTION":
-            if re.search(r"\b(?:plan|planned|blueprint|CAST|state_events|setup_payoff_map)\b", explanation, re.I):
+            explanation_words = {token.casefold() for token in word_tokens(explanation)}
+            if explanation_words & {"plan", "planned", "blueprint", "cast", "state_events", "setup_payoff_map"}:
                 plan_value = _resolve_json_pointer(plan_data, pointer) if pointer else None
                 if not pointer or len(plan_evidence) < 3 or plan_value is None or not _value_contains_passage(plan_value, plan_evidence):
                     rejected.append(f"finding {index}: a story-versus-plan contradiction needs an exact plan pointer and passage")
@@ -583,8 +634,18 @@ def validate_story_audit_result(
         except (KeyError, IndexError, ValueError, TypeError):
             rejected.append(f"finding {index}: plan_pointer does not resolve")
             continue
-        pointer_scene = re.match(r"^/scenes/(\d+)(?:/|$)", pointer)
-        if pointer_scene and int(pointer_scene.group(1)) != scene_number:
+        pointer_scene_number = None
+        if pointer.startswith("/scenes/"):
+            remainder = pointer[len("/scenes/"):]
+            digits = ""
+            for char in remainder:
+                if char.isdigit():
+                    digits += char
+                else:
+                    break
+            if digits and (len(digits) == len(remainder) or remainder[len(digits)] == "/"):
+                pointer_scene_number = int(digits)
+        if pointer_scene_number is not None and pointer_scene_number != scene_number:
             rejected.append(f"finding {index}: scene_number does not match the referenced plan scene")
             continue
         if isinstance(plan_value, dict) and "scene" in plan_value:

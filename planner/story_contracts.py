@@ -8,11 +8,11 @@ from __future__ import annotations
 
 import hashlib
 import json
-import re
 from dataclasses import dataclass
 from types import MappingProxyType
 from typing import Any, Mapping
 
+from planner.text_ops import collapse_ws, find_scene_markers, is_none_like, normalize_word_space, split_char_runs, split_paragraphs
 from planner.story_blueprint_schema import (
     APPEARANCE_CONTEXTS,
     CAST_EMBODIMENTS,
@@ -31,7 +31,7 @@ from planner.story_blueprint_schema import (
     _clean,
 )
 from planner.story_blueprint_schema import (
-    normalize_entity_registry, resolve_entity, effective_entity_class, normalize_surface,
+    normalize_entity_registry, effective_entity_class, normalize_surface,
 )
 
 
@@ -316,12 +316,6 @@ def parse_cast(plan: StoryPlan) -> list[dict[str, Any]]:
     ]
 
 
-_NONE_LIKE_RE = re.compile(
-    r"^[\s*_`\"'(\[]*(?:none|n/?a|nil|not applicable|"
-    r"no (?:material |significant |relevant |personal |family |named |key |physical |specific )*"
-    r"(?:relationships?|entities|entity|objects?|props?|evidence))\b",
-    re.IGNORECASE,
-)
 
 
 def build_plan(
@@ -350,9 +344,9 @@ def build_plan(
     fields: dict[str, str] = {}
     for label, key in PLOT_FIELD_LABELS:
         value = relationships_value if key == "relationships" else _clean(data.get(key))
-        value = re.sub(r"\s+", " ", value or "none").strip()
+        value = collapse_ws(value or "none")
         optional = label in {"RELATIONSHIPS", "NAMED_ENTITIES", "KEY_OBJECTS"}
-        if optional and _NONE_LIKE_RE.match(value):
+        if optional and is_none_like(value):
             value = "none"
         fields[label] = value
     fields["SETUP_PAYOFF_MAP"] = setup_payoff_text(data) or "none"
@@ -408,10 +402,6 @@ def build_plan(
         for record in cast
         if isinstance(record, Mapping) and str(record.get("character_id", "") or "").strip()
     }
-    cast_display_keys = {
-        normalize_surface(record.get("name")) for record in cast
-        if isinstance(record, Mapping) and normalize_surface(record.get("name"))
-    }
     for index, item in enumerate(data.get("state_events") or [], 1):
         if not isinstance(item, dict):
             raise RuntimeError(f"state_events item {index} must be an object.")
@@ -464,7 +454,13 @@ def build_plan(
                 event["kind"] = "location_condition"
                 event["declared_kind"] = original_kind
             elif registry_class == "physical_character":
-                if not (cast_entity_record is not None or normalize_surface(event["entity"]) in cast_display_keys):
+                linked_character = (
+                    str(registry_record.get("character_id", "") or "").strip()
+                    if isinstance(registry_record, Mapping) else ""
+                )
+                if not (cast_entity_record is not None or (
+                    linked_character and linked_character in cast_by_stable_id
+                )):
                     event["kind"] = "entity_state"
                     event["declared_kind"] = original_kind
                     diagnostic = (
@@ -517,10 +513,8 @@ def build_plan(
             plan_entity_diagnostics.append(diagnostic)
             if event_diagnostics is not None:
                 event_diagnostics.append(diagnostic)
-        for state_key in ("from_state", "to_state"):
-            state_record = resolve_entity(event[state_key], entity_registry)
-            if state_record:
-                event[state_key] = str(state_record.get("canonical_name", event[state_key]))
+        # Preserve Qwen's exact from_state/to_state wording; Python never rewrites
+        # transition values through alias/name resolution.
         fingerprint = tuple(event.values())
         if fingerprint in seen_events:
             raise RuntimeError(f"state_events contains duplicate transition at item {index}.")
@@ -909,6 +903,7 @@ def validate_blueprint_state_contract(blueprint: StoryPlan, expected_scenes: int
     # --- Entity registry stable IDs and global surface namespace ---------------------------
     registry = list(getattr(blueprint, "entity_registry", ()) or ())
     seen_entity_ids: set[str] = set()
+    linked_cast_ids: set[str] = set()
     entity_surface_owners: dict[str, set[str]] = {}
     entity_surface_names: dict[str, set[str]] = {}
     for record in registry:
@@ -922,6 +917,22 @@ def validate_blueprint_state_contract(blueprint: StoryPlan, expected_scenes: int
             add(f"ENTITY_REGISTRY contains duplicate entity_id {entity_id!r}", "entity_registry", entity_ids=entity_ids)
         else:
             seen_entity_ids.add(normalize_surface(entity_id))
+        record_character_id = str(record.get("character_id", "") or "").strip()
+        if record_character_id:
+            if record_character_id not in cast_by_id_ref:
+                add(
+                    f"ENTITY_REGISTRY_CAST_LINK_INVALID: record {entity_id!r} links unknown CAST character_id {record_character_id!r}",
+                    "entity_registry", characters=(record_character_id,),
+                    entity_ids=entity_ids, fields_=("character_id",),
+                )
+            else:
+                if record_character_id in linked_cast_ids:
+                    add(
+                        f"ENTITY_REGISTRY_CAST_LINK_DUPLICATE: CAST character_id {record_character_id!r} is linked by multiple entity_registry records",
+                        "entity_registry", characters=(record_character_id,),
+                        entity_ids=entity_ids, fields_=("character_id",),
+                    )
+                linked_cast_ids.add(record_character_id)
         surfaces = [canonical_name] + [str(a).strip() for a in (record.get("aliases", ()) or ()) if str(a).strip()]
         for surface in surfaces:
             key = normalize_surface(surface)
@@ -936,24 +947,22 @@ def validate_blueprint_state_contract(blueprint: StoryPlan, expected_scenes: int
                 f"ENTITY_REGISTRY identity surface {key!r} is ambiguous across {len(owners)} records: {', '.join(names)}",
                 "entity_registry", entity_ids=tuple(sorted(owners)),
             )
+    for cid, member in cast_by_id_ref.items():
+        if cid not in linked_cast_ids:
+            add(
+                f"ENTITY_REGISTRY_CAST_LINK_MISSING: CAST character_id {cid!r} has no registry record with character_id linking to it",
+                "entity_registry", characters=(cid,), fields_=("character_id",),
+            )
 
     # --- Typed CAST <-> state-event fate alignment ------------------------------------------
-    cast_by_identity: dict[str, dict[str, Any]] = {}
-    for item in cast:
-        for key in _cast_identity_keys(item):
-            cast_by_identity.setdefault(key, item)
     registry_id_to_cast_id: dict[str, str] = {}
     for record in (getattr(blueprint, "entity_registry", ()) or []):
         if not isinstance(record, Mapping):
             continue
         entity_ref = str(record.get("entity_id", "") or "").strip()
-        if not entity_ref:
-            continue
-        for surface in [record.get("canonical_name"), *(record.get("aliases", []) or [])]:
-            member = cast_by_identity.get(normalize_surface(surface))
-            if member is not None:
-                registry_id_to_cast_id[entity_ref] = str(member.get("character_id", "") or "").strip()
-                break
+        linked_character_id = str(record.get("character_id", "") or "").strip()
+        if entity_ref and linked_character_id and linked_character_id in cast_by_id_ref:
+            registry_id_to_cast_id[entity_ref] = linked_character_id
     terminal_events: dict[str, list[int]] = {}
     terminal_event_ids: dict[str, list[str]] = {}
     for event in state_events:
@@ -963,10 +972,10 @@ def validate_blueprint_state_contract(blueprint: StoryPlan, expected_scenes: int
             continue
         target_ref = str(event.get("entity_id", "") or "").strip()
         target = str(event.get("entity", "") or "").strip()
-        member = cast_by_identity.get(normalize_surface(target_ref)) if target_ref else None
+        member = cast_by_id_ref.get(target_ref) if target_ref else None
         if member is None and target_ref in registry_id_to_cast_id:
             member = cast_by_id_ref.get(registry_id_to_cast_id[target_ref])
-        # Missing stable refs fail closed; Python never infers fate identity from display names.
+        # Missing or unlinked stable refs fail closed; Python never infers fate identity from names.
         scene_number = int(event.get("scene", 0) or 0)
         event_id = str(event.get("state_event_id", "") or "").strip()
         if member is None:
@@ -1025,7 +1034,7 @@ def validate_blueprint_state_contract(blueprint: StoryPlan, expected_scenes: int
                         f"scene {number:02d} {field_name} includes {value!r}, but ON_SCREEN_PRESENT omits it",
                         "cast_presence", scenes=(number,), characters=(value,), fields_=("ON_SCREEN_PRESENT", field_name),
                     )
-        normalized_cause = re.sub(r"[\W_]+", " ", state["NEXT_CAUSE"].casefold()).strip()
+        normalized_cause = normalize_word_space(state["NEXT_CAUSE"], casefold=True, keep_underscore=False)
         if number < expected_scenes and normalized_cause in {
             "none", "n a", "na", "resolved", "complete", "no next cause", "no next scene", "-",
         }:
@@ -1082,10 +1091,9 @@ def story_scene_blocks(story: str, expected_scenes: int) -> tuple[list[str], lis
     value = str(story or "").replace("\r\n", "\n").replace("\r", "\n").strip()
     if not value:
         return [], ["story is empty"]
-    marker_pattern = re.compile(r"(?im)^[ \t]*\[\[SCENE_(\d{2})\]\][ \t]*(?:\n|[ \t]+|$)")
-    markers = list(marker_pattern.finditer(value))
+    markers = find_scene_markers(value)
     if markers:
-        actual = [int(match.group(1)) for match in markers]
+        actual = [marker["number"] for marker in markers]
         expected = list(range(1, int(expected_scenes) + 1))
         if actual != expected:
             return [], [
@@ -1094,14 +1102,14 @@ def story_scene_blocks(story: str, expected_scenes: int) -> tuple[list[str], lis
             ]
         blocks: list[str] = []
         for index, marker in enumerate(markers):
-            start = marker.end()
-            end = markers[index + 1].start() if index + 1 < len(markers) else len(value)
-            block = re.sub(r"[ \t\n]+", " ", value[start:end]).strip()
+            start = marker["end"]
+            end = markers[index + 1]["start"] if index + 1 < len(markers) else len(value)
+            block = collapse_ws(split_char_runs(value[start:end], {" ", "\t", "\n"}))
             if not block:
                 return [], [f"story scene marker [[SCENE_{index + 1:02d}]] has no prose"]
             blocks.append(block)
         return blocks, []
-    paragraphs = [part.strip() for part in re.split(r"\n\s*\n+", value) if part.strip()]
+    paragraphs = split_paragraphs(value)
     if len(paragraphs) != int(expected_scenes):
         return [], [
             f"story/blueprint audit expected {int(expected_scenes)} scene paragraphs, found {len(paragraphs)}"

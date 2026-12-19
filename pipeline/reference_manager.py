@@ -1,6 +1,5 @@
 from __future__ import annotations
 
-import re
 from pathlib import Path
 
 
@@ -82,13 +81,8 @@ class ReferenceManager:
     def _key(
         value,
     ) -> str:
-        return re.sub(
-            r"[^a-z0-9]+",
-            "_",
-            str(value)
-            .strip()
-            .lower(),
-        ).strip("_")
+        from planner.text_ops import lower_slug
+        return lower_slug(str(value).strip().lower())
 
     @staticmethod
     def _files(

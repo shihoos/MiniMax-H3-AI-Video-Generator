@@ -87,14 +87,11 @@ class QwenDirectorRepairMixin:
     def _patch_affected_scenes(self, problems, data: dict) -> list[int]:
         total = int(DIRECTOR_STORY_SCENES)
         affected: set[int] = set()
-        cast_by_identity = {}
-        for member in data.get("cast") or []:
-            if not isinstance(member, dict):
-                continue
-            for surface in [member.get("character_id"), member.get("name"), *(member.get("aliases") or [])]:
-                key = normalize_surface(surface)
-                if key:
-                    cast_by_identity[key] = member
+        cast_by_id = {
+            str(member.get("character_id", "") or "").strip(): member
+            for member in (data.get("cast") or [])
+            if isinstance(member, dict) and str(member.get("character_id", "") or "").strip()
+        }
         for problem in problems:
             code = self._finding_code(problem)
             if code in {"state_event", "object_custody"} and not self._finding_event_ids(problem):
@@ -103,8 +100,8 @@ class QwenDirectorRepairMixin:
             direct = self._finding_scenes(problem, total)
             affected.update(direct)
             if code in {"character_fate", "cast_presence", "appearance_context"}:
-                for identity in self._finding_characters(problem):
-                    member = cast_by_identity.get(normalize_surface(identity))
+                for character_id in self._finding_characters(problem):
+                    member = cast_by_id.get(str(character_id).strip())
                     if not member:
                         continue
                     death = member.get("death_scene")
@@ -147,7 +144,21 @@ class QwenDirectorRepairMixin:
         return wanted
 
     @staticmethod
-    def _allowed_scene_fields(problems, scene_number: int) -> set[str]:
+    def _scene_field_map(fields) -> set[str]:
+        field_map = {
+            "on_screen_present": "on_screen_character_ids",
+            "exit_present": "exit_present_ids",
+            "cause": "event",
+        }
+        allowed = {
+            field_map.get(str(v).strip().lower(), str(v).strip().lower())
+            for v in (fields or ())
+            if str(v or "").strip()
+        }
+        return allowed
+
+    @classmethod
+    def _allowed_scene_fields(cls, problems, scene_number: int) -> set[str]:
         allowed: set[str] = set()
         any_direct = False
         for problem in problems:
@@ -155,35 +166,30 @@ class QwenDirectorRepairMixin:
             if scene_number not in scenes:
                 continue
             any_direct = True
-            code = str(getattr(problem, "code", "") or "")
-            fields = {str(v).strip().lower() for v in (getattr(problem, "fields", ()) or ()) if str(v or "").strip()}
-            if fields:
-                allowed.update(fields)
-            elif code == "next_cause":
-                allowed.add("next_cause")
-            elif code == "cast_presence":
-                allowed.update({"on_screen_character_ids", "exit_present_ids"})
-            elif code in {"character_fate", "appearance_context"}:
-                allowed.update({"on_screen_character_ids", "exit_present_ids"})
-            elif code == "state_event":
-                # Only an explicit stable event target may authorize its scene EVENT edit.
-                if getattr(problem, "event_ids", ()):
-                    allowed.update({"event"})
-            elif code == "setup_payoff_map":
-                allowed.update({"event"})
-            elif code in {"duplicate_scene", "scene_state_fields"}:
-                allowed.update({"purpose", "event", "exit_location", "on_screen_character_ids", "exit_present_ids", "next_cause"})
-            elif code == "cast_identity":
-                allowed.update({"on_screen_character_ids", "exit_present_ids"})
-            # Unknown finding codes authorize no scene-field edits (fail closed).
+            # Explicit field permissions are mandatory. No code-wide defaults.
+            allowed.update(cls._scene_field_map(getattr(problem, "fields", ()) or ()))
         if not any_direct:
             return set()
-        field_map = {
-            "on_screen_present": "on_screen_character_ids",
-            "exit_present": "exit_present_ids",
-            "entry_present": "entry_character_ids",
-        }
-        return {field_map.get(name, name) for name in allowed}
+        return {name for name in allowed if name in {
+            "purpose", "event", "exit_location", "on_screen_character_ids",
+            "exit_present_ids", "next_cause",
+        }}
+
+    @classmethod
+    def _allowed_scene_array_characters(cls, problems, scene_number: int, field_name: str) -> set[str]:
+        allowed: set[str] = set()
+        for problem in problems:
+            scenes = [int(v) for v in (getattr(problem, "scenes", ()) or ())]
+            if scene_number not in scenes:
+                continue
+            if field_name not in cls._scene_field_map(getattr(problem, "fields", ()) or ()):
+                continue
+            allowed.update(
+                str(value).strip()
+                for value in (getattr(problem, "characters", ()) or ())
+                if str(value or "").strip()
+            )
+        return allowed
 
     @staticmethod
     def _patch_response_format(
@@ -419,20 +425,8 @@ class QwenDirectorRepairMixin:
             mapped = {field_map.get(name, name) for name in fields if field_map.get(name, name) in {
                 "name", "aliases", "fate_status", "death_scene", "on_screen_scenes", "appearances",
             }}
-            if not mapped:
-                if code in {"appearance_context", "cast_presence"}:
-                    mapped = {"appearances", "on_screen_scenes"}
-                elif code == "character_fate":
-                    # Fate repair may change fate/death only; name/aliases/appearances require
-                    # explicit typed fields from the finding.
-                    mapped = {"fate_status", "death_scene"}
-                elif code == "cast_no_scenes":
-                    mapped = {"on_screen_scenes", "appearances"}
-                elif code in {"cast_identity", "cast_duplicate", "cast_line"}:
-                    mapped = {"name", "aliases"}
-                # Unknown/unmapped finding codes authorize NO mutable CAST fields.
-                else:
-                    mapped = set()
+            # Explicit field permissions are mandatory. Unknown or fieldless findings
+            # authorize NO mutable CAST fields.
             for identity in self._finding_characters(finding):
                 allowed_cast_fields.setdefault(identity, set()).update(mapped)
         for identity in target_characters:
@@ -450,18 +444,11 @@ class QwenDirectorRepairMixin:
             "from_state", "to_state", "cause",
         }
         for finding in problem_list:
-            code = self._finding_code(finding)
             explicit_event_fields = {
                 str(name).strip().lower()
                 for name in self._finding_fields(finding)
                 if str(name or "").strip()
             } & mutable_event_fields
-            if not explicit_event_fields and code in {
-                "state_event", "character_fate", "object_custody",
-            }:
-                # Generic lifecycle/state findings may repair transition content but never
-                # stable reference IDs unless the finding explicitly authorizes that field.
-                explicit_event_fields = mutable_event_fields - {"entity_id", "actor_id"}
             for event_id in self._finding_event_ids(finding):
                 if event_id in event_by_id and event_id not in target_event_ids:
                     target_event_ids.append(event_id)
@@ -619,6 +606,16 @@ class QwenDirectorRepairMixin:
                     raise RuntimeError(
                         f"Repair changed scene {number:02d} field {field_name!r}, which is outside the typed finding scope."
                     )
+                if field_name in {"on_screen_character_ids", "exit_present_ids"}:
+                    allowed_characters = self._allowed_scene_array_characters(problem_list, number, field_name)
+                    old_set = set(old_norm)
+                    new_set = set(new_norm)
+                    changed_ids = old_set ^ new_set
+                    if not allowed_characters or not changed_ids.issubset(allowed_characters):
+                        raise RuntimeError(
+                            f"Repair changed scene {number:02d} {field_name!r} membership for "
+                            f"{sorted(changed_ids - allowed_characters)} outside the targeted character IDs."
+                        )
                 original[field_name] = new_norm
 
         # --- Plot fields ---------------------------------------------------------------

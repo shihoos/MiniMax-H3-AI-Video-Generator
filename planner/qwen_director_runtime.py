@@ -1,4 +1,7 @@
 from __future__ import annotations
+from planner.text_ops import (
+    contains_think_tag, sanitize_allowed, strip_code_fence, strip_think_blocks,
+)
 
 import atexit
 from concurrent.futures import ThreadPoolExecutor
@@ -8,7 +11,6 @@ import gc
 import hashlib
 import json
 import os
-import re
 import shutil
 import subprocess
 import sys
@@ -377,21 +379,7 @@ class QwenDirectorRuntimeMixin:
 
     @staticmethod
     def _strip_thinking(text: str) -> str:
-        value = str(text or "").strip()
-        value = re.sub(
-            r"<think>.*?</think>",
-            "",
-            value,
-            flags=re.IGNORECASE | re.DOTALL,
-        ).strip()
-        if re.search(r"<think>", value, flags=re.IGNORECASE):
-            value = re.split(
-                r"<think>",
-                value,
-                maxsplit=1,
-                flags=re.IGNORECASE,
-            )[0].strip()
-        return value
+        return strip_think_blocks(text)
 
     @staticmethod
     def _stage_to_local_scratch(source_path: Path, label: str) -> Path:
@@ -1930,8 +1918,7 @@ class QwenDirectorRuntimeMixin:
         silently salvaged into a misleading incomplete payload.
         """
         value = QwenDirectorRuntimeMixin._strip_thinking(text)
-        value = re.sub(r"^```(?:json)?\s*", "", value, flags=re.IGNORECASE)
-        value = re.sub(r"\s*```$", "", value).strip()
+        value = strip_code_fence(value)
         if not value:
             raise RuntimeError("Qwen director returned an empty JSON response.")
 
@@ -2321,7 +2308,12 @@ class QwenDirectorRuntimeMixin:
             kwargs["response_format"] = {
                 "type": "json_schema",
                 "json_schema": {
-                    "name": re.sub(r"[^a-zA-Z0-9_-]+", "_", call_name)[:64] or "director_json",
+                    "name": sanitize_allowed(
+                        str(call_name or ""),
+                        "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_-",
+                        "_",
+                        "",
+                    )[:64] or "director_json",
                     "schema": response_schema,
                 },
             }
@@ -2432,11 +2424,7 @@ class QwenDirectorRuntimeMixin:
                 "Qwen returned an empty response."
             )
 
-        if disable_thinking and re.search(
-            r"<think>",
-            content,
-            flags=re.IGNORECASE,
-        ):
+        if disable_thinking and contains_think_tag(content):
             content = self._strip_thinking(content)
 
         try:
@@ -2679,14 +2667,7 @@ class QwenDirectorRuntimeMixin:
             content or ""
         ).strip()
 
-        content = re.sub(
-            r"<think>.*?</think>",
-            "",
-            content,
-            flags=re.IGNORECASE | re.DOTALL,
-        ).strip()
-        if re.search(r"<think>", content, flags=re.IGNORECASE):
-            content = re.split(r"<think>", content, maxsplit=1, flags=re.IGNORECASE)[0].strip()
+        content = self._strip_thinking(content)
 
         if not content:
             raise RuntimeError(

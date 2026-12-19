@@ -1,8 +1,8 @@
 from __future__ import annotations
+from planner.text_ops import collapse_ws, split_sentences_ws
 
 from copy import deepcopy
 import json
-import re
 
 from planner.cinematic_compiler import CinematicCompiler
 from planner.config import (
@@ -16,6 +16,7 @@ from planner.config import (
 )
 from planner.story_contracts import ensure_cinematic_coverage, validate_cinematic_coverage
 from planner.qwen_director_sanitize import ShotCharacterBindingError
+from planner.qwen_director_dialogue import ShotDialogueAssignmentError
 from planner.entity_resolver import EntityResolver
 
 
@@ -33,23 +34,15 @@ class QwenDirectorShotMixin:
         character_ids: list[str] | None = None,
         characters: list[str] | None = None,
     ) -> dict:
-        """Build a deterministic fallback shot without inventing scene-wide visibility.
+        """Build a deterministic fallback shot with an explicit empty binding.
 
-        Visibility is copied only from an explicitly supplied Qwen-authored shot
-        framing (``reference_shot``/``character_ids``/``characters``). With no such
-        source the fallback is an explicit empty environment/detail binding.
+        A synthesized replacement shot has no Qwen-authored character framing of
+        its own. Python must never copy another shot's binding or the scene roster;
+        the replacement is an environment/detail shot until Qwen authors a binding.
         """
-        source = reference_shot if isinstance(reference_shot, dict) else {}
-        source_ids = character_ids if character_ids is not None else source.get("character_ids", [])
-        source_names = characters if characters is not None else source.get("characters", [])
-        fallback_character_ids = [
-            str(value).strip() for value in (source_ids or [])
-            if str(value or "").strip()
-        ]
-        fallback_characters = [
-            str(value).strip() for value in (source_names or [])
-            if str(value or "").strip()
-        ]
+        _ = (reference_shot, character_ids, characters)
+        fallback_character_ids: list[str] = []
+        fallback_characters: list[str] = []
         dialogue_events = []
         for item in assigned_dialogue:
             if not isinstance(item, dict):
@@ -106,6 +99,10 @@ class QwenDirectorShotMixin:
             for item in payloads
             if str(item.get("character_id", "") or "").strip()
         }
+        if "character_ids" not in scene and "characters" not in scene:
+            raise RuntimeError(
+                f"Scene {scene_id or 'unknown'} has no Qwen-authored scene presence map; shot binding repair cannot proceed."
+            )
         allowed_scene_ids: list[str] = []
         for raw_id in (scene.get("character_ids", []) or []):
             item = payload_by_id.get(EntityResolver.normalize(raw_id))
@@ -310,6 +307,7 @@ class QwenDirectorShotMixin:
 
         all_shots: list[dict] = []
         repaired_binding_scenes: set[str] = set()
+        repaired_dialogue_scenes: set[str] = set()
         source_dialogue_by_scene: dict[str, list[dict]] = {}
         shot_temperature, shot_top_p = self._shot_sampling()
 
@@ -583,10 +581,37 @@ class QwenDirectorShotMixin:
                                 target_scene.get("scene_id", "") or ""
                             ).strip()
 
-                            referenced_shots = self._expand_shot_batch_dialogue_references(
-                                batch_map.get(target_id, []),
-                                batch_dialogue_index.get(target_id, {}),
-                            )
+                            try:
+                                referenced_shots = self._expand_shot_batch_dialogue_references(
+                                    batch_map.get(target_id, []),
+                                    batch_dialogue_index.get(target_id, {}),
+                                )
+                            except ShotDialogueAssignmentError as dialogue_error:
+                                if target_id in repaired_dialogue_scenes:
+                                    raise RuntimeError(
+                                        f"Dialogue assignment repair failed closed for scene {target_id}: {dialogue_error}"
+                                    ) from dialogue_error
+                                repaired_dialogue_scenes.add(target_id)
+                                self._record_recovery(
+                                    "dialogue_assignment_repair_requested",
+                                    f"scene={target_id} issue={dialogue_error}",
+                                )
+                                repaired_dialogue_shots = self._repair_scene_dialogue_assignments(
+                                    mode=mode,
+                                    scene=target_scene,
+                                    shots=batch_map.get(target_id, []),
+                                    source_entries=source_dialogue_by_scene.get(target_id, []),
+                                    reason=str(dialogue_error),
+                                )
+                                try:
+                                    referenced_shots = self._expand_shot_batch_dialogue_references(
+                                        repaired_dialogue_shots,
+                                        batch_dialogue_index.get(target_id, {}),
+                                    )
+                                except ShotDialogueAssignmentError as second_error:
+                                    raise RuntimeError(
+                                        f"Dialogue assignment repair remained invalid for scene {target_id}: {second_error}"
+                                    ) from second_error
                             try:
                                 candidate = self._sanitize_shots(
                                     referenced_shots,
@@ -879,50 +904,31 @@ class QwenDirectorShotMixin:
                     scene.get("obligatory_moment", ""),
                     scene.get("story_summary", ""),
                 ]
-                scene_text = re.sub(r"\s+", " ", " ".join(
+                scene_text = collapse_ws(" ".join(
                     str(value or "").strip() for value in scene_text_parts if str(value or "").strip()
-                )).strip()
+                ))
                 action_parts = [
-                    part.strip() for part in re.split(r"(?<=[.!?])\s+", scene_text) if part.strip()
+                    part.strip() for part in split_sentences_ws(scene_text) if part.strip()
                 ]
                 if not action_parts and scene_text:
                     action_parts = [scene_text]
                 if not action_parts:
                     action_parts = ["The established scene state remains visible without introducing a new event."]
 
-                source_dialogue = source_dialogue_by_scene.get(sid)
-                if not isinstance(source_dialogue, list):
-                    source_dialogue = scene.get("source_dialogue", [])
-                if not isinstance(source_dialogue, list):
-                    source_dialogue = []
-                clean_dialogue = [
-                    item for item in source_dialogue
-                    if isinstance(item, dict)
-                    and str(item.get("dialogue_id", "") or item.get("source_dialogue_id", "") or "").strip()
-                    and str(item.get("speaker", "") or "").strip()
-                    and str(item.get("text", "") or "").strip()
-                ]
                 while len(current) < self.SHOTS_PER_SCENE:
                     fallback_index = len(current)
                     action = action_parts[min(fallback_index, len(action_parts) - 1)]
-                    action = re.sub(r"\s+", " ", action).strip()[:500]
-                    assigned_dialogue = [
-                        item for item_index, item in enumerate(clean_dialogue)
-                        if item_index % self.SHOTS_PER_SCENE == fallback_index
-                    ]
-                    reference_shot = (
-                        current[fallback_index % len(current)]
-                        if current and isinstance(current[fallback_index % len(current)], dict)
-                        else None
-                    )
+                    action = collapse_ws(action)[:500]
+                    # Qwen owns dialogue-to-shot assignment; a synthesized fallback shot
+                    # never receives dialogue reassigned by Python. Missing assignments
+                    # are corrected by bounded Qwen repair or fail closed above.
                     candidate = self._build_grounded_fallback_shot(
                         scene=scene,
                         sid=sid,
                         scene_text=scene_text,
                         action=action,
                         fallback_index=fallback_index,
-                        assigned_dialogue=assigned_dialogue,
-                        reference_shot=reference_shot,
+                        assigned_dialogue=[],
                     )
                     sanitized = self._sanitize_shots([candidate], scene, character_names, character_payloads=characters)
                     if not sanitized:
@@ -1043,17 +1049,75 @@ class QwenDirectorShotMixin:
             characters,
         )
 
+        # Validate that every Qwen-assigned source dialogue ID is present exactly once
+        # per scene; a structurally incomplete assignment is corrected only by one
+        # bounded Qwen assignment repair, never by Python redistribution.
+        shots_by_scene_for_dialogue: dict[str, list[dict]] = {}
+        for shot in all_shots:
+            if isinstance(shot, dict):
+                shots_by_scene_for_dialogue.setdefault(
+                    str(shot.get("scene_id", "") or "").strip(), []
+                ).append(shot)
+        for scene in scenes:
+            sid = str(scene.get("scene_id", "") or "").strip()
+            source_entries = source_dialogue_by_scene.get(sid) or []
+            if not source_entries:
+                continue
+            scene_shots = shots_by_scene_for_dialogue.get(sid, [])
+            source_ids = [
+                str(entry.get("dialogue_id", "") or "").strip()
+                for entry in source_entries if isinstance(entry, dict)
+            ]
+            observed_ids = [
+                str(event.get("source_dialogue_id", "") or "").strip()
+                for shot in scene_shots if isinstance(shot, dict)
+                for event in (shot.get("dialogue_events", []) or [])
+                if isinstance(event, dict) and str(event.get("source_dialogue_id", "") or "").strip()
+            ]
+            if sorted(observed_ids) != sorted(source_ids):
+                if sid in repaired_dialogue_scenes:
+                    raise RuntimeError(
+                        f"Dialogue assignment remains incomplete for scene {sid} after bounded repair."
+                    )
+                repaired_dialogue_scenes.add(sid)
+                self._record_recovery(
+                    "dialogue_assignment_repair_requested",
+                    f"scene={sid} issue=missing_or_duplicate_source_dialogue_ids",
+                )
+                repaired_raw = self._repair_scene_dialogue_assignments(
+                    mode=mode,
+                    scene=scene,
+                    shots=scene_shots,
+                    source_entries=source_entries,
+                    reason="Every Qwen source dialogue_id must be assigned exactly once to a shot.",
+                )
+                local_index = {
+                    str(entry.get("dialogue_id", "") or "").strip(): {
+                        "speaker": str(entry.get("speaker", "") or "").strip(),
+                        "speaker_id": str(entry.get("speaker_id", "") or "").strip(),
+                        "text": str(entry.get("text", "") or "").strip(),
+                        "delivery": str(entry.get("delivery", "in_person") or "in_person").strip(),
+                    }
+                    for entry in source_entries
+                    if isinstance(entry, dict)
+                }
+                expanded = self._expand_shot_batch_dialogue_references(repaired_raw, local_index)
+                by_id = {str(item.get("shot_id", "") or "").strip(): item for item in expanded if isinstance(item, dict)}
+                for item in scene_shots:
+                    replacement = by_id.get(str(item.get("shot_id", "") or "").strip())
+                    if replacement is not None:
+                        item["dialogue_events"] = list(replacement.get("dialogue_events", []) or [])
+                        self._refresh_dialogue_summary(item)
+
         # Enforce the same H3 dialogue feasibility contract used downstream by
-        # DialogueTimeline before the creative plan leaves the Director. This
-        # pass never rewrites spoken text or invents dialogue; it only performs
-        # deterministic, scene-local redistribution when two adjacent shots can
-        # legally carry the existing dialogue in a different partition. A final
-        # continuation-aware split is allowed only for an explicitly continuing
-        # final event, preserving the original spoken text exactly in order.
+        # DialogueTimeline before the creative plan leaves the Director. Python never
+        # repartitions or splits Qwen-assigned dialogue; a timing failure requests one
+        # bounded Qwen assignment repair and then fails closed if still infeasible.
         self._normalize_dialogue_h3_feasibility(
             scenes,
             all_shots,
             characters,
+            source_dialogue_by_scene=source_dialogue_by_scene,
         )
 
         self._validate_dialogue_speaker_contract(

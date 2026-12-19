@@ -1,7 +1,7 @@
 from __future__ import annotations
+from planner.text_ops import collapse_horizontal_ws, collapse_newlines, protect_abbreviations, split_paragraph_parts, split_sentences_ws
 
 import logging
-import re
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -94,17 +94,8 @@ class ProductionPlanner:
             "\n",
         )
 
-        text = re.sub(
-            r"[ \t]+",
-            " ",
-            text,
-        )
-
-        text = re.sub(
-            r"\n{3,}",
-            "\n\n",
-            text,
-        )
+        text = collapse_horizontal_ws(text)
+        text = collapse_newlines(text)
 
         return text.strip()
 
@@ -121,17 +112,9 @@ class ProductionPlanner:
             return []
 
         paragraphs = [
-            self._clean_text(
-                paragraph
-            )
-            for paragraph
-            in re.split(
-                r"\n\s*\n+",
-                story,
-            )
-            if self._clean_text(
-                paragraph
-            )
+            self._clean_text(paragraph)
+            for paragraph in split_paragraph_parts(story)
+            if self._clean_text(paragraph)
         ]
 
         if not paragraphs:
@@ -159,43 +142,10 @@ class ProductionPlanner:
             # Protect common honorifics/abbreviations before sentence
             # splitting so names such as "Dr. Elara Voss" remain intact.
             protected = paragraph
-            abbreviation_patterns = (
-                r"\bDr\.",
-                r"\bMr\.",
-                r"\bMrs\.",
-                r"\bMs\.",
-                r"\bMiss\.",
-                r"\bProf\.",
-                r"\bCapt\.",
-                r"\bCmdr\.",
-                r"\bLt\.",
-                r"\bCol\.",
-                r"\bGen\.",
-                r"\bSgt\.",
-                r"\bSt\.",
-                r"\bJr\.",
-                r"\bSr\.",
-                r"\bVs\.",
-                r"\bEtc\.",
-                r"\bE\.g\.",
-                r"\bI\.e\.",
-            )
-            for pattern in abbreviation_patterns:
-                protected = re.sub(
-                    pattern,
-                    lambda match: match.group(0).replace(
-                        ".",
-                        "<dot>",
-                    ),
-                    protected,
-                    flags=re.IGNORECASE,
-                )
+            protected = protect_abbreviations(paragraph)
 
             sentences = []
-            for sentence in re.split(
-                r"(?<=[.!?])\s+",
-                protected,
-            ):
+            for sentence in split_sentences_ws(protected):
                 sentence = sentence.replace("<dot>", ".")
                 sentence = self._clean_text(sentence)
                 if sentence:
@@ -261,48 +211,13 @@ class ProductionPlanner:
 
         pieces: list[str] = []
 
-        abbreviation_patterns = (
-            r"\bDr\.",
-            r"\bMr\.",
-            r"\bMrs\.",
-            r"\bMs\.",
-            r"\bMiss\.",
-            r"\bProf\.",
-            r"\bCapt\.",
-            r"\bCmdr\.",
-            r"\bLt\.",
-            r"\bCol\.",
-            r"\bGen\.",
-            r"\bSgt\.",
-            r"\bSt\.",
-            r"\bJr\.",
-            r"\bSr\.",
-            r"\bVs\.",
-            r"\bEtc\.",
-            r"\bE\.g\.",
-            r"\bI\.e\.",
-        )
-
         for unit in units:
             protected = str(
                 unit.text or ""
             ).strip()
+            protected = protect_abbreviations(protected)
 
-            for pattern in abbreviation_patterns:
-                protected = re.sub(
-                    pattern,
-                    lambda match: match.group(0).replace(
-                        ".",
-                        "<dot>",
-                    ),
-                    protected,
-                    flags=re.IGNORECASE,
-                )
-
-            for sentence in re.split(
-                r"(?<=[.!?])\s+",
-                protected,
-            ):
+            for sentence in split_sentences_ws(protected):
                 sentence = (
                     sentence
                     .replace("<dot>", ".")

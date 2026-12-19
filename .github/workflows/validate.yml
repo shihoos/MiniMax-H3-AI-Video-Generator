@@ -382,7 +382,6 @@ jobs:
         run: |
           python - <<'PY'
           import ast
-          import re
           from pathlib import Path
 
           orchestrator = Path(
@@ -505,10 +504,8 @@ jobs:
           assert "blocking=False" not in execute_body
 
           # Live preview is supported but automatic polling starts disabled.
-          assert re.search(
-              r"gr\.Timer\(\s*value\s*=\s*3\.0\s*,\s*active\s*=\s*False\s*\)",
-              gradio,
-          )
+          compact_gradio = " ".join(gradio.split()).replace(" = ", "=").replace("= ", "=").replace(" =", "=")
+          assert "gr.Timer(value=3.0, active=False)" in compact_gradio
           assert "refresh_live_preview.click(" in gradio
           assert "live_preview_timer.tick(" in gradio
           assert "Live H3 Sampling Preview" in gradio
@@ -516,16 +513,11 @@ jobs:
 
           # H3 continuity state is prose-formatted, not direct JSON dumps.
           assert "_state_summary(" in shot
-          assert not re.search(
-              r"json\.dumps\(\s*self\.continuity_start_state\b",
-              shot,
-              flags=re.DOTALL,
-          )
-          assert not re.search(
-              r"json\.dumps\(\s*self\.continuity_end_state\b",
-              shot,
-              flags=re.DOTALL,
-          )
+          compact_shot = " ".join(shot.split())
+          assert "json.dumps( self.continuity_start_state" not in compact_shot
+          assert "json.dumps( self.continuity_end_state" not in compact_shot
+          assert "json.dumps(self.continuity_start_state" not in compact_shot
+          assert "json.dumps(self.continuity_end_state" not in compact_shot
 
           print("Continuity architecture contract PASSED.")
           PY

@@ -64,6 +64,9 @@ from schemas.shot import (
 )
 
 
+DIRECTOR_CRITIQUE_MAX_ATTEMPTS = 2
+
+
 class ProductionOrchestrator:
 
     @staticmethod
@@ -402,20 +405,19 @@ class ProductionOrchestrator:
                     continue
                 item = dict(event)
                 raw_id = str(item.get("speaker_id", "") or "").strip()
-                matched = (
-                    EntityResolver.resolve_character_item(raw_id, character_payloads)
-                    if raw_id else None
-                )
-                if not isinstance(matched, dict):
-                    raw_speaker = str(item.get("speaker", "") or item.get("speaker_name", "") or "").strip()
-                    matched = (
-                        EntityResolver.resolve_character_item(raw_speaker, character_payloads)
-                        if raw_speaker else None
+                if not raw_id:
+                    raise RuntimeError(
+                        "Production dialogue event is missing its mandatory stable Qwen speaker_id."
                     )
-                if isinstance(matched, dict) and str(matched.get("character_id", "") or "").strip():
-                    item["speaker_id"] = str(matched.get("character_id", "")).strip()
+                matched = by_id.get(raw_id)
+                if matched is not None:
+                    item["speaker_id"] = str(matched.character_id).strip()
                     if not str(item.get("speaker", "") or "").strip():
-                        item["speaker"] = str(matched.get("name", "") or "").strip()
+                        item["speaker"] = str(matched.name or "").strip()
+                else:
+                    # Non-CAST/remote/system identities keep their exact Qwen-authored
+                    # stable ID; Python never converts display names into IDs.
+                    item["speaker_id"] = raw_id
                 bound.append(item)
             return bound
 
@@ -1469,6 +1471,60 @@ class ProductionOrchestrator:
                 character_dicts,
             )
 
+    @staticmethod
+    def _validate_director_critique(critique):
+        if not isinstance(critique, dict):
+            raise RuntimeError("Director critique returned no result.")
+        if not isinstance(critique.get("critique_coverage"), dict) or not critique["critique_coverage"].get("coverage_verified"):
+            raise RuntimeError("Director critique is missing its verified coverage manifest.")
+        from planner.qwen_director_critic import CRITIC_QUALITY_DIMENSIONS
+        covered_dimensions = set(critique["critique_coverage"].get("quality_dimensions", []) or [])
+        missing_dimensions = sorted(set(CRITIC_QUALITY_DIMENSIONS) - covered_dimensions)
+        if missing_dimensions:
+            raise RuntimeError(
+                "Director critique coverage manifest is missing required quality dimensions: "
+                + ", ".join(missing_dimensions)
+            )
+        return critique
+
+    def _mandatory_director_critique(self, *, mode: str, user_input: str, plan: dict) -> dict:
+        """Run mandatory critique with one bounded retry before failing closed."""
+        if not director_critic_enabled():
+            raise RuntimeError("Director critique is mandatory but disabled in the runtime manifest.")
+        max_attempts = max(1, int(DIRECTOR_CRITIQUE_MAX_ATTEMPTS))
+        last_error: Exception | None = None
+        for attempt in range(1, max_attempts + 1):
+            try:
+                try:
+                    setattr(self.director, "_critique_retry_attempt", attempt - 1)
+                except Exception:
+                    pass
+                critique = self.director.critique_plan(
+                    mode=mode,
+                    user_input=user_input,
+                    plan=plan,
+                )
+                critique = self._validate_director_critique(critique)
+                plan["_director_critique_attempts"] = attempt
+                return critique
+            except Exception as exc:
+                last_error = exc
+                if attempt >= max_attempts:
+                    break
+                print(
+                    f"[DIRECTOR] critic attempt {attempt}/{max_attempts} failed: "
+                    f"{type(exc).__name__}: {str(exc)[:240]}; retrying once",
+                    flush=True,
+                )
+            finally:
+                try:
+                    setattr(self.director, "_critique_retry_attempt", 0)
+                except Exception:
+                    pass
+        raise RuntimeError(
+            f"Director critique failed closed after {max_attempts} bounded attempt(s): {last_error}"
+        ) from last_error
+
     def create_production_plan(
         self,
         mode: str,
@@ -1609,26 +1665,13 @@ class ProductionOrchestrator:
                 else:
                     plan["characters"] = deepcopy(canonical_characters or base_plan.get("characters", []) or [])
 
-                # Director critique is mandatory and fail-closed. There is no
-                # silent-skip path: an unavailable/incomplete critique aborts the plan.
-                if not director_critic_enabled():
-                    raise RuntimeError("Director critique is mandatory but disabled in the runtime manifest.")
-                critique = self.director.critique_plan(
+                # Director critique is mandatory and fail-closed. One bounded retry
+                # runs before the run is aborted; incomplete coverage can never pass.
+                critique = self._mandatory_director_critique(
                     mode=mode,
                     user_input=user_input,
                     plan=plan,
                 )
-                if not isinstance(critique, dict):
-                    raise RuntimeError("Director critique returned no result.")
-                if not isinstance(critique.get("critique_coverage"), dict) or not critique["critique_coverage"].get("coverage_verified"):
-                    raise RuntimeError("Director critique is missing its verified coverage manifest.")
-                from planner.qwen_director_critic import CRITIC_QUALITY_DIMENSIONS
-                covered_dimensions = set(critique["critique_coverage"].get("quality_dimensions", []) or [])
-                if not set(CRITIC_QUALITY_DIMENSIONS).issubset(covered_dimensions):
-                    raise RuntimeError(
-                        "Director critique coverage manifest is missing required quality dimensions: "
-                        + ", ".join(sorted(set(CRITIC_QUALITY_DIMENSIONS) - covered_dimensions))
-                    )
                 if isinstance(plan, dict):
                     plan["_director_run_seed"] = int(
                         getattr(self.director, "_run_seed", 0)

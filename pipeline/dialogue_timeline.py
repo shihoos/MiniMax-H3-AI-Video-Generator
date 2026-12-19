@@ -2,7 +2,6 @@ from __future__ import annotations
 
 import hashlib
 import math
-import re
 from typing import Any
 
 from pipeline.dialogue_duration import (
@@ -119,11 +118,23 @@ class DialogueTimeline:
         ]
         if not text.strip():
             return []
+        def _speaker_line(line: str):
+            if ":" not in line:
+                return None
+            left, right = line.split(":", 1)
+            speaker = left.lstrip()
+            if not speaker or len(speaker) > 80:
+                return None
+            body = right.strip()
+            if not body:
+                return None
+            return speaker.strip(), body
+
         if len(speakers) == 1:
             # Preserve legacy "Speaker: line" formatting when present, while
             # keeping the spoken text itself exact.
-            prefix = re.match(r"^\s*([^:]{1,80}):\s*(.+?)\s*$", text)
-            spoken_text = prefix.group(2) if prefix and cls._norm(prefix.group(1)) == cls._norm(speakers[0]) else text
+            prefix = _speaker_line(text)
+            spoken_text = prefix[1] if prefix and cls._norm(prefix[0]) == cls._norm(speakers[0]) else text
             return [
                 {
                     "speaker": speakers[0],
@@ -133,16 +144,15 @@ class DialogueTimeline:
                 }
             ]
         events: list[dict] = []
-        pattern = re.compile(r"^\s*([^:]{1,80}):\s*(.+?)\s*$")
         for line in text.splitlines():
-            match = pattern.match(line)
+            match = _speaker_line(line)
             if not match:
                 events = []
                 break
             events.append(
                 {
-                    "speaker": match.group(1).strip(),
-                    "text": match.group(2),
+                    "speaker": match[0],
+                    "text": match[1],
                     "continues_from_previous_shot": False,
                     "continues_to_next_shot": False,
                 }
@@ -169,18 +179,26 @@ class DialogueTimeline:
             normalized: list[dict] = []
             for value in supplied:
                 event = dict(value)
-                # Canonical DialogueEvent payloads use speaker_id/speaker_name,
-                # while Qwen/legacy inputs use speaker. Preserve both contracts
-                # so deterministic rescheduling is idempotent.
+                speaker_id = str(event.get("speaker_id", "") or "").strip()
+                if not speaker_id:
+                    raise ValueError(
+                        f"{shot.get('shot_id', '')}: dialogue event is missing a stable Qwen speaker_id."
+                    )
                 speaker = str(event.get("speaker", "") or "").strip()
                 if not speaker:
                     speaker = str(event.get("speaker_name", "") or "").strip()
                 if not speaker:
-                    speaker = str(event.get("speaker_id", "") or "").strip()
+                    speaker = speaker_id
                 event["speaker"] = speaker
+                event["speaker_id"] = speaker_id
                 normalized.append(event)
             return normalized
-        return DialogueTimeline._legacy_events(shot)
+        legacy_events = DialogueTimeline._legacy_events(shot)
+        if legacy_events:
+            raise ValueError(
+                f"{shot.get('shot_id', '')}: legacy name-only dialogue without stable speaker_id is rejected."
+            )
+        return []
 
     def _identity_keys(self, value: str) -> set[str]:
         keys = {self._norm(value)} if self._norm(value) else set()
@@ -214,21 +232,9 @@ class DialogueTimeline:
         else:
             candidate = None
         if candidate is None:
-            if not allow_unbound:
-                raise ValueError(f"Unknown dialogue speaker: {name_or_id!r}")
-            # Preserve Qwen-attributed dialogue whose speaker is outside the
-            # visual roster (remote voice, system, or unrostered speaker). It is
-            # represented as a dialogue-only identity rather than dropped.
-            raw = str(name_or_id or "").strip()
-            prefix = "remote_voice" if is_remote_delivery(delivery) else "unrostered_voice"
-            digest = hashlib.sha1(self._norm(raw).encode("utf-8")).hexdigest()[:10]
-            return {
-                "character_id": f"{prefix}_{digest}",
-                "name": raw,
-                "aliases": [],
-                "semantic_aliases": [],
-                "dialogue_only": True,
-            }
+            raise ValueError(
+                f"Unknown dialogue speaker reference {name_or_id!r}; a stable Qwen speaker_id must be registered before scheduling."
+            )
         if shot_characters and not allow_unbound:
             target_keys = self._identity_keys(str(candidate.get("name", "")))
             allowed: set[str] = set()
@@ -277,7 +283,9 @@ class DialogueTimeline:
         for index, raw in enumerate(raw_events, start=1):
             delivery = normalize_delivery(raw.get("delivery", "in_person"))
             remote_delivery = is_remote_delivery(delivery)
-            speaker_ref = str(raw.get("speaker_id", "") or raw.get("speaker", "") or raw.get("speaker_name", "")).strip()
+            speaker_ref = str(raw.get("speaker_id", "") or "").strip()
+            if not speaker_ref:
+                raise ValueError(f"{shot.get('shot_id', '')}: dialogue event is missing a stable Qwen speaker_id.")
             speaker = self._resolve_speaker(
                 speaker_ref,
                 shot_characters,
@@ -522,11 +530,11 @@ class DialogueTimeline:
                     )
 
     def _register_remote_only_speakers(self, plan: dict) -> None:
-        """Create transient speaker bindings for explicitly remote audio sources.
+        """Register Qwen-authored non-CAST speaker IDs as transient dialogue-only identities.
 
-        These entries live only in this timeline instance and are not appended to
-        ``plan['characters']``. This permits audio scheduling while keeping remote
-        voices out of the physical/canonical character roster.
+        These entries live only in this timeline instance and are never appended to
+        ``plan['characters']``. Python preserves the exact Qwen speaker_id and never
+        generates a replacement ID from a display name.
         """
         for shot in (plan.get("shots", []) or []):
             if not isinstance(shot, dict):
@@ -535,21 +543,26 @@ class DialogueTimeline:
                 if not isinstance(event, dict):
                     continue
                 name = str(event.get("speaker", "") or event.get("speaker_name", "") or "").strip()
-                key = self._norm(name)
-                if not key or key in self._by_name:
+                speaker_id = str(event.get("speaker_id", "") or "").strip()
+                if not speaker_id:
+                    raise ValueError(
+                        f"{shot.get('shot_id', '')}: dialogue event is missing a stable Qwen speaker_id."
+                    )
+                if speaker_id in self._by_id:
                     continue
-                digest = hashlib.sha1(key.encode("utf-8")).hexdigest()[:10]
-                slug = re.sub(r"[^a-z0-9]+", "_", key).strip("_")[:32] or "voice"
+                key = self._norm(name)
+                if key and key in self._by_name:
+                    continue
                 remote = is_remote_delivery(event.get("delivery", "in_person"))
-                speaker_id = f"{'remote' if remote else 'unrostered'}_voice_{slug}_{digest}"
                 candidate = {
                     "character_id": speaker_id,
-                    "name": name,
+                    "name": name or speaker_id,
                     "role": "remote_dialogue_source" if remote else "unrostered_dialogue_source",
                     "description": ("Audio-only source for explicitly remote dialogue; not a visible character."
                                     if remote else "Qwen-attributed dialogue source outside the visible roster."),
                 }
-                self._by_name[key] = candidate
+                if key:
+                    self._by_name[key] = candidate
                 self._by_id[speaker_id] = candidate
 
     def apply_to_plan(self, plan: dict) -> None:

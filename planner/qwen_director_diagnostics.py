@@ -1,9 +1,9 @@
 from __future__ import annotations
+from planner.text_ops import identifier_slug
 
 from copy import deepcopy
 from datetime import datetime, timezone
 import json
-import re
 from pathlib import Path
 import time
 
@@ -261,7 +261,7 @@ class QwenDirectorDiagnosticsMixin:
                 ),
             }
             project_root = Path(getattr(self, "project_root", None) or Path.cwd())
-            mode_slug = re.sub(r"[^a-z0-9_-]+", "_", mode.casefold()).strip("_") or "story"
+            mode_slug = identifier_slug(mode, strip_chars="_") or "story"
             diagnostic_root = project_root / "diagnostics" / mode_slug
             diagnostic_root.mkdir(parents=True, exist_ok=True)
             json_path = diagnostic_root / f"{run_id}_story_run_diagnostics.json"
