@@ -20,6 +20,7 @@ CRITIC_FINDING_CODES = (
     "ROSTER_IDENTITY",
     "STORY_FIDELITY",
     "VISUAL_MATCH",
+    "SUBJECT_VISIBILITY_CONFLICT",
     "CONTINUITY",
     "FRAMING_DIVERSITY",
     "ACTION_REDUNDANCY",
@@ -155,10 +156,20 @@ class QwenDirectorCriticMixin:
         )
         shot_by_id = {str(item.get("shot_id", "") or "").strip(): item for item in shots
                        if str(item.get("shot_id", "") or "").strip()}
+        scene_by_id = {
+            str(item.get("scene_id", "") or "").strip(): item for item in scenes
+            if str(item.get("scene_id", "") or "").strip()
+        }
+        roster_ids = {
+            str(item.get("character_id", "") or "").strip()
+            for item in (plan.get("characters", []) or [])
+            if isinstance(item, dict) and str(item.get("character_id", "") or "").strip()
+        }
         patchable_fields = {
             "action", "camera_shot", "camera_movement", "lens_and_depth_of_field",
             "composition_notes", "mood", "visual_prompt", "overall_soundscape", "non_diegetic_music",
         }
+        patchable_list_fields = {"action_character_ids", "character_ids", "characters"}
         referenced_patch_shots = {
             sid
             for item in [*verified_findings, *verified_shot_findings]
@@ -174,23 +185,60 @@ class QwenDirectorCriticMixin:
             patch = patch_item.get("patch", {})
             if current_shot is None or shot_id not in referenced_patch_shots or not isinstance(patch, dict):
                 continue
+            scene_id = str(current_shot.get("scene_id", "") or "").strip()
+            scene = scene_by_id.get(scene_id, {})
+            scene_presence = scene.get("character_ids") if isinstance(scene, dict) and "character_ids" in scene else None
+            scene_presence_ids = {
+                str(v).strip() for v in (scene_presence or []) if str(v or "").strip()
+            } if isinstance(scene_presence, list) else None
             changed = {}
+            provided_lists = {}
             for field, raw_value in patch.items():
-                if field not in patchable_fields or not isinstance(raw_value, str) or not raw_value.strip():
-                    continue
-                value = raw_value.strip()
-                if field == "camera_shot":
-                    value, status = normalize_camera_shot(value)
-                    if status == "fallback" or value not in CAMERA_SHOT_OPTIONS:
+                if field in patchable_fields:
+                    if not isinstance(raw_value, str) or not raw_value.strip():
                         continue
-                elif field == "camera_movement":
-                    value, status = normalize_camera_movement(value)
-                    if status == "fallback" or value not in CAMERA_MOVEMENT_OPTIONS:
+                    value = raw_value.strip()
+                    if field == "camera_shot":
+                        value, status = normalize_camera_shot(value)
+                        if status == "fallback" or value not in CAMERA_SHOT_OPTIONS:
+                            continue
+                    elif field == "camera_movement":
+                        value, status = normalize_camera_movement(value)
+                        if status == "fallback" or value not in CAMERA_MOVEMENT_OPTIONS:
+                            continue
+                    if value != str(current_shot.get(field, "") or "").strip():
+                        changed[field] = value
+                elif field in patchable_list_fields:
+                    if not isinstance(raw_value, list) or not all(isinstance(v, str) and v.strip() for v in raw_value):
                         continue
-                if value != str(current_shot.get(field, "") or "").strip():
-                    changed[field] = value
+                    value = [v.strip() for v in raw_value]
+                    if len(set(value)) != len(value):
+                        continue
+                    if field in {"character_ids", "action_character_ids"}:
+                        if roster_ids and any(cid not in roster_ids for cid in value):
+                            continue
+                        if scene_presence_ids is not None and any(cid not in scene_presence_ids for cid in value):
+                            continue
+                    current_list = [str(v).strip() for v in (current_shot.get(field, []) or []) if str(v).strip()]
+                    provided_lists[field] = value
+                    if value != current_list:
+                        changed[field] = value
             if changed:
-                filtered_patches.append({"shot_id": shot_id, "patch": changed})
+                for field, value in provided_lists.items():
+                    if field not in changed and field in {"character_ids", "action_character_ids"}:
+                        changed[field] = value
+            if not changed:
+                continue
+            current_character_ids = list(current_shot.get("character_ids", []) or [])
+            current_action_ids = current_shot.get("action_character_ids")
+            if current_action_ids is None and current_character_ids:
+                current_action_ids = list(current_character_ids)
+            final_character_ids = [str(v) for v in changed.get("character_ids", current_character_ids)]
+            final_action_ids = [str(v) for v in changed.get("action_character_ids", current_action_ids or [])]
+            if set(final_character_ids) != set(final_action_ids):
+                # The visual-subject contract must remain consistent after the patch.
+                continue
+            filtered_patches.append({"shot_id": shot_id, "patch": changed})
         critique["shot_patches"] = filtered_patches
         findings = verified_findings
         critique["shot_findings"] = shot_findings
@@ -254,10 +302,25 @@ class QwenDirectorCriticMixin:
       is repeated, whether a line is a false roster claim, or whether framing/action coverage is meaningful.
 
     CHECKS
-    1. ROSTER / LIMIT: character_ids are authoritative stable identities; character names are display only.
-       A shot may show only character IDs present in its scene's Qwen-authored character_ids; an empty shot
-       is valid (environment, object detail, or remote-audio-only). A remote/off-screen speaker is not
-       automatically visible. Report only concrete contradictions.
+    1. ROSTER / LIMIT: character_ids and action_character_ids are authoritative stable identities; character
+       names are display only. A shot may show only character IDs present in its scene's Qwen-authored
+       character_ids; an empty shot is valid only for environment/object detail or remote-audio-only coverage.
+       A remote/off-screen speaker is not automatically visible. Report only concrete contradictions.
+    1a. VISUAL SUBJECT CONSISTENCY (MANDATORY): For every shot explicitly compare `action`, `visual_prompt`,
+       `detailed_description`, `retention_analysis`, `continuity_notes`, `continuity_start_state`/
+       `continuity_end_state` (including state_description), dialogue instructions and the complete rendered Context-IR prompt
+       (`context_ir_input`) against `character_ids` and `action_character_ids`.
+       Report SUBJECT_VISIBILITY_CONFLICT whenever action/prompt/continuity/instruction text describes a CAST
+       character or a character action/visible body while `character_ids`/`action_character_ids` is empty or
+       omits that character; whenever `action_character_ids` does not equal `character_ids`; whenever a
+       character-specific continuity state is applied to a shot whose visible character_ids exclude that
+       character; or whenever an in-person dialogue line does not explicitly mark an off-camera speaker as
+       invisible when the speaker_id is absent from visible character_ids.
+       For EVERY SUBJECT_VISIBILITY_CONFLICT finding you MUST include a shot_patch that corrects
+       action/visual_prompt/action_character_ids (and character_ids only when an authorized scene character
+       is legitimately made visible). Either rewrite action and visual_prompt to strictly environment/object
+       detail with action_character_ids=[], or make the described character explicitly authorized in BOTH
+       character_ids and action_character_ids. Never leave a SUBJECT_VISIBILITY_CONFLICT uncorrected.
     2. FIDELITY / SETUP-PAYOFF: scenes and shots must depict the story events and consequences for their scene.
     3. VISUAL MATCH: visual_prompt must describe the same moment as action.
     4. CONTINUITY / OBJECT CUSTODY / LIFECYCLE: lighting, location, visible presence, character fate and tracked
@@ -280,27 +343,66 @@ class QwenDirectorCriticMixin:
       Never return an identical patch. Return empty arrays when no concrete defect exists.
     """.strip()
 
+        def _rendered_context_ir(shot: dict) -> str:
+            existing = shot.get("h3_context_ir")
+            if isinstance(existing, dict) and str(existing.get("context_ir_input", "") or "").strip():
+                return str(existing.get("context_ir_input", "") or "")
+            if str(shot.get("context_ir_input", "") or "").strip():
+                return str(shot.get("context_ir_input", "") or "")
+            try:
+                from pipeline.context_ir import H3ContextIRCompiler
+                compiled = H3ContextIRCompiler().compile(plan, shot)
+                return str(compiled.get("context_ir_input", "") or "")
+            except Exception as exc:
+                return f"<context-ir unavailable: {type(exc).__name__}: {exc}>"
+
         def _slim_shot(shot: dict) -> dict:
+            rendered = _rendered_context_ir(shot)
+            dialogue_events = []
+            for event in (shot.get("dialogue_events", []) or []):
+                if not isinstance(event, dict):
+                    continue
+                dialogue_events.append({
+                    "speaker_id": str(event.get("speaker_id", "") or ""),
+                    "speaker": str(event.get("speaker", "") or ""),
+                    "text": str(event.get("text", "") or ""),
+                    "delivery": str(event.get("delivery", "in_person") or "in_person"),
+                    "continues_from_previous_shot": bool(event.get("continues_from_previous_shot", False)),
+                    "continues_to_next_shot": bool(event.get("continues_to_next_shot", False)),
+                    "start_seconds": event.get("start_seconds"),
+                    "end_seconds": event.get("end_seconds"),
+                })
             return {
                 "shot_id": str(shot.get("shot_id", "") or ""),
                 "scene_id": str(shot.get("scene_id", "") or ""),
                 "character_ids": list(shot.get("character_ids", []) or []),
+                "action_character_ids": list(shot.get("action_character_ids", []) or []),
+                "characters": list(shot.get("characters", []) or []),
                 "camera_shot": str(shot.get("camera_shot", "") or ""),
                 "camera_movement": str(shot.get("camera_movement", "") or ""),
+                "lens_and_depth_of_field": str(shot.get("lens_and_depth_of_field", "") or ""),
+                "composition_notes": str(shot.get("composition_notes", "") or ""),
                 "lighting": str(shot.get("lighting", "") or ""),
                 "color_temperature": str(shot.get("color_temperature", "") or ""),
                 "location": str(shot.get("location", "") or ""),
                 "mood": str(shot.get("mood", "") or ""),
-                "characters": shot.get("characters", []) or [],
-                "visual_prompt": str(shot.get("visual_prompt", "") or "")[:180],
-                "action": str(shot.get("action", "") or "")[:180],
-                "dialogue_events": [
-                    {"speaker_id": str(event.get("speaker_id", "") or ""),
-                     "speaker": str(event.get("speaker", "") or ""),
-                     "text": str(event.get("text", "") or "")[:100]}
-                    for event in (shot.get("dialogue_events", []) or [])
-                    if isinstance(event, dict)
-                ][:1],
+                "visual_prompt": str(shot.get("visual_prompt", "") or ""),
+                "action": str(shot.get("action", "") or ""),
+                "retention_analysis": str(shot.get("retention_analysis", "") or ""),
+                "detailed_description": str(shot.get("detailed_description", "") or ""),
+                "continuity_notes": str(shot.get("continuity_notes", "") or ""),
+                "continuity_start_state": json.loads(json.dumps(shot.get("continuity_start_state", {}) or {})),
+                "continuity_end_state": json.loads(json.dumps(shot.get("continuity_end_state", {}) or {})),
+                "negative_prompt": str(shot.get("negative_prompt", "") or ""),
+                "overall_soundscape": str(shot.get("overall_soundscape", "") or ""),
+                "non_diegetic_music": str(shot.get("non_diegetic_music", "") or ""),
+                "speech_text": str(shot.get("speech_text", "") or ""),
+                "speaking_characters": list(shot.get("speaking_characters", []) or []),
+                "context_ir_instruction": str(shot.get("context_ir_instruction", "") or ""),
+                "h3_prompt": str(shot.get("h3_prompt", "") or ""),
+                "rendered_context_ir": rendered,
+                "context_ir_input": rendered,
+                "dialogue_events": dialogue_events,
             }
 
         def _slim_scene(scene: dict) -> dict:
@@ -438,6 +540,9 @@ class QwenDirectorCriticMixin:
                                     "additionalProperties": False,
                                     "properties": {
                                         "action": {"type": "string"},
+                                        "character_ids": {"type": "array", "items": {"type": "string"}},
+                                        "action_character_ids": {"type": "array", "items": {"type": "string"}},
+                                        "characters": {"type": "array", "items": {"type": "string"}},
                                         "camera_shot": {"type": "string", "enum": list(CAMERA_SHOT_OPTIONS)},
                                         "camera_movement": {"type": "string", "enum": list(CAMERA_MOVEMENT_OPTIONS)},
                                         "lens_and_depth_of_field": {"type": "string"},

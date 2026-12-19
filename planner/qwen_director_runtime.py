@@ -2194,6 +2194,63 @@ class QwenDirectorRuntimeMixin:
                 "vLLM returned a non-JSON response."
             ) from exc
 
+    @staticmethod
+    def _normalize_response_format(response_schema: dict, call_name: str) -> tuple[dict, dict]:
+        """Return (raw_json_schema, single_vllm_response_format_envelope).
+
+        Accepts either a raw JSON Schema or an already-formed vLLM response_format
+        envelope and normalizes it exactly once. Never nests a json_schema envelope
+        inside another envelope.
+        """
+        if not isinstance(response_schema, dict):
+            raise RuntimeError(
+                f"Qwen structured-output schema for {call_name} must be a JSON object."
+            )
+        default_name = re.sub(r"[^a-zA-Z0-9_-]+", "_", str(call_name or "director_json"))[:64] or "director_json"
+        if response_schema.get("type") == "json_schema":
+            envelope = response_schema.get("json_schema")
+            if isinstance(envelope, dict) and isinstance(envelope.get("schema"), dict):
+                raw_schema = envelope["schema"]
+                name = str(envelope.get("name", "") or "").strip() or default_name
+                strict_present = "strict" in envelope
+                strict_value = bool(envelope.get("strict"))
+            elif isinstance(response_schema.get("schema"), dict):
+                raw_schema = response_schema["schema"]
+                name = default_name
+                strict_present = "strict" in response_schema
+                strict_value = bool(response_schema.get("strict"))
+            else:
+                raise RuntimeError(
+                    f"Qwen structured-output response_format for {call_name} is missing its inner schema."
+                )
+            if raw_schema.get("type") == "json_schema":
+                raise RuntimeError(
+                    f"Qwen structured-output schema for {call_name} is nested twice as json_schema."
+                )
+            normalized = {
+                "type": "json_schema",
+                "json_schema": {
+                    "name": name,
+                    "schema": raw_schema,
+                },
+            }
+            if strict_present:
+                normalized["json_schema"]["strict"] = strict_value
+            return raw_schema, normalized
+        raw_schema = response_schema
+        if raw_schema.get("type") == "json_schema":
+            raise RuntimeError(
+                f"Qwen structured-output schema for {call_name} is malformed."
+            )
+        normalized = {
+            "type": "json_schema",
+            "json_schema": {
+                "name": default_name,
+                "schema": raw_schema,
+            },
+        }
+        return raw_schema, normalized
+
     def _chat_json(
         self,
         system_prompt: str,
@@ -2263,6 +2320,17 @@ class QwenDirectorRuntimeMixin:
             flush=True,
         )
 
+        raw_response_schema = None
+        response_format = None
+        if json_mode:
+            if response_schema is None:
+                raise RuntimeError(
+                    f"No JSON schema supplied for {call_name}."
+                )
+            raw_response_schema, response_format = self._normalize_response_format(
+                response_schema, call_name,
+            )
+
         effective_seed = int(DIRECTOR_VLLM_SEED if seed is None else seed)
         cache_key = None
         if self._cache_dir is not None:
@@ -2270,7 +2338,7 @@ class QwenDirectorRuntimeMixin:
                 call_name,
                 system_prompt,
                 user_prompt,
-                response_schema,
+                raw_response_schema,
                 temperature=temperature,
                 top_p=top_p,
                 max_tokens=max_tokens,
@@ -2286,11 +2354,7 @@ class QwenDirectorRuntimeMixin:
                     max_tokens=0,
                     temperature=temperature,
                     top_p=top_p,
-                    response_format=(
-                        {"type": "json_object", "schema": response_schema}
-                        if json_mode and response_schema is not None
-                        else None
-                    ),
+                    response_format=response_format,
                     cache_hit=True,
                 )
                 return cached
@@ -2314,17 +2378,7 @@ class QwenDirectorRuntimeMixin:
         }
 
         if json_mode:
-            if response_schema is None:
-                raise RuntimeError(
-                    f"No JSON schema supplied for {call_name}."
-                )
-            kwargs["response_format"] = {
-                "type": "json_schema",
-                "json_schema": {
-                    "name": re.sub(r"[^a-zA-Z0-9_-]+", "_", call_name)[:64] or "director_json",
-                    "schema": response_schema,
-                },
-            }
+            kwargs["response_format"] = response_format
 
         started = time.perf_counter()
         response = None
@@ -2453,9 +2507,9 @@ class QwenDirectorRuntimeMixin:
             raise RuntimeError(
                 f"Qwen returned an empty JSON object for {call_name}."
             )
-        if response_schema is not None:
+        if raw_response_schema is not None:
             try:
-                self._validate_json_schema(parsed, response_schema)
+                self._validate_json_schema(parsed, raw_response_schema)
             except RuntimeError as exc:
                 raise RuntimeError(
                     f"Qwen response for {call_name} did not match the requested JSON schema: {exc}"

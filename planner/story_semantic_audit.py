@@ -638,7 +638,12 @@ def validate_story_audit_result(
         if code == "STORY_CONTRADICTION":
             explanation_words = {token.casefold() for token in word_tokens(explanation)}
             if explanation_words & {"plan", "planned", "blueprint", "cast", "state_events", "setup_payoff_map"}:
-                plan_value = _resolve_json_pointer(plan_data, pointer) if pointer else None
+                plan_value = None
+                if pointer:
+                    try:
+                        plan_value = _pointer_value(plan_data, pointer)
+                    except (KeyError, IndexError, ValueError, TypeError):
+                        plan_value = None
                 if not pointer or len(plan_evidence) < 3 or plan_value is None or not _value_contains_passage(plan_value, plan_evidence):
                     rejected.append(f"finding {index}: a story-versus-plan contradiction needs an exact plan pointer and passage")
                     continue

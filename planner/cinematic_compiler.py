@@ -1189,12 +1189,10 @@ class CinematicCompiler:
             )
 
             if missing > 0:
-
-                scene_shots.extend(
-                    self._fallback_shots_for_scene(
-                        scene,
-                        missing,
-                    )
+                raise ValueError(
+                    f"CinematicCompiler received {len(scene_shots)} shot(s) for scene {scene_id}; expected exactly {shot_count}. "
+                    "Incomplete creative shot plans must not be fabricated by the compiler; Qwen missing-shot recovery "
+                    "or an explicitly degraded environment-only production fallback must supply every slot."
                 )
 
             if len(scene_shots) < shot_count:

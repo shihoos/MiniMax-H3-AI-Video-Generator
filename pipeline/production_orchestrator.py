@@ -71,11 +71,7 @@ class ProductionOrchestrator:
 
     @staticmethod
     def _apply_director_critic_patches(plan: dict, critique: dict) -> dict:
-        """Apply only a strict, non-structural subset of critic suggestions.
-
-        lighting / color_temperature are deliberately NOT patchable: they are fixed per scene by the
-        Director's scene-coherence pass and a per-shot critic patch would re-introduce light flips.
-        """
+        """Apply only verified Qwen critic patches, preserving the visual-subject contract."""
         if not isinstance(plan, dict) or not isinstance(critique, dict):
             return plan
         allowed = {
@@ -89,8 +85,19 @@ class ProductionOrchestrator:
             "overall_soundscape",
             "non_diegetic_music",
         }
+        allowed_lists = {"action_character_ids", "character_ids", "characters"}
         shots = {str(s.get("shot_id", "")).strip(): s for s in plan.get("shots", []) or [] if isinstance(s, dict)}
         original_framing = {sid: str(s.get("camera_shot", "") or "") for sid, s in shots.items()}
+        roster_ids = {
+            str(item.get("character_id", "") or "").strip()
+            for item in (plan.get("characters", []) or [])
+            if isinstance(item, dict) and str(item.get("character_id", "") or "").strip()
+        }
+        scene_by_id = {
+            str(item.get("scene_id", "") or "").strip(): item
+            for item in (plan.get("scenes", []) or [])
+            if isinstance(item, dict) and str(item.get("scene_id", "") or "").strip()
+        }
         changes = critique.get("shot_patches", []) or []
         applied = []
         if isinstance(changes, list):
@@ -101,16 +108,109 @@ class ProductionOrchestrator:
                 patch = item.get("patch", {})
                 if shot is None or not isinstance(patch, dict):
                     continue
+                updates = {}
                 for key, value in patch.items():
                     if key in allowed and isinstance(value, str) and value.strip():
-                        normalized_value = value.strip()
-                        if str(shot.get(key, "") or "").strip() == normalized_value:
+                        updates[key] = value.strip()
+                    elif key in allowed_lists and isinstance(value, list):
+                        if not all(isinstance(v, str) and v.strip() for v in value):
                             continue
-                        shot[key] = normalized_value
-                        applied.append({"shot_id": shot["shot_id"], "field": key})
+                        normalized = [v.strip() for v in value]
+                        if len(set(normalized)) != len(normalized):
+                            continue
+                        if key in {"character_ids", "action_character_ids"}:
+                            if roster_ids and any(cid not in roster_ids for cid in normalized):
+                                continue
+                            scene_id = str(shot.get("scene_id", "") or "").strip()
+                            scene = scene_by_id.get(scene_id, {})
+                            if isinstance(scene, dict) and "character_ids" in scene:
+                                scene_ids = {
+                                    str(v).strip() for v in (scene.get("character_ids", []) or [])
+                                    if str(v or "").strip()
+                                }
+                                if any(cid not in scene_ids for cid in normalized):
+                                    continue
+                        updates[key] = normalized
+                if not updates:
+                    continue
+                trial_character_ids = list(updates.get("character_ids", shot.get("character_ids", []) or []))
+                trial_action_ids = list(updates.get("action_character_ids", shot.get("action_character_ids", []) or []))
+                if set(trial_character_ids) != set(trial_action_ids):
+                    # A critic patch may not leave action_character_ids inconsistent
+                    # with the shot's authorized visible character_ids.
+                    continue
+                for key, value in updates.items():
+                    current = shot.get(key, [] if key in allowed_lists else "")
+                    if current == value:
+                        continue
+                    shot[key] = list(value) if key in allowed_lists else value
+                    applied.append({"shot_id": shot["shot_id"], "field": key})
         applied = ProductionOrchestrator._revert_critic_framing_regressions(plan, applied, original_framing)
         plan["director_critique_applied"] = applied
         return plan
+
+    @staticmethod
+    def _enforce_production_not_degraded(plan: dict) -> None:
+        """Fail closed when emergency Python fallback shots make production degraded."""
+        if not isinstance(plan, dict):
+            return
+        coverage = plan.get("_creative_shot_coverage", {})
+        coverage_degraded = isinstance(coverage, dict) and (
+            coverage.get("degraded") is True
+            or coverage.get("complete") is False
+            or str(coverage.get("status", "") or "").strip().lower() == "degraded"
+        )
+        if plan.get("_production_degraded") is True or coverage_degraded:
+            failed_scenes = (
+                coverage.get("missing_recovery_failed_scenes", [])
+                if isinstance(coverage, dict) else []
+            )
+            fallback_count = (
+                coverage.get("fallback_environment_shots", 0)
+                if isinstance(coverage, dict) else "unknown"
+            )
+            raise RuntimeError(
+                "Production plan is degraded and cannot proceed as fully Qwen-authored output: "
+                f"fallback_environment_shots={fallback_count}; "
+                f"missing_recovery_failed_scenes={failed_scenes!r}"
+            )
+
+    @staticmethod
+    def _check_subject_visibility_conflicts_corrected(critique: dict, plan: dict) -> None:
+        """A subject/presence contradiction must carry a Qwen-authored correction patch."""
+        if not isinstance(critique, dict):
+            return
+        conflict_shots = set()
+        for finding in [*(critique.get("findings", []) or []), *(critique.get("shot_findings", []) or [])]:
+            if not isinstance(finding, dict):
+                continue
+            if str(finding.get("finding_code", "") or "").strip() != "SUBJECT_VISIBILITY_CONFLICT":
+                continue
+            sid = str(finding.get("shot_id", "") or "").strip()
+            if sid:
+                conflict_shots.add(sid)
+            for shot_id in finding.get("shot_ids", []) or []:
+                shot_id = str(shot_id or "").strip()
+                if shot_id:
+                    conflict_shots.add(shot_id)
+        if not conflict_shots:
+            return
+        patched_shots = {
+            str(item.get("shot_id", "") or "").strip()
+            for item in (critique.get("shot_patches", []) or [])
+            if isinstance(item, dict)
+            and isinstance(item.get("patch"), dict)
+            and any(
+                key in item["patch"]
+                for key in ("action", "visual_prompt", "action_character_ids", "character_ids", "characters")
+            )
+        }
+        uncorrected = sorted(conflict_shots - patched_shots)
+        if uncorrected:
+            raise RuntimeError(
+                "Director critic reported SUBJECT_VISIBILITY_CONFLICT without a bounded Qwen correction "
+                f"shot_patch for shot(s): {uncorrected}"
+            )
 
     @staticmethod
     def _framing_errors(plan: dict) -> list[str]:
@@ -1505,6 +1605,7 @@ class ProductionOrchestrator:
                     plan=plan,
                 )
                 critique = self._validate_director_critique(critique)
+                self._check_subject_visibility_conflicts_corrected(critique, plan)
                 plan["_director_critique_attempts"] = attempt
                 return critique
             except Exception as exc:
@@ -1664,6 +1765,10 @@ class ProductionOrchestrator:
                     canonical_characters = deepcopy(plan.get("characters", []) or [])
                 else:
                     plan["characters"] = deepcopy(canonical_characters or base_plan.get("characters", []) or [])
+
+                # Degraded production gate: emergency Python fallback shots must never
+                # be accepted as a fully Qwen-authored successful production.
+                self._enforce_production_not_degraded(plan)
 
                 # Director critique is mandatory and fail-closed. One bounded retry
                 # runs before the run is aborted; incomplete coverage can never pass.

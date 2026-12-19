@@ -1210,6 +1210,7 @@ class QwenDirectorPromptMixin:
             "continuity_start_state": {
                 "type": "object",
                 "properties": {
+                    "character_ids": {"type": "array", "items": {"type": "string"}},
                     "location": {"type": "string"},
                     "lighting": {"type": "string"},
                     "environment": {"type": "string"},
@@ -1222,6 +1223,7 @@ class QwenDirectorPromptMixin:
             "continuity_end_state": {
                 "type": "object",
                 "properties": {
+                    "character_ids": {"type": "array", "items": {"type": "string"}},
                     "location": {"type": "string"},
                     "lighting": {"type": "string"},
                     "environment": {"type": "string"},

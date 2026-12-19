@@ -6470,13 +6470,13 @@ def test_compiler_missing_shot_fallback_never_uses_character_bearing_scene_prose
                 f"compiler fallback must not depict named characters from Architect scene prose: {item!r}")
         _assert("unoccupied environment" in combined and "no visible characters" in combined,
                 f"compiler fallback must be explicitly environment-only: {item!r}")
-    compiled = compiler.compile_all([scene], [])
-    _assert(len(compiled) == DIRECTOR_SHOTS_PER_SCENE
-            and all(item["character_ids"] == [] for item in compiled)
-            and all("ines" not in str(item.get("action", "")).casefold()
-                    and "ines" not in str(item.get("visual_prompt", "")).casefold()
-                    for item in compiled),
-            f"compile_all missing-shot fallback must stay character-free: {compiled!r}")
+    try:
+        compiler.compile_all([scene], [])
+    except ValueError as exc:
+        _assert("must not be fabricated by the compiler" in str(exc),
+                f"compile_all must reject incomplete creative shot input: {exc}")
+    else:
+        raise AssertionError("compile_all must reject missing shots instead of authoring fallback coverage")
 
 
 def test_unsupported_quote_classification_labels_are_rejected_by_exact_enum():
@@ -7070,6 +7070,581 @@ def test_qwen_shot_prompt_example_is_identity_consistent_and_requires_action_sub
             and "action_character_ids" in schema["required"],
             "live Qwen shot schema must require action_character_ids")
 
+
+
+
+def test_story_contradiction_plan_evidence_uses_defined_json_pointer_resolver():
+    import json
+    from planner.story_semantic_audit import validate_story_audit_result
+    story_paragraphs = [
+        f"Scene {n}: Ines records detail {n} in the archive." for n in range(1, 13)
+    ]
+    story = "\n\n".join(story_paragraphs)
+    plan = {
+        "scenes": {"3": {"event": "Ines opens the original shipping ledger."}},
+        "entity_registry": [{"entity_id": "ent_001", "canonical_name": "shipping ledger"}],
+    }
+    result = {"verdict": "review", "findings": [{
+        "code": "STORY_CONTRADICTION", "severity": "error", "scene_number": 3,
+        "entity_id": "ent_001",
+        "story_quote": "Ines records detail 3 in the archive.",
+        "earlier_quote": "Ines records detail 1 in the archive.",
+        "plan_pointer": "/scenes/3/event",
+        "plan_evidence": "Ines opens the original shipping ledger",
+        "explanation": "The prose contradicts the planned event record in the plan.",
+        "repair_scope": "scene",
+    }]}
+    accepted, rejected = validate_story_audit_result(result, story, plan, 12)
+    _assert(len(accepted) == 1 and not rejected,
+            f"STORY_CONTRADICTION with valid plan pointer must not hit undefined resolver: {accepted!r} {rejected!r}")
+    bad = json.loads(json.dumps(result))
+    bad["findings"][0]["plan_pointer"] = "/scenes/99/event"
+    accepted, rejected = validate_story_audit_result(bad, story, plan, 12)
+    _assert(not accepted and any("exact plan pointer" in item for item in rejected),
+            f"invalid plan pointer must be rejected cleanly: {accepted!r} {rejected!r}")
+
+
+def _context_ir_shot(**overrides):
+    shot = {
+        "shot_id": "scene_001_shot_001", "scene_id": "scene_001",
+        "characters": [], "character_ids": [], "action_character_ids": [],
+        "location": "archive", "lighting": "cold light", "color_temperature": "cool",
+        "mood": "tense", "camera_shot": "wide", "camera_movement": "static",
+        "lens_and_depth_of_field": "normal lens", "composition_notes": "clear frame",
+        "action": "An empty archive doorway holds still.",
+        "visual_prompt": "Empty archive doorway under cold light; no visible characters.",
+        "detailed_description": "",
+        "retention_analysis": "",
+        "continuity_notes": "",
+        "continuity_start_state": {},
+        "continuity_end_state": {},
+        "duration_seconds": 5.2,
+        "dialogue_events": [],
+    }
+    shot.update(overrides)
+    return shot
+
+
+def test_context_ir_off_camera_in_person_dialogue_is_explicitly_invisible():
+    from pipeline.context_ir import H3ContextIRCompiler
+    plan = {
+        "story": "Ines waits while a voice comes through the empty archive.",
+        "characters": [{"character_id": "char_001", "name": "Ines Vale", "aliases": ["Ines"]}],
+    }
+    shot = _context_ir_shot(
+        dialogue_events=[{
+            "speaker_id": "char_001", "speaker": "Ines Vale",
+            "text": "The door is open.", "delivery": "in_person",
+        }],
+        continuity_start_state={"character_ids": [], "location": "archive"},
+    )
+    ctx = H3ContextIRCompiler().compile(plan, shot)
+    prompt = ctx["context_ir_input"]
+    _assert("NO CAST characters are permitted to appear" in prompt,
+            "empty shot still needs the explicit no-character visibility constraint")
+    _assert("OFF-CAMERA in-person voice" in prompt
+            and "do not depict the speaker's face, body, or physical source" in prompt,
+            f"off-camera in-person dialogue must explicitly require an invisible source: {prompt!r}")
+    visible = _context_ir_shot(
+        character_ids=["char_001"], characters=["Ines Vale"], action_character_ids=["char_001"],
+        action="Ines Vale waits beside the archive door.",
+        visual_prompt="Ines Vale waits beside the archive door under cold light.",
+        dialogue_events=[{
+            "speaker_id": "char_001", "speaker": "Ines Vale",
+            "text": "The door is open.", "delivery": "in_person",
+        }],
+    )
+    visible_ctx = H3ContextIRCompiler().compile(plan, visible)
+    _assert("OFF-CAMERA in-person voice" not in visible_ctx["context_ir_input"],
+            "a visibly authorized in-person speaker must not be described as off-camera")
+
+
+def test_context_ir_filters_character_specific_continuity_state_for_unbound_shots():
+    from pipeline.context_ir import H3ContextIRCompiler
+    plan = {
+        "story": "The archive waits.",
+        "characters": [{"character_id": "char_001", "name": "Ines Vale", "aliases": ["Ines"]}],
+    }
+    empty_shot = _context_ir_shot(
+        continuity_start_state={
+            "state_description": "Ines Vale is standing beside the archive door, waiting.",
+            "location": "archive", "lighting": "cold light", "environment": "sealed archive doorway",
+        },
+    )
+    ctx = H3ContextIRCompiler().compile(plan, empty_shot)
+    for field in ("retention_analysis", "detailed_description", "context_ir_input"):
+        text = str(ctx.get(field, "")).casefold()
+        _assert("ines" not in text,
+                f"continuity state must not leak an invisible character into {field}: {ctx.get(field)!r}")
+        _assert("archive" in text and "cold light" in text,
+                f"environment/object continuity must remain intact in {field}: {ctx.get(field)!r}")
+    typed_unauthorized = _context_ir_shot(
+        continuity_start_state={
+            "character_ids": ["char_001"],
+            "state_description": "Ines Vale is standing beside the archive door.",
+            "location": "archive",
+        },
+    )
+    ctx2 = H3ContextIRCompiler().compile(plan, typed_unauthorized)
+    _assert("ines" not in str(ctx2["retention_analysis"]).casefold()
+            and "ines" not in str(ctx2["detailed_description"]).casefold(),
+            "typed continuity character_ids absent from shot visibility must be filtered")
+    authorized = _context_ir_shot(
+        character_ids=["char_001"], characters=["Ines Vale"], action_character_ids=["char_001"],
+        action="Ines Vale waits beside the archive door.",
+        visual_prompt="Ines Vale waits beside the archive door under cold light.",
+        continuity_start_state={
+            "character_ids": ["char_001"],
+            "state_description": "Ines Vale waits beside the archive door.",
+            "location": "archive",
+        },
+    )
+    ctx3 = H3ContextIRCompiler().compile(plan, authorized)
+    _assert("ines vale waits beside the archive door" in ctx3["retention_analysis"].casefold(),
+            "authorized visible character continuity must remain preserved")
+
+
+def test_critic_receives_complete_h3_visual_contract_and_requires_subject_correction():
+    import json
+    import planner.qwen_director as qd
+    from planner.qwen_director import QwenDirector
+    from planner.qwen_director_critic import CRITIC_QUALITY_DIMENSIONS
+    from pipeline.production_orchestrator import ProductionOrchestrator
+    qd.director_enabled = lambda: False
+    try:
+        director = QwenDirector(ROOT)
+    finally:
+        qd.director_enabled = lambda: True
+    director._available_output_tokens = lambda *args, **kwargs: (1000, 2000)
+    director._stage_seed = lambda mode, stage: 1
+    director._print_qwen_summary = lambda *args, **kwargs: None
+    captured = {}
+    conflict_critique = {
+        "coverage": {"scene_ids": ["scene_001"], "shot_ids": ["scene_001_shot_001"],
+                     "quality_dimensions": list(CRITIC_QUALITY_DIMENSIONS)},
+        "overall_score": 4, "status": "review",
+        "findings": [],
+        "shot_findings": [{
+            "shot_id": "scene_001_shot_001", "finding_code": "SUBJECT_VISIBILITY_CONFLICT",
+            "severity": "error", "story_evidence": "Ines Vale opens the sealed archive door.",
+            "plan_evidence": "Ines Vale opens the sealed archive door.",
+            "finding": "Action describes Ines with empty character_ids.",
+        }],
+        "recommended_focus": [],
+        "shot_patches": [{
+            "shot_id": "scene_001_shot_001",
+            "patch": {
+                "action": "An unoccupied archive doorway stands under cold light.",
+                "visual_prompt": "Empty archive doorway under cold light; no visible characters.",
+                "action_character_ids": [],
+            },
+        }],
+    }
+    def fake_chat(system, user, **kwargs):
+        captured["system"] = system
+        captured["payload"] = json.loads(user)
+        return json.loads(json.dumps(conflict_critique))
+    director._chat_json = fake_chat
+    plan = {
+        "story": "Ines Vale opens the sealed archive door.",
+        "characters": [{"character_id": "char_001", "name": "Ines Vale"}],
+        "scenes": [{"scene_id": "scene_001", "character_ids": ["char_001"], "characters": ["Ines Vale"]}],
+        "shots": [{
+            "shot_id": "scene_001_shot_001", "scene_id": "scene_001",
+            "characters": [], "character_ids": [], "action_character_ids": [],
+            "action": "Ines Vale opens the sealed archive door.",
+            "visual_prompt": "Ines Vale opens the sealed archive door.",
+            "detailed_description": "Ines Vale opens the sealed archive door in the archive.",
+            "retention_analysis": "Preserve Ines Vale beside the door.",
+            "continuity_notes": "Keep Ines Vale visible beside the archive door.",
+            "continuity_start_state": {
+                "location": "archive", "state_description": "Ines Vale stands beside the door.",
+            },
+            "negative_prompt": "", "overall_soundscape": "", "non_diegetic_music": "",
+            "camera_shot": "wide", "camera_movement": "static",
+            "lens_and_depth_of_field": "normal lens", "composition_notes": "clear frame",
+            "lighting": "cold light", "color_temperature": "cool", "mood": "tense",
+            "location": "archive", "duration_seconds": 5.2, "dialogue_events": [],
+        }],
+    }
+    critique = director.critique_plan(mode="ai_story", user_input="story", plan=plan)
+    _assert("SUBJECT_VISIBILITY_CONFLICT" in captured["system"]
+            and "action_character_ids" in captured["system"]
+            and "rendered Context-IR prompt" in captured["system"],
+            "critic prompt must explicitly require visual-subject consistency against the H3 contract")
+    slim = captured["payload"]["shots"][0]
+    for key in ("action_character_ids", "continuity_start_state", "continuity_end_state",
+                "retention_analysis", "detailed_description", "continuity_notes",
+                "negative_prompt", "overall_soundscape", "non_diegetic_music",
+                "rendered_context_ir"):
+        _assert(key in slim, f"critic shot payload missing H3 visual contract field {key!r}")
+    _assert("Ines Vale opens the sealed archive door." in slim["rendered_context_ir"]
+            and "NO CAST characters are permitted" in slim["rendered_context_ir"],
+            f"critic must receive the complete rendered Context-IR including both constraint and action: {slim['rendered_context_ir']!r}")
+    _assert(critique["shot_patches"] and critique["shot_patches"][0]["patch"].get("action_character_ids") == [],
+            f"valid subject-conflict correction patch must survive reconciliation: {critique!r}")
+    # A conflict finding without a corrective shot patch must trigger bounded critique retry and fail closed.
+    orchestrator = ProductionOrchestrator.__new__(ProductionOrchestrator)
+    class UnpatchedCritic:
+        def __init__(self):
+            self.calls = 0
+        def critique_plan(self, **kwargs):
+            self.calls += 1
+            bad = json.loads(json.dumps(conflict_critique))
+            bad["shot_patches"] = []
+            bad["critique_coverage"] = {"coverage_verified": True,
+                                        "quality_dimensions": list(CRITIC_QUALITY_DIMENSIONS)}
+            return bad
+    orchestrator.director = UnpatchedCritic()
+    try:
+        orchestrator._mandatory_director_critique(mode="ai_story", user_input="story", plan=plan)
+    except RuntimeError as exc:
+        _assert(orchestrator.director.calls == 2
+                and "SUBJECT_VISIBILITY_CONFLICT" in str(exc),
+                f"uncorrected subject conflict must fail after bounded retry: {exc}")
+    else:
+        raise AssertionError("uncorrected SUBJECT_VISIBILITY_CONFLICT must fail closed")
+    # Corrective patch applies and preserves the visual-subject contract.
+    applied_plan = json.loads(json.dumps(plan))
+    applied = ProductionOrchestrator._apply_director_critic_patches(applied_plan, conflict_critique)
+    shot = applied["shots"][0]
+    _assert("Ines" not in shot["action"] and shot["action_character_ids"] == []
+            and "ines" not in shot["visual_prompt"].casefold(),
+            f"critic subject correction must apply cleanly: {shot!r}")
+
+
+def test_orchestrator_enforces_degraded_production_gate_and_director_propagates_flag():
+    import copy
+    from pipeline.production_orchestrator import ProductionOrchestrator
+    plan = {"_production_degraded": False,
+            "_creative_shot_coverage": {"complete": True, "degraded": False, "status": "complete"}}
+    ProductionOrchestrator._enforce_production_not_degraded(plan)
+    degraded = {
+        "_production_degraded": True,
+        "_creative_shot_coverage": {
+            "complete": False, "degraded": True, "status": "degraded",
+            "fallback_environment_shots": 2,
+            "missing_recovery_failed_scenes": ["scene_001"],
+        },
+    }
+    try:
+        ProductionOrchestrator._enforce_production_not_degraded(degraded)
+    except RuntimeError as exc:
+        _assert("degraded" in str(exc).lower() and "cannot proceed" in str(exc),
+                f"degraded production must be rejected before acceptance: {exc}")
+    else:
+        raise AssertionError("degraded production must not proceed as Qwen-authored output")
+    only_coverage_degraded = {
+        "_production_degraded": False,
+        "_creative_shot_coverage": {"complete": False, "degraded": True, "status": "degraded"},
+    }
+    try:
+        ProductionOrchestrator._enforce_production_not_degraded(only_coverage_degraded)
+    except RuntimeError:
+        pass
+    else:
+        raise AssertionError("coverage manifest degraded status must also gate production")
+    source = (ROOT / "planner" / "qwen_director.py").read_text(encoding="utf-8")
+    _assert('"_creative_shot_coverage"' in source and '"_production_degraded"' in source,
+            "enrich_plan must propagate degraded coverage metadata to the orchestrator")
+
+
+def test_all_project_modules_import_and_local_from_imports_resolve():
+    import ast
+    import importlib
+    import sys
+    root = ROOT.resolve()
+    if str(root) not in sys.path:
+        sys.path.insert(0, str(root))
+    missing_imports = []
+    missing_names = []
+    for path in sorted(root.rglob("*.py")):
+        if any(part in path.parts for part in (".git", "__pycache__", "diagnostics")):
+            continue
+        relative = path.relative_to(root)
+        module_name = ".".join(relative.with_suffix("").parts)
+        if module_name.endswith(".__init__"):
+            module_name = module_name[:-9]
+        try:
+            module = importlib.import_module(module_name)
+        except Exception as exc:
+            missing_imports.append((str(relative), type(exc).__name__, str(exc)))
+            continue
+        tree = ast.parse(path.read_text(encoding="utf-8"), filename=str(path))
+        for node in ast.walk(tree):
+            if not isinstance(node, ast.ImportFrom):
+                continue
+            source = node.module or ""
+            if node.level:
+                package = ".".join(relative.parts[:-1])
+                prefix_parts = package.split(".")
+                if node.level > 1:
+                    prefix_parts = prefix_parts[: -(node.level - 1)] if node.level - 1 <= len(prefix_parts) else []
+                source = ".".join([part for part in [*prefix_parts, source] if part])
+            if not source:
+                continue
+            try:
+                target = importlib.import_module(source)
+            except Exception:
+                # External/optional imports are checked at call time; local project
+                # modules must resolve here.
+                if source.split(".", 1)[0] in {"planner", "pipeline", "schemas", "scripts", "kaggle"}:
+                    missing_imports.append((str(relative), node.lineno, source))
+                continue
+            for alias in node.names:
+                if alias.name == "*":
+                    continue
+                if hasattr(target, alias.name):
+                    continue
+                try:
+                    importlib.import_module(f"{source}.{alias.name}")
+                except Exception:
+                    if source.split(".", 1)[0] in {"planner", "pipeline", "schemas", "scripts", "kaggle"}:
+                        missing_names.append((str(relative), node.lineno, source, alias.name))
+    _assert(not missing_imports,
+            f"every project module must import cleanly: {missing_imports!r}")
+    _assert(not missing_names,
+            f"every local from-import name must exist in its source module: {missing_names!r}")
+
+
+
+def test_chat_json_normalizes_response_format_once_for_all_recovery_paths():
+    import copy
+    import json
+    from planner.qwen_director import QwenDirector
+    from planner.qwen_director_shots import ShotCharacterBindingError
+    from planner.story_contracts import structural_finding
+    from planner.config import AI_STORY_MODE
+    def make_probe():
+        director = QwenDirector.__new__(QwenDirector)
+        director._vllm_session = object()
+        director._available_output_tokens = lambda *args, **kwargs: (100, 1000)
+        director._stage_seed = lambda mode, stage: 1
+        director._record_recovery = lambda *args, **kwargs: None
+        director._cache_dir = None
+        director._record_qwen_call = lambda **kwargs: None
+        director._trace_call = lambda *args, **kwargs: None
+        captured = {}
+        def fake_post(**kwargs):
+            captured["response_format"] = copy.deepcopy(kwargs.get("response_format"))
+            return {
+                "choices": [{"message": {"content": "{}"}, "finish_reason": "stop"}],
+                "usage": {"prompt_tokens": 100, "completion_tokens": 5},
+            }
+        director._post_chat = fake_post
+        return director, captured
+    def assert_valid_envelope(envelope):
+        _assert(isinstance(envelope, dict) and envelope.get("type") == "json_schema",
+                f"outgoing response_format must have one outer json_schema type: {envelope!r}")
+        inner = envelope.get("json_schema")
+        _assert(isinstance(inner, dict) and isinstance(inner.get("schema"), dict)
+                and isinstance(inner.get("name"), str) and inner.get("name"),
+                f"outgoing response_format must have json_schema name/schema: {envelope!r}")
+        _assert(inner["schema"].get("type") != "json_schema"
+                and "json_schema" not in inner["schema"],
+                f"outgoing inner schema must be an ordinary JSON Schema, not a second envelope: {envelope!r}")
+    raw_schema = {
+        "type": "object",
+        "properties": {"ok": {"type": "boolean"}},
+        "required": ["ok"],
+        "additionalProperties": False,
+    }
+    director, captured = make_probe()
+    marker = {"choices": [{"message": {"content": '{"ok": true}'}, "finish_reason": "stop"}],
+              "usage": {"prompt_tokens": 100, "completion_tokens": 5}}
+    director._post_chat = lambda **kwargs: (captured.update(response_format=copy.deepcopy(kwargs.get("response_format"))) or marker)
+    _assert(director._chat_json("S", "U", call_name="raw_schema_call", json_mode=True,
+                                response_schema=raw_schema, minimum_completion=1, max_completion=100) == {"ok": True},
+            "raw schema call must validate against its raw schema")
+    envelope = captured["response_format"]
+    assert_valid_envelope(envelope)
+    _assert(envelope["json_schema"]["schema"] == raw_schema,
+            "raw JSON Schema must be wrapped exactly once")
+    strict_envelope = {"type": "json_schema",
+                       "json_schema": {"name": "strict_call", "strict": True, "schema": raw_schema}}
+    director2, captured2 = make_probe()
+    director2._post_chat = lambda **kwargs: (captured2.update(response_format=copy.deepcopy(kwargs.get("response_format"))) or marker)
+    director2._chat_json("S", "U", call_name="ignored_name", json_mode=True,
+                         response_schema=strict_envelope, minimum_completion=1, max_completion=100)
+    out = captured2["response_format"]
+    assert_valid_envelope(out)
+    _assert(out["json_schema"]["name"] == "strict_call" and out["json_schema"].get("strict") is True
+            and out["json_schema"]["schema"] == raw_schema,
+            f"already-formed envelope must be preserved with strict and not nested again: {out!r}")
+    # Path 1: Architect scene repair.
+    director3, captured3 = make_probe()
+    data = copy.deepcopy(_blueprint_json_from_fixture())
+    finding = structural_finding("state event", code="state_event", scenes=(3,),
+                                 event_ids=("evt_001",), fields=("to_state",))
+    try:
+        director3._patch_scenes_once(AI_STORY_MODE, "premise", data, [finding], scope=[], validate=False)
+    except Exception:
+        pass
+    assert_valid_envelope(captured3.get("response_format"))
+    _assert(captured3["response_format"]["json_schema"].get("strict") is True,
+            "Architect repair envelope strict setting must be preserved")
+    # Path 2: Shot character-binding repair.
+    director4, captured4 = make_probe()
+    scene = {"scene_id": "scene_001", "character_ids": ["char_001"], "characters": ["Ines"]}
+    chars = [{"character_id": "char_001", "name": "Ines", "aliases": []}]
+    error = ShotCharacterBindingError(
+        "binding repair", scene_id="scene_001",
+        issues=[{"shot_id": "scene_001_shot_001", "reason": "unresolved_character_binding", "invalid_values": ["x"]}],
+    )
+    try:
+        director4._repair_shot_character_bindings(
+            mode=AI_STORY_MODE, scene=scene,
+            shots=[{"shot_id": "scene_001_shot_001", "character_ids": ["x"]}],
+            characters=chars, binding_error=error,
+        )
+    except Exception:
+        pass
+    assert_valid_envelope(captured4.get("response_format"))
+    _assert(captured4["response_format"]["json_schema"].get("strict") is True,
+            "shot-binding repair envelope strict setting must be preserved")
+    # Path 3: Camera composition repair.
+    director5, captured5 = make_probe()
+    try:
+        director5._repair_scene_camera_composition(
+            mode=AI_STORY_MODE, scene=scene,
+            shots=[{"shot_id": "scene_001_shot_001", "character_ids": [], "action": "empty",
+                    "visual_prompt": "empty", "camera_shot": "wide", "camera_movement": "static"}],
+            reason="repeated framing",
+        )
+    except Exception:
+        pass
+    assert_valid_envelope(captured5.get("response_format"))
+    _assert(captured5["response_format"]["json_schema"].get("strict") is True,
+            "camera composition repair envelope strict setting must be preserved")
+    # Path 4: Dialogue assignment repair.
+    director6, captured6 = make_probe()
+    try:
+        director6._repair_scene_dialogue_assignments(
+            mode=AI_STORY_MODE, scene=scene,
+            shots=[{"shot_id": "scene_001_shot_001", "character_ids": []},
+                   {"shot_id": "scene_001_shot_002", "character_ids": []},
+                   {"shot_id": "scene_001_shot_003", "character_ids": []}],
+            source_entries=[{"dialogue_id": "scene_001_d001", "speaker_id": "char_001",
+                             "speaker": "Ines", "text": "Wait."}],
+            reason="missing dialogue assignment",
+        )
+    except Exception:
+        pass
+    assert_valid_envelope(captured6.get("response_format"))
+    _assert(captured6["response_format"]["json_schema"].get("strict") is True,
+            "dialogue assignment repair envelope strict setting must be preserved")
+
+
+def test_malformed_lena_blueprint_bounded_repair_adds_missing_records_and_fixes_states():
+    import copy
+    import json
+    from planner.qwen_director import QwenDirector
+    from planner.config import AI_STORY_MODE, DIRECTOR_STORY_SCENES, STORY_PLAN_BEAT_MIN_WORDS
+    from planner.story_contracts import build_plan, structural_finding, validate_blueprint_state_contract
+    data = copy.deepcopy(_blueprint_json_from_fixture())
+    scene3_event = data["scenes"][2]["event"]
+    data["state_events"].extend([
+        {"state_event_id": "evt_missing_station", "scene": 3, "kind": "entity_state",
+         "entity": "Arctic station", "entity_id": "ent_missing_station",
+         "actor": "Ines Vale", "actor_id": "char_001",
+         "from_state": "stable", "to_state": "offline", "cause": "The station loses power."},
+        {"state_event_id": "evt_missing_beacon", "scene": 4, "kind": "entity_state",
+         "entity": "habitat beacon", "entity_id": "ent_missing_beacon",
+         "actor": "Ines Vale", "actor_id": "char_001",
+         "from_state": "offline", "to_state": "online", "cause": "The beacon restarts."},
+        {"state_event_id": "evt_identical", "scene": 5, "kind": "object_condition",
+         "entity": "original shipping ledger", "entity_id": "ent_001",
+         "actor": "Ines Vale", "actor_id": "char_001",
+         "from_state": "archive", "to_state": "archive", "cause": "It remains unchanged."},
+        {"state_event_id": "evt_fate_mismatch", "scene": 6, "kind": "character_fate",
+         "entity": "Ines Vale", "entity_id": "ent_ines",
+         "actor": "Ines Vale", "actor_id": "char_001",
+         "from_state": "alive", "to_state": "dead",
+         "cause": data["scenes"][5]["event"]},
+    ])
+    # Build findings directly from the canonical validator, mirroring the failed live Architect output.
+    initial_plan = build_plan(copy.deepcopy(data), DIRECTOR_STORY_SCENES, STORY_PLAN_BEAT_MIN_WORDS)
+    findings = validate_blueprint_state_contract(initial_plan, DIRECTOR_STORY_SCENES)
+    messages = [str(item) for item in findings]
+    _assert(any("ent_missing_station" in m and "absent from the entity registry" in m for m in messages)
+            and any("ent_missing_beacon" in m for m in messages)
+            and any("identical from_state and to_state" in m for m in messages)
+            and any("CHARACTER_FATE_ALIGNMENT" in m for m in messages),
+            f"fixture must reproduce the live malformed blueprint findings: {messages!r}")
+    # Align finding metadata exactly as validator generated them (already typed).
+    # Use a real director-like object for the bounded repair path.
+    import planner.qwen_director as qd
+    qd.director_enabled = lambda: False
+    try:
+        director = QwenDirector(ROOT)
+    finally:
+        qd.director_enabled = lambda: True
+    director._stage_seed = lambda mode, stage: 1
+    captured = {}
+    def fake_chat(system, user, **kwargs):
+        payload = json.loads(user)
+        captured["request"] = payload["repair_request"]
+        captured["schema"] = kwargs["response_schema"]
+        current = payload["current_story_plan"]
+        request = payload["repair_request"]
+        scenes_patch = []
+        for number in request["affected_scene_numbers"]:
+            scene = current["scenes"][number - 1]
+            scenes_patch.append({
+                "scene": number,
+                "purpose": scene["purpose"], "event": scene["event"],
+                "exit_location": scene["exit_location"],
+                "on_screen_character_ids": list(scene.get("on_screen_character_ids", []) or []),
+                "exit_present_ids": list(scene.get("exit_present_ids", []) or []),
+                "next_cause": scene["next_cause"],
+            })
+        events = copy.deepcopy(current["state_events"])
+        for event in events:
+            if event.get("state_event_id") == "evt_identical":
+                event["to_state"] = "transferred"
+            elif event.get("state_event_id") == "evt_fate_mismatch":
+                # Resolve CAST/fate conflict on the event side with authorized fields.
+                event["kind"] = "entity_state"
+                event["from_state"] = "sealed"
+                event["to_state"] = "opened"
+        cast = copy.deepcopy(current["cast"])
+        new_records = []
+        entity_names = {
+            str(ev.get("entity_id", "")).strip(): str(ev.get("entity", "")).strip()
+            for ev in current.get("state_events", []) or [] if isinstance(ev, dict)
+        }
+        for entity_id in request.get("new_entity_ids", []) or []:
+            name = entity_names.get(entity_id, entity_id)
+            new_records.append({
+                "entity_id": entity_id, "character_id": None, "canonical_name": name,
+                "aliases": [], "entity_class": "object", "semantic_type": "plot-relevant entity",
+                "embodiment": "not_applicable", "classification_status": "confirmed",
+                "description": "Qwen-authored entity record added during bounded repair.",
+                "evidence": [],
+            })
+        return {
+            "scenes": scenes_patch,
+            "cast": cast,
+            "state_events": events,
+            "entity_registry": new_records,
+        }
+    director._chat_json = fake_chat
+    repaired = director._patch_scenes_once(
+        AI_STORY_MODE, "premise", copy.deepcopy(data), findings, scope=[], validate=False,
+    )
+    _assert(captured["request"].get("new_entity_ids") == ["ent_missing_station", "ent_missing_beacon"],
+            f"repair request must expose missing entity IDs for Qwen-authored registry repair: {captured['request']!r}")
+    schema = captured["schema"]
+    _assert(schema.get("type") == "json_schema" and "json_schema" in schema
+            and isinstance(schema["json_schema"].get("schema"), dict),
+            f"repair response envelope must have exactly one json_schema wrapper: {schema!r}")
+    repaired_plan = build_plan(copy.deepcopy(repaired), DIRECTOR_STORY_SCENES, STORY_PLAN_BEAT_MIN_WORDS)
+    remaining = [str(item) for item in validate_blueprint_state_contract(repaired_plan, DIRECTOR_STORY_SCENES)]
+    _assert(not remaining,
+            f"bounded repair must resolve missing entity refs, identical states and fate mismatch before prose: {remaining!r}")
+    _assert({item["entity_id"] for item in repaired_plan.entity_registry} >= {
+        "ent_missing_station", "ent_missing_beacon",
+    }, "Qwen-authored missing entity records must be retained in repaired registry")
 
 
 def main():

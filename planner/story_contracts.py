@@ -823,7 +823,8 @@ def validate_blueprint_state_contract(blueprint: StoryPlan, expected_scenes: int
             cast_hint = " (CAST character_id is not a valid registry entity_id)" if entity_ref in cast_ids_for_ref else ""
             add(
                 f"STATE_EVENT_INVALID: state_events[{event_index}] entity_id {entity_ref!r} is absent from the entity registry{cast_hint}",
-                "state_event", scenes=(scene_number,), event_ids=event_refs, entity_ids=(entity_ref,), fields_=("entity_id",),
+                "state_event", scenes=(scene_number,), event_ids=event_refs, entity_ids=(entity_ref,),
+                fields_=("entity_id", "entity"),
             )
         registry_record_for_event = registry_by_id_ref.get(entity_ref) if entity_ref else None
         registry_class_for_event = effective_entity_class(registry_record_for_event)
@@ -848,7 +849,8 @@ def validate_blueprint_state_contract(blueprint: StoryPlan, expected_scenes: int
         elif actor_ref and actor_ref not in registry_ids_for_ref and actor_ref not in cast_ids_for_ref:
             add(
                 f"STATE_EVENT_INVALID: state_events[{event_index}] actor_id {actor_ref!r} is absent from CAST and the entity registry",
-                "state_event", scenes=(scene_number,), event_ids=event_refs, entity_ids=(actor_ref,), fields_=("actor_id",),
+                "state_event", scenes=(scene_number,), event_ids=event_refs, entity_ids=(actor_ref,),
+                fields_=("actor_id", "actor"),
             )
         if entity_ref and not _stable_ref_matches(entity_ref, entity):
             add(
@@ -989,7 +991,11 @@ def validate_blueprint_state_contract(blueprint: StoryPlan, expected_scenes: int
         scene_number = int(event.get("scene", 0) or 0)
         event_id = str(event.get("state_event_id", "") or "").strip()
         if member is None:
-            add(f"CHARACTER_FATE_ALIGNMENT: character_fate event targets unknown CAST identity {target_ref or target!r}", "character_fate", scenes=(scene_number,), event_ids=(event_id,) if event_id else ())
+            add(
+                f"CHARACTER_FATE_ALIGNMENT: character_fate event targets unknown CAST identity {target_ref or target!r}",
+                "character_fate", scenes=(scene_number,), event_ids=(event_id,) if event_id else (),
+                fields_=("entity_id", "entity", "actor_id", "kind", "from_state", "to_state", "cause", "scene"),
+            )
             continue
         cid = str(member.get("character_id", "") or "").strip()
         terminal_events.setdefault(normalize_surface(cid), []).append(scene_number)
@@ -1007,12 +1013,14 @@ def validate_blueprint_state_contract(blueprint: StoryPlan, expected_scenes: int
                     f"CHARACTER_FATE_ALIGNMENT: CAST death scene {death_scene:02d} for {name!r} does not match exactly one terminal character_fate event; event scenes={events_for_char}",
                     "character_fate", scenes=(death_scene, *events_for_char), characters=(cid,),
                     event_ids=tuple(terminal_event_ids.get(normalize_surface(cid), ())),
+                    fields_=("death_scene", "fate_status", "kind", "from_state", "to_state", "cause", "scene"),
                 )
         elif fate_status not in {"dead", "terminated", "destroyed"} and events_for_char:
             add(
                 f"CHARACTER_FATE_ALIGNMENT: CAST says {name!r} is {fate_status!r} but a character_fate event exists in scene(s) {events_for_char}",
                 "character_fate", scenes=tuple(events_for_char), characters=(cid,),
                 event_ids=tuple(terminal_event_ids.get(normalize_surface(cid), ())),
+                fields_=("death_scene", "fate_status", "kind", "from_state", "to_state", "cause", "scene"),
             )
 
     # --- Per-scene presence must agree bidirectionally by character ID ----------------------

@@ -537,26 +537,74 @@ class H3ContextIRCompiler:
         return "; ".join(x for x in parts if x and not x.endswith(": ")) + "."
 
     @classmethod
-    def _retention_analysis(cls, shot: dict[str, Any], refs: list[dict[str, Any]]) -> str:
-        continuity = shot.get("continuity_start_state", {})
+    def _visible_identity_keys(cls, plan: dict[str, Any], shot: dict[str, Any]) -> set[str]:
+        keys: set[str] = set()
+        for value in (shot.get("character_ids", []) or []) + (shot.get("characters", []) or []):
+            keys |= cls._character_identity_keys(plan, value)
+        return keys
+
+    @classmethod
+    def _continuity_entries(
+        cls,
+        plan: dict[str, Any],
+        shot: dict[str, Any],
+        continuity: Any,
+    ) -> list[tuple[str, str]]:
+        """Return safe environment/object continuity entries for this shot.
+
+        Typed continuity character_ids are checked against the shot's authorized
+        visible character IDs. Character-specific state_description is omitted
+        whenever it references unauthorized characters or when an empty-binding
+        shot has no explicit typed empty character reference.
+        """
         if not isinstance(continuity, dict):
-            continuity = {}
-        required: list[str] = []
-        for ref in refs:
-            required.append(
-                f"{ref['label']}: {ref['relationship']} - {ref['description'] or ref['role']}."
-            )
+            return []
+        visible_keys = cls._visible_identity_keys(plan, shot)
+        entries: list[tuple[str, Any]] = []
+        state_description = cls._clean(continuity.get("state_description"))
+        state_refs = None
+        for key in ("character_ids", "present_character_ids"):
+            if isinstance(continuity.get(key), list):
+                state_refs = continuity.get(key)
+                break
+        include_state = bool(state_description)
+        if include_state:
+            if not visible_keys:
+                include_state = bool(state_refs is not None and len(state_refs) == 0)
+            elif state_refs is not None:
+                state_keys: set[str] = set()
+                for ref in state_refs:
+                    state_keys |= cls._character_identity_keys(plan, ref)
+                include_state = state_keys.issubset(visible_keys)
         for key, label in (
             ("location", "location"),
             ("lighting", "lighting"),
             ("environment", "environment"),
             ("camera_side", "camera side"),
-            ("state_description", "state"),
         ):
             value = cls._clean(continuity.get(key))
             if value:
-                required.append(f"Preserve {label}: {value}.")
-        props = cls._list_text(continuity.get("props", []))
+                entries.append((label, value))
+        if include_state:
+            entries.append(("state", state_description))
+        return entries
+
+    @classmethod
+    def _retention_analysis(
+        cls,
+        shot: dict[str, Any],
+        refs: list[dict[str, Any]],
+        plan: dict[str, Any] | None = None,
+    ) -> str:
+        continuity = shot.get("continuity_start_state", {})
+        required: list[str] = []
+        for ref in refs:
+            required.append(
+                f"{ref['label']}: {ref['relationship']} - {ref['description'] or ref['role']}."
+            )
+        for label, value in cls._continuity_entries(plan or {}, shot, continuity):
+            required.append(f"Preserve {label}: {value}.")
+        props = cls._list_text(continuity.get("props", [])) if isinstance(continuity, dict) else ""
         if props:
             required.append(f"Preserve required props: {props}.")
         if cls._clean(shot.get("continuity_notes")):
@@ -594,8 +642,20 @@ class H3ContextIRCompiler:
             timing = f" at {start:.2f} seconds" if end <= start else f" from {start:.2f} to {end:.2f} seconds"
             speaker_phrase = f"{speaker_name} ({speaker_id})" if speaker_name else f"({speaker_id})"
             continuation = " Continue this dialogue into the next shot." if bool(event.get("continues_to_next_shot", False)) else ""
+            visible_keys = cls._visible_identity_keys(plan, shot)
+            speaker_keys = set()
+            for ref in (event.get("speaker_id"), speaker_name):
+                if cls._clean(ref):
+                    speaker_keys |= cls._character_identity_keys(plan, ref)
+            speaker_is_visible = bool(speaker_keys & visible_keys) if visible_keys else False
             if is_remote_delivery(event.get("delivery", "in_person")):
                 line = f"At{timing}, {speaker_phrase} is heard over an established in-world remote channel; do not show a physical source body. Show a projection or hologram only if the story explicitly establishes one. The audible line is <d>[{language}] {text}</d>.{continuation}"
+            elif not speaker_is_visible:
+                line = (
+                    f"At{timing}, {speaker_phrase} is heard as an OFF-CAMERA in-person voice; this speaker is absent from the shot's "
+                    "authorized visible character_ids, so render only the voice and do not depict the speaker's face, body, or physical "
+                    f"source. The audible line is <d>[{language}] {text}</d>.{continuation}"
+                )
             else:
                 line = f"At{timing}, {speaker_phrase} says <d>[{language}] {text}</d>.{continuation}"
             lines.append(line)
@@ -668,11 +728,10 @@ class H3ContextIRCompiler:
 
         continuity = shot.get("continuity_start_state", {})
         if isinstance(continuity, dict):
-            continuity_items = []
-            for key in ("location", "lighting", "environment", "camera_side", "state_description"):
-                value = cls._clean(continuity.get(key))
-                if value:
-                    continuity_items.append(f"{key.replace('_', ' ')}={value}")
+            continuity_items = [
+                f"{label.replace(' ', '_')}={value}"
+                for label, value in cls._continuity_entries(plan, shot, continuity)
+            ]
             props = cls._list_text(continuity.get("props", []), 8)
             if props:
                 continuity_items.append(f"props={props}")
@@ -810,10 +869,10 @@ class H3ContextIRCompiler:
         if lighting: lines.append(f"Lighting and visual style: {lighting}.")
         continuity = shot.get("continuity_start_state", {})
         if isinstance(continuity, dict):
-            ci=[]
-            for key in ("location","lighting","environment","camera_side","state_description"):
-                value=cls._clean(continuity.get(key))
-                if value: ci.append(f"{key.replace('_',' ')}={value}")
+            ci = [
+                f"{label.replace(' ', '_')}={value}"
+                for label, value in cls._continuity_entries(plan, shot, continuity)
+            ]
             props=cls._list_text(continuity.get("props",[]),8)
             if props: ci.append(f"props={props}")
             if ci: lines.append("Continuity to preserve: " + "; ".join(ci) + ".")
@@ -824,7 +883,7 @@ class H3ContextIRCompiler:
                 lines.append(f"{ref['label']} ({ref['media_type']}){owner}: role={ref['role']}; relationship={ref['relationship']}; purpose={ref['description']}.")
         subject_definitions=cls._subject_definitions(plan,shot,refs)
         summary=cls._summary(plan,shot,refs)
-        retention=cls._retention_analysis(shot,refs)
+        retention=cls._retention_analysis(shot,refs,plan)
         detailed=cls._detailed_description(plan,shot,refs)
         soundscape=cls._soundscape(shot,refs)
         music=cls._music(shot,refs)
@@ -923,7 +982,7 @@ class H3ContextIRCompiler:
         refs=self._canonical_references(shot)
         subject_definitions=self._subject_definitions(plan,shot,refs)
         summary=self._summary(plan,shot,refs)
-        retention_analysis=self._retention_analysis(shot,refs)
+        retention_analysis=self._retention_analysis(shot,refs,plan)
         detailed_description=self._detailed_description(plan,shot,refs)
         overall_soundscape=self._soundscape(shot,refs)
         non_diegetic_music=self._music(shot,refs)

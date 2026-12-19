@@ -1292,6 +1292,8 @@ class QwenDirector(
             "_director_schema_version",
             "_canonical_story_plan",
             "_story_semantic_audit",
+            "_creative_shot_coverage",
+            "_production_degraded",
         ):
             if provenance_key in creative:
                 merged[provenance_key] = deepcopy(creative.get(provenance_key))

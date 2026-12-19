@@ -204,6 +204,7 @@ class QwenDirectorRepairMixin:
         target_pair_ids: list[str] | None = None,
         target_state_event_ids: list[str] | None = None,
         target_entity_ids: list[str] | None = None,
+        new_entity_ids: list[str] | None = None,
     ) -> dict:
         text = {"type": "string", "minLength": 1}
         ids = {"type": "array", "items": text}
@@ -332,12 +333,25 @@ class QwenDirectorRepairMixin:
             required.extend(["cast", "state_events"])
         if include_entity_registry:
             registry_item = entity_registry_schema(int(DIRECTOR_STORY_SCENES))["items"]
+            target_ids = sorted(set(target_entity_ids or []))
+            new_ids = sorted(set(new_entity_ids or []))
+            all_ids = sorted(set(target_ids) | set(new_ids))
             count = max(1, int(entity_registry_count))
-            if target_entity_ids:
-                registry_item["properties"]["entity_id"]["enum"] = sorted(set(target_entity_ids))
-            properties["entity_registry"] = {
-                "type": "array", "minItems": count, "maxItems": count, "items": registry_item,
-            }
+            if all_ids:
+                registry_item["properties"]["entity_id"]["enum"] = all_ids
+            if new_ids:
+                # Existing targets stay required; new Qwen-authored records may be
+                # returned for the explicitly listed missing entity IDs.
+                properties["entity_registry"] = {
+                    "type": "array",
+                    "minItems": len(target_ids),
+                    "maxItems": len(target_ids) + len(new_ids),
+                    "items": registry_item,
+                }
+            else:
+                properties["entity_registry"] = {
+                    "type": "array", "minItems": count, "maxItems": count, "items": registry_item,
+                }
             required.append("entity_registry")
         schema = {
             "type": "object", "properties": properties, "required": required,
@@ -477,6 +491,7 @@ class QwenDirectorRepairMixin:
             for item in old_registry if str(item.get("entity_id", "") or "").strip()
         }
         target_entity_ids: list[str] = []
+        new_entity_ids: list[str] = []
         allowed_entity_fields: dict[str, set[str]] = {}
         entity_field_map = {
             "description": "description", "semantic_type": "semantic_type",
@@ -495,12 +510,15 @@ class QwenDirectorRepairMixin:
             # No code-wide defaults and no whole-record replacement are allowed.
             explicit_fields = explicit_fields or set()
             for entity_id in self._finding_entity_ids(finding):
-                if entity_id in registry_by_id and entity_id not in target_entity_ids:
-                    target_entity_ids.append(entity_id)
                 if entity_id in registry_by_id:
+                    if entity_id not in target_entity_ids:
+                        target_entity_ids.append(entity_id)
                     allowed_entity_fields.setdefault(entity_id, set()).update(explicit_fields)
-        include_registry = bool(target_entity_ids)
-        registry_count = len(target_entity_ids) if include_registry else 1
+                elif code in {"state_event", "character_fate", "entity_registry", "entity_state"}:
+                    if entity_id not in new_entity_ids:
+                        new_entity_ids.append(entity_id)
+        include_registry = bool(target_entity_ids or new_entity_ids)
+        registry_count = len(target_entity_ids) + len(new_entity_ids) if include_registry else 1
 
         response_format = self._patch_response_format(
             affected,
@@ -512,6 +530,7 @@ class QwenDirectorRepairMixin:
             target_pair_ids=target_pair_ids,
             target_state_event_ids=target_event_ids,
             target_entity_ids=target_entity_ids,
+            new_entity_ids=new_entity_ids,
         )
         typed_request = {
             "issues": [str(item) for item in problem_list],
@@ -523,6 +542,7 @@ class QwenDirectorRepairMixin:
             "affected_state_event_ids": target_event_ids,
             "affected_setup_payoff_ids": target_pair_ids,
             "affected_entity_ids": target_entity_ids,
+            "new_entity_ids": new_entity_ids,
             "allowed_cast_fields": {key: sorted(value) for key, value in sorted(allowed_cast_fields.items()) if value},
             "allowed_state_event_fields": {key: sorted(value) for key, value in sorted(allowed_event_fields.items()) if value},
             "allowed_entity_fields": {key: sorted(value) for key, value in sorted(allowed_entity_fields.items())},
@@ -533,6 +553,7 @@ class QwenDirectorRepairMixin:
                 "All scene presence fields contain only Qwen-authored character_id values.",
                 "All on_screen_scenes must exactly match scenes whose appearances include a physical context and whose on_screen_character_ids include the character_id.",
                 "death_scene must be null unless fate_status is dead/terminated/destroyed.",
+                "For each listed new_entity_ids entry absent from entity_registry, return a complete Qwen-authored entity_registry record with that exact entity_id, canonical_name/aliases matching the display entity/actor used by its state events, grounded classification and evidence unless the state event is corrected to a valid existing registry reference.",
                 "Return the complete changed records required by the supplied JSON schema."
             ],
         }
@@ -804,41 +825,52 @@ class QwenDirectorRepairMixin:
                 str(item.get("entity_id", "") or "").strip(): item
                 for item in old_registry if str(item.get("entity_id", "") or "").strip()
             }
+            allowed_new_ids = set(new_entity_ids)
             seen_returned: set[str] = set()
             for item in returned_registry:
                 if not isinstance(item, dict):
                     raise RuntimeError("Repair entity_registry entry is not an object.")
                 entity_id = str(item.get("entity_id", "") or "").strip()
-                if not entity_id or entity_id not in by_id:
-                    raise RuntimeError(f"Repair returned unknown or added entity_id {entity_id!r}; registry identity changes are forbidden.")
+                if not entity_id:
+                    raise RuntimeError("Repair returned entity_registry entry without an entity_id.")
                 if entity_id in seen_returned:
                     raise RuntimeError(f"Repair returned duplicate entity_id {entity_id!r}.")
-                if target_entity_ids and entity_id not in target_entity_ids:
-                    raise RuntimeError(f"Repair modified entity_id {entity_id!r} outside the typed repair scope.")
-                seen_returned.add(entity_id)
-                for index, old_item in enumerate(old_registry):
-                    if str(old_item.get("entity_id", "") or "").strip() == entity_id:
-                        allowed = allowed_entity_fields.get(entity_id, set())
-                        revised = dict(old_item)
-                        for field_name in (
-                            "canonical_name", "semantic_type", "aliases", "entity_class",
-                            "embodiment", "classification_status", "description", "evidence",
-                        ):
-                            if field_name not in item:
-                                continue
-                            new_value = copy.deepcopy(item.get(field_name))
-                            old_value = copy.deepcopy(old_item.get(field_name))
-                            if new_value == old_value:
-                                continue
-                            if field_name not in allowed:
-                                raise RuntimeError(
-                                    f"Repair changed entity field {field_name!r} for entity_id {entity_id!r}, "
-                                    "outside the typed field scope."
-                                )
-                            revised[field_name] = new_value
-                        revised["entity_id"] = entity_id
-                        old_registry[index] = revised
-                        break
+                if entity_id in by_id:
+                    if target_entity_ids and entity_id not in target_entity_ids:
+                        raise RuntimeError(f"Repair modified entity_id {entity_id!r} outside the typed repair scope.")
+                    seen_returned.add(entity_id)
+                    for index, old_item in enumerate(old_registry):
+                        if str(old_item.get("entity_id", "") or "").strip() == entity_id:
+                            allowed = allowed_entity_fields.get(entity_id, set())
+                            revised = dict(old_item)
+                            for field_name in (
+                                "canonical_name", "semantic_type", "aliases", "entity_class",
+                                "embodiment", "classification_status", "description", "evidence",
+                            ):
+                                if field_name not in item:
+                                    continue
+                                new_value = copy.deepcopy(item.get(field_name))
+                                old_value = copy.deepcopy(old_item.get(field_name))
+                                if new_value == old_value:
+                                    continue
+                                if field_name not in allowed:
+                                    raise RuntimeError(
+                                        f"Repair changed entity field {field_name!r} for entity_id {entity_id!r}, "
+                                        "outside the typed field scope."
+                                    )
+                                revised[field_name] = new_value
+                            revised["entity_id"] = entity_id
+                            old_registry[index] = revised
+                            break
+                elif entity_id in allowed_new_ids:
+                    # New Qwen-authored registry record for an explicitly named missing ID.
+                    canonical_name = str(item.get("canonical_name", "") or "").strip()
+                    if not canonical_name:
+                        raise RuntimeError(f"Repair new entity record {entity_id!r} is missing canonical_name.")
+                    seen_returned.add(entity_id)
+                    old_registry.append(copy.deepcopy(item))
+                else:
+                    raise RuntimeError(f"Repair returned unknown or added entity_id {entity_id!r}; registry identity changes are forbidden.")
             if target_entity_ids:
                 missing_entities = [entity_id for entity_id in target_entity_ids if entity_id not in seen_returned]
                 if missing_entities:
@@ -855,6 +887,7 @@ class QwenDirectorRepairMixin:
             "pair_ids": target_pair_ids,
             "state_event_ids": target_event_ids,
             "entity_ids": target_entity_ids,
+            "new_entity_ids": new_entity_ids,
         }
         if not validate:
             return working
