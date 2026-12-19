@@ -34,6 +34,13 @@ AUDIT_CODES = {
 }
 BLOCKING_CODES = set(AUDIT_CODES)
 SEVERITIES = {"critical", "error", "warning"}
+CHARACTER_FINDING_CODES = frozenset({
+    "UNPLANNED_CHARACTER",
+    "CHARACTER_IDENTITY_DRIFT",
+    "CHARACTER_FATE_CONTRADICTION",
+    "REPEATED_DIALOGUE",
+    "REPEATED_ACTION",
+})
 
 
 def story_audit_schema(scene_count: int = 12) -> dict[str, Any]:
@@ -198,6 +205,9 @@ COVERAGE CONTRACT:
 EVIDENCE REQUIREMENTS:
 - Report only a defect you can prove by comparing exact source text with the canonical plan.
 - Every finding must include an exact verbatim story_quote of 8-320 characters that demonstrates the issue.
+- Every finding's entity_id must be an exact canonical `entity_registry` entity_id. For character findings
+  (UNPLANNED_CHARACTER, CHARACTER_IDENTITY_DRIFT, CHARACTER_FATE_CONTRADICTION, REPEATED_DIALOGUE, REPEATED_ACTION)
+  an exact CAST `character_id` is also permitted. Never fabricate or paraphrase an entity_id.
 - earlier_quote is required for STORY_CONTRADICTION and must be "" for every other code.
 - For every other code, plan_pointer must be a valid, case-sensitive JSON Pointer into the supplied plan object (scene state keys are uppercase); plan_evidence must be an exact
   substring of the value at that pointer.
@@ -567,6 +577,16 @@ def validate_story_audit_result(
         rejected.append("verdict=pass conflicts with a non-empty findings array")
     from planner.story_contracts import story_scene_blocks
     paragraphs, _boundary_errors = story_scene_blocks(story_text, scene_count)
+    registry_ids = {
+        str(item.get("entity_id", "") or "").strip()
+        for item in (plan_data.get("entity_registry", []) or [])
+        if isinstance(item, dict) and str(item.get("entity_id", "") or "").strip()
+    }
+    cast_ids = {
+        str(item.get("character_id", "") or "").strip()
+        for item in (plan_data.get("cast", []) or [])
+        if isinstance(item, dict) and str(item.get("character_id", "") or "").strip()
+    }
     for index, raw in enumerate(result.get("findings", []), 1):
         if not isinstance(raw, dict):
             rejected.append(f"finding {index}: not an object")
@@ -586,7 +606,17 @@ def validate_story_audit_result(
         if code not in AUDIT_CODES or severity not in SEVERITIES:
             rejected.append(f"finding {index}: unsupported code/severity")
             continue
-        if not (1 <= scene_number <= scene_count) or not entity_id or not explanation:
+        allowed_entity_ids = set(registry_ids)
+        if code in CHARACTER_FINDING_CODES:
+            allowed_entity_ids |= cast_ids
+        if entity_id not in allowed_entity_ids:
+            rejected.append(
+                f"finding {index}: entity_id {entity_id!r} is not a canonical entity_registry ID"
+                + (" or CAST character_id" if code in CHARACTER_FINDING_CODES else "")
+                + f" for {code}"
+            )
+            continue
+        if not (1 <= scene_number <= scene_count) or not explanation:
             rejected.append(f"finding {index}: invalid scene/entity/explanation")
             continue
         if not story_quote or not _contains_passage(story_text, story_quote):

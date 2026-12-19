@@ -318,6 +318,27 @@ def parse_cast(plan: StoryPlan) -> list[dict[str, Any]]:
 
 
 
+def expected_event_kind_for_class(kind: str, registry_class: str, linked_cast: bool) -> str:
+    """Return a conflicting expected kind for Qwen-authored event/class pairs, or "".
+
+    Python never rewrites Qwen's event kind. This helper only identifies cross-field
+    inconsistencies so the validator can report them for bounded Architect repair.
+    """
+    value = str(kind or "").strip().casefold()
+    cls = str(registry_class or "").strip().casefold()
+    if value not in {"character_fate", "character_location"}:
+        return ""
+    if cls in {"", "unresolved", "non_present_person"}:
+        return ""
+    if cls == "physical_character":
+        return "" if linked_cast else "entity_state"
+    if cls == "non_embodied_system":
+        return "system_status"
+    if cls == "location":
+        return "location_condition" if value == "character_location" else "entity_state"
+    return "entity_state"
+
+
 def build_plan(
     data: dict, scene_count: int, beat_min_words: int, dropped: list[str] | None = None,
     event_diagnostics: list[str] | None = None,
@@ -436,50 +457,22 @@ def build_plan(
             if event_diagnostics is not None:
                 event_diagnostics.append(diagnostic)
         original_kind = event["kind"]
-        if original_kind in {"character_fate", "character_location"}:
-            if registry_class == "non_embodied_system":
-                event["kind"] = "system_status"
-                event["declared_kind"] = original_kind
-                diagnostic = (
-                    f"ENTITY_EVENT_NORMALIZED: scene {event['scene']:02d} {event['entity']!r} "
-                    f"{original_kind} -> system_status from Qwen-confirmed entity registry"
-                )
-                plan_entity_diagnostics.append(diagnostic)
-                if event_diagnostics is not None:
-                    event_diagnostics.append(diagnostic)
-            elif registry_class == "location" and original_kind == "character_location":
-                event["kind"] = "location_condition"
-                event["declared_kind"] = original_kind
-            elif registry_class == "physical_character":
-                linked_character = (
-                    str(registry_record.get("character_id", "") or "").strip()
-                    if isinstance(registry_record, Mapping) else ""
-                )
-                if not (linked_character and linked_character in cast_by_stable_id):
-                    event["kind"] = "entity_state"
-                    event["declared_kind"] = original_kind
-                    diagnostic = (
-                        f"ENTITY_CAST_ALIGNMENT_UNCERTAIN: scene {event['scene']:02d} state_events[{index - 1}] "
-                        f"entity={event['entity']!r} is Qwen-classified physical_character but is not in CAST; "
-                        "event preserved as entity_state for semantic review"
-                    )
-                    plan_entity_diagnostics.append(diagnostic)
-                    if event_diagnostics is not None:
-                        event_diagnostics.append(diagnostic)
-            elif registry_class == "non_present_person":
-                pass
-            else:
-                event["kind"] = "entity_state"
-                event["declared_kind"] = original_kind
-                diagnostic = (
-                    f"ENTITY_REFERENCE_UNRESOLVED: scene {event['scene']:02d} state_events[{index - 1}] "
-                    f"entity={event['entity']!r} declared_kind={original_kind!r}; preserved as entity_state; "
-                    "Python did not guess or reject the entity class"
-                )
-                plan_entity_diagnostics.append(diagnostic)
-                if event_diagnostics is not None:
-                    event_diagnostics.append(diagnostic)
-        elif declared_kind:
+        linked_character = (
+            str(registry_record.get("character_id", "") or "").strip()
+            if isinstance(registry_record, Mapping) else ""
+        )
+        linked_cast = bool(linked_character and linked_character in cast_by_stable_id)
+        expected_kind = expected_event_kind_for_class(original_kind, registry_class, linked_cast)
+        if expected_kind:
+            diagnostic = (
+                f"STATE_EVENT_KIND_CLASS_CONFLICT: scene {event['scene']:02d} state_events[{index - 1}] "
+                f"kind={original_kind!r} entity={event['entity']!r} registry_class={registry_class!r}; "
+                f"expected {expected_kind!r}; Qwen kind preserved for bounded Architect repair"
+            )
+            plan_entity_diagnostics.append(diagnostic)
+            if event_diagnostics is not None:
+                event_diagnostics.append(diagnostic)
+        if declared_kind:
             event["declared_kind"] = declared_kind
         if not event["kind"]:
             raise RuntimeError(f"state_events item {index} has no kind.")
@@ -832,6 +825,20 @@ def validate_blueprint_state_contract(blueprint: StoryPlan, expected_scenes: int
                 f"STATE_EVENT_INVALID: state_events[{event_index}] entity_id {entity_ref!r} is absent from the entity registry{cast_hint}",
                 "state_event", scenes=(scene_number,), event_ids=event_refs, entity_ids=(entity_ref,), fields_=("entity_id",),
             )
+        registry_record_for_event = registry_by_id_ref.get(entity_ref) if entity_ref else None
+        registry_class_for_event = effective_entity_class(registry_record_for_event)
+        linked_cast_for_event = bool(
+            registry_record_for_event
+            and str(registry_record_for_event.get("character_id", "") or "").strip() in cast_by_id_ref
+        )
+        expected_kind = expected_event_kind_for_class(kind, registry_class_for_event, linked_cast_for_event)
+        if expected_kind:
+            add(
+                f"STATE_EVENT_KIND_CLASS_CONFLICT: state_events[{event_index}] kind {kind!r} for entity_id "
+                f"{entity_ref!r} conflicts with registry class {registry_class_for_event!r}; expected {expected_kind!r}",
+                "state_event", scenes=(scene_number,), event_ids=event_refs,
+                entity_ids=(entity_ref,) if entity_ref else (), fields_=("kind",),
+            )
         actor_name = str(event.get("actor", "") or "").strip()
         if "actor_id" not in event or (actor_name and not actor_ref):
             add(
@@ -969,6 +976,12 @@ def validate_blueprint_state_contract(blueprint: StoryPlan, expected_scenes: int
             continue
         target_ref = str(event.get("entity_id", "") or "").strip()
         target = str(event.get("entity", "") or "").strip()
+        target_record = registry_by_id_ref.get(target_ref) if target_ref else None
+        target_class = effective_entity_class(target_record)
+        if target_record is not None and target_class != "physical_character" and target_ref not in registry_id_to_cast_id:
+            # A kind/class conflict finding already covers this event; do not also
+            # misreport it as an unknown CAST fate identity.
+            continue
         member = None
         if target_ref in registry_id_to_cast_id:
             member = cast_by_id_ref.get(registry_id_to_cast_id[target_ref])
@@ -1115,7 +1128,12 @@ def story_scene_blocks(story: str, expected_scenes: int) -> tuple[list[str], lis
 
 
 def ensure_cinematic_coverage(shots: list[dict], scene_id: str = "") -> tuple[list[dict], list[str]]:
-    """Guarantee distinct shot framings without forcing camera movement or inventing action."""
+    """Validate the Qwen-authored framing/movement contract without changing composition.
+
+    Python never selects replacement creative framings or appends composition notes.
+    Repeated or unsupported camera fields are reported with the affected shot IDs so
+    the caller can request one bounded Qwen composition correction (or fail closed).
+    """
     if not isinstance(shots, list):
         return [], [f"{scene_id}: shots must be a list"]
     result = [dict(s) if isinstance(s, dict) else s for s in shots]
@@ -1123,74 +1141,55 @@ def ensure_cinematic_coverage(shots: list[dict], scene_id: str = "") -> tuple[li
         from planner.qwen_director_prompts import CAMERA_SHOT_OPTIONS, CAMERA_MOVEMENT_OPTIONS, DEFAULT_CAMERA_SHOT
         valid_frames = list(CAMERA_SHOT_OPTIONS)
         valid_moves = set(CAMERA_MOVEMENT_OPTIONS)
+        _ = DEFAULT_CAMERA_SHOT
     except Exception:
         valid_frames = [
             "extreme wide", "wide", "full", "medium wide", "medium", "medium close-up",
             "close-up", "extreme close-up", "over-the-shoulder", "two-shot", "pov", "insert",
         ]
         valid_moves = {"static", "pan", "tilt", "dolly", "tracking", "handheld", "crane", "push-in", "orbit"}
-        DEFAULT_CAMERA_SHOT = "medium wide"
 
-    def preference(shot: dict) -> list[str]:
-        # Framing diversity is structural: use only the roster size in the shot,
-        # never keyword-guess objects, motions or emotions from prose.
-        chars = shot.get("characters") or []
-        if len(chars) >= 2:
-            return ["two-shot", "over-the-shoulder", "medium", "medium wide", "wide", "full"]
-        return ["wide", "medium", "medium close-up", "close-up", "full", "extreme wide"]
-
-    used: set[str] = set()
-    adjustments: list[str] = []
-    coverage_notes = {
-        "extreme wide": "Use the frame to clarify the full environment and spatial relationships.",
-        "wide": "Keep the subject grounded in the surrounding geography.",
-        "full": "Keep full-body movement and blocking readable.",
-        "medium wide": "Show the subject and nearby physical context together.",
-        "medium": "Prioritize the character's action within the scene geography.",
-        "medium close-up": "Emphasize the character's response while retaining context.",
-        "close-up": "Emphasize the supported facial response or decisive detail.",
-        "extreme close-up": "Isolate only a detail already established in the shot text.",
-        "over-the-shoulder": "Clarify the established eyeline and relationship between subjects.",
-        "two-shot": "Keep both established participants and their spatial relationship visible.",
-        "pov": "Use only the established viewpoint and its visible target.",
-        "insert": "Isolate only an object or evidence item already established in the shot text.",
-    }
+    issues: list[str] = []
+    seen_frames: dict[str, str] = {}
+    valid_shots: list[dict] = []
     for index, shot in enumerate(result):
         if not isinstance(shot, dict):
             continue
+        valid_shots.append(shot)
+        shot_id = str(shot.get("shot_id", "") or "").strip() or f"shot_{index + 1:03d}"
         raw = str(shot.get("camera_shot", "") or "").strip().lower()
-        frame = raw if raw in valid_frames else DEFAULT_CAMERA_SHOT
-        if frame in used:
-            candidates = [v for v in preference(shot) if v in valid_frames and v not in used]
-            # Never invent a POV, second participant, or isolated prop merely to meet
-            # a framing-diversity requirement. The generic fallback uses neutral
-            # coverage sizes; specific shot types require evidence in the shot.
-            candidates += [
-                v for v in (
-                    "extreme wide", "wide", "full", "medium wide", "medium",
-                    "medium close-up", "close-up", "extreme close-up",
-                ) if v in valid_frames and v not in used
-            ]
-            replacement = candidates[0] if candidates else frame
-            if replacement != frame:
-                frame = replacement
-                adjustments.append(f"{scene_id or 'scene'} shot {index + 1}: repeated framing normalized to {frame!r}")
-        if raw not in valid_frames or str(shot.get("camera_shot", "")).strip().lower() != frame:
-            shot["camera_shot"] = frame
-            if raw not in valid_frames:
-                adjustments.append(f"{scene_id or 'scene'} shot {index + 1}: unsupported framing normalized to {frame!r}")
-        used.add(frame)
-
+        if raw not in valid_frames:
+            issues.append(
+                f"{scene_id or 'scene'} shot {shot_id}: unsupported camera_shot {raw!r}; Qwen correction required"
+            )
+        elif raw in seen_frames:
+            issues.append(
+                f"{scene_id or 'scene'} shot {shot_id}: repeated camera_shot {raw!r} "
+                f"(already used by {seen_frames[raw]}); Qwen correction required"
+            )
+        else:
+            seen_frames[raw] = shot_id
         raw_move = str(shot.get("camera_movement", "static") or "static").strip().lower()
         if raw_move not in valid_moves:
-            shot["camera_movement"] = "static"
-            adjustments.append(f"{scene_id or 'scene'} shot {index + 1}: unsupported movement normalized to static")
-
-        existing = str(shot.get("composition_notes", "") or "").strip()
-        note = coverage_notes.get(frame, "Use a distinct, story-grounded composition.")
-        if note.casefold() not in existing.casefold():
-            shot["composition_notes"] = (existing + " " + note).strip()[:240]
-    return result, adjustments
+            issues.append(
+                f"{scene_id or 'scene'} shot {shot_id}: unsupported camera_movement {raw_move!r}; Qwen correction required"
+            )
+    if len(valid_shots) >= 3:
+        frames = [str(shot.get("camera_shot", "") or "").strip().lower() for shot in valid_shots]
+        if len(set(frame for frame in frames if frame in valid_frames)) < 3:
+            affected = [
+                str(shot.get("shot_id", "") or "").strip() or f"shot_{index + 1:03d}"
+                for index, shot in enumerate(valid_shots)
+            ]
+            summary = (
+                f"{scene_id or 'scene'}: fewer than three distinct framings; "
+                f"affected shot_ids={affected}"
+            )
+            if not any("Qwen correction required" in issue for issue in issues):
+                issues.append(summary)
+            else:
+                issues.append(summary + "; Qwen correction required")
+    return result, issues
 
 
 def validate_cinematic_coverage(shots: list[dict], scene_id: str = "") -> list[str]:

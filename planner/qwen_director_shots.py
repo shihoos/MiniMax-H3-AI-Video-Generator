@@ -246,6 +246,119 @@ class QwenDirectorShotMixin:
             repaired.append(revised)
         return repaired
 
+    def _repair_scene_camera_composition(
+        self,
+        *,
+        mode: str,
+        scene: dict,
+        shots: list[dict],
+        reason: str,
+    ) -> list[dict]:
+        """One bounded Qwen request to correct repeated/unsupported shot composition."""
+        scene_id = str(scene.get("scene_id", "") or "").strip()
+        payload_shots = [item for item in (shots or []) if isinstance(item, dict)]
+        shot_ids = [str(item.get("shot_id", "") or "").strip() for item in payload_shots]
+        if not payload_shots or any(not shot_id for shot_id in shot_ids) or len(shot_ids) != len(set(shot_ids)):
+            raise RuntimeError(f"Camera composition repair requires canonical unique shot IDs for scene {scene_id}.")
+        from planner.qwen_director_prompts import CAMERA_MOVEMENT_OPTIONS, CAMERA_SHOT_OPTIONS
+        camera_shots = list(CAMERA_SHOT_OPTIONS)
+        camera_movements = list(CAMERA_MOVEMENT_OPTIONS)
+        payload = {
+            "scene_id": scene_id,
+            "reason": str(reason or ""),
+            "allowed_camera_shots": camera_shots,
+            "allowed_camera_movements": camera_movements,
+            "rules": [
+                "Return corrected camera_shot for every shot_id whose framing is repeated or unsupported.",
+                "Use only allowed_camera_shots and allowed_camera_movements.",
+                "Preserve shot identities, actions, characters, dialogue and continuity; only change camera composition fields.",
+                "Do not append composition instructions; invent no new shots.",
+            ],
+            "shots": [
+                {
+                    "shot_id": str(item.get("shot_id", "") or "").strip(),
+                    "action": str(item.get("action", "") or "")[:220],
+                    "visual_prompt": str(item.get("visual_prompt", "") or "")[:220],
+                    "character_ids": list(item.get("character_ids", []) or []),
+                    "camera_shot": str(item.get("camera_shot", "") or "").strip(),
+                    "camera_movement": str(item.get("camera_movement", "") or "").strip(),
+                    "lens_and_depth_of_field": str(item.get("lens_and_depth_of_field", "") or "").strip(),
+                }
+                for item in payload_shots
+            ],
+        }
+        schema = {
+            "type": "object",
+            "properties": {
+                "shots": {
+                    "type": "array",
+                    "minItems": 1,
+                    "maxItems": len(shot_ids),
+                    "items": {
+                        "type": "object",
+                        "properties": {
+                            "shot_id": {"type": "string", "enum": shot_ids},
+                            "camera_shot": {"type": "string", "enum": camera_shots},
+                            "camera_movement": {"type": "string", "enum": camera_movements},
+                        },
+                        "required": ["shot_id", "camera_shot"],
+                        "additionalProperties": False,
+                    },
+                },
+            },
+            "required": ["shots"],
+            "additionalProperties": False,
+        }
+        result = self._chat_json(
+            "You correct shot camera composition for MiniMax H3. Return JSON only. "
+            "Change only camera_shot/camera_movement for the listed shots; never alter story action, "
+            "character bindings, dialogue or continuity.",
+            json.dumps(payload, ensure_ascii=False, separators=(",", ":")),
+            minimum_completion=128,
+            temperature=0.10,
+            top_p=0.70,
+            call_name=f"shot_camera_composition_repair:{scene_id}",
+            max_completion=max(420, 180 + 120 * len(payload_shots)),
+            json_mode=True,
+            disable_thinking=True,
+            response_schema={"type": "json_schema", "json_schema": {"name": "shot_camera_composition_repair", "strict": True, "schema": schema}},
+            seed=self._stage_seed(mode, "shot_camera_composition_repair"),
+        )
+        returned = result.get("shots") if isinstance(result, dict) else None
+        if not isinstance(returned, list) or not returned:
+            raise RuntimeError(f"Shot camera composition repair returned no shots for scene {scene_id}.")
+        patches: dict[str, dict] = {}
+        for item in returned:
+            if not isinstance(item, dict):
+                raise RuntimeError("Shot camera composition repair entry is not an object.")
+            shot_id = str(item.get("shot_id", "") or "").strip()
+            if shot_id not in shot_ids or shot_id in patches:
+                raise RuntimeError(f"Shot camera composition repair returned unknown/duplicate shot_id {shot_id!r}.")
+            camera_shot = str(item.get("camera_shot", "") or "").strip().lower()
+            if camera_shot not in camera_shots:
+                raise RuntimeError(
+                    f"Shot camera composition repair returned unsupported camera_shot {camera_shot!r} for {shot_id!r}."
+                )
+            patch = {"camera_shot": camera_shot}
+            if "camera_movement" in item:
+                movement = str(item.get("camera_movement", "") or "").strip().lower()
+                if movement not in camera_movements:
+                    raise RuntimeError(
+                        f"Shot camera composition repair returned unsupported camera_movement {movement!r} for {shot_id!r}."
+                    )
+                patch["camera_movement"] = movement
+            patches[shot_id] = patch
+        if not patches:
+            raise RuntimeError(f"Shot camera composition repair returned no camera changes for scene {scene_id}.")
+        repaired: list[dict] = []
+        for shot in payload_shots:
+            revised = deepcopy(shot)
+            shot_id = str(revised.get("shot_id", "") or "").strip()
+            if shot_id in patches:
+                revised.update(patches[shot_id])
+            repaired.append(revised)
+        return repaired
+
     def _run_shot_pipeline(
         self,
         *,
@@ -321,6 +434,7 @@ class QwenDirectorShotMixin:
         all_shots: list[dict] = []
         repaired_binding_scenes: set[str] = set()
         repaired_dialogue_scenes: set[str] = set()
+        repaired_camera_scenes: set[str] = set()
         source_dialogue_by_scene: dict[str, list[dict]] = {}
         shot_temperature, shot_top_p = self._shot_sampling()
 
@@ -946,20 +1060,49 @@ class QwenDirectorShotMixin:
                         f"scene={sid} count={len(current)} expected={self.SHOTS_PER_SCENE}",
                     )
 
-            # Complementary coverage is an enforced camera contract, not a movement quota.
-            # It may adjust framing metadata only; it never rewrites events, dialogue, or characters.
-            current, camera_adjustments = ensure_cinematic_coverage(current, sid)
-            for adjustment in camera_adjustments:
-                self._record_recovery("cinematic_coverage_framing_normalized", adjustment)
+            # Qwen owns creative camera composition. Python validates the framing
+            # contract and reports affected shot IDs; it never silently chooses new
+            # framings or appends composition notes. A duplicate framing triggers one
+            # bounded Qwen correction and then fails closed if still invalid.
             if len(current) != self.SHOTS_PER_SCENE:
                 raise RuntimeError(
                     f"Cinematic coverage contract failed for {sid}: expected {self.SHOTS_PER_SCENE} shots, got {len(current)}."
                 )
-            camera_issues = validate_cinematic_coverage(current, sid)
-            framing_errors = [issue for issue in camera_issues if "distinct framing" in issue]
-            if framing_errors:
-                raise RuntimeError("Cinematic coverage contract failed: " + "; ".join(framing_errors))
-            for issue in camera_issues:
+            current, camera_adjustments = ensure_cinematic_coverage(current, sid)
+            framing_errors = [
+                issue for issue in validate_cinematic_coverage(current, sid)
+                if "distinct framing" in issue
+            ]
+            if framing_errors or any("Qwen correction required" in issue for issue in camera_adjustments):
+                if sid in repaired_camera_scenes:
+                    raise RuntimeError(
+                        "Cinematic coverage contract failed after one bounded Qwen camera repair for "
+                        f"scene {sid}: " + "; ".join(framing_errors or camera_adjustments)
+                    )
+                repaired_camera_scenes.add(sid)
+                self._record_recovery(
+                    "shot_camera_composition_repair_requested",
+                    f"scene={sid} issues={'; '.join(camera_adjustments or framing_errors)[:400]}",
+                )
+                current = self._repair_scene_camera_composition(
+                    mode=mode,
+                    scene=scene,
+                    shots=current,
+                    reason="; ".join(camera_adjustments or framing_errors),
+                )
+                current, remaining_adjustments = ensure_cinematic_coverage(current, sid)
+                framing_errors = [
+                    issue for issue in validate_cinematic_coverage(current, sid)
+                    if "distinct framing" in issue
+                ]
+                if framing_errors or any("Qwen correction required" in issue for issue in remaining_adjustments):
+                    raise RuntimeError(
+                        "Cinematic coverage contract failed after bounded Qwen camera repair for "
+                        f"scene {sid}: " + "; ".join(framing_errors or remaining_adjustments)
+                    )
+            for issue in camera_adjustments:
+                self._record_recovery("cinematic_coverage_warning", issue)
+            for issue in validate_cinematic_coverage(current, sid):
                 self._record_recovery("cinematic_coverage_warning", issue)
             repaired_shots.extend(current)
 

@@ -1995,34 +1995,98 @@ def test_blueprint_state_ledger_preserves_unclassified_presence_and_rejects_post
             f"a typed recording after death must not be treated as physical presence: {issues!r}")
 
 
-def test_story_cinematic_coverage_enforces_unique_framing_without_camera_motion_quota():
+def test_cinematic_coverage_validation_preserves_qwen_composition_and_reports_affected_shots():
+    import copy
     from planner.story_contracts import ensure_cinematic_coverage, validate_cinematic_coverage
     shots = [
-        {"camera_shot": "close-up", "camera_movement": "static", "action": "Ines checks the tide chart beside the ledger.", "characters": ["Ines"]},
-        {"camera_shot": "close-up", "camera_movement": "static", "action": "The clerk blocks the archive door with one hand.", "characters": ["Ines", "Clerk"]},
-        {"camera_shot": "close-up", "camera_movement": "static", "action": "Ines notices the pressure seal is broken.", "characters": ["Ines"]},
+        {"shot_id": "scene_008_shot_001", "camera_shot": "wide", "camera_movement": "static",
+         "composition_notes": "Qwen-authored wide composition.", "action": "Ines checks the tide chart beside the ledger.", "characters": ["Ines"]},
+        {"shot_id": "scene_008_shot_002", "camera_shot": "wide", "camera_movement": "static",
+         "composition_notes": "Qwen-authored second composition.", "action": "The clerk blocks the archive door with one hand.", "characters": ["Ines", "Clerk"]},
+        {"shot_id": "scene_008_shot_003", "camera_shot": "wide", "camera_movement": "static",
+         "composition_notes": "Qwen-authored third composition.", "action": "Ines notices the pressure seal is broken.", "characters": ["Ines"]},
     ]
-    before_actions = [shot["action"] for shot in shots]
-    result, adjustments = ensure_cinematic_coverage(shots, "scene_008")
-    _assert(len({shot["camera_shot"] for shot in result}) == 3,
-            f"three-shot scene must receive distinct framing: {[s['camera_shot'] for s in result]!r}")
-    _assert(all(shot["camera_movement"] == "static" for shot in result),
-            "cinematic variety must not force artificial camera movement")
-    _assert([shot["action"] for shot in result] == before_actions,
-            "framing normalization must never invent or rewrite story actions")
-    _assert(not any("fewer than three distinct framings" in item for item in validate_cinematic_coverage(result, "scene_008")),
-            "enforced cinematic coverage must pass its hard framing validator")
-    _assert(adjustments, "duplicate framing should be explicitly recorded as a deterministic normalization")
+    before = copy.deepcopy(shots)
+    result, issues = ensure_cinematic_coverage(shots, "scene_008")
+    _assert(result == before,
+            f"Python must not alter Qwen camera composition, movement, notes or actions: {result!r}")
+    _assert(len({shot["camera_shot"] for shot in result}) == 1,
+            "three identical Qwen framings remain unchanged until Qwen repair")
+    _assert(issues and all(shot["shot_id"] in " ".join(issues) for shot in shots),
+            f"validation must report every affected shot ID for Qwen correction: {issues!r}")
+    _assert(any("Qwen correction required" in item for item in issues),
+            "repeated framing must request Qwen correction, not Python normalization")
+    _assert(any("fewer than three distinct framings" in item for item in validate_cinematic_coverage(result, "scene_008")),
+            "the structural validator must still report the uncovered framing contract")
     neutral = [
-        {"camera_shot": "medium", "camera_movement": "static", "action": "Ines waits beside the closed doorway.", "characters": ["Ines"]},
-        {"camera_shot": "medium", "camera_movement": "static", "action": "Ines listens to the rain against the roof.", "characters": ["Ines"]},
-        {"camera_shot": "medium", "camera_movement": "static", "action": "Ines studies the empty corridor.", "characters": ["Ines"]},
+        {"shot_id": "scene_009_shot_001", "camera_shot": "medium", "camera_movement": "static",
+         "composition_notes": "keep one", "action": "Ines waits beside the closed doorway.", "characters": ["Ines"]},
+        {"shot_id": "scene_009_shot_002", "camera_shot": "medium", "camera_movement": "static",
+         "composition_notes": "keep two", "action": "Ines listens to the rain against the roof.", "characters": ["Ines"]},
+        {"shot_id": "scene_009_shot_003", "camera_shot": "medium", "camera_movement": "static",
+         "composition_notes": "keep three", "action": "Ines studies the empty corridor.", "characters": ["Ines"]},
     ]
-    neutral_result, _ = ensure_cinematic_coverage(neutral, "scene_009")
-    neutral_frames = {shot["camera_shot"] for shot in neutral_result}
-    _assert(len(neutral_frames) == 3, "neutral single-person coverage must still produce three framings")
-    _assert(not ({"insert", "pov", "two-shot", "over-the-shoulder"} & neutral_frames),
-            "coverage normalization must not invent an object, viewpoint, or second participant")
+    neutral_before = copy.deepcopy(neutral)
+    neutral_result, neutral_issues = ensure_cinematic_coverage(neutral, "scene_009")
+    _assert(neutral_result == neutral_before,
+            "Python must not invent insert/pov/two-shot framing or append composition notes")
+    _assert(neutral_issues and "scene_009_shot_001" in " ".join(neutral_issues),
+            "neutral repeated framing must report affected shot IDs")
+
+
+def test_repeated_qwen_camera_framing_requires_bounded_qwen_correction():
+    import copy
+    import json
+    from planner.qwen_director import QwenDirector
+    from planner.story_contracts import ensure_cinematic_coverage, validate_cinematic_coverage
+    director = QwenDirector.__new__(QwenDirector)
+    director._stage_seed = lambda mode, stage: 7
+    director._record_recovery = lambda *args: None
+    scene = {"scene_id": "scene_001", "description": "Ines Vale waits in the archive.", "character_ids": ["char_001"]}
+    shots = [
+        {"shot_id": "scene_001_shot_001", "scene_id": "scene_001", "character_ids": ["char_001"],
+         "characters": ["Ines Vale"], "action": "Action one.", "visual_prompt": "P1.",
+         "camera_shot": "wide", "camera_movement": "static",
+         "lens_and_depth_of_field": "normal", "composition_notes": "qn1"},
+        {"shot_id": "scene_001_shot_002", "scene_id": "scene_001", "character_ids": ["char_001"],
+         "characters": ["Ines Vale"], "action": "Action two.", "visual_prompt": "P2.",
+         "camera_shot": "wide", "camera_movement": "static",
+         "lens_and_depth_of_field": "normal", "composition_notes": "qn2"},
+        {"shot_id": "scene_001_shot_003", "scene_id": "scene_001", "character_ids": ["char_001"],
+         "characters": ["Ines Vale"], "action": "Action three.", "visual_prompt": "P3.",
+         "camera_shot": "wide", "camera_movement": "static",
+         "lens_and_depth_of_field": "normal", "composition_notes": "qn3"},
+    ]
+    before = copy.deepcopy(shots)
+    captured = {}
+    def fake_chat(system, user, **kwargs):
+        captured["call_name"] = kwargs.get("call_name")
+        captured["payload"] = json.loads(user)
+        return {"shots": [
+            {"shot_id": "scene_001_shot_001", "camera_shot": "wide"},
+            {"shot_id": "scene_001_shot_002", "camera_shot": "medium"},
+            {"shot_id": "scene_001_shot_003", "camera_shot": "close-up"},
+        ]}
+    director._chat_json = fake_chat
+    # Before Qwen repair, Python leaves the three wide shots untouched.
+    checked, issues = ensure_cinematic_coverage(shots, "scene_001")
+    _assert(checked == before and issues,
+            "repeated framing must remain unchanged until the bounded Qwen repair")
+    repaired = director._repair_scene_camera_composition(
+        mode="ai_story", scene=scene, shots=shots, reason="; ".join(issues),
+    )
+    _assert(captured["call_name"] == "shot_camera_composition_repair:scene_001"
+            and captured["payload"]["allowed_camera_shots"],
+            "camera correction must be a bounded Qwen request with legal framing vocabulary")
+    _assert(shots == before,
+            "camera repair must return a revised copy without mutating Qwen originals in place")
+    _assert([item["camera_shot"] for item in repaired] == ["wide", "medium", "close-up"],
+            f"Qwen-authored correction must be applied verbatim: {repaired!r}")
+    _assert(all(item["composition_notes"] == before[index]["composition_notes"]
+                for index, item in enumerate(repaired)),
+            "Python must not append or overwrite composition notes during Qwen camera repair")
+    _assert(not validate_cinematic_coverage(repaired, "scene_001"),
+            "Qwen-corrected framing must satisfy the structural coverage validator")
 
 
 def test_story_completion_contract_delegates_ending_judgement_to_qwen_semantic_audit():
@@ -2467,7 +2531,7 @@ def test_architect_revision_is_one_structured_patch_or_a_clear_failure():
 
 def test_qwen_entity_registry_classifies_arbitrary_named_system_without_name_heuristics():
     import copy
-    from planner.story_contracts import build_plan
+    from planner.story_contracts import build_plan, validate_blueprint_state_contract
 
     data = copy.deepcopy(_blueprint_json_from_fixture())
     data["scenes"][10]["event"] += " The Oracle reroutes its remote signal."
@@ -2499,8 +2563,18 @@ def test_qwen_entity_registry_classifies_arbitrary_named_system_without_name_heu
     _assert(entities["AI-8"]["effective_class"] == "non_embodied_system",
             "coded or unfamiliar names must use Qwen's evidence-grounded class, not a name heuristic")
     events = [item for item in plan.state_events if item["entity"] in {"The Oracle", "AI-8"}]
-    _assert(len(events) == 2 and all(item["kind"] == "system_status" for item in events),
-            "Qwen-confirmed non-embodied entities must retain their state changes as system_status")
+    _assert(len(events) == 2
+            and {item["entity"]: item["kind"] for item in events} == {
+                "The Oracle": "character_location", "AI-8": "character_fate",
+            },
+            f"Python must preserve Qwen-authored event kinds instead of normalizing them: {events!r}")
+    _assert(sum("STATE_EVENT_KIND_CLASS_CONFLICT" in item for item in plan.entity_diagnostics) == 2,
+            f"kind/class inconsistencies must be diagnosed for bounded Architect repair: {plan.entity_diagnostics!r}")
+    conflict_findings = [str(item) for item in validate_blueprint_state_contract(plan, 12)
+                         if "STATE_EVENT_KIND_CLASS_CONFLICT" in str(item)]
+    _assert(len(conflict_findings) == 2
+            and all("system_status" in item for item in conflict_findings),
+            f"typed kind/class conflicts must be hard findings for Qwen repair: {conflict_findings!r}")
     _assert(not any(item["name"] in {"The Oracle", "AI-8"} for item in plan.cast),
             "non-embodied systems must not be promoted into physical CAST")
 
@@ -3793,8 +3867,8 @@ def test_unrostered_character_fate_entity_is_preserved_as_unresolved_without_pyt
     diagnostics = []
     plan = build_plan(data, 12, 55, event_diagnostics=diagnostics)
     event = next(item for item in plan.state_events if item["entity"] == "Rover")
-    _assert(event["kind"] == "entity_state" and event["declared_kind"] == "character_fate",
-            "an unclassified fate reference must retain its original intent as an unresolved entity_state")
+    _assert(event["kind"] == "character_fate",
+            "Python must preserve Qwen's authored event kind even when the entity class is unresolved")
     _assert(event["actor"] == "Rover" and event["to_state"] == "dead",
             "an unknown entity's identity, attribution and transition must be preserved verbatim")
     _assert(any("ENTITY_EVENT_ENTITY_UNRESOLVED" in item and "scene 09" in item and "Rover" in item
@@ -3922,13 +3996,14 @@ def test_semantic_story_audit_requires_exact_story_and_plan_evidence():
     plan = {
         "scenes": {"3": {"event": "Mira retrieves the evidence drive from the locked archive."}},
         "state_events": [{"scene": 3, "kind": "object_custody", "entity": "evidence drive"}],
+        "entity_registry": [{"entity_id": "ent_drive"}, {"entity_id": "ent_secret"}],
     }
     result = {
         "verdict": "review",
         "findings": [
             {
                 "code": "OBJECT_STATE_CONTRADICTION", "severity": "error", "scene_number": 3,
-                "entity_id": "evidence drive",
+                "entity_id": "ent_drive",
                 "story_quote": "Mira retrieves the evidence drive from the locked archive",
                 "plan_pointer": "/scenes/3/event",
                 "plan_evidence": "Mira retrieves the evidence drive",
@@ -3937,7 +4012,7 @@ def test_semantic_story_audit_requires_exact_story_and_plan_evidence():
             },
             {
                 "code": "KNOWLEDGE_LEAK", "severity": "critical", "scene_number": 3,
-                "entity_id": "secret",
+                "entity_id": "ent_secret",
                 "story_quote": "This fabricated quote is not in the story.",
                 "plan_pointer": "/scenes/3/event",
                 "plan_evidence": "Mira retrieves the evidence drive",
@@ -3983,10 +4058,13 @@ def test_wording_alone_never_rejects_a_valid_plan():
 def test_semantic_audit_quote_must_come_from_the_scene_it_names():
     from planner.story_semantic_audit import validate_story_audit_result
     story = "\n\n".join(f"Scene {n} opens. Ines marks the unique detail number {n} in her notebook." for n in range(1, 13))
-    plan = {"scenes": {"3": {"event": "Ines marks a detail."}}}
+    plan = {
+        "scenes": {"3": {"event": "Ines marks a detail."}},
+        "entity_registry": [{"entity_id": "ent_notebook"}],
+    }
     def finding(quote, scope="scene"):
         return {"verdict": "review", "findings": [{
-            "code": "SETUP_NOT_REALIZED", "severity": "error", "scene_number": 3, "entity_id": "notebook",
+            "code": "SETUP_NOT_REALIZED", "severity": "error", "scene_number": 3, "entity_id": "ent_notebook",
             "story_quote": quote, "plan_pointer": "/scenes/3/event", "plan_evidence": "Ines marks a detail",
             "earlier_quote": "", "explanation": "The planted detail never appears.", "repair_scope": scope}]}
     own = "Ines marks the unique detail number 3 in her notebook"
@@ -4022,20 +4100,21 @@ def test_story_vs_story_contradiction_needs_two_exact_quotes_the_earlier_from_an
                           "Under the noon sun Ines wipes her brow." if n == 6 else f"Ines walks corridor number {n}.")
         for n in range(1, 13)
     )
+    plan = {"entity_registry": [{"entity_id": "ent_time"}]}
     def finding(quote, earlier, scene=6):
         return {"verdict": "review", "findings": [{
-            "code": "STORY_CONTRADICTION", "severity": "error", "scene_number": scene, "entity_id": "time of day",
+            "code": "STORY_CONTRADICTION", "severity": "error", "scene_number": scene, "entity_id": "ent_time",
             "story_quote": quote, "plan_pointer": "", "plan_evidence": "", "earlier_quote": earlier,
             "explanation": "The scene is noon although it is established as night.", "repair_scope": "scene"}]}
     later, earlier = "Under the noon sun Ines wipes her brow.", "The night is moonless and Ines wears a red coat."
-    accepted, rejected = validate_story_audit_result(finding(later, earlier), story, {}, 12)
+    accepted, rejected = validate_story_audit_result(finding(later, earlier), story, plan, 12)
     _assert(len(accepted) == 1 and accepted[0]["blocks_revision"], f"two exact quotes, earlier scene first: {rejected!r}")
     line = format_story_audit_feedback(accepted)[0]
     _assert("Contradicts earlier:" in line and "scene 06" in line, "the revision feedback names the later scene and the earlier fact")
-    _assert(not validate_story_audit_result(finding(later, "The night was endless."), story, {}, 12)[0],
+    _assert(not validate_story_audit_result(finding(later, "The night was endless."), story, plan, 12)[0],
             "an invented earlier quote is rejected")
-    _assert(not validate_story_audit_result(finding(later, later), story, {}, 12)[0], "the two quotes must differ")
-    _assert(not validate_story_audit_result(finding(earlier, later, scene=2), story, {}, 12)[0],
+    _assert(not validate_story_audit_result(finding(later, later), story, plan, 12)[0], "the two quotes must differ")
+    _assert(not validate_story_audit_result(finding(earlier, later, scene=2), story, plan, 12)[0],
             "the earlier quote must come from an earlier scene than the blamed one")
 
 
@@ -4228,7 +4307,7 @@ def test_qwen_semantic_audit_is_one_batched_seeded_request_and_returns_verified_
             }],
             "findings": [{
                 "code": "OBJECT_STATE_CONTRADICTION", "severity": "error", "scene_number": 3,
-                "entity_id": "evidence_drive",
+                "entity_id": "ent_001",
                 "story_quote": "Mira retrieves the evidence drive from the locked archive",
                 "plan_pointer": "/scenes/3/EVENT",
                 "plan_evidence": event[:35],
@@ -6329,6 +6408,253 @@ def test_scene_missing_presence_fails_even_when_all_shots_have_empty_bindings():
     sanitized = director._sanitize_shots(shots, explicit_empty_scene, {"ines vale"}, character_payloads=characters)
     _assert(len(sanitized) == 1 and sanitized[0]["character_ids"] == [],
             "an explicitly authored empty scene presence list remains valid")
+
+
+
+def test_sanitizer_never_uses_character_scene_prose_for_empty_visual_prompt():
+    from planner.qwen_director import QwenDirector
+    director = QwenDirector.__new__(QwenDirector)
+    director._record_recovery = lambda *args: None
+    characters = [
+        {"character_id": "char_001", "name": "Ines Vale", "aliases": [], "identity_type": "named_character"},
+    ]
+    scene = {
+        "scene_id": "scene_001",
+        "description": "Ines Vale opens the sealed archive door.",
+        "characters": [], "character_ids": [],
+    }
+    shot = {
+        "scene_id": "scene_001", "shot_id": "scene_001_shot_001",
+        "characters": [], "character_ids": [], "action": "", "visual_prompt": "",
+        "camera_shot": "wide", "camera_movement": "static",
+        "lens_and_depth_of_field": "normal", "composition_notes": "clear",
+        "lighting": "cold light", "color_temperature": "cool", "mood": "tense",
+    }
+    sanitized = director._sanitize_shots([shot], scene, {"ines vale"}, character_payloads=characters)
+    _assert(len(sanitized) == 1 and sanitized[0]["character_ids"] == [],
+            f"sanitizer must preserve explicit empty visibility: {sanitized!r}")
+    prompt = sanitized[0]["visual_prompt"].casefold()
+    _assert("ines" not in prompt and "sealed archive door" not in prompt and "opens" not in prompt,
+            f"empty shot prompt must never fall back to character-bearing scene prose: {sanitized[0]['visual_prompt']!r}")
+    _assert("no visible characters" in prompt or "unoccupied environment" in prompt,
+            f"unbound empty-prompt fallback must be explicitly environment-only: {sanitized[0]['visual_prompt']!r}")
+
+
+def test_compiler_missing_shot_fallback_never_uses_character_bearing_scene_prose():
+    from planner.cinematic_compiler import CinematicCompiler
+    from planner.config import DIRECTOR_SHOTS_PER_SCENE
+    scene = {
+        "scene_id": "scene_001", "title": "Archive",
+        "description": "Ines Vale opens the sealed archive door.",
+        "scene_objective": "Ines Vale opens the sealed archive door.",
+        "location": "archive", "lighting": "cold light", "color_temperature": "cool",
+        "mood": "tense", "characters": ["Ines Vale"], "character_ids": ["char_001"],
+    }
+    compiler = CinematicCompiler({"Ines Vale"})
+    fallback = compiler._fallback_shots_for_scene(scene, 2)
+    _assert(len(fallback) == 2 and all(item["character_ids"] == [] for item in fallback),
+            "compiler fallback must keep an explicit empty character binding")
+    for item in fallback:
+        combined = " ".join(str(item.get(field, "") or "") for field in
+                            ("action", "visual_prompt", "detailed_description")).casefold()
+        _assert("ines" not in combined and "sealed archive door" not in combined and "opens" not in combined,
+                f"compiler fallback must not depict named characters from Architect scene prose: {item!r}")
+        _assert("unoccupied environment" in combined and "no visible characters" in combined,
+                f"compiler fallback must be explicitly environment-only: {item!r}")
+    compiled = compiler.compile_all([scene], [])
+    _assert(len(compiled) == DIRECTOR_SHOTS_PER_SCENE
+            and all(item["character_ids"] == [] for item in compiled)
+            and all("ines" not in str(item.get("action", "")).casefold()
+                    and "ines" not in str(item.get("visual_prompt", "")).casefold()
+                    for item in compiled),
+            f"compile_all missing-shot fallback must stay character-free: {compiled!r}")
+
+
+def test_unsupported_quote_classification_labels_are_rejected_by_exact_enum():
+    from planner.qwen_director_prompts import QwenDirectorPromptMixin, QUOTE_CLASSIFICATIONS
+    schema = QwenDirectorPromptMixin._character_extraction_json_schema_base()
+    classification_schema = schema["properties"]["quote_classifications"]["items"]["properties"]["classification"]
+    _assert(set(classification_schema.get("enum", [])) == set(QUOTE_CLASSIFICATIONS)
+            and classification_schema["enum"] == [
+                "in_person_spoken", "remote_or_offscreen_spoken", "written_or_displayed",
+                "remembered_or_recalled", "inner_monologue", "other",
+            ],
+            f"quote classification schema must enforce the exact Qwen vocabulary: {classification_schema!r}")
+    mixin = object.__new__(QwenDirectorPromptMixin)
+    mixin._character_semantic_calls = 0
+    mixin._semantic_spoken_dialogue = []
+    mixin._qwen_telemetry = {"deterministic_recoveries": 0, "calls": [], "total_elapsed_seconds": 0,
+                             "prompt_tokens": 0, "completion_tokens": 0, "retries": 0, "cache_hits": 0}
+    mixin._anchor_semantic_dialogue_to_story = lambda _story, items: list(items)
+    mixin._chat_json = lambda *args, **kwargs: {
+        "candidates": [{"character_id": "char_001", "name": "Mara", "entity_type": "PERSON",
+                        "is_character": True, "identity_type": "named_character"}],
+        "quote_classifications": [{"quote_id": 1, "classification": "forged_unrecognized_but_spoken",
+                                   "speaker": "Mara", "speaker_id": "char_001"}],
+    }
+    try:
+        mixin.extract_character_entities('Mara said, “First line.”')
+    except RuntimeError as exc:
+        _assert("unsupported classification" in str(exc) and "forged_unrecognized_but_spoken" in str(exc),
+                f"unsupported classification must be rejected, never inferred from a suffix: {exc}")
+    else:
+        raise AssertionError("forged classification label must not be accepted as spoken dialogue")
+
+
+def test_semantic_audit_rejects_fabricated_entity_ids_in_grounded_findings():
+    from planner.story_semantic_audit import validate_story_audit_result
+    story = "\n\n".join(
+        f"Scene {number:02d}: Ines Vale advances the archive investigation through a concrete obstacle."
+        for number in range(1, 13)
+    )
+    story = story.replace(
+        "Scene 03:", "Scene 03: Mira retrieves the evidence drive from the locked archive."
+    )
+    plan = {
+        "scenes": {"3": {"event": "Mira retrieves the evidence drive from the locked archive."}},
+        "entity_registry": [
+            {"entity_id": "ent_001", "canonical_name": "evidence drive", "character_id": None},
+        ],
+        "cast": [{"character_id": "char_001", "name": "Ines Vale"}],
+    }
+    def finding(entity_id):
+        return {"verdict": "review", "findings": [{
+            "code": "OBJECT_STATE_CONTRADICTION", "severity": "error", "scene_number": 3,
+            "entity_id": entity_id,
+            "story_quote": "Mira retrieves the evidence drive from the locked archive",
+            "plan_pointer": "/scenes/3/event",
+            "plan_evidence": "Mira retrieves the evidence drive",
+            "earlier_quote": "",
+            "explanation": "The prose adds an unplanned transfer after retrieval.",
+            "repair_scope": "scene",
+        }]}
+    accepted, rejected = validate_story_audit_result(finding("ent_001"), story, plan, 12)
+    _assert(len(accepted) == 1, f"canonical registry entity_id must be accepted: {rejected!r}")
+    accepted, rejected = validate_story_audit_result(finding("ent_NOT_IN_REGISTRY"), story, plan, 12)
+    _assert(not accepted and any("not a canonical entity_registry ID" in item for item in rejected),
+            f"fabricated entity_id must be rejected even with valid evidence: {accepted!r} {rejected!r}")
+    # Character findings may explicitly reference a stable CAST character_id.
+    char_finding = finding("char_001")
+    char_finding["findings"][0]["code"] = "CHARACTER_IDENTITY_DRIFT"
+    accepted, rejected = validate_story_audit_result(char_finding, story, plan, 12)
+    _assert(len(accepted) == 1, f"character finding may use a canonical CAST character_id: {rejected!r}")
+
+
+def test_semantic_audit_partition_uses_explicit_entity_to_cast_links_not_colliding_aliases():
+    import copy
+    import json
+    from planner.config import AI_STORY_MODE, DIRECTOR_STORY_SCENES, STORY_PLAN_BEAT_MIN_WORDS
+    from planner.qwen_director import QwenDirector
+    from planner.story_contracts import build_plan
+    data = copy.deepcopy(_blueprint_json_from_fixture())
+    data["cast"][0]["aliases"] = ["Vale"]
+    data["cast"][0]["on_screen_scenes"] = list(range(1, 7))
+    data["cast"][0]["appearances"] = [{"scene": n, "context": "physical"} for n in range(1, 7)]
+    data["cast"].append({
+        "character_id": "char_002", "name": "Tomas Vale", "kind": "person", "embodiment": "embodied",
+        "role": "harbor clerk", "wants": "protect the archive", "pressure": "the flood",
+        "voice": "curt", "aliases": ["Vale"], "fate_status": "alive", "death_scene": None,
+        "on_screen_scenes": list(range(7, 13)),
+        "appearances": [{"scene": n, "context": "physical"} for n in range(7, 13)],
+    })
+    for index, scene in enumerate(data["scenes"], 1):
+        cid = "char_001" if index <= 6 else "char_002"
+        scene["on_screen_character_ids"] = [cid] if scene.get("on_screen_character_ids") else []
+        scene["exit_present_ids"] = [cid] if scene.get("exit_present_ids") else []
+    data["opening"]["present_character_ids"] = ["char_001"]
+    data["protagonist"] = "char_001"
+    data["state_events"] = [{
+        "state_event_id": "evt_001", "scene": 2, "kind": "entity_state",
+        "entity": "Ines Vale", "entity_id": "ent_ines",
+        "actor": "Ines Vale", "actor_id": "char_001",
+        "from_state": "standing", "to_state": "moving", "cause": "She steps toward the archive.",
+    }]
+    data["entity_registry"][0].update({"aliases": ["Vale"], "evidence": [{"scene": 1, "field": "event", "quote": "pressure seal" if False else data["scenes"][0]["event"][:20]}]})
+    data["entity_registry"].append({
+        "entity_id": "ent_renn", "character_id": "char_002", "canonical_name": "Tomas Vale",
+        "aliases": ["Vale"], "entity_class": "physical_character", "semantic_type": "harbor clerk",
+        "embodiment": "embodied", "classification_status": "confirmed",
+        "description": "A harbor clerk.", "evidence": [{"scene": 8, "field": "event", "quote": data["scenes"][7]["event"][:20]}],
+    })
+    plan = build_plan(data, DIRECTOR_STORY_SCENES, STORY_PLAN_BEAT_MIN_WORDS)
+    story = "\n\n".join(
+        f"Scene {number:02d}: " + ("Ines Vale" if number <= 6 else "Tomas Vale")
+        + " advances the archive investigation through a concrete obstacle."
+        for number in range(1, 13)
+    )
+    director = QwenDirector.__new__(QwenDirector)
+    director._vllm_session = object()
+    director._story_mode = AI_STORY_MODE
+    director._stage_seed = lambda mode, stage: 99
+    director._last_story_quality_warnings = []
+    assignments = []
+    def fake_chat(system, user, **kwargs):
+        payload = json.loads(user)
+        assignment = payload["audit_assignment"]
+        if assignment["parts"] == 1:
+            raise RuntimeError("finish_reason=length")
+        assignments.append(assignment)
+        return {
+            "coverage": {
+                "scene_numbers": assignment["scenes"],
+                "character_ids": assignment["character_ids"],
+                "state_event_ids": assignment["state_event_ids"],
+                "pair_ids": assignment["pair_ids"],
+                "entity_ids": assignment["entity_ids"],
+            },
+            "verdict": "pass", "findings": [], "entity_assessments": [],
+        }
+    director._chat_json = fake_chat
+    feedback = director._audit_story_semantics(story, plan, "A source premise.")
+    _assert(feedback == [] and len(assignments) == 2,
+            f"split audit must verify complete stable-ID coverage: {feedback!r} {assignments!r}")
+    first, second = assignments
+    _assert(first["character_ids"] == ["char_001"] and second["character_ids"] == ["char_002"],
+            f"colliding aliases must not cross-link CAST IDs across audit parts: {assignments!r}")
+    _assert("ent_ines" in first["entity_ids"] and "ent_renn" not in first["entity_ids"]
+            and "ent_renn" in second["entity_ids"] and "ent_ines" not in second["entity_ids"],
+            f"entity assignment must follow explicit character_id links, not names: {assignments!r}")
+
+
+def test_inconsistent_state_event_kind_is_preserved_for_bounded_architect_repair():
+    import copy
+    from planner.story_contracts import build_plan, validate_blueprint_state_contract
+    data = copy.deepcopy(_blueprint_json_from_fixture())
+    data["scenes"][1]["event"] = "The duplicate manifest is found beside the pressure seal."
+    data["state_events"].append({
+        "state_event_id": "evt_kind_conflict", "scene": 2, "kind": "character_fate",
+        "entity": "original shipping ledger", "entity_id": "ent_001",
+        "actor": "Ines Vale", "actor_id": "char_001",
+        "from_state": "intact", "to_state": "destroyed",
+        "cause": "The duplicate manifest is found beside the pressure seal.",
+    })
+    plan = build_plan(data, 12, 55)
+    event = next(item for item in plan.state_events if item["state_event_id"] == "evt_kind_conflict")
+    _assert(event["kind"] == "character_fate",
+            "Python must preserve Qwen's authored state-event kind instead of normalizing it")
+    _assert(any("STATE_EVENT_KIND_CLASS_CONFLICT" in item for item in plan.entity_diagnostics),
+            f"the cross-field inconsistency must be recorded for repair: {plan.entity_diagnostics!r}")
+    findings = [str(item) for item in validate_blueprint_state_contract(plan, 12)]
+    _assert(any("STATE_EVENT_KIND_CLASS_CONFLICT" in item and "evt_kind_conflict" not in item
+                and "expected 'entity_state'" in item for item in findings),
+            f"the validator must report the typed kind/class conflict for Qwen repair: {findings!r}")
+
+
+def test_repeated_terminal_author_sentence_is_preserved_verbatim_and_reported():
+    from planner.qwen_director import QwenDirector
+    repeated = (
+        "The harbor flood reaches the lower dock before dawn. "
+        "Ines signs the corrected manifest and leaves the archive. "
+        "Ines signs the corrected manifest and leaves the archive."
+    )
+    story = "First scene text.\n\n" + repeated
+    preserved, removed = QwenDirector._trim_repeated_terminal_sentence(story)
+    _assert(preserved == story and removed is False,
+            "Python must not remove an intentionally repeated final sentence from Author prose")
+    _assert(QwenDirector._detect_repeated_terminal_sentence(story) is True,
+            "exact repeated terminal sentence must be detectable for quality/semantic-audit reporting")
+    _assert(QwenDirector._trim_repeated_terminal_sentence(story) == (story, False),
+            "the compatibility helper must remain a no-op that preserves Author output verbatim")
 
 
 def main():

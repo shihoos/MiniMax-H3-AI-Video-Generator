@@ -527,14 +527,15 @@ class CinematicCompiler:
         if not scene_id:
             return []
 
-        description = self._string(
-            scene.get(
-                "description",
-            )
-            or scene.get(
-                "scene_objective",
-            ),
-            "Cinematic scene.",
+        # Compiler fallback shots have no Qwen-authored shot identity binding.
+        # Never reuse character-bearing Architect scene prose as their action or
+        # visual prompt; use a strictly non-character environment/detail shot.
+        fallback_action = (
+            "Unoccupied environment detail of the established set; no characters are present or visible."
+        )
+        fallback_visual_prompt = (
+            "Unoccupied environment detail of the established set; no visible characters, "
+            "no character action, and stable motivated production lighting."
         )
 
         location = self._string(
@@ -632,7 +633,7 @@ class CinematicCompiler:
                     "characters": [],
                     "character_ids": [],
                     "location": location,
-                    "action": description,
+                    "action": fallback_action,
                     "camera_shot": template[
                         "camera_shot"
                     ],
@@ -648,11 +649,11 @@ class CinematicCompiler:
                     "lighting": lighting,
                     "color_temperature": color_temperature,
                     "mood": mood,
-                    "visual_prompt": description,
+                    "visual_prompt": fallback_visual_prompt,
                     "retention_analysis": template[
                         "retention_analysis"
                     ],
-                    "detailed_description": description,
+                    "detailed_description": fallback_visual_prompt,
                     "overall_soundscape": "",
                     "non_diegetic_music": "",
                     "negative_prompt": "",

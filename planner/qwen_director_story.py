@@ -18,7 +18,7 @@ from planner.config import (
     STORY_TARGET_WORDS, STORY_WORDS_PER_SCENE, STORY_WRITER_WORDS_PER_SCENE,
 )
 from planner.entity_resolver import EntityResolver
-from planner.story_blueprint_schema import PLOT_FIELD_LABELS, blueprint_response_format, normalize_surface, parse_blueprint_json
+from planner.story_blueprint_schema import PLOT_FIELD_LABELS, blueprint_response_format, parse_blueprint_json
 from planner.story_contracts import CONTRACTS_REVISION, StoryPlan, _fields_and_beats, audit_story_against_blueprint, build_plan, parse_cast, parse_scene_state, split_contract_findings, structural_finding, advisory_finding, validate_blueprint_state_contract, story_scene_blocks
 from planner.story_semantic_audit import format_story_audit_feedback, story_audit_schema, story_audit_system_prompt, validate_entity_assessments, validate_story_audit_result, validate_story_audit_coverage
 
@@ -125,17 +125,16 @@ class QwenDirectorStoryMixin:
         return trim_to_last_sentence(text)
 
     @staticmethod
-    def _trim_repeated_terminal_sentence(story: str) -> tuple[str, bool]:
-        """Remove only an exact duplicate of the final sentence in its final paragraph.
+    def _detect_repeated_terminal_sentence(story: str) -> bool:
+        """Detect only an exact duplicate of the final sentence in its final paragraph.
 
-        This is a narrow deterministic safeguard for the observed duplicated ending. It
-        performs no semantic rewrite, does not remove repeated phrases elsewhere, and
-        never triggers a second model call. Ambiguous or quoted boundaries fail closed.
+        Detection is reported to the quality/semantic-audit layer. Python never edits
+        Author prose or removes an intentional repeated closing sentence.
         """
         value = str(story or "").replace("\r\n", "\n").replace("\r", "\n").strip()
         paragraphs = split_paragraphs(value)
         if not paragraphs:
-            return value, False
+            return False
         paragraph = paragraphs[-1]
 
         # Split only at sentence punctuation outside balanced straight/curly quotes.
@@ -173,27 +172,23 @@ class QwenDirectorStoryMixin:
         if tail:
             spans.append(tail)
         if len(spans) < 2:
-            return value, False
+            return False
 
         def normalized(sentence: str) -> str:
             # Ignore only whitespace and capitalization; punctuation/content must match.
             return collapse_ws(sentence).casefold()
 
         final_key = normalized(spans[-1])
-        if len(final_key.split()) < 5 or not any(normalized(item) == final_key for item in spans[:-1]):
-            return value, False
+        return bool(len(final_key.split()) >= 5 and any(normalized(item) == final_key for item in spans[:-1]))
 
-        # Remove the final sentence from the final paragraph only; preserve every
-        # other sentence and all other paragraphs verbatim.
-        cut = paragraph.rfind(spans[-1])
-        if cut < 0:
-            return value, False
-        updated_paragraph = paragraph[:cut].rstrip()
-        if not updated_paragraph:
-            return value, False
-        paragraphs[-1] = updated_paragraph
-        return "\n\n".join(paragraphs), True
+    @staticmethod
+    def _trim_repeated_terminal_sentence(story: str) -> tuple[str, bool]:
+        """Compatibility no-op: preserve Author prose verbatim.
 
+        Repeated final-sentence detection is reported separately to the quality and
+        semantic-audit layers; Python never removes Author sentences.
+        """
+        return story, False
 
     class _BlueprintRejected(RuntimeError):
         """A returned Architect plan failed a hard contract; retain the candidate for a targeted revision."""
@@ -833,28 +828,16 @@ class QwenDirectorStoryMixin:
         all_cast_ids = [str(item.get("character_id", "") or "").strip() for item in cast_records_data if str(item.get("character_id", "") or "").strip()]
         all_entity_ids = [str(item.get("entity_id", "") or "").strip() for item in registry_records_data if str(item.get("entity_id", "") or "").strip()]
 
-        cast_id_by_surface = {}
-        for item in cast_records_data:
-            cid = str(item.get("character_id", "") or "").strip()
-            if not cid:
-                continue
-            for surface in [cid, item.get("name"), *(item.get("aliases", []) or [])]:
-                key = normalize_surface(surface)
-                if key:
-                    cast_id_by_surface.setdefault(key, set()).add(cid)
+        # Use only Qwen's explicit registry entity_id -> CAST character_id cross-reference.
+        # Never reconstruct audit identity links from names, aliases or display strings.
+        cast_id_set = set(all_cast_ids)
         registry_id_by_cast_id: dict[str, set[str]] = {}
         for record in registry_records_data:
             entity_id = str(record.get("entity_id", "") or "").strip()
-            if not entity_id:
+            linked_cid = str(record.get("character_id", "") or "").strip()
+            if not entity_id or not linked_cid or linked_cid not in cast_id_set:
                 continue
-            record_surfaces = {
-                normalize_surface(surface)
-                for surface in [record.get("canonical_name"), *(record.get("aliases", []) or [])]
-                if normalize_surface(surface)
-            }
-            for key in record_surfaces:
-                for cid in cast_id_by_surface.get(key, set()):
-                    registry_id_by_cast_id.setdefault(entity_id, set()).add(cid)
+            registry_id_by_cast_id.setdefault(entity_id, set()).add(linked_cid)
 
         def assignment_for(assigned: list[int]) -> dict:
             assigned_set = set(assigned)
@@ -1311,11 +1294,21 @@ class QwenDirectorStoryMixin:
         except RuntimeError:
             raise
 
-        # Never accept a dangling generation tail; retain only complete sentence boundaries.
-        candidate, removed_duplicate_ending = self._trim_repeated_terminal_sentence(candidate)
-        if removed_duplicate_ending:
-            self._last_story_cleanup_events.append("removed exact duplicate terminal sentence")
-            print("[QWEN] story_cleanup=removed_exact_duplicate_terminal_sentence", flush=True)
+        # Preserve the Author's story verbatim. An exact repeated final sentence is
+        # reported to the quality/audit layer for Qwen review, never silently edited.
+        candidate, _removed_duplicate_ending = self._trim_repeated_terminal_sentence(candidate)
+        if self._detect_repeated_terminal_sentence(candidate):
+            warning = (
+                "Author story repeats its exact final sentence; preserved verbatim for "
+                "Qwen semantic-audit and quality review"
+            )
+            self._last_story_contract_warnings = list(dict.fromkeys([
+                *(getattr(self, "_last_story_contract_warnings", None) or []), warning,
+            ]))
+            self._last_story_quality_warnings = list(dict.fromkeys([
+                *(getattr(self, "_last_story_quality_warnings", None) or []), warning,
+            ]))
+            print("[QWEN] story_audit=repeated_terminal_sentence_detected", flush=True)
 
         self._last_story_draft = str(candidate or "")
         word_count = count_words(candidate)

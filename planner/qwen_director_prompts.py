@@ -236,6 +236,17 @@ Return JSON only.
 
 
 
+QUOTE_CLASSIFICATIONS = frozenset({
+    "in_person_spoken",
+    "remote_or_offscreen_spoken",
+    "written_or_displayed",
+    "remembered_or_recalled",
+    "inner_monologue",
+    "other",
+})
+SPOKEN_QUOTE_CLASSIFICATIONS = frozenset({"in_person_spoken", "remote_or_offscreen_spoken"})
+
+
 class QwenDirectorPromptMixin:
     @staticmethod
     def _expand_longer(text: str) -> str:
@@ -647,7 +658,17 @@ class QwenDirectorPromptMixin:
                         "type": "object",
                         "properties": {
                             "quote_id": {"type": "integer", "minimum": 1},
-                            "classification": {"type": "string"},
+                            "classification": {
+                                "type": "string",
+                                "enum": [
+                                    "in_person_spoken",
+                                    "remote_or_offscreen_spoken",
+                                    "written_or_displayed",
+                                    "remembered_or_recalled",
+                                    "inner_monologue",
+                                    "other",
+                                ],
+                            },
                             "speaker": {"type": "string"},
                             "speaker_id": {"type": "string", "minLength": 1},
                         },
@@ -854,10 +875,15 @@ class QwenDirectorPromptMixin:
                     raise RuntimeError(
                         f"{context}: quote_classifications contains duplicate quote_id {quote_id!r}."
                     )
-                classification = str(item.get("classification", "") or "").strip()
+                classification = str(item.get("classification", "") or "").strip().lower()
                 speaker = str(item.get("speaker", "") or "").strip()
                 speaker_id = str(item.get("speaker_id", "") or "").strip()
-                if not classification or not speaker or not speaker_id:
+                if classification not in QUOTE_CLASSIFICATIONS:
+                    raise RuntimeError(
+                        f"{context}: quote_classifications for quote_id {quote_id!r} has unsupported "
+                        f"classification {classification!r}; expected one of {sorted(QUOTE_CLASSIFICATIONS)}."
+                    )
+                if not speaker or not speaker_id:
                     raise RuntimeError(
                         f"{context}: quote_classifications for quote_id {quote_id!r} must include "
                         "classification, speaker, and stable speaker_id."
@@ -949,12 +975,12 @@ class QwenDirectorPromptMixin:
         for quote_id in sorted(quote_by_id):
             item = parsed_classifications[quote_id]
             classification = str(item.get("classification", "other") or "other").strip().lower()
-            if classification in {"in_person_spoken", "remote_or_offscreen_spoken"}:
+            if classification not in QUOTE_CLASSIFICATIONS:
+                raise RuntimeError(
+                    f"Character extraction quote_id {quote_id!r} has unsupported classification {classification!r}."
+                )
+            if classification in SPOKEN_QUOTE_CLASSIFICATIONS:
                 delivery = "remote" if classification == "remote_or_offscreen_spoken" else "in_person"
-            elif classification.endswith("_spoken") or "spoken" in classification:
-                # Qwen may use a finer typed spoken-delivery label; retain it
-                # verbatim rather than collapsing or discarding the decision.
-                delivery = classification
             else:
                 continue
             source_quote = quote_by_id[quote_id]

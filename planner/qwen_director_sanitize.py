@@ -722,7 +722,6 @@ class QwenDirectorSanitizeMixin:
             # Restore compact-response fields from their authoritative source
             # only when Qwen did not provide an explicit value. Never overwrite a
             # Qwen-authored creative field.
-            scene_description = str(scene.get("description", "") or "").strip()
             scene_lighting = (
                 str(scene.get("lighting", "") or "").strip()
                 or "soft natural light"
@@ -746,7 +745,6 @@ class QwenDirectorSanitizeMixin:
                 "lighting": scene_lighting,
                 "color_temperature": scene_color,
                 "mood": scene_mood,
-                "visual_prompt": scene_description or str(candidate.get("action", "") or "").strip(),
             }
 
             for field, fallback in defaults.items():
@@ -904,6 +902,20 @@ class QwenDirectorSanitizeMixin:
                 # collected for one bounded Qwen repair; fail closed before return.
             candidate["characters"] = selected_characters
             candidate["character_ids"] = selected_character_ids
+            if not str(candidate.get("visual_prompt", "") or "").strip():
+                # Never fill an empty shot prompt from Architect scene prose: that prose
+                # may describe a named character even when this shot has no visibility
+                # binding. With a Qwen-authored character binding the shot action is
+                # safe; an unbound shot falls back to a strictly character-free
+                # environment/detail prompt.
+                action_text = str(candidate.get("action", "") or "").strip()
+                if selected_character_ids and action_text:
+                    candidate["visual_prompt"] = action_text
+                else:
+                    candidate["visual_prompt"] = (
+                        "Unoccupied environment detail of the established set; no visible characters, "
+                        "no character action, and stable motivated production lighting."
+                    )
 
             dialogue = candidate.get("dialogue_events", [])
             if not isinstance(dialogue, list):
