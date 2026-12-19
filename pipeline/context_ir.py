@@ -1,12 +1,11 @@
 from __future__ import annotations
 
-from planner.text_ops import collapse_ws, path_slug
-
 from pathlib import Path
 import os
 from typing import Any
 import hashlib
 import json
+import re
 
 from planner.entity_resolver import EntityResolver
 from schemas.dialogue import is_remote_delivery, normalize_delivery
@@ -49,65 +48,13 @@ class H3ContextIRCompiler:
         "reference",
         "weak_reference",
     }
+    REF_PATTERN = re.compile(r"^<(Picture|Video|Audio)\s+(\d+)>$")
+    REF_TOKEN_PATTERN = re.compile(r"<(?:Picture|Video|Audio)\s+\d+>")
+    SPEAKER_TOKEN_PATTERN = re.compile(r"\(S\d+\)")
+
     @staticmethod
     def _clean(value: Any) -> str:
-        return collapse_ws(value)
-
-    @staticmethod
-    def _parse_ref_label(value: Any, *, ignore_case: bool = False):
-        text = str(value or "").strip()
-        if not (text.startswith("<") and text.endswith(">")):
-            return None
-        body = text[1:-1]
-        for kind in ("Picture", "Video", "Audio"):
-            candidate = body[:len(kind)]
-            same = candidate.lower() == kind.lower() if ignore_case else candidate == kind
-            if not same:
-                continue
-            rest = body[len(kind):]
-            if not rest or not rest[0].isspace():
-                continue
-            digits = rest[1:].lstrip()
-            if digits.isdigit() and not any(ch.isspace() for ch in digits):
-                return kind, int(digits)
-        return None
-
-    @staticmethod
-    def _speaker_token(value: Any) -> bool:
-        text = str(value or "").strip()
-        return len(text) >= 2 and text[0] == "S" and text[1:].isdigit()
-
-    @staticmethod
-    def _ref_tokens(prompt: str) -> list[str]:
-        text = str(prompt or "")
-        tokens: list[str] = []
-        index = 0
-        while index < len(text):
-            if text[index] != "<":
-                index += 1
-                continue
-            matched = False
-            for kind in ("Picture", "Video", "Audio"):
-                prefix = "<" + kind
-                if not text.startswith(prefix, index):
-                    continue
-                rest_start = index + len(prefix)
-                if rest_start >= len(text) or not text[rest_start].isspace():
-                    continue
-                cursor = rest_start
-                while cursor < len(text) and text[cursor].isspace():
-                    cursor += 1
-                digits_start = cursor
-                while cursor < len(text) and text[cursor].isdigit():
-                    cursor += 1
-                if cursor > digits_start and cursor < len(text) and text[cursor] == ">":
-                    tokens.append(text[index:cursor + 1])
-                    index = cursor + 1
-                    matched = True
-                break
-            if not matched:
-                index += 1
-        return tokens
+        return re.sub(r"\s+", " ", str(value or "").strip())
 
     @classmethod
     def _list_text(cls, value: Any, limit: int = 8) -> str:
@@ -334,30 +281,27 @@ class H3ContextIRCompiler:
                 if cls._clean(raw)
             ]
             for binding in bindings:
-                if "=" not in binding:
-                    continue
-                left, right = binding.split("=", 1)
-                parsed = cls._parse_ref_label(left.strip(), ignore_case=True)
-                if not parsed:
-                    continue
-                parsed_kind, label_no = parsed
-                kind = parsed_kind.capitalize()
-                description = cls._clean(right)
-                if not description:
-                    continue
-                counters[kind] = max(counters[kind], label_no)
-                refs.append({
-                    "index": len(refs) + 1,
-                    "label": f"<{kind} {label_no}>",
-                    "media_type": kind.lower(),
-                    "path": "",
-                    "role": description or "reference",
-                    "description": description or "reference",
-                    "relationship": cls._relationship_for(kind.lower(), description),
-                    "character_name": "",
-                    "character_id": "",
-                    "priority": 0,
-                })
+                match = re.search(
+                    r"<(Picture|Video|Audio)\s+(\d+)>\s*=\s*(.+)$",
+                    binding,
+                    flags=re.IGNORECASE,
+                )
+                if match:
+                    kind = match.group(1).capitalize()
+                    label_no = int(match.group(2))
+                    counters[kind] = max(counters[kind], label_no)
+                    refs.append({
+                        "index": len(refs) + 1,
+                        "label": f"<{kind} {label_no}>",
+                        "media_type": kind.lower(),
+                        "path": "",
+                        "role": cls._clean(match.group(3)) or "reference",
+                        "description": cls._clean(match.group(3)) or "reference",
+                        "relationship": cls._relationship_for(kind.lower(), cls._clean(match.group(3))),
+                        "character_name": "",
+                        "character_id": "",
+                        "priority": 0,
+                    })
 
         return refs
 
@@ -368,7 +312,7 @@ class H3ContextIRCompiler:
             {
                 cls._clean(event.get("speaker_id"))
                 for event in (shot.get("dialogue_events", []) or [])
-                if isinstance(event, dict) and cls._speaker_token(cls._clean(event.get("speaker_id")))
+                if isinstance(event, dict) and re.fullmatch(r"S\d+", cls._clean(event.get("speaker_id")))
             },
             key=lambda value: int(value[1:]),
         )
@@ -380,7 +324,7 @@ class H3ContextIRCompiler:
             raw_id = cls._clean(event.get("speaker_id") or event.get("speaker") or event.get("speaker_name"))
             if not raw_id:
                 continue
-            if cls._speaker_token(raw_id):
+            if re.fullmatch(r"S\d+", raw_id):
                 mapping.setdefault(raw_id, raw_id)
                 continue
             if raw_id not in mapping:
@@ -633,7 +577,7 @@ class H3ContextIRCompiler:
             raw_speaker = cls._clean(
                 event.get("speaker_id") or event.get("speaker") or event.get("speaker_name") or speaker_name
             )
-            speaker_id = speaker_map.get(raw_speaker, raw_speaker if cls._speaker_token(raw_speaker) else "")
+            speaker_id = speaker_map.get(raw_speaker, raw_speaker if re.fullmatch(r"S\d+", raw_speaker) else "")
             if not speaker_id:
                 resolved_name = EntityResolver.resolve_character_name(
                     speaker_name, [c for c in (plan.get("characters", []) or []) if isinstance(c, dict)]
@@ -883,10 +827,10 @@ class H3ContextIRCompiler:
         declared={}; counts={"picture":0,"video":0,"audio":0}
         for item in refs:
             if not isinstance(item,dict): raise ValueError("H3 Context-IR reference entries must be objects.")
-            label=cls._clean(item.get("label")); parsed=cls._parse_ref_label(label)
-            if not parsed: raise ValueError(f"Invalid canonical reference label: {label!r}")
+            label=cls._clean(item.get("label")); match=cls.REF_PATTERN.fullmatch(label)
+            if not match: raise ValueError(f"Invalid canonical reference label: {label!r}")
             if label in declared: raise ValueError(f"Duplicate Context-IR reference label: {label}")
-            kind=parsed[0].lower(); counts[kind]+=1
+            kind=match.group(1).lower(); counts[kind]+=1
             if cls._clean(item.get("media_type")) not in {"",kind}: raise ValueError(f"Context-IR reference type mismatch for {label}.")
             rel=cls._clean(item.get("relationship")).lower(); allowed=cls.AUDIO_RELATIONSHIPS if kind=="audio" else cls.VISUAL_RELATIONSHIPS
             if rel not in allowed: raise ValueError(f"Invalid {kind} relationship for {label}: {rel!r}")
@@ -894,7 +838,7 @@ class H3ContextIRCompiler:
         if counts["picture"]>9 or counts["video"]>3 or counts["audio"]>3: raise ValueError("Context-IR exceeds Ref2VA per-media reference limits.")
         if sum(counts.values())>12: raise ValueError("Context-IR exceeds the Ref2VA mixed reference limit of 12 files.")
         if counts["audio"] and not (counts["picture"] or counts["video"]): raise ValueError("Ref2VA audio references cannot be the only reference modality.")
-        used=set(cls._ref_tokens(prompt))
+        used=set(cls.REF_TOKEN_PATTERN.findall(prompt))
         unknown=sorted(used-set(declared)); missing=sorted(set(declared)-used)
         if unknown: raise ValueError("H3 Context-IR contains undeclared reference labels: "+", ".join(unknown))
         if missing: raise ValueError("H3 Context-IR declares references never described: "+", ".join(missing))
@@ -905,7 +849,7 @@ class H3ContextIRCompiler:
         for event in dialogue_events:
             if not isinstance(event,dict): raise ValueError("H3 Context-IR dialogue entries must be objects.")
             sid=cls._clean(event.get("speaker_id"))
-            if sid and not cls._speaker_token(sid): raise ValueError(f"Non-canonical speaker ID in Context-IR: {sid}")
+            if sid and not re.fullmatch(r"S\d+",sid): raise ValueError(f"Non-canonical speaker ID in Context-IR: {sid}")
         if dialogue_events and "<d>[" not in prompt: raise ValueError("Dialogue-bearing Context-IR input must contain <d>[Language] ...</d> markers.")
 
     @classmethod
@@ -954,14 +898,14 @@ class H3ContextIRCompiler:
             if not isinstance(event,dict): continue
             raw=self._clean(event.get("speaker_id") or event.get("speaker_name") or event.get("speaker"))
             if not raw: continue
-            dialogue_rows.append({"speaker_id":speaker_map.get(raw,raw if self._speaker_token(raw) else ""),"speaker_name":self._speaker_name(event),"language":self._language(plan,shot,event),"text":str(event.get("text","") or ""),"start_seconds":float(event.get("start_seconds",0.0) or 0.0),"end_seconds":float(event.get("end_seconds",0.0) or 0.0),"delivery":"remote" if is_remote_delivery(event.get("delivery","in_person")) else "in_person"})
+            dialogue_rows.append({"speaker_id":speaker_map.get(raw,raw if re.fullmatch(r"S\d+",raw) else ""),"speaker_name":self._speaker_name(event),"language":self._language(plan,shot,event),"text":str(event.get("text","") or ""),"start_seconds":float(event.get("start_seconds",0.0) or 0.0),"end_seconds":float(event.get("end_seconds",0.0) or 0.0),"delivery":"remote" if is_remote_delivery(event.get("delivery","in_person")) else "in_person"})
         production_id = self._clean(plan.get("production_id"))
         capture_root = str(plan.get("context_ir_capture_root", "") or "").strip()
         if not capture_root and production_id:
             capture_root = str((Path(__file__).resolve().parents[1] / "data" / "production" / production_id / "context_ir").resolve())
         capture_path = ""
         if capture_root:
-            safe_shot_id = path_slug(self._clean(shot.get("shot_id"))) or "shot"
+            safe_shot_id = re.sub(r"[^A-Za-z0-9._-]+", "_", self._clean(shot.get("shot_id"))) or "shot"
             capture_path = str((Path(capture_root).resolve() / f"{safe_shot_id}.json").resolve())
         result={
             "version":self.VERSION,"mode":"ref2va","story":str(plan.get("story","") or ""),

@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import hashlib
 import math
+import re
 from typing import Any
 
 from pipeline.dialogue_duration import (
@@ -118,23 +119,11 @@ class DialogueTimeline:
         ]
         if not text.strip():
             return []
-        def _speaker_line(line: str):
-            if ":" not in line:
-                return None
-            left, right = line.split(":", 1)
-            speaker = left.lstrip()
-            if not speaker or len(speaker) > 80:
-                return None
-            body = right.strip()
-            if not body:
-                return None
-            return speaker.strip(), body
-
         if len(speakers) == 1:
             # Preserve legacy "Speaker: line" formatting when present, while
             # keeping the spoken text itself exact.
-            prefix = _speaker_line(text)
-            spoken_text = prefix[1] if prefix and cls._norm(prefix[0]) == cls._norm(speakers[0]) else text
+            prefix = re.match(r"^\s*([^:]{1,80}):\s*(.+?)\s*$", text)
+            spoken_text = prefix.group(2) if prefix and cls._norm(prefix.group(1)) == cls._norm(speakers[0]) else text
             return [
                 {
                     "speaker": speakers[0],
@@ -144,15 +133,16 @@ class DialogueTimeline:
                 }
             ]
         events: list[dict] = []
+        pattern = re.compile(r"^\s*([^:]{1,80}):\s*(.+?)\s*$")
         for line in text.splitlines():
-            match = _speaker_line(line)
+            match = pattern.match(line)
             if not match:
                 events = []
                 break
             events.append(
                 {
-                    "speaker": match[0],
-                    "text": match[1],
+                    "speaker": match.group(1).strip(),
+                    "text": match.group(2),
                     "continues_from_previous_shot": False,
                     "continues_to_next_shot": False,
                 }

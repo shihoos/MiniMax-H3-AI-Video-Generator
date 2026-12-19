@@ -1,6 +1,4 @@
 from __future__ import annotations
-from planner.text_ops import collapse_ws, split_sentences_ws
-
 from copy import deepcopy
 import json
 
@@ -22,6 +20,20 @@ from planner.entity_resolver import EntityResolver
 
 class QwenDirectorShotMixin:
     @staticmethod
+    def _safe_environment_fallback_text() -> tuple[str, str]:
+        """Return a strictly non-character environment/detail shot description.
+
+        Fallback shots have no Qwen-authored shot composition or visibility binding.
+        They therefore cannot reuse story prose that describes named character actions:
+        empty character_ids cannot override a visual prompt that names a character.
+        """
+        return (
+            "Unoccupied environment detail of the established set; no characters are present or visible.",
+            "Unoccupied environment detail of the established set; no visible characters, no character action, "
+            "and stable motivated production lighting.",
+        )
+
+    @staticmethod
     def _build_grounded_fallback_shot(
         *,
         scene: dict,
@@ -40,7 +52,8 @@ class QwenDirectorShotMixin:
         its own. Python must never copy another shot's binding or the scene roster;
         the replacement is an environment/detail shot until Qwen authors a binding.
         """
-        _ = (reference_shot, character_ids, characters)
+        _ = (scene_text, reference_shot, character_ids, characters)
+        fallback_action, fallback_visual_prompt = QwenDirectorShotMixin._safe_environment_fallback_text()
         fallback_character_ids: list[str] = []
         fallback_characters: list[str] = []
         dialogue_events = []
@@ -72,13 +85,13 @@ class QwenDirectorShotMixin:
             "duration_seconds": float(H3_FRAMES_PER_SHOT) / float(H3_FPS),
             "characters": fallback_characters,
             "character_ids": fallback_character_ids,
-            "action": action,
+            "action": fallback_action,
             "camera_shot": ("wide", "medium", "close-up")[fallback_index % 3],
             "camera_movement": "static",
             "lens_and_depth_of_field": "normal lens, moderate depth of field",
             "composition_notes": "Clear subject separation and readable spatial depth.",
             "mood": str(scene.get("mood", "") or "grounded").strip(),
-            "visual_prompt": (scene_text or action) + " The visible action stays consistent with the established scene and its motivated lighting.",
+            "visual_prompt": fallback_visual_prompt,
             "dialogue_events": dialogue_events,
         }
 
@@ -99,9 +112,9 @@ class QwenDirectorShotMixin:
             for item in payloads
             if str(item.get("character_id", "") or "").strip()
         }
-        if "character_ids" not in scene and "characters" not in scene:
+        if "character_ids" not in scene:
             raise RuntimeError(
-                f"Scene {scene_id or 'unknown'} has no Qwen-authored scene presence map; shot binding repair cannot proceed."
+                f"Scene {scene_id or 'unknown'} has no Qwen-authored scene presence map ('character_ids' is missing); shot binding repair cannot proceed."
             )
         allowed_scene_ids: list[str] = []
         for raw_id in (scene.get("character_ids", []) or []):
@@ -837,6 +850,12 @@ class QwenDirectorShotMixin:
                     candidate["scene_id"] = sid
                     candidate["characters"] = []
                     candidate["character_ids"] = []
+                    safe_action, safe_visual = self._safe_environment_fallback_text()
+                    candidate["action"] = safe_action
+                    candidate["visual_prompt"] = safe_visual
+                    candidate["dialogue_events"] = []
+                    candidate["speaking_characters"] = []
+                    candidate["speech_text"] = ""
 
                     existing_ids = {
                         str(
@@ -896,37 +915,18 @@ class QwenDirectorShotMixin:
                     ) from second_error
 
             if len(current) < self.SHOTS_PER_SCENE:
-                # H3_STORY1300_GROUNDED_SHOT_FALLBACK: finish missing shot slots locally;
-                # never issue another Qwen request. Keep actions grounded in this scene.
-                scene_text_parts = [
-                    scene.get("description", ""),
-                    scene.get("scene_objective", ""),
-                    scene.get("obligatory_moment", ""),
-                    scene.get("story_summary", ""),
-                ]
-                scene_text = collapse_ws(" ".join(
-                    str(value or "").strip() for value in scene_text_parts if str(value or "").strip()
-                ))
-                action_parts = [
-                    part.strip() for part in split_sentences_ws(scene_text) if part.strip()
-                ]
-                if not action_parts and scene_text:
-                    action_parts = [scene_text]
-                if not action_parts:
-                    action_parts = ["The established scene state remains visible without introducing a new event."]
-
+                # H3_STORY1300_GROUNDED_SHOT_FALLBACK: finish missing shot slots with
+                # strictly non-character environment/detail shots. Python must not
+                # manufacture character-bearing visual actions from story prose or
+                # reassign dialogue; missing assignments are repaired by bounded Qwen
+                # or fail closed above.
                 while len(current) < self.SHOTS_PER_SCENE:
                     fallback_index = len(current)
-                    action = action_parts[min(fallback_index, len(action_parts) - 1)]
-                    action = collapse_ws(action)[:500]
-                    # Qwen owns dialogue-to-shot assignment; a synthesized fallback shot
-                    # never receives dialogue reassigned by Python. Missing assignments
-                    # are corrected by bounded Qwen repair or fail closed above.
                     candidate = self._build_grounded_fallback_shot(
                         scene=scene,
                         sid=sid,
-                        scene_text=scene_text,
-                        action=action,
+                        scene_text="",
+                        action="",
                         fallback_index=fallback_index,
                         assigned_dialogue=[],
                     )

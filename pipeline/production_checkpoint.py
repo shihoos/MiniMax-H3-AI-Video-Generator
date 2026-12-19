@@ -3,6 +3,7 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import re
 import tempfile
 import threading
 from copy import deepcopy
@@ -231,8 +232,7 @@ class ProductionCheckpoint:
             raise ValueError("Invalid production session id.")
         if "/" in sid or "\\" in sid:
             raise ValueError("Production session id cannot contain path separators.")
-        from planner.text_ops import path_slug
-        sid = path_slug(sid)
+        sid = re.sub(r"[^A-Za-z0-9._-]+", "_", sid).strip("._-")
         if not sid:
             raise ValueError("Production session id contains no valid characters.")
         return sid[:128]

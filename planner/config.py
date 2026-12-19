@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import os
+import re
 from pathlib import Path
 
 import yaml
@@ -310,8 +311,7 @@ else:
 DIRECTOR_VLLM_VERSION = str(RUNTIME["director"].get("vllm_version", "")).strip()
 DIRECTOR_VLLM_TORCH_VERSION = str(RUNTIME["director"].get("vllm_torch_version", "")).strip()
 DIRECTOR_VLLM_CUDA = str(RUNTIME["director"].get("vllm_cuda", "")).strip().lower()
-from planner.text_ops import cuda_tag_digits as _cuda_tag_digits
-if not DIRECTOR_VLLM_VERSION or not DIRECTOR_VLLM_TORCH_VERSION or _cuda_tag_digits(DIRECTOR_VLLM_CUDA) is None:
+if not DIRECTOR_VLLM_VERSION or not DIRECTOR_VLLM_TORCH_VERSION or not re.fullmatch(r"cu\d{3}", DIRECTOR_VLLM_CUDA):
     raise RuntimeError("Director vLLM version/PyTorch/CUDA runtime lock is incomplete.")
 
 DIRECTOR_VLLM_HOST = os.getenv(

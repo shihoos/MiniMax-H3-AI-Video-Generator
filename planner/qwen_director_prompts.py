@@ -829,93 +829,163 @@ class QwenDirectorPromptMixin:
             return speaker, speaker_id
 
         quote_by_id = {int(item["quote_id"]): item for item in quote_inventory}
-        raw_classifications = result.get("quote_classifications")
-        normalized_dialogue = []
-        seen_quote_ids = set()
-        if isinstance(raw_classifications, list):
-            for item in raw_classifications:
-                if not isinstance(item, dict):
-                    continue
-                try:
-                    quote_id = int(item.get("quote_id"))
-                except (TypeError, ValueError):
-                    continue
-                if quote_id not in quote_by_id or quote_id in seen_quote_ids:
-                    continue
-                seen_quote_ids.add(quote_id)
-                classification = str(item.get("classification", "other") or "other").strip().lower()
-                if classification in {"in_person_spoken", "remote_or_offscreen_spoken"}:
-                    delivery = "remote" if classification == "remote_or_offscreen_spoken" else "in_person"
-                elif classification.endswith("_spoken") or "spoken" in classification:
-                    # Qwen may use a finer typed spoken-delivery label; retain it
-                    # verbatim rather than collapsing or discarding the decision.
-                    delivery = classification
-                else:
-                    continue
 
-                source_quote = quote_by_id[quote_id]
-                bound = bind_stable_speaker(
-                    str(item.get("speaker", "") or "").strip(),
-                    str(item.get("speaker_id", "") or "").strip(),
-                )
-                if bound is None:
-                    continue
-                speaker, speaker_id = bound
-                normalized_dialogue.append({
-                    "text": str(source_quote["text"]),
-                    "speaker": speaker,
-                    "speaker_id": speaker_id,
-                    "quote_id": quote_id,
-                    "delivery": delivery,
-                    **({"source_start": int(source_quote["start"]), "source_end": int(source_quote["end"])}
-                       if str(source_quote.get("start", "")).lstrip("-").isdigit()
-                       and str(source_quote.get("end", "")).lstrip("-").isdigit() else {}),
-                })
-            missing_quote_ids = sorted(set(quote_by_id) - seen_quote_ids)
-            if missing_quote_ids:
-                print(
-                    f"[DIRECTOR] quote classification coverage={len(seen_quote_ids)}/{len(quote_by_id)} "
-                    f"unclassified={missing_quote_ids[:12]}" + ("..." if len(missing_quote_ids) > 12 else ""),
-                    flush=True,
-                )
-        else:
-            # Compatibility with checkpoints and test doubles created before quote-ID schemas.
-            for item in (result.get("spoken_dialogue") or []):
+        def _parse_quote_classifications(raw, *, context: str) -> dict[int, dict]:
+            if not isinstance(raw, list):
+                raise RuntimeError(f"{context}: quote_classifications must be a JSON list.")
+            parsed: dict[int, dict] = {}
+            for index, item in enumerate(raw, 1):
                 if not isinstance(item, dict):
-                    continue
+                    raise RuntimeError(f"{context}: quote_classifications[{index}] is not an object.")
+                raw_quote_id = item.get("quote_id")
+                if isinstance(raw_quote_id, bool):
+                    raise RuntimeError(f"{context}: quote_classifications[{index}] has invalid quote_id.")
                 try:
-                    quote_id = int(item.get("quote_id"))
-                except (TypeError, ValueError):
-                    quote_id = None
-                source_quote = quote_by_id.get(quote_id) if quote_id is not None else None
+                    quote_id = int(raw_quote_id)
+                except (TypeError, ValueError) as exc:
+                    raise RuntimeError(
+                        f"{context}: quote_classifications[{index}] has invalid quote_id {raw_quote_id!r}."
+                    ) from exc
+                if quote_id not in quote_by_id:
+                    raise RuntimeError(
+                        f"{context}: quote_classifications contains unknown quote_id {quote_id!r}."
+                    )
+                if quote_id in parsed:
+                    raise RuntimeError(
+                        f"{context}: quote_classifications contains duplicate quote_id {quote_id!r}."
+                    )
+                classification = str(item.get("classification", "") or "").strip()
                 speaker = str(item.get("speaker", "") or "").strip()
-                text_value = str(source_quote.get("text", "") if source_quote else item.get("text", "") or "").strip()
-                if not speaker or not text_value:
-                    continue
-                if quote_id is not None:
-                    if quote_id in seen_quote_ids or source_quote is None:
-                        continue
-                    seen_quote_ids.add(quote_id)
-                delivery = str(item.get("delivery", "in_person") or "in_person").strip() or "in_person"
-                bound = bind_stable_speaker(speaker, str(item.get("speaker_id", "") or "").strip())
-                if bound is None:
-                    continue
-                speaker, speaker_id = bound
-                entry = {"text": text_value, "speaker": speaker, "speaker_id": speaker_id}
-                if delivery and delivery != "in_person":
-                    entry["delivery"] = delivery
-                if quote_id is not None:
-                    entry["quote_id"] = quote_id
-                if source_quote:
-                    for key in ("start", "end"):
-                        if str(source_quote.get(key, "")).lstrip("-").isdigit():
-                            entry["source_" + key] = int(source_quote[key])
-                normalized_dialogue.append(entry)
+                speaker_id = str(item.get("speaker_id", "") or "").strip()
+                if not classification or not speaker or not speaker_id:
+                    raise RuntimeError(
+                        f"{context}: quote_classifications for quote_id {quote_id!r} must include "
+                        "classification, speaker, and stable speaker_id."
+                    )
+                parsed[quote_id] = dict(item)
+            return parsed
 
+        raw_classifications = result.get("quote_classifications")
+        parsed_classifications: dict[int, dict] = {}
+        if quote_by_id:
+            if raw_classifications is None:
+                # Missing entire classification list is incomplete coverage; handled by
+                # the single bounded correction request below.
+                parsed_classifications = {}
+            else:
+                parsed_classifications = _parse_quote_classifications(
+                    raw_classifications, context="Character extraction",
+                )
+        elif raw_classifications is not None:
+            parsed_classifications = _parse_quote_classifications(
+                raw_classifications, context="Character extraction",
+            )
+
+        missing_quote_ids = sorted(set(quote_by_id) - set(parsed_classifications))
+        if missing_quote_ids:
+            correction_payload = {
+                "accepted_candidates": accepted_candidates,
+                "missing_quote_ids": missing_quote_ids,
+                "missing_quotes": [quote_by_id[quote_id] for quote_id in missing_quote_ids],
+                "already_classified_quote_ids": sorted(parsed_classifications),
+            }
+            correction_system_prompt = (
+                "You are Qwen's quote-classification completion editor for a film-production planner. "
+                "The initial extraction omitted required quote IDs. Classify ONLY the supplied missing "
+                "quote IDs, exactly once each, with classification, speaker, and stable speaker_id. "
+                "For CAST speakers speaker_id must equal that candidate's character_id; for remote-only, "
+                "system, or other non-CAST voices preserve a stable Qwen-authored speaker_id. "
+                "Do not classify other quote IDs, duplicate an ID, invent an ID, or return prose. "
+                "Return compact JSON containing only quote_classifications."
+            )
+            correction_schema_base = self._character_extraction_json_schema()
+            correction_schema = {
+                "type": "object",
+                "properties": {
+                    "quote_classifications": correction_schema_base["properties"]["quote_classifications"],
+                },
+                "required": ["quote_classifications"],
+                "additionalProperties": False,
+            }
+            correction = self._chat_json(
+                correction_system_prompt,
+                json.dumps(correction_payload, ensure_ascii=False, separators=(",", ":")),
+                minimum_completion=96,
+                temperature=0.05,
+                top_p=0.70,
+                call_name="character_quote_classification_correction",
+                max_completion=max(512, 300 + 180 * len(missing_quote_ids)),
+                json_mode=True,
+                disable_thinking=True,
+                response_schema=correction_schema,
+                seed=(
+                    self._stage_seed(getattr(self, "_story_mode", AI_STORY_MODE), "character_quote_classification_correction")
+                    if callable(getattr(self, "_stage_seed", None)) else None
+                ),
+            )
+            if not isinstance(correction, dict):
+                raise RuntimeError("Character extraction quote-classification correction returned no JSON object.")
+            corrected = _parse_quote_classifications(
+                correction.get("quote_classifications"),
+                context="Character extraction quote-classification correction",
+            )
+            if set(corrected) == set(missing_quote_ids):
+                parsed_classifications.update(corrected)
+            elif set(corrected) == set(quote_by_id):
+                parsed_classifications = corrected
+            else:
+                raise RuntimeError(
+                    "Character extraction quote-classification correction must cover exactly the missing "
+                    f"quote IDs {missing_quote_ids}; got {sorted(corrected)}."
+                )
+            remaining_missing = sorted(set(quote_by_id) - set(parsed_classifications))
+            if remaining_missing:
+                raise RuntimeError(
+                    "Character extraction quote classification remained incomplete after one bounded "
+                    f"correction; missing quote IDs {remaining_missing}."
+                )
+
+        normalized_dialogue = []
+        for quote_id in sorted(quote_by_id):
+            item = parsed_classifications[quote_id]
+            classification = str(item.get("classification", "other") or "other").strip().lower()
+            if classification in {"in_person_spoken", "remote_or_offscreen_spoken"}:
+                delivery = "remote" if classification == "remote_or_offscreen_spoken" else "in_person"
+            elif classification.endswith("_spoken") or "spoken" in classification:
+                # Qwen may use a finer typed spoken-delivery label; retain it
+                # verbatim rather than collapsing or discarding the decision.
+                delivery = classification
+            else:
+                continue
+            source_quote = quote_by_id[quote_id]
+            bound = bind_stable_speaker(
+                str(item.get("speaker", "") or "").strip(),
+                str(item.get("speaker_id", "") or "").strip(),
+            )
+            if bound is None:
+                raise RuntimeError(
+                    f"Character extraction quote_id {quote_id!r} has an invalid speaker/speaker_id binding "
+                    f"({item.get('speaker')!r}, {item.get('speaker_id')!r})."
+                )
+            speaker, speaker_id = bound
+            normalized_dialogue.append({
+                "text": str(source_quote["text"]),
+                "speaker": speaker,
+                "speaker_id": speaker_id,
+                "quote_id": quote_id,
+                "delivery": delivery,
+                **({"source_start": int(source_quote["start"]), "source_end": int(source_quote["end"])}
+                   if str(source_quote.get("start", "")).lstrip("-").isdigit()
+                   and str(source_quote.get("end", "")).lstrip("-").isdigit() else {}),
+            })
+
+        complete_classifications = [
+            dict(parsed_classifications[quote_id]) for quote_id in sorted(parsed_classifications)
+        ]
         result = {
             "candidates": accepted_candidates,
             "spoken_dialogue": normalized_dialogue,
-            "quote_classifications": [item for item in (raw_classifications or []) if isinstance(item, dict)] if isinstance(raw_classifications, list) else [],
+            "quote_classifications": complete_classifications,
         }
         remote_only_speakers = sorted({
             str(item.get("speaker", "") or "").strip()

@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import json
 import math
+import re
 import shutil
 import subprocess
 from dataclasses import dataclass
@@ -51,7 +52,7 @@ class ExplicitOrWPMDurationProvider:
                 source="explicit_ms",
                 exact_for_source=True,
             )
-        words = max(1, len(str(text or "").split()))
+        words = max(1, len(re.findall(r"\S+", str(text or ""))))
         seconds = max(
             self.MIN_SECONDS,
             words / self.WORDS_PER_MINUTE * 60.0 + self.PADDING_SECONDS,

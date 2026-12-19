@@ -3814,7 +3814,7 @@ def test_lifecycle_event_cause_must_quote_its_own_scene_event():
     data["cast"][0]["death_scene"] = 5
     data["state_events"] = [{
         "state_event_id": "evt_fate", "scene": 5, "kind": "character_fate",
-        "entity": "Ines Vale", "entity_id": "char_001", "actor": "Ines Vale", "actor_id": "char_001",
+        "entity": "Ines Vale", "entity_id": "ent_ines", "actor": "Ines Vale", "actor_id": "char_001",
         "from_state": "alive", "to_state": "dead",
         "cause": "Ines Vale is killed when the remote Vault AI seals the climate vault.",
     }]
@@ -3829,7 +3829,7 @@ def test_lifecycle_event_cause_must_quote_its_own_scene_event():
     wrong_scene["cast"][0]["death_scene"] = 5
     wrong_scene["state_events"] = [{
         "state_event_id": "evt_fate", "scene": 5, "kind": "character_fate",
-        "entity": "Ines Vale", "entity_id": "char_001", "actor": "Ines Vale", "actor_id": "char_001",
+        "entity": "Ines Vale", "entity_id": "ent_ines", "actor": "Ines Vale", "actor_id": "char_001",
         "from_state": "alive", "to_state": "dead",
         "cause": "Ines Vale dies when the remote Vault AI seals the climate vault.",
     }]
@@ -3853,7 +3853,7 @@ def test_survivor_cast_cannot_have_terminal_dead_state_event():
     data["scenes"][5]["event"] += " The station collapse traps Ines."
     data["state_events"] = [{
         "state_event_id": "evt_survivor", "scene": 6, "kind": "character_fate",
-        "entity": "Ines Vale", "entity_id": "char_001", "actor": "Ines Vale", "actor_id": "char_001",
+        "entity": "Ines Vale", "entity_id": "ent_ines", "actor": "Ines Vale", "actor_id": "char_001",
         "from_state": "alive", "to_state": "dead", "cause": "The station collapse traps Ines.",
     }]
     plan = build_plan(data, 12, 55)
@@ -6119,21 +6119,217 @@ def test_source_dialogue_id_assignment_requires_stable_speaker_id():
         raise AssertionError("source dialogue IDs must not be assigned to entries without speaker_id")
 
 
-def test_no_regex_module_is_used_anywhere_in_python_sources():
+def test_no_regex_module_in_semantic_story_planner_sources():
     import ast
+    semantic_modules = (
+        "planner/story_blueprint_schema.py",
+        "planner/story_contracts.py",
+        "planner/story_semantic_audit.py",
+        "planner/qwen_director.py",
+        "planner/qwen_director_prompts.py",
+        "planner/qwen_director_story.py",
+        "planner/qwen_director_dialogue.py",
+        "planner/qwen_director_critic.py",
+        "planner/qwen_director_repair.py",
+        "planner/qwen_director_sanitize.py",
+        "planner/qwen_director_shots.py",
+        "planner/production_planner.py",
+    )
     offenders = []
-    for path in sorted(ROOT.rglob("*.py")):
-        if ".git" in path.parts or "__pycache__" in path.parts:
-            continue
+    for relative in semantic_modules:
+        path = ROOT / relative
         tree = ast.parse(path.read_text(encoding="utf-8"), filename=str(path))
         for node in ast.walk(tree):
             if isinstance(node, ast.Import) and any(alias.name == "re" for alias in node.names):
-                offenders.append(f"{path}:{node.lineno}")
+                offenders.append(f"{relative}:{node.lineno}")
             elif isinstance(node, ast.ImportFrom) and node.module == "re":
-                offenders.append(f"{path}:{node.lineno}")
+                offenders.append(f"{relative}:{node.lineno}")
             elif isinstance(node, ast.Attribute) and isinstance(node.value, ast.Name) and node.value.id == "re":
-                offenders.append(f"{path}:{node.lineno}")
-    _assert(not offenders, f"Python regex module usage is forbidden: {offenders}")
+                offenders.append(f"{relative}:{node.lineno}")
+    _assert(not offenders,
+            f"regex module usage is forbidden in semantic story/CAST/presence/dialogue planner sources: {offenders}")
+    # Mechanical utilities outside those semantic modules may keep ordinary regex parsing.
+    mechanical_sources = (
+        ROOT / "kaggle" / "bootstrap.py",
+        ROOT / "pipeline" / "context_ir.py",
+        ROOT / "scripts" / "validate_project.py",
+    )
+    _assert(all("import re" in path.read_text(encoding="utf-8") for path in mechanical_sources),
+            "mechanical version/path/quote utilities should keep readable standard regex parsing")
+
+
+def test_fallback_environment_shot_never_uses_character_bearing_scene_prose():
+    from planner.qwen_director import QwenDirector
+    scene = {
+        "scene_id": "scene_001",
+        "description": "Ines Vale opens the sealed archive door.",
+        "scene_objective": "Ines Vale opens the sealed archive door.",
+        "obligatory_moment": "Ines Vale opens the sealed archive door.",
+        "story_summary": "Ines Vale opens the sealed archive door.",
+        "characters": ["Ines Vale"], "character_ids": ["char_001"],
+    }
+    fallback = QwenDirector._build_grounded_fallback_shot(
+        scene=scene, sid="scene_001", scene_text=scene["description"],
+        action=scene["description"], fallback_index=0, assigned_dialogue=[],
+    )
+    _assert(fallback["character_ids"] == [] and fallback["characters"] == [],
+            "fallback must keep an explicit empty character binding")
+    for field_name in ("action", "visual_prompt"):
+        text = str(fallback.get(field_name, "") or "").casefold()
+        _assert("ines" not in text and "opens the sealed archive door" not in text
+                and "sealed archive door" not in text,
+                f"fallback {field_name} must not depict unauthorized character actions from scene prose: {fallback!r}")
+        _assert("no visible characters" in text or "no characters are present" in text,
+                f"fallback {field_name} must explicitly be a non-character environment/detail shot: {fallback!r}")
+
+
+def test_quote_classification_coverage_repairs_once_and_rejects_duplicates_unknown_incomplete():
+    import json
+    from planner.qwen_director_prompts import QwenDirectorPromptMixin
+    story = 'Mara said, “First line.” Ivo said, “Second line.”'
+    candidates = [
+        {"character_id": "char_001", "name": "Mara", "entity_type": "PERSON", "is_character": True, "identity_type": "named_character"},
+        {"character_id": "char_002", "name": "Ivo", "entity_type": "PERSON", "is_character": True, "identity_type": "named_character"},
+    ]
+
+    def make_mixin(chat):
+        mixin = object.__new__(QwenDirectorPromptMixin)
+        mixin._character_semantic_calls = 0
+        mixin._semantic_spoken_dialogue = []
+        mixin._qwen_telemetry = {"deterministic_recoveries": 0, "calls": [], "total_elapsed_seconds": 0,
+                                 "prompt_tokens": 0, "completion_tokens": 0, "retries": 0, "cache_hits": 0}
+        mixin._anchor_semantic_dialogue_to_story = lambda _story, items: list(items)
+        mixin._chat_json = chat
+        return mixin
+
+    calls = []
+    def repair_chat(system, user, *args, **kwargs):
+        payload = json.loads(user)
+        calls.append({"call_name": kwargs.get("call_name"), "payload": payload})
+        if len(calls) == 1:
+            return {"candidates": candidates, "quote_classifications": [
+                {"quote_id": 1, "classification": "in_person_spoken", "speaker": "Mara", "speaker_id": "char_001"},
+            ]}
+        return {"quote_classifications": [
+            {"quote_id": 2, "classification": "in_person_spoken", "speaker": "Ivo", "speaker_id": "char_002"},
+        ]}
+    mixin = make_mixin(repair_chat)
+    result = mixin.extract_character_entities(story)
+    _assert(len(calls) == 2
+            and calls[0]["call_name"] == "character_entity_extraction"
+            and calls[1]["call_name"] == "character_quote_classification_correction"
+            and calls[1]["payload"].get("missing_quote_ids") == [2],
+            f"incomplete quote classification must trigger exactly one bounded correction for missing IDs: {calls!r}")
+    _assert([item["text"] for item in result["spoken_dialogue"]] == ["First line.", "Second line."],
+            f"corrected quote classification must recover every source dialogue line: {result!r}")
+    _assert([item["quote_id"] for item in result["spoken_dialogue"]] == [1, 2],
+            "correction must preserve stable quote IDs and exact source text")
+
+    duplicate_calls = []
+    def duplicate_chat(system, user, *args, **kwargs):
+        duplicate_calls.append(kwargs.get("call_name"))
+        return {"candidates": candidates, "quote_classifications": [
+            {"quote_id": 1, "classification": "in_person_spoken", "speaker": "Mara", "speaker_id": "char_001"},
+            {"quote_id": 1, "classification": "in_person_spoken", "speaker": "Mara", "speaker_id": "char_001"},
+        ]}
+    try:
+        make_mixin(duplicate_chat).extract_character_entities(story)
+    except RuntimeError as exc:
+        _assert("duplicate quote_id" in str(exc) and len(duplicate_calls) == 1,
+                f"duplicate quote IDs must be rejected without correction: {exc}")
+    else:
+        raise AssertionError("duplicate quote classifications must be rejected")
+
+    unknown_chat = lambda system, user, *args, **kwargs: {
+        "candidates": candidates,
+        "quote_classifications": [
+            {"quote_id": 99, "classification": "in_person_spoken", "speaker": "Mara", "speaker_id": "char_001"},
+        ],
+    }
+    try:
+        make_mixin(unknown_chat).extract_character_entities(story)
+    except RuntimeError as exc:
+        _assert("unknown quote_id" in str(exc), f"unknown quote IDs must be rejected: {exc}")
+    else:
+        raise AssertionError("unknown quote classifications must be rejected")
+
+    incomplete_calls = []
+    def incomplete_chat(system, user, *args, **kwargs):
+        incomplete_calls.append(kwargs.get("call_name"))
+        if len(incomplete_calls) == 1:
+            return {"candidates": candidates, "quote_classifications": [
+                {"quote_id": 1, "classification": "in_person_spoken", "speaker": "Mara", "speaker_id": "char_001"},
+            ]}
+        return {"quote_classifications": [
+            {"quote_id": 1, "classification": "in_person_spoken", "speaker": "Mara", "speaker_id": "char_001"},
+        ]}
+    try:
+        make_mixin(incomplete_chat).extract_character_entities(story)
+    except RuntimeError as exc:
+        _assert(len(incomplete_calls) == 2 and "correction" in str(exc).lower(),
+                f"incomplete correction must reject extraction after one bounded retry: {exc}")
+    else:
+        raise AssertionError("incomplete quote classification must fail closed after one correction")
+
+
+def test_state_event_entity_id_accepts_registry_id_only_not_cast_id():
+    import copy
+    from planner.config import DIRECTOR_STORY_SCENES, STORY_PLAN_BEAT_MIN_WORDS
+    from planner.story_contracts import build_plan, validate_blueprint_state_contract
+    data = copy.deepcopy(_blueprint_json_from_fixture())
+    data["state_events"] = [{
+        "state_event_id": "evt_ref", "scene": 3, "kind": "entity_state",
+        "entity": "Ines Vale", "entity_id": "char_001",
+        "actor": "Ines Vale", "actor_id": "char_001",
+        "from_state": "standing", "to_state": "moving", "cause": "She steps forward.",
+    }]
+    bad_plan = build_plan(copy.deepcopy(data), DIRECTOR_STORY_SCENES, STORY_PLAN_BEAT_MIN_WORDS)
+    bad_findings = [str(item) for item in validate_blueprint_state_contract(bad_plan, DIRECTOR_STORY_SCENES)]
+    _assert(any("STATE_EVENT_INVALID" in item and "entity_id 'char_001'" in item
+                and "absent from the entity registry" in item for item in bad_findings),
+            f"CAST character_id in registry-only entity_id must be rejected: {bad_findings!r}")
+    good = copy.deepcopy(data)
+    good["state_events"][0]["entity_id"] = "ent_ines"
+    good_plan = build_plan(good, DIRECTOR_STORY_SCENES, STORY_PLAN_BEAT_MIN_WORDS)
+    good_findings = [str(item) for item in validate_blueprint_state_contract(good_plan, DIRECTOR_STORY_SCENES)]
+    _assert(not any("STATE_EVENT_INVALID" in item for item in good_findings),
+            f"valid registry entity_id with CAST actor_id must be accepted: {good_findings!r}")
+
+
+def test_scene_missing_presence_fails_even_when_all_shots_have_empty_bindings():
+    from planner.qwen_director import QwenDirector
+    from planner.qwen_director_sanitize import ShotCharacterBindingError
+    director = QwenDirector.__new__(QwenDirector)
+    director._record_recovery = lambda *args: None
+    characters = [
+        {"character_id": "char_001", "name": "Ines Vale", "aliases": [], "identity_type": "named_character"},
+    ]
+    missing_scene = {"scene_id": "scene_001", "description": "Ines waits."}
+    shots = [{"scene_id": "scene_001", "shot_id": "scene_001_shot_001",
+              "characters": [], "character_ids": [], "action": "An empty room.",
+              "visual_prompt": "Empty room.", "dialogue_events": []}]
+    try:
+        director._sanitize_shots(shots, missing_scene, {"ines vale"}, character_payloads=characters)
+    except ShotCharacterBindingError as exc:
+        _assert("missing_scene_presence" in {i.get("reason") for i in exc.issues},
+                f"missing scene presence must fail closed even with empty shot bindings: {exc.issues!r}")
+    else:
+        raise AssertionError("missing scene presence metadata must not be interpreted as intentional emptiness")
+    try:
+        director._validate_shot_character_contract(shots, characters, [missing_scene])
+    except RuntimeError as exc:
+        _assert("character_ids presence metadata" in str(exc),
+                f"shot validator must require explicit scene presence metadata: {exc}")
+    else:
+        raise AssertionError("shot validator must reject scene without presence metadata")
+    explicit_empty_scene = {
+        "scene_id": "scene_001", "description": "Ines waits.",
+        "characters": [], "character_ids": [],
+    }
+    sanitized = director._sanitize_shots(shots, explicit_empty_scene, {"ines vale"}, character_payloads=characters)
+    _assert(len(sanitized) == 1 and sanitized[0]["character_ids"] == [],
+            "an explicitly authored empty scene presence list remains valid")
+
 
 def main():
     import inspect

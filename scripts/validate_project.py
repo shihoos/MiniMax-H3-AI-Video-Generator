@@ -4,6 +4,7 @@ import ast
 import importlib
 import json
 import os
+import re
 import sys
 from pathlib import Path
 
@@ -19,7 +20,6 @@ if str(ROOT) not in sys.path:
         0,
         str(ROOT),
     )
-from planner.text_ops import collapse_ws, read_semver
 
 
 REQUIRED_FILES = [
@@ -375,18 +375,9 @@ def validate_dependency_manifests() -> None:
     import yaml
     runtime_cfg = yaml.safe_load((ROOT / "configs" / "runtime_versions.yaml").read_text(encoding="utf-8"))
     pillow_pin = str((runtime_cfg.get("storyboard", {}) or {}).get("pillow_version", "")).strip()
-    def _pillow_requirement_pinned(text: str) -> bool:
-        for line in text.splitlines():
-            if line.startswith("Pillow==") or line.startswith("Pillow>="):
-                remainder = line.split("=", 1)[1] if "==" in line else line.split(">=", 1)[1]
-                rhs = line[len("Pillow=="):] if line.startswith("Pillow==") else line[len("Pillow>="):]
-                if rhs and not any(ch.isspace() or ch == "#" for ch in rhs):
-                    return True
-        return False
-
     require(
-        read_semver(pillow_pin)
-        or _pillow_requirement_pinned(base_text),
+        re.fullmatch(r"\d+\.\d+\.\d+", pillow_pin) is not None
+        or re.search(r"(?m)^Pillow(==|>=)[^\s#]+", base_text) is not None,
         "Pillow must be pinned in requirements.txt or runtime_versions.yaml storyboard.pillow_version.",
     )
 
@@ -1531,7 +1522,7 @@ def validate_gradio_ui() -> None:
     path = ROOT / "ui" / "storyboard_gradio.py"
     require(path.is_file(), "Gradio UI file is missing.")
     text = path.read_text(encoding="utf-8")
-    normalized = collapse_ws(text)
+    normalized = re.sub(r"\s+", " ", text)
     tree = ast.parse(text, filename=str(path))
 
     for token in (
@@ -1617,12 +1608,10 @@ def validate_plan_persistence_boundary() -> None:
     require(_find_function(cli_tree, "create_cli_plan_path") is not None, "CLI plan persistence helper is missing.")
     require("story_preview.json" in cli_text, "CLI plan filename is missing.")
     require("save_plan(" in cli_text, "CLI save_plan() call is missing.")
-    compact_cli = collapse_ws(cli_text).replace(" / ", "/").replace(" /", "/").replace("/ ", "/")
-    compact_cli_double = compact_cli.replace("'", '"')
     require(
-        'ROOT/"data"/"production"' in compact_cli_double
-        or 'Path("data/production"' in compact_cli_double
-        or '"data/production/' in compact_cli_double,
+        re.search(r"(?m)ROOT\s*/\s*[\'\"]data[\'\"]\s*/\s*[\'\"]production[\'\"]", cli_text)
+        or re.search(r"(?m)Path\(\s*[\'\"]data/production[\'\"]", cli_text)
+        or re.search(r"(?m)[\'\"]data/production/", cli_text),
         "CLI production plan path must explicitly contain data/production.",
     )
     print("PASS plan persistence boundary")

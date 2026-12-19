@@ -425,9 +425,6 @@ def build_plan(
         cast_entity_record = cast_by_stable_id.get(entity_key) if entity_key else None
         if registry_record is not None:
             registry_class = effective_entity_class(registry_record)
-        elif cast_entity_record is not None:
-            embodiment = str(cast_entity_record.get("embodiment", "") or "").strip().casefold()
-            registry_class = "non_embodied_system" if embodiment == "non_embodied" else "physical_character"
         else:
             registry_class = "unresolved"
         if registry_class == "unresolved" and event["entity"]:
@@ -458,9 +455,7 @@ def build_plan(
                     str(registry_record.get("character_id", "") or "").strip()
                     if isinstance(registry_record, Mapping) else ""
                 )
-                if not (cast_entity_record is not None or (
-                    linked_character and linked_character in cast_by_stable_id
-                )):
+                if not (linked_character and linked_character in cast_by_stable_id):
                     event["kind"] = "entity_state"
                     event["declared_kind"] = original_kind
                     diagnostic = (
@@ -810,8 +805,9 @@ def validate_blueprint_state_contract(blueprint: StoryPlan, expected_scenes: int
         if not kind or not (1 <= scene_number <= expected_scenes) or not entity:
             add(f"STATE_EVENT_INVALID: invalid kind, scene or entity in {dict(event)!r}", "state_event", scenes=(scene_number,), event_ids=(event_id,) if event_id else ())
             continue
-        # Stable state-event references: entity_id -> registry entity_id (or CAST id for legacy),
-        # actor_id -> CAST character_id or registry entity_id. Python never guesses from names here.
+        # Stable state-event references: entity_id must be an entity_registry entity_id;
+        # actor_id may be a CAST character_id or entity_registry entity_id. CAST IDs are
+        # never accepted in the registry-only entity_id field. Python never guesses from names.
         registry_ids_for_ref = {
             str(record.get("entity_id", "") or "").strip()
             for record in (getattr(blueprint, "entity_registry", ()) or [])
@@ -830,9 +826,10 @@ def validate_blueprint_state_contract(blueprint: StoryPlan, expected_scenes: int
                 f"STATE_EVENT_INVALID: state_events[{event_index}] is missing its stable entity_id",
                 "state_event", scenes=(scene_number,), event_ids=event_refs, fields_=("entity_id",),
             )
-        elif entity_ref not in registry_ids_for_ref and entity_ref not in cast_ids_for_ref:
+        elif entity_ref not in registry_ids_for_ref:
+            cast_hint = " (CAST character_id is not a valid registry entity_id)" if entity_ref in cast_ids_for_ref else ""
             add(
-                f"STATE_EVENT_INVALID: state_events[{event_index}] entity_id {entity_ref!r} is absent from the entity registry and CAST",
+                f"STATE_EVENT_INVALID: state_events[{event_index}] entity_id {entity_ref!r} is absent from the entity registry{cast_hint}",
                 "state_event", scenes=(scene_number,), event_ids=event_refs, entity_ids=(entity_ref,), fields_=("entity_id",),
             )
         actor_name = str(event.get("actor", "") or "").strip()
@@ -843,7 +840,7 @@ def validate_blueprint_state_contract(blueprint: StoryPlan, expected_scenes: int
             )
         elif actor_ref and actor_ref not in registry_ids_for_ref and actor_ref not in cast_ids_for_ref:
             add(
-                f"STATE_EVENT_INVALID: state_events[{event_index}] actor_id {actor_ref!r} is absent from the entity registry and CAST",
+                f"STATE_EVENT_INVALID: state_events[{event_index}] actor_id {actor_ref!r} is absent from CAST and the entity registry",
                 "state_event", scenes=(scene_number,), event_ids=event_refs, entity_ids=(actor_ref,), fields_=("actor_id",),
             )
         if entity_ref and not _stable_ref_matches(entity_ref, entity):
@@ -972,8 +969,8 @@ def validate_blueprint_state_contract(blueprint: StoryPlan, expected_scenes: int
             continue
         target_ref = str(event.get("entity_id", "") or "").strip()
         target = str(event.get("entity", "") or "").strip()
-        member = cast_by_id_ref.get(target_ref) if target_ref else None
-        if member is None and target_ref in registry_id_to_cast_id:
+        member = None
+        if target_ref in registry_id_to_cast_id:
             member = cast_by_id_ref.get(registry_id_to_cast_id[target_ref])
         # Missing or unlinked stable refs fail closed; Python never infers fate identity from names.
         scene_number = int(event.get("scene", 0) or 0)

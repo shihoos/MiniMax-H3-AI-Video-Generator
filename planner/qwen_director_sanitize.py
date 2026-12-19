@@ -422,6 +422,11 @@ class QwenDirectorSanitizeMixin:
                 for item in payload_roster
                 if str(item.get("character_id", "") or "").strip()
             }
+            if payload_roster and "character_ids" not in value and not value.get("characters"):
+                raise RuntimeError(
+                    f"Scene {index} is missing its Qwen-authored character_ids presence field; "
+                    "missing presence metadata is not the same as an explicitly empty scene."
+                )
             raw_ids = self._coerce_list(value.get("character_ids", []))
             if payload_roster:
                 # Live Qwen path: stable character_id is the only identity source.
@@ -826,7 +831,12 @@ class QwenDirectorSanitizeMixin:
             # Scene-specific presence contract: a shot may contain only IDs that Qwen
             # authored as physically present in that scene. Empty scene presence means
             # an environment/detail/remote-audio shot (empty shot binding required).
-            scene_presence_declared = ("character_ids" in scene) or ("characters" in scene)
+            if payload_roster:
+                # Live Qwen path: the scene must explicitly author its stable-ID
+                # presence list. A missing field is not the same as an intentional [].
+                scene_presence_declared = "character_ids" in scene
+            else:
+                scene_presence_declared = ("character_ids" in scene) or ("characters" in scene)
             allowed_scene_ids: set[str] = set()
             allowed_scene_names: set[str] = set()
             if payload_roster:
@@ -846,26 +856,24 @@ class QwenDirectorSanitizeMixin:
                     )
                     if resolved_scene_name:
                         allowed_scene_names.add(EntityResolver.normalize(resolved_scene_name))
-            missing_scene_presence = bool(
-                payload_roster and not scene_presence_declared and selected_character_ids
-            )
+            missing_scene_presence = not scene_presence_declared
             out_of_scene = [
                 cid for cid in selected_character_ids
                 if scene_presence_declared and cid not in allowed_scene_ids
             ]
             binding_issues: list[dict] = []
             shot_id = str(candidate.get("shot_id", "") or "").strip()
-            if missing_scene_presence:
-                binding_issues.append({
-                    "shot_id": shot_id,
-                    "reason": "missing_scene_presence",
-                    "invalid_values": list(selected_character_ids),
-                })
             if unresolved_characters:
                 binding_issues.append({
                     "shot_id": shot_id,
                     "reason": "unresolved_character_binding",
                     "invalid_values": list(unresolved_characters),
+                })
+            if missing_scene_presence:
+                binding_issues.append({
+                    "shot_id": shot_id,
+                    "reason": "missing_scene_presence",
+                    "invalid_values": list(selected_character_ids),
                 })
             if out_of_scene:
                 binding_issues.append({
@@ -1338,6 +1346,10 @@ class QwenDirectorSanitizeMixin:
                     "missing from the canonical scene map."
                 )
             scene = scene_map[shot_scene_id]
+            if "character_ids" not in scene:
+                raise RuntimeError(
+                    f"Scene {shot_scene_id} is missing its Qwen-authored character_ids presence metadata."
+                )
             scene_allowed_ids = set()
             scene_allowed_names = set()
             for cid in self._coerce_list(scene.get("character_ids", [])):

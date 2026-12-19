@@ -574,12 +574,6 @@ def render_blueprint_text(data: dict, scene_count: int, dropped: list[str] | Non
         cast_entity_record = cast_by_stable_id.get(entity_key) if entity_key else None
         if registry_record is not None:
             registry_class = effective_entity_class(registry_record)
-        elif cast_entity_record is not None:
-            registry_class = (
-                "non_embodied_system"
-                if str(cast_entity_record.get("embodiment", "") or "").casefold() == "non_embodied"
-                else "physical_character"
-            )
         else:
             registry_class = "unresolved"
         declared_kind = _clean(raw.get("declared_kind")).casefold()
@@ -596,9 +590,7 @@ def render_blueprint_text(data: dict, scene_count: int, dropped: list[str] | Non
                     str(registry_record.get("character_id", "") or "").strip()
                     if isinstance(registry_record, Mapping) else ""
                 )
-                if not (cast_entity_record is not None or (
-                    linked_character and linked_character in cast_by_stable_id
-                )):
+                if not (linked_character and linked_character in cast_by_stable_id):
                     kind = "entity_state"
                     declared_kind = original_kind
             else:
@@ -1025,7 +1017,7 @@ def normalize_entity_registry(data: Mapping[str, Any], scene_count: int) -> tupl
         scene_no = int(event.get("scene", 0) or 0)
         entity_ref = str(event.get("entity_id", "") or "").strip()
         actor_ref = str(event.get("actor_id", "") or "").strip()
-        entity_present = bool(entity_ref and (entity_ref in registry_entity_ids or entity_ref in cast_by_id))
+        entity_present = bool(entity_ref and entity_ref in registry_entity_ids)
         actor_present = bool(actor_ref and (actor_ref in registry_entity_ids or actor_ref in cast_by_id))
         for key, ref, present in (("entity", entity_ref, entity_present), ("actor", actor_ref, actor_present)):
             text = str(event.get(key, "") or "").strip()

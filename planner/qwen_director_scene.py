@@ -1,7 +1,6 @@
 from __future__ import annotations
 
-from planner.text_ops import collapse_ws
-
+import re
 
 
 class QwenDirectorSceneMixin:
@@ -26,7 +25,7 @@ class QwenDirectorSceneMixin:
             description = str(scene.get("description", "") or "").strip()
             existing_moment = str(scene.get("obligatory_moment", "") or "").strip()
             moment = existing_moment or objective or description
-            moment = collapse_ws(moment)
+            moment = re.sub(r"\s+", " ", moment).strip()
             if len(moment) > 220:
                 moment = moment[:220].rsplit(" ", 1)[0].strip()
             if moment:

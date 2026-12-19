@@ -5,6 +5,7 @@ import hashlib
 import importlib.metadata as importlib_metadata
 import json
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -18,9 +19,6 @@ ROOT = (
     .parents[1]
 )
 COMFY = ROOT / "ComfyUI"
-if str(ROOT) not in sys.path:
-    sys.path.insert(0, str(ROOT))
-from planner.text_ops import cuda_tag_digits, digit_runs, is_hex_string, parse_release_version
 CUSTOM = COMFY / "custom_nodes"
 MODELS = COMFY / "models"
 _configured_input_root = os.getenv("H3_INPUT_ROOT", "").strip()
@@ -288,10 +286,10 @@ def _comfyui_checkout_is_locked(
 
 def _cuda_runtime_from_tag(tag: str) -> str:
     """cu132 -> '13.2'. The CUDA runtime version is always derived from the manifest wheel tag."""
-    digits = cuda_tag_digits(tag)
-    if digits is None or len(digits) != 3:
+    match = re.fullmatch(r"cu(\d{2})(\d)", str(tag).strip().lower())
+    if not match:
         raise RuntimeError(f"CUDA wheel tag must look like cu132, got {tag!r}.")
-    return f"{digits[:2]}.{digits[2]}"
+    return f"{match.group(1)}.{match.group(2)}"
 
 
 def _normalize_torch_version(version: str, cuda: str) -> tuple[str, str]:
@@ -393,7 +391,7 @@ def _probe_director_venv(runtime: dict, env_dir: Path) -> bool:
     cuda_tag = str(director.get("vllm_cuda", "") or "").strip().lower()
     tp_size = int(director.get("tensor_parallel_size", 0) or 0)
     python = env_dir / "bin" / "python"
-    if not all((python.is_file(), vllm_version, wrapt_version, torch_version, cuda_tag_digits(cuda_tag) is not None, tp_size > 0)):
+    if not all((python.is_file(), vllm_version, wrapt_version, torch_version, re.fullmatch(r"cu\d{3}", cuda_tag), tp_size > 0)):
         return False
     expected_torch = f"{torch_version}+{cuda_tag}"
     torchvision_pin = str(dict(runtime.get("pytorch", {}) or {}).get("torchvision_version", "") or "").strip()
@@ -666,8 +664,8 @@ def _nvcc_release(nvcc: Path) -> str:
         out = subprocess.run([str(nvcc), "--version"], capture_output=True, text=True, check=False, timeout=30)
     except (OSError, subprocess.TimeoutExpired):
         return ""
-    release = parse_release_version(out.stdout or "")
-    return release if (out.returncode == 0 and release) else ""
+    match = re.search(r"release (\d+\.\d+)", out.stdout or "")
+    return match.group(1) if (out.returncode == 0 and match) else ""
 
 
 def install_locked_cuda_toolkit(runtime: dict) -> Path | None:
@@ -1020,7 +1018,7 @@ def verify_runtime_files(runtime: dict) -> None:
 
 
 def _version_tuple(value: str) -> tuple[int, ...]:
-    parts = tuple(int(item) for item in digit_runs(value))
+    parts = tuple(int(item) for item in re.findall(r"\d+", str(value)))
     if not parts:
         raise RuntimeError(f"Invalid version string: {value!r}")
     return parts
@@ -1375,41 +1373,22 @@ def patch_h3_vae_decoder_dtype(runtime: dict) -> None:
         print("[H3 VAE PATCH] already applied and AST-verified")
         return
 
-    matches = []
-    lines_with_offsets = []
-    offset = 0
-    for line in source.splitlines(keepends=True):
-        raw = line.rstrip("\n").rstrip("\r")
-        lines_with_offsets.append((offset, raw))
-        offset += len(line)
-    for line_index in range(len(lines_with_offsets) - 1):
-        line_start, first_line = lines_with_offsets[line_index]
-        next_start, second_line = lines_with_offsets[line_index + 1]
-        first_body = first_line.strip(" \t")
-        if first_body != "def _decode_pixels(self, z):":
-            continue
-        second_stripped = second_line.rstrip(" \t")
-        if not second_stripped or second_stripped[0] not in " \t":
-            continue
-        indent_len = 0
-        while indent_len < len(second_stripped) and second_stripped[indent_len] in " \t":
-            indent_len += 1
-        body = second_stripped[indent_len:]
-        if body != "return self.decoder(self.post_quant_conv(z))":
-            continue
-        defline = first_line.rstrip(" \t")
-        match_end = next_start + len(second_line)
-        matches.append((line_start, match_end, defline, second_stripped[:indent_len]))
+    pattern = re.compile(
+        r"(?m)^(?P<defline>[ \t]*def _decode_pixels\(self, z\):)[ \t]*\n"
+        r"(?P<bodyindent>[ \t]+)return self\.decoder\(self\.post_quant_conv\(z\)\)[ \t]*$"
+    )
+    matches = list(pattern.finditer(source))
     if len(matches) != 1:
         raise RuntimeError(
             "Refusing to patch H3 VAE: expected exactly one pinned v0.47.5 "
             "MiniMaxH3VideoVAE._decode_pixels(self, z) return expression."
         )
 
-    match_start, match_end, defline, indent = matches[0]
+    match = matches[0]
+    indent = match.group("bodyindent")
     replacement = "\n".join(
         (
-            defline,
+            match.group("defline"),
             f"{indent}z = self.post_quant_conv(z)",
             f"{indent}{marker}",
             f"{indent}decoder_parameter = next(self.decoder.parameters(), None)",
@@ -1418,7 +1397,7 @@ def patch_h3_vae_decoder_dtype(runtime: dict) -> None:
             f"{indent}return self.decoder(z)",
         )
     )
-    patched = source[:match_start] + replacement + source[match_end:]
+    patched = source[:match.start()] + replacement + source[match.end():]
     compile(patched, str(target), "exec")
     _validate_h3_vae_decoder_source(patched, str(target))
     target.write_text(patched, encoding="utf-8")
@@ -1644,7 +1623,7 @@ def install_director_runtime(
         raise RuntimeError(f"Invalid executable Director Python: {venv_python}")
     wheel_build_cuda = str(director.get("vllm_wheel_build_cuda", "") or "").strip().lower()
     install_mode = str(director.get("vllm_install_mode", "") or "").strip().lower()
-    if cuda_tag_digits(wheel_build_cuda) is None:
+    if not re.fullmatch(r"cu\d{3}", wheel_build_cuda):
         raise RuntimeError("runtime_versions.yaml director.vllm_wheel_build_cuda must be a cuNNN tag.")
     if install_mode != "stable_abi_no_deps":
         raise RuntimeError("runtime_versions.yaml director.vllm_install_mode must be stable_abi_no_deps.")
@@ -3124,14 +3103,13 @@ def _describe_cuda_toolchain(runtime: dict, env: dict) -> None:
     if nvcc:
         try:
             out = subprocess.run([nvcc, "--version"], capture_output=True, text=True, check=False, timeout=20)
-            release = parse_release_version(out.stdout or "")
-            nvcc_text = f"{nvcc} release {release}" if release else f"{nvcc} (version unparsed)"
-            if release:
-                major, minor = release.split(".", 1)
+            match = re.search(r"release (\d+)\.(\d+)", out.stdout)
+            nvcc_text = f"{nvcc} release {match.group(1)}.{match.group(2)}" if match else f"{nvcc} (version unparsed)"
+            if match:
                 torch_cuda = _cuda_runtime_from_tag(str((runtime.get("pytorch", {}) or {}).get("cuda", "")))
-                if major != torch_cuda.split(".", 1)[0]:
+                if match.group(1) != torch_cuda.split(".", 1)[0]:
                     print(
-                        f"[SAGE TOOLCHAIN] system nvcc {release} differs from PyTorch's "
+                        f"[SAGE TOOLCHAIN] system nvcc {match.group(1)}.{match.group(2)} differs from PyTorch's "
                         f"CUDA {torch_cuda}; the SM75 build is checked by the compile and by the GPU correctness gates below."
                     )
         except Exception as exc:
