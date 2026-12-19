@@ -859,6 +859,52 @@ class QwenDirectorSanitizeMixin:
                 cid for cid in selected_character_ids
                 if scene_presence_declared and cid not in allowed_scene_ids
             ]
+            # Qwen's explicit action-subject contract: action_character_ids declares
+            # which stable character IDs are visually depicted by this shot's action
+            # and visual_prompt. It must exist and equal the shot's visible character_ids.
+            action_contract_present = "action_character_ids" in candidate
+            if not action_contract_present and selected_character_ids:
+                # Backward-compatible non-empty binding: a shot that already
+                # binds visible stable IDs has unambiguous subjects; the live
+                # Qwen schema still requires action_character_ids explicitly.
+                candidate["action_character_ids"] = list(selected_character_ids)
+                action_contract_present = True
+            elif not action_contract_present and not payload_roster and selected_characters:
+                # Legacy non-Qwen display-name path has no stable IDs; preserve
+                # compatibility without fabricating a stable subject contract.
+                candidate["action_character_ids"] = []
+                action_contract_present = True
+            raw_action_ids = candidate.get("action_character_ids", [])
+            if isinstance(raw_action_ids, str):
+                raw_action_ids = [raw_action_ids]
+            if not isinstance(raw_action_ids, (list, tuple, set)):
+                raw_action_ids = []
+            selected_action_ids: list[str] = []
+            unresolved_action_ids: list[str] = []
+            for action_id in raw_action_ids:
+                value = str(action_id or "").strip()
+                if not value:
+                    continue
+                if payload_roster:
+                    action_item = payload_by_id.get(EntityResolver.normalize(value))
+                    if not isinstance(action_item, dict):
+                        unresolved_action_ids.append(value)
+                        continue
+                    resolved_action_id = str(action_item.get("character_id", "") or "").strip()
+                    if not resolved_action_id:
+                        unresolved_action_ids.append(value)
+                        continue
+                    if resolved_action_id not in selected_action_ids:
+                        selected_action_ids.append(resolved_action_id)
+                else:
+                    # Legacy non-Qwen path has no stable character IDs; only an
+                    # explicitly empty action-subject list can be valid there.
+                    unresolved_action_ids.append(value)
+            action_subject_conflict = bool(
+                action_contract_present
+                and not unresolved_action_ids
+                and set(selected_action_ids) != set(selected_character_ids)
+            )
             binding_issues: list[dict] = []
             shot_id = str(candidate.get("shot_id", "") or "").strip()
             if unresolved_characters:
@@ -879,6 +925,26 @@ class QwenDirectorSanitizeMixin:
                     "reason": "not_present_in_scene",
                     "invalid_values": list(out_of_scene),
                 })
+            if not action_contract_present and not (
+                unresolved_characters or missing_scene_presence or out_of_scene
+            ):
+                binding_issues.append({
+                    "shot_id": shot_id,
+                    "reason": "action_subject_contract_missing",
+                    "invalid_values": list(selected_character_ids),
+                })
+            if unresolved_action_ids and not (unresolved_characters or missing_scene_presence or out_of_scene):
+                binding_issues.append({
+                    "shot_id": shot_id,
+                    "reason": "action_subject_unresolved",
+                    "invalid_values": list(unresolved_action_ids),
+                })
+            if action_subject_conflict and not (unresolved_characters or missing_scene_presence or out_of_scene):
+                binding_issues.append({
+                    "shot_id": shot_id,
+                    "reason": "action_subject_conflict",
+                    "invalid_values": sorted(set(selected_action_ids) ^ set(selected_character_ids)),
+                })
             if binding_issues:
                 issue = binding_issues[0]
                 if issue["reason"] == "missing_scene_presence":
@@ -891,6 +957,18 @@ class QwenDirectorSanitizeMixin:
                         f"Shot character binding(s) in scene {scene_id or 'unknown'} could not be resolved against the "
                         f"approved Qwen roster: {', '.join(issue['invalid_values'])}; original bindings were preserved, not dropped."
                     )
+                elif issue["reason"] == "action_subject_contract_missing":
+                    detail = (
+                        f"Shot {shot_id or 'unknown'} is missing its explicit Qwen-authored action_character_ids "
+                        "visual-subject contract; Python will not infer depicted characters from action text."
+                    )
+                elif issue["reason"] in {"action_subject_unresolved", "action_subject_conflict"}:
+                    detail = (
+                        f"Shot {shot_id or 'unknown'} action_character_ids {list(selected_action_ids)!r} "
+                        f"conflicts with visible character_ids {list(selected_character_ids)!r}; "
+                        f"invalid/inconsistent values={issue['invalid_values']!r}. Qwen must align action, "
+                        "visual_prompt, character_ids and action_character_ids."
+                    )
                 else:
                     detail = (
                         f"Shot {shot_id or 'unknown'} references character_id(s) not present in scene "
@@ -902,6 +980,7 @@ class QwenDirectorSanitizeMixin:
                 # collected for one bounded Qwen repair; fail closed before return.
             candidate["characters"] = selected_characters
             candidate["character_ids"] = selected_character_ids
+            candidate["action_character_ids"] = selected_action_ids
             if not str(candidate.get("visual_prompt", "") or "").strip():
                 # Never fill an empty shot prompt from Architect scene prose: that prose
                 # may describe a named character even when this shot has no visibility

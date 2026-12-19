@@ -734,6 +734,24 @@ class H3ContextIRCompiler:
         return "No non-diegetic music unless required by the production plan."
 
     @classmethod
+    def _validate_visible_subject_contract(cls, shot: dict[str, Any]) -> None:
+        visible_ids = [cls._clean(v) for v in (shot.get("character_ids", []) or []) if cls._clean(v)]
+        if "action_character_ids" in shot:
+            action_ids = [cls._clean(v) for v in (shot.get("action_character_ids", []) or []) if cls._clean(v)]
+            if set(action_ids) != set(visible_ids):
+                raise ValueError(
+                    f"Context-IR shot action_character_ids {action_ids!r} must equal visible character_ids {visible_ids!r}."
+                )
+        elif "character_ids" in shot and not visible_ids and (
+            cls._clean(shot.get("action"))
+            or cls._clean(shot.get("visual_prompt"))
+            or cls._clean(shot.get("detailed_description"))
+        ):
+            raise ValueError(
+                "Context-IR cannot compile an unbound empty-character shot without an explicit action_character_ids contract."
+            )
+
+    @classmethod
     def _canonical_input_prompt(cls, plan: dict[str, Any], shot: dict[str, Any], refs: list[dict[str, Any]]) -> str:
         """Build the one canonical multimodal intent consumed by the local H3 Context-IR compiler."""
         lines: list[str] = []
@@ -746,6 +764,25 @@ class H3ContextIRCompiler:
         if scene_id: ids.append(f"scene={scene_id}")
         if shot_id: ids.append(f"shot={shot_id}")
         if ids: lines.append("Target shot: " + "; ".join(ids) + ".")
+        visible_ids = [cls._clean(x) for x in (shot.get("character_ids", []) or []) if cls._clean(x)]
+        visible_refs = visible_ids or [cls._clean(x) for x in (shot.get("characters", []) or []) if cls._clean(x)]
+        if visible_refs:
+            visible_labels = []
+            for value in visible_refs:
+                matched = cls._find_character(plan, value)
+                display = cls._clean(matched.get("name")) or value
+                visible_labels.append(f"{display} ({value})")
+            lines.append(
+                "Target shot visibility constraint: only these Qwen-authorized characters may appear or act in this shot: "
+                + ", ".join(dict.fromkeys(visible_labels))
+                + ". Do not depict any other CAST member."
+            )
+        else:
+            lines.append(
+                "Target shot visibility constraint: NO CAST characters are permitted to appear, act, or be visible in this shot; "
+                "depict only the established environment/object detail, with no faces, bodies, or character actions, "
+                "even when characters are mentioned elsewhere in the story context."
+            )
         setting_values = (
             cls._clean(shot.get("location")),
             cls._clean(shot.get("time_of_day")),
@@ -882,6 +919,7 @@ class H3ContextIRCompiler:
         return target
 
     def compile(self, plan: dict[str, Any], shot: dict[str, Any]) -> dict[str, Any]:
+        self._validate_visible_subject_contract(shot)
         refs=self._canonical_references(shot)
         subject_definitions=self._subject_definitions(plan,shot,refs)
         summary=self._summary(plan,shot,refs)

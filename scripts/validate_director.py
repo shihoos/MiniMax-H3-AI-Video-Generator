@@ -5033,7 +5033,7 @@ def test_compiler_preserves_explicit_empty_shot_character_binding():
     }
     shot = {
         "shot_id": "scene_001_shot_001", "scene_id": "scene_001",
-        "characters": [], "character_ids": [],
+        "characters": [], "character_ids": [], "action_character_ids": [],
         "action": "The empty corridor holds still.", "visual_prompt": "Empty corridor under cold light.",
         "camera_shot": "wide", "camera_movement": "static",
         "lens_and_depth_of_field": "wide lens", "composition_notes": "Empty frame.",
@@ -5044,7 +5044,8 @@ def test_compiler_preserves_explicit_empty_shot_character_binding():
     ).compile_shot(scene, shot, 1)
     _assert(compiled["characters"] == [] and compiled["character_ids"] == [],
             f"an explicit empty shot binding must remain empty, never inherit scene characters: {compiled!r}")
-    named = dict(shot, characters=["Kai Mercer"], character_ids=["char_001"])
+    named = dict(shot, characters=["Kai Mercer"], character_ids=["char_001"],
+                 action_character_ids=["char_001"])
     compiled_named = CinematicCompiler(
         character_names={"Kai Mercer", "Mira Voss"}, characters=characters,
     ).compile_shot(scene, named, 1)
@@ -5091,9 +5092,11 @@ def test_shot_presence_is_scene_scoped_and_unresolved_binding_has_bounded_repair
     }
     shots = [
         {"scene_id": "scene_001", "shot_id": "scene_001_shot_001",
-         "character_ids": ["char_002"], "action": "A figure waits.", "visual_prompt": "Archive interior."},
+         "character_ids": ["char_002"], "action_character_ids": ["char_002"],
+         "action": "A figure waits.", "visual_prompt": "Archive interior."},
         {"scene_id": "scene_001", "shot_id": "scene_001_shot_002",
-         "character_ids": ["char_999"], "action": "A second detail.", "visual_prompt": "Archive detail."},
+         "character_ids": ["char_999"], "action_character_ids": ["char_999"],
+         "action": "A second detail.", "visual_prompt": "Archive detail."},
     ]
     try:
         director._sanitize_shots(shots, scene, {"ines vale"}, character_payloads=characters)
@@ -5121,8 +5124,11 @@ def test_shot_presence_is_scene_scoped_and_unresolved_binding_has_bounded_repair
         payload = json.loads(user)
         captured["payload"] = payload
         return {"shots": [
-            {"shot_id": "scene_001_shot_001", "character_ids": ["char_001"]},
-            {"shot_id": "scene_001_shot_002", "character_ids": []},
+            {"shot_id": "scene_001_shot_001", "character_ids": ["char_001"],
+             "action_character_ids": ["char_001"]},
+            {"shot_id": "scene_001_shot_002", "character_ids": [], "action_character_ids": [],
+             "action": "Unoccupied environment detail of the archive; no visible characters.",
+             "visual_prompt": "Unoccupied archive detail under window light; no visible characters."},
         ]}
     director._chat_json = fake_chat
     try:
@@ -5144,8 +5150,10 @@ def test_shot_presence_is_scene_scoped_and_unresolved_binding_has_bounded_repair
 
     # Invalid repair response fails explicitly (never a second unbounded call).
     def bad_repair(system, user, **kwargs):
-        return {"shots": [{"shot_id": "scene_001_shot_001", "character_ids": ["char_002"]},
-                          {"shot_id": "scene_001_shot_002", "character_ids": []}]}
+        return {"shots": [{"shot_id": "scene_001_shot_001", "character_ids": ["char_002"],
+                           "action_character_ids": ["char_002"]},
+                          {"shot_id": "scene_001_shot_002", "character_ids": [],
+                           "action_character_ids": []}]}
     director._chat_json = bad_repair
     try:
         director._repair_shot_character_bindings(
@@ -6385,8 +6393,8 @@ def test_scene_missing_presence_fails_even_when_all_shots_have_empty_bindings():
     ]
     missing_scene = {"scene_id": "scene_001", "description": "Ines waits."}
     shots = [{"scene_id": "scene_001", "shot_id": "scene_001_shot_001",
-              "characters": [], "character_ids": [], "action": "An empty room.",
-              "visual_prompt": "Empty room.", "dialogue_events": []}]
+              "characters": [], "character_ids": [], "action_character_ids": [],
+              "action": "An empty room.", "visual_prompt": "Empty room.", "dialogue_events": []}]
     try:
         director._sanitize_shots(shots, missing_scene, {"ines vale"}, character_payloads=characters)
     except ShotCharacterBindingError as exc:
@@ -6425,7 +6433,8 @@ def test_sanitizer_never_uses_character_scene_prose_for_empty_visual_prompt():
     }
     shot = {
         "scene_id": "scene_001", "shot_id": "scene_001_shot_001",
-        "characters": [], "character_ids": [], "action": "", "visual_prompt": "",
+        "characters": [], "character_ids": [], "action_character_ids": [],
+        "action": "", "visual_prompt": "",
         "camera_shot": "wide", "camera_movement": "static",
         "lens_and_depth_of_field": "normal", "composition_notes": "clear",
         "lighting": "cold light", "color_temperature": "cool", "mood": "tense",
@@ -6655,6 +6664,412 @@ def test_repeated_terminal_author_sentence_is_preserved_verbatim_and_reported():
             "exact repeated terminal sentence must be detectable for quality/semantic-audit reporting")
     _assert(QwenDirector._trim_repeated_terminal_sentence(story) == (story, False),
             "the compatibility helper must remain a no-op that preserves Author output verbatim")
+
+
+
+def test_action_subject_contract_blocks_character_leak_across_sanitizer_compiler_context_ir():
+    import copy
+    import json
+    from planner.qwen_director import QwenDirector
+    from planner.qwen_director_sanitize import ShotCharacterBindingError
+    from planner.cinematic_compiler import CinematicCompiler
+    from pipeline.context_ir import H3ContextIRCompiler
+    director = QwenDirector.__new__(QwenDirector)
+    director._record_recovery = lambda *args: None
+    director._stage_seed = lambda mode, stage: 1
+    characters = [
+        {"character_id": "char_001", "name": "Ines Vale", "aliases": [], "identity_type": "named_character"},
+    ]
+    scene = {
+        "scene_id": "scene_001", "description": "Ines Vale opens the sealed archive door.",
+        "characters": [], "character_ids": [],
+        "location": "archive", "lighting": "cold light", "color_temperature": "cool", "mood": "tense",
+        "continuity_notes": "Keep Ines Vale visible beside the archive door.",
+    }
+    shot = {
+        "scene_id": "scene_001", "shot_id": "scene_001_shot_001",
+        "characters": [], "character_ids": [],
+        "action": "Ines Vale opens the sealed archive door.",
+        "visual_prompt": "",
+        "camera_shot": "wide", "camera_movement": "static",
+        "lens_and_depth_of_field": "normal lens", "composition_notes": "clear frame",
+        "lighting": "cold light", "color_temperature": "cool", "mood": "tense",
+    }
+    try:
+        director._sanitize_shots([shot], scene, {"ines vale"}, character_payloads=characters)
+    except ShotCharacterBindingError as exc:
+        issue = next((i for i in exc.issues if i.get("shot_id") == "scene_001_shot_001"), {})
+        _assert(issue.get("reason") == "action_subject_contract_missing",
+                f"missing action_character_ids must be a typed visual-subject conflict: {exc.issues!r}")
+    else:
+        raise AssertionError("character-bearing action with empty binding and no subject contract must fail closed")
+    conflict = dict(shot, action_character_ids=["char_001"])
+    try:
+        director._sanitize_shots([conflict], scene, {"ines vale"}, character_payloads=characters)
+    except ShotCharacterBindingError as exc:
+        _assert(any(i.get("reason") in {"action_subject_conflict", "action_subject_unresolved"}
+                    for i in exc.issues),
+                f"conflicting action_character_ids must trigger typed repair/fail-closed: {exc.issues!r}")
+    else:
+        raise AssertionError("action_character_ids conflicting with empty character_ids must fail closed")
+    captured = {}
+    def repair_chat(system, user, **kwargs):
+        payload = json.loads(user)
+        captured["payload"] = payload
+        return {"shots": [{
+            "shot_id": "scene_001_shot_001",
+            "character_ids": [], "action_character_ids": [],
+            "action": "Unoccupied archive detail of the sealed door; no visible characters.",
+            "visual_prompt": "Unoccupied archive interior under cold light; no visible characters.",
+        }]}
+    director._chat_json = repair_chat
+    try:
+        director._sanitize_shots([shot], scene, {"ines vale"}, character_payloads=characters)
+    except ShotCharacterBindingError as exc:
+        error = exc
+    repaired = director._repair_shot_character_bindings(
+        mode="ai_story", scene=scene, shots=[shot], characters=characters, binding_error=error,
+    )
+    _assert("action_character_ids" in captured["payload"]["repair_issue"]
+            or "action_character_ids" in json.dumps(captured["payload"]),
+            "bounded repair must expose the action-subject conflict to Qwen")
+    sanitized = director._sanitize_shots(repaired, scene, {"ines vale"}, character_payloads=characters)
+    _assert(sanitized[0]["action_character_ids"] == [] and sanitized[0]["character_ids"] == []
+            and "ines" not in str(sanitized[0]["action"]).casefold()
+            and "ines" not in str(sanitized[0]["visual_prompt"]).casefold(),
+            f"Qwen-corrected environment shot must remain character-free: {sanitized!r}")
+    compiler = CinematicCompiler(character_names={"Ines Vale"}, characters=characters)
+    try:
+        compiler.compile_shot(scene, dict(shot, visual_prompt="Ines Vale opens the sealed archive door."), 1)
+    except ValueError as exc:
+        _assert("action_character_ids" in str(exc), f"compiler must reject missing subject contract: {exc}")
+    else:
+        raise AssertionError("compiler must not compile character-bearing empty-binding shot without action_character_ids")
+    compiled = compiler.compile_shot(scene, sanitized[0], 1)
+    _assert(compiled["action_character_ids"] == [] and compiled["character_ids"] == [],
+            "compiled shot must preserve the explicit empty action-subject/visible bindings")
+    for field in ("action", "visual_prompt", "detailed_description", "continuity_notes",
+                  "retention_analysis", "negative_prompt"):
+        _assert("ines" not in str(compiled.get(field, "")).casefold(),
+                f"compiled {field} must not leak character-bearing scene prose: {compiled.get(field)!r}")
+    ctx = H3ContextIRCompiler().compile(
+        {"story": "Ines searches the archive.", "characters": characters}, compiled,
+    )
+    prompt = ctx["context_ir_input"]
+    _assert("NO CAST characters are permitted to appear" in prompt
+            and "Target shot visibility constraint" in prompt,
+            f"H3 prompt must explicitly exclude CAST characters from an empty-binding shot: {prompt!r}")
+    _assert("ines" not in str(ctx["detailed_description"]).casefold()
+            and "ines" not in str(ctx["retention_analysis"]).casefold(),
+            "H3 compiled detailed/retention instructions must not leak unauthorized character action")
+
+
+def _run_partial_shot_pipeline_case(prior_count, recovery_mode="success"):
+    import json
+    from planner.qwen_director import QwenDirector
+    from planner.config import AI_STORY_MODE
+    import planner.qwen_director as qd
+    qd.director_enabled = lambda: False
+    try:
+        director = QwenDirector(ROOT)
+    finally:
+        qd.director_enabled = lambda: True
+    director._vllm_session = object()
+    director.load = lambda: None
+    director._trace_root_dir = None
+    director._trace_dir = None
+    director._save_story_run_diagnostics = lambda **kwargs: None
+    director._qwen_telemetry = {"deterministic_recoveries": 0, "calls": [], "total_elapsed_seconds": 0,
+                                "prompt_tokens": 0, "completion_tokens": 0, "retries": 0, "cache_hits": 0}
+    director._count_tokens = lambda value: max(1, len(str(value)) // 4)
+    director._record_recovery = lambda *args: None
+    director._stage_seed = lambda mode, stage: 1
+    director._emit_progress = lambda *args, **kwargs: None
+    director._save_checkpoint = lambda *args, **kwargs: None
+    director._story_mode = AI_STORY_MODE
+    director._semantic_spoken_dialogue = []
+    characters = [{
+        "character_id": "char_001", "name": "Ines Vale", "aliases": [],
+        "identity_type": "named_character", "appearance": {}, "clothing": {},
+        "distinctive_features": [], "continuity_rules": [], "description": "", "role": "", "personality": "",
+    }]
+    scenes = [{
+        "scene_id": f"scene_{index:03d}", "title": "Archive",
+        "description": "Ines waits in the archive.",
+        "characters": ["Ines Vale"], "character_ids": ["char_001"],
+        "location": "archive", "lighting": "cold light", "color_temperature": "cool",
+        "mood": "tense", "time_of_day": "night", "weather": "unspecified",
+        "atmosphere": "quiet", "environment_details": [], "key_props": [],
+        "story_summary": "Ines waits.", "scene_objective": "Ines waits.",
+        "obligatory_moment": "", "dramatic_purpose": "test", "continuity_notes": "",
+    } for index in range(1, 5)]
+    prior = []
+    for index in range(prior_count):
+        prior.append({
+            "shot_id": f"scene_001_shot_{index + 1:03d}", "scene_id": "scene_001",
+            "characters": ["Ines Vale"], "character_ids": ["char_001"],
+            "action_character_ids": ["char_001"],
+            "action": f"Ines checks completed ledger {index + 1}.",
+            "visual_prompt": f"Ines checks completed ledger {index + 1} in the archive.",
+            "camera_shot": ("wide", "medium")[index], "camera_movement": "static",
+            "lens_and_depth_of_field": "normal lens", "composition_notes": "clear frame",
+            "lighting": "cold light", "color_temperature": "cool", "mood": "tense",
+            "location": "archive", "duration_seconds": 5.2, "dialogue_events": [],
+        })
+    calls = []
+    def fake_chat(system, user, **kwargs):
+        call_name = str(kwargs.get("call_name", ""))
+        calls.append(call_name)
+        payload = json.loads(user)
+        if call_name.startswith("shot_camera_composition_repair:"):
+            return {"shots": [{"shot_id": item["shot_id"], "camera_shot": ("wide", "medium", "close-up")[idx % 3]}
+                              for idx, item in enumerate(payload.get("shots", []))]}
+        missing = payload.get("missing_shot_recovery")
+        if missing:
+            if recovery_mode == "fail":
+                raise RuntimeError("simulated recovery unavailable")
+            count = int(missing["missing_shot_count"])
+            return {"shots": [{
+                "action": f"Ines recovers missing shot {offset + 1}.",
+                "action_character_ids": ["char_001"], "character_ids": ["char_001"],
+                "visual_prompt": f"Ines recovers detail {offset + 1} in the archive.",
+                "camera_shot": ("wide", "medium", "close-up")[offset % 3],
+                "camera_movement": "static", "lens_and_depth_of_field": "normal lens",
+                "composition_notes": "clear frame", "mood": "tense",
+            } for offset in range(count)]}
+        scene_shots = []
+        for scene in payload.get("scenes", []):
+            sid = scene["scene_id"]
+            shots = [{
+                "action": f"Ines inspects ledger in {sid} shot {j + 1}.",
+                "action_character_ids": ["char_001"], "character_ids": ["char_001"],
+                "visual_prompt": f"Ines inspects the ledger in {sid} shot {j + 1}.",
+                "camera_shot": ("wide", "medium", "close-up")[j],
+                "camera_movement": "static", "lens_and_depth_of_field": "normal lens",
+                "composition_notes": "clear frame", "mood": "tense",
+            } for j in range(3)]
+            scene_shots.append({
+                "scene_id": sid,
+                "scene_metadata": {"location": "archive", "time_of_day": "night", "weather": "unspecified",
+                                   "atmosphere": "quiet", "mood": "tense", "lighting": "cold light",
+                                   "color_temperature": "cool", "environment_details": [], "key_props": [],
+                                   "dramatic_purpose": "test"},
+                "dialogue_assignments": {}, "shots": shots,
+            })
+        return {"scene_shots": scene_shots}
+    director._chat_json = fake_chat
+    director_plan = {"shots": []}
+    shots = director._run_shot_pipeline(
+        mode=AI_STORY_MODE, user_input="premise", base_plan={"shots": []},
+        story="Ines checks the archive.", characters=characters, character_names={"Ines Vale"},
+        scenes=scenes, visual_language={}, director_plan=director_plan, prior_shots=prior,
+        checkpoint_store=None, checkpoint_session_id=None,
+    )
+    return shots, calls, director_plan, prior
+
+
+def test_partial_shot_checkpoint_recovery_preserves_completed_shots_once_and_recovers_missing():
+    for prior_count, expected_missing in ((1, 2), (2, 1)):
+        shots, calls, plan_meta, prior = _run_partial_shot_pipeline_case(prior_count)
+        scene_one = [shot for shot in shots if shot["scene_id"] == "scene_001"]
+        actions = [shot["action"] for shot in scene_one]
+        _assert(len(shots) == 12 and len(scene_one) == 3,
+                f"{prior_count}/3 resume must produce exactly three scene shots, once each: {actions!r}")
+        for existing in prior:
+            _assert(actions.count(existing["action"]) == 1,
+                    f"completed checkpointed shot must be preserved exactly once: {actions!r}")
+        _assert(len(set(actions)) == 3,
+                f"partial resume must not duplicate existing shots or actions: {actions!r}")
+        _assert(sum(1 for action in actions if "recovers missing" in action) == expected_missing,
+                f"Qwen missing-shot recovery must provide exactly {expected_missing} replacements: {actions!r}")
+        _assert(any(call.startswith("shot_batch:scene_001") for call in calls),
+                f"partial resume must request Qwen recovery for missing slots: {calls!r}")
+        _assert(plan_meta.get("_production_degraded") is False
+                and plan_meta.get("_creative_shot_coverage", {}).get("complete") is True,
+                f"successful Qwen recovery must not be marked degraded: {plan_meta!r}")
+    try:
+        _run_partial_shot_pipeline_case(1, recovery_mode="fail")
+    except RuntimeError as exc:
+        _assert("Partial-shot checkpoint recovery failed closed" in str(exc),
+                f"unavailable partial recovery must fail explicitly: {exc}")
+    else:
+        raise AssertionError("partial-shot recovery failure must fail closed rather than duplicate/fallback silently")
+
+
+def test_missing_fresh_shot_recovery_failure_is_marked_degraded_not_qwen_complete():
+    import json
+    from planner.qwen_director import QwenDirector
+    from planner.config import AI_STORY_MODE
+    import planner.qwen_director as qd
+    qd.director_enabled = lambda: False
+    try:
+        director = QwenDirector(ROOT)
+    finally:
+        qd.director_enabled = lambda: True
+    director._vllm_session = object()
+    director.load = lambda: None
+    director._trace_root_dir = None
+    director._trace_dir = None
+    director._save_story_run_diagnostics = lambda **kwargs: None
+    director._qwen_telemetry = {"deterministic_recoveries": 0, "calls": [], "total_elapsed_seconds": 0,
+                                "prompt_tokens": 0, "completion_tokens": 0, "retries": 0, "cache_hits": 0}
+    director._count_tokens = lambda value: max(1, len(str(value)) // 4)
+    director._record_recovery = lambda *args: None
+    director._stage_seed = lambda mode, stage: 1
+    director._emit_progress = lambda *args, **kwargs: None
+    director._save_checkpoint = lambda *args, **kwargs: None
+    director._story_mode = AI_STORY_MODE
+    director._semantic_spoken_dialogue = []
+    characters = [{
+        "character_id": "char_001", "name": "Ines Vale", "aliases": [],
+        "identity_type": "named_character", "appearance": {}, "clothing": {},
+        "distinctive_features": [], "continuity_rules": [], "description": "", "role": "", "personality": "",
+    }]
+    scenes = [{
+        "scene_id": f"scene_{index:03d}", "title": "Archive",
+        "description": "Ines waits in the archive.",
+        "characters": ["Ines Vale"], "character_ids": ["char_001"],
+        "location": "archive", "lighting": "cold light", "color_temperature": "cool",
+        "mood": "tense", "time_of_day": "night", "weather": "unspecified",
+        "atmosphere": "quiet", "environment_details": [], "key_props": [],
+        "story_summary": "Ines waits.", "scene_objective": "Ines waits.",
+        "obligatory_moment": "", "dramatic_purpose": "test", "continuity_notes": "",
+    } for index in range(1, 5)]
+    def fake_chat(system, user, **kwargs):
+        call_name = str(kwargs.get("call_name", ""))
+        payload = json.loads(user)
+        if call_name.startswith("shot_camera_composition_repair:"):
+            return {"shots": [{"shot_id": item["shot_id"], "camera_shot": ("wide", "medium", "close-up")[idx % 3]}
+                              for idx, item in enumerate(payload.get("shots", []))]}
+        if payload.get("missing_shot_recovery"):
+            raise RuntimeError("recovery unavailable")
+        scene_shots = []
+        for scene in payload.get("scenes", []):
+            sid = scene["scene_id"]
+            scene_shots.append({
+                "scene_id": sid,
+                "scene_metadata": {"location": "archive", "time_of_day": "night", "weather": "unspecified",
+                                   "atmosphere": "quiet", "mood": "tense", "lighting": "cold light",
+                                   "color_temperature": "cool", "environment_details": [], "key_props": [],
+                                   "dramatic_purpose": "test"},
+                "dialogue_assignments": {},
+                "shots": [{
+                    "action": f"Ines inspects the archive in {sid}.",
+                    "action_character_ids": ["char_001"], "character_ids": ["char_001"],
+                    "visual_prompt": f"Ines inspects the archive in {sid}.",
+                    "camera_shot": "wide", "camera_movement": "static",
+                    "lens_and_depth_of_field": "normal lens", "composition_notes": "clear frame",
+                    "mood": "tense",
+                }],
+            })
+        return {"scene_shots": scene_shots}
+    director._chat_json = fake_chat
+    director_plan = {"shots": []}
+    shots = director._run_shot_pipeline(
+        mode=AI_STORY_MODE, user_input="premise", base_plan={"shots": []},
+        story="Ines checks the archive.", characters=characters, character_names={"Ines Vale"},
+        scenes=scenes, visual_language={}, director_plan=director_plan, prior_shots=[],
+        checkpoint_store=None, checkpoint_session_id=None,
+    )
+    coverage = director_plan.get("_creative_shot_coverage", {})
+    _assert(len(shots) == 12 and coverage.get("degraded") is True
+            and coverage.get("complete") is False and coverage.get("status") == "degraded"
+            and coverage.get("fallback_environment_shots", 0) > 0
+            and director_plan.get("_production_degraded") is True,
+            f"unavailable creative recovery must be explicitly degraded, not Qwen-complete: {coverage!r}")
+    for shot in shots:
+        _assert("ines" not in str(shot.get("action", "")).casefold()
+                or shot.get("character_ids") == ["char_001"],
+                "empty environment fallback must not contain character-bearing action prose")
+
+
+def test_compiler_fallback_continuity_excess_shots_and_scene_presence_contracts():
+    from planner.cinematic_compiler import CinematicCompiler
+    from pipeline.context_ir import H3ContextIRCompiler
+    compiler = CinematicCompiler({"Ines Vale"}, characters=[
+        {"character_id": "char_001", "name": "Ines Vale", "aliases": []},
+        {"character_id": "char_002", "name": "Tomas Vale", "aliases": []},
+    ])
+    scene = {
+        "scene_id": "scene_001", "description": "Ines Vale opens the sealed archive door.",
+        "continuity_notes": "Keep Ines Vale visible beside the archive door; preserve her position in frame.",
+        "characters": [], "character_ids": [],
+        "location": "archive", "lighting": "cold light", "color_temperature": "cool", "mood": "tense",
+    }
+    fallback = compiler._fallback_shots_for_scene(scene, 1)
+    compiled = compiler.compile_shot(scene, fallback[0], 1)
+    for field in ("action", "visual_prompt", "detailed_description", "continuity_notes",
+                  "retention_analysis", "negative_prompt"):
+        _assert("ines" not in str(compiled.get(field, "")).casefold()
+                and "keep ines" not in str(compiled.get(field, "")).casefold(),
+                f"compiler fallback {field} must not inherit character-bearing continuity metadata: {compiled.get(field)!r}")
+    _assert(compiled["character_ids"] == [] and compiled["action_character_ids"] == [],
+            "compiler fallback must remain explicitly environment-only/empty-bound")
+    ctx = H3ContextIRCompiler().compile({"story": "", "characters": []}, compiled)
+    _assert("NO CAST characters are permitted to appear" in ctx["context_ir_input"]
+            and "ines" not in str(ctx["retention_analysis"]).casefold(),
+            "H3 fallback prompt/retention must explicitly exclude and not leak characters")
+    # Excess shots must be rejected instead of silently truncated.
+    good_shot = {
+        "shot_id": "scene_001_shot_001", "scene_id": "scene_001",
+        "characters": [], "character_ids": [], "action_character_ids": [],
+        "action": "Unoccupied archive detail.", "visual_prompt": "Empty archive detail under cold light.",
+        "camera_shot": "wide", "camera_movement": "static",
+        "lens_and_depth_of_field": "normal lens", "composition_notes": "clear frame",
+        "lighting": "cold light", "color_temperature": "cool", "mood": "tense",
+    }
+    excess = [dict(good_shot, shot_id=f"scene_001_shot_{index:03d}") for index in range(1, 5)]
+    try:
+        compiler.compile_all([scene], excess)
+    except ValueError as exc:
+        _assert("expected exactly" in str(exc) and "Excess shots" in str(exc),
+                f"compile_all must reject excess supplied shots: {exc}")
+    else:
+        raise AssertionError("compile_all must not silently truncate excess shots")
+    # Scene-specific presence must be re-enforced inside the compiler.
+    presence_scene = {
+        **scene, "characters": ["Ines Vale"], "character_ids": ["char_001"],
+    }
+    foreign_shot = dict(
+        good_shot, characters=["Tomas Vale"], character_ids=["char_002"],
+        action_character_ids=["char_002"], action="Tomas Vale opens the archive door.",
+        visual_prompt="Tomas Vale opens the archive door.",
+    )
+    try:
+        compiler.compile_shot(presence_scene, foreign_shot, 1)
+    except ValueError as exc:
+        _assert("absent from scene" in str(exc), f"compiler must enforce scene-specific presence: {exc}")
+    else:
+        raise AssertionError("compiler must reject shot character_ids absent from scene presence")
+
+
+def test_qwen_shot_prompt_example_is_identity_consistent_and_requires_action_subjects():
+    import json
+    from planner.qwen_director_prompts import SHOT_DIRECTOR_BATCH_SYSTEM_PROMPT
+    from planner.qwen_director import QwenDirector
+    start = SHOT_DIRECTOR_BATCH_SYSTEM_PROMPT.find('{"scene_shots":')
+    end = SHOT_DIRECTOR_BATCH_SYSTEM_PROMPT.find("\n\nThere must be exactly", start)
+    _assert(start >= 0 and end > start, "shot prompt must contain a parseable JSON example")
+    example = json.loads(SHOT_DIRECTOR_BATCH_SYSTEM_PROMPT[start:end])
+    for branch in example["scene_shots"]:
+        for shot in branch["shots"]:
+            _assert("action_character_ids" in shot,
+                    f"shot example must include the explicit action-subject contract: {shot!r}")
+            _assert(shot["action_character_ids"] == shot["character_ids"],
+                    f"shot example action_character_ids must equal character_ids: {shot!r}")
+            if not shot["character_ids"]:
+                action = str(shot.get("action", "")).lower()
+                visual = str(shot.get("visual_prompt", "")).lower()
+                _assert("a character reacts" not in action and "a visible physical story action" not in action
+                        and "character" not in action,
+                        f"empty-character example shots must use environment/object-only actions: {shot['action']!r}")
+                _assert("no visible characters" in visual or "empty" in visual,
+                        f"empty-character example prompt must explicitly remain character-free: {shot['visual_prompt']!r}")
+    schema = QwenDirector.__new__(QwenDirector)._shot_json_schema()["properties"]["shots"]["items"]
+    _assert("action_character_ids" in schema["properties"]
+            and "action_character_ids" in schema["required"],
+            "live Qwen shot schema must require action_character_ids")
+
 
 
 def main():

@@ -791,6 +791,8 @@ class QwenDirector(
             "_director_schema_version": STORY_PLAN_SCHEMA_VERSION,
             "_canonical_story_plan": deepcopy(getattr(self, "_canonical_story_plan_snapshot", {}) or {}),
             "_story_semantic_audit": deepcopy(getattr(self, "_last_story_semantic_audit", {}) or {}),
+            "_creative_shot_coverage": deepcopy(director_plan.get("_creative_shot_coverage", {}) or {}),
+            "_production_degraded": bool(director_plan.get("_production_degraded", False)),
             "scenes": scenes,
             "shots": all_shots,
         }

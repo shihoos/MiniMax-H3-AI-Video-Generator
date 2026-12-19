@@ -50,6 +50,22 @@ class CinematicCompiler:
         "overpowering dialogue or sound effects."
     )
 
+    ENVIRONMENT_ONLY_ACTION = (
+        "Unoccupied environment detail of the established set; no characters are present or visible."
+    )
+    ENVIRONMENT_ONLY_PROMPT = (
+        "Unoccupied environment detail of the established set; no visible characters, "
+        "no character action, and stable motivated production lighting."
+    )
+    ENVIRONMENT_ONLY_CONTINUITY = (
+        "Maintain unoccupied location, props, lighting direction and environment continuity; "
+        "do not introduce visible characters."
+    )
+    ENVIRONMENT_ONLY_NEGATIVE = (
+        "visible characters, people, faces, bodies, character action, identity drift, "
+        "duplicate character, face deformation, inconsistent clothing, inconsistent appearance, malformed hands"
+    )
+
     REQUIRED_CREATIVE_FIELDS = (
         "shot_id",
         "scene_id",
@@ -310,18 +326,12 @@ class CinematicCompiler:
             if part
         ]
 
-        return (
-            ". ".join(
-                parts
-            )
-            + "."
-            if parts
-            else cls._string(
-                scene.get(
-                    "description"
-                )
-            )
-        )
+        if parts:
+            return ". ".join(parts) + "."
+        binding_declared = "character_ids" in shot or "characters" in shot
+        if binding_declared and not shot.get("character_ids") and not shot.get("characters"):
+            return cls.ENVIRONMENT_ONLY_PROMPT
+        return cls._string(scene.get("description"))
 
     @classmethod
     def _derive_soundscape(
@@ -412,6 +422,15 @@ class CinematicCompiler:
         shot: dict,
     ) -> str:
 
+        binding_declared = "character_ids" in shot or "characters" in shot
+        empty_binding = bool(
+            binding_declared and not shot.get("character_ids") and not shot.get("characters")
+        )
+        if empty_binding:
+            # Never let character-bearing continuity notes or inherited scene notes
+            # reach an unbound, empty-character environment/detail shot.
+            return cls.ENVIRONMENT_ONLY_CONTINUITY
+
         existing = cls._string(
             shot.get(
                 "continuity_notes"
@@ -442,6 +461,9 @@ class CinematicCompiler:
         shot: dict,
     ) -> str:
 
+        binding_declared = "character_ids" in shot or "characters" in shot
+        if binding_declared and not shot.get("character_ids") and not shot.get("characters"):
+            return cls.ENVIRONMENT_ONLY_NEGATIVE
         existing = cls._string(
             shot.get(
                 "negative_prompt"
@@ -530,13 +552,8 @@ class CinematicCompiler:
         # Compiler fallback shots have no Qwen-authored shot identity binding.
         # Never reuse character-bearing Architect scene prose as their action or
         # visual prompt; use a strictly non-character environment/detail shot.
-        fallback_action = (
-            "Unoccupied environment detail of the established set; no characters are present or visible."
-        )
-        fallback_visual_prompt = (
-            "Unoccupied environment detail of the established set; no visible characters, "
-            "no character action, and stable motivated production lighting."
-        )
+        fallback_action = self.ENVIRONMENT_ONLY_ACTION
+        fallback_visual_prompt = self.ENVIRONMENT_ONLY_PROMPT
 
         location = self._string(
             scene.get(
@@ -632,6 +649,7 @@ class CinematicCompiler:
                     # shot-specific Qwen character bindings are preserved on Qwen shots.
                     "characters": [],
                     "character_ids": [],
+                    "action_character_ids": [],
                     "location": location,
                     "action": fallback_action,
                     "camera_shot": template[
@@ -657,12 +675,7 @@ class CinematicCompiler:
                     "overall_soundscape": "",
                     "non_diegetic_music": "",
                     "negative_prompt": "",
-                    "continuity_notes": self._string(
-                        scene.get(
-                            "continuity_notes",
-                        ),
-                        "Maintain scene and character continuity.",
-                    ),
+                    "continuity_notes": self.ENVIRONMENT_ONLY_CONTINUITY,
                     "speaking_characters": [],
                     "speech_text": "",
                 }
@@ -742,6 +755,42 @@ class CinematicCompiler:
                 raise ValueError(
                     "Cinematic shot contains unknown character_ids: " + ", ".join(unknown_ids)
                 )
+        # Scene-specific presence defense in depth: the compiler independently
+        # rejects shot character_ids not present in Qwen's scene presence list.
+        if "character_ids" not in scene:
+            raise ValueError(
+                "Cinematic scene must declare explicit Qwen-authored character_ids presence; scene-presence inheritance is disabled."
+            )
+        scene_character_ids = self._list(scene.get("character_ids", []))
+        out_of_scene_ids = [cid for cid in raw_character_ids if cid not in set(scene_character_ids)]
+        if out_of_scene_ids:
+            raise ValueError(
+                f"Cinematic shot character_ids {out_of_scene_ids!r} are absent from scene {scene_id} presence {scene_character_ids!r}."
+            )
+        # Explicit action-subject contract: Qwen declares which stable IDs are
+        # visually depicted by the shot action/prompt. It must equal character_ids.
+        if "action_character_ids" not in shot:
+            if raw_character_ids:
+                # Backward-compatible non-empty binding; live Qwen schema requires
+                # action_character_ids explicitly and empty-binding shots must never
+                # omit the explicit visual-subject contract.
+                shot["action_character_ids"] = list(raw_character_ids)
+            else:
+                raise ValueError(
+                    "Cinematic shot must declare action_character_ids explicitly; Python will not infer depicted characters from action text."
+                )
+        raw_action_character_ids = self._list(shot.get("action_character_ids", []))
+        if raw_action_character_ids and self._character_names_by_id:
+            unknown_action_ids = [cid for cid in raw_action_character_ids if cid not in self._character_names_by_id]
+            if unknown_action_ids:
+                raise ValueError(
+                    "Cinematic shot contains unknown action_character_ids: " + ", ".join(unknown_action_ids)
+                )
+        if set(raw_action_character_ids) != set(raw_character_ids):
+            raise ValueError(
+                f"Cinematic shot action_character_ids {raw_action_character_ids!r} must equal character_ids "
+                f"{raw_character_ids!r}; action and visible-subject bindings conflict."
+            )
         shot_characters = self._list(shot.get("characters", []))
         if not shot_characters:
             shot_characters = [
@@ -814,6 +863,9 @@ class CinematicCompiler:
             "character_ids":
                 compiled_character_ids,
 
+            "action_character_ids":
+                list(raw_action_character_ids),
+
             "location":
                 location,
 
@@ -822,7 +874,9 @@ class CinematicCompiler:
                     shot.get(
                         "action"
                     ),
-                    self._string(
+                    self.ENVIRONMENT_ONLY_ACTION
+                    if not raw_character_ids
+                    else self._string(
                         scene.get(
                             "scene_objective"
                         )
@@ -895,7 +949,9 @@ class CinematicCompiler:
                     shot.get(
                         "visual_prompt"
                     ),
-                    self._string(
+                    self.ENVIRONMENT_ONLY_PROMPT
+                    if not raw_character_ids
+                    else self._string(
                         scene.get(
                             "description"
                         )
@@ -1114,12 +1170,18 @@ class CinematicCompiler:
                 DIRECTOR_SHOTS_PER_SCENE
             )
 
-            scene_shots = list(
+            supplied_scene_shots = list(
                 grouped.get(
                     scene_id,
                     [],
-                )[:shot_count]
+                )
             )
+            if len(supplied_scene_shots) > shot_count:
+                raise ValueError(
+                    f"Scene {scene_id} supplied {len(supplied_scene_shots)} shots; expected exactly {shot_count}. "
+                    "Excess shots must be rejected rather than silently truncated."
+                )
+            scene_shots = list(supplied_scene_shots)
 
             missing = (
                 shot_count

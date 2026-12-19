@@ -74,6 +74,7 @@ class Shot:
 
     characters: list[str] = field(default_factory=list)
     character_ids: list[str] = field(default_factory=list)
+    action_character_ids: list[str] = field(default_factory=list)
 
     location: str = ""
     time_of_day: str = ""
@@ -278,6 +279,10 @@ class Shot:
         self.character_ids = _string_list(
             self.character_ids,
             "character_ids",
+        )
+        self.action_character_ids = _string_list(
+            self.action_character_ids,
+            "action_character_ids",
         )
         self.reference_images = _string_list(
             self.reference_images,
@@ -695,6 +700,7 @@ class Shot:
             "duration_seconds": self.duration_seconds,
             "characters": self.characters,
             "character_ids": self.character_ids,
+            "action_character_ids": self.action_character_ids,
             "location": self.location,
             "time_of_day": self.time_of_day,
             "weather": self.weather,
