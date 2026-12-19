@@ -101,6 +101,8 @@ class Shot:
 
     negative_prompt: str = ""
     continuity_notes: str = ""
+    continuity_character_ids: list[str] = field(default_factory=list)
+    continuity_environment_refs: list[str] = field(default_factory=list)
 
     seed: Optional[int] = None
     shot_uid: Optional[str] = None
@@ -283,6 +285,14 @@ class Shot:
         self.action_character_ids = _string_list(
             self.action_character_ids,
             "action_character_ids",
+        )
+        self.continuity_character_ids = _string_list(
+            self.continuity_character_ids,
+            "continuity_character_ids",
+        )
+        self.continuity_environment_refs = _string_list(
+            self.continuity_environment_refs,
+            "continuity_environment_refs",
         )
         self.reference_images = _string_list(
             self.reference_images,
@@ -719,6 +729,8 @@ class Shot:
             "non_diegetic_music": self.non_diegetic_music,
             "negative_prompt": self.negative_prompt,
             "continuity_notes": self.continuity_notes,
+            "continuity_character_ids": self.continuity_character_ids,
+            "continuity_environment_refs": self.continuity_environment_refs,
             "seed": self.seed,
             "shot_uid": self.shot_uid,
             "semantic_content_digest": self.semantic_content_digest,

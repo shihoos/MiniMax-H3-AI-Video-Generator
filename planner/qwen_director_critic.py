@@ -168,8 +168,10 @@ class QwenDirectorCriticMixin:
         patchable_fields = {
             "action", "camera_shot", "camera_movement", "lens_and_depth_of_field",
             "composition_notes", "mood", "visual_prompt", "overall_soundscape", "non_diegetic_music",
+            "continuity_notes",
         }
-        patchable_list_fields = {"action_character_ids", "character_ids", "characters"}
+        patchable_list_fields = {"action_character_ids", "character_ids", "continuity_character_ids", "continuity_environment_refs"}
+        patchable_state_fields = {"continuity_start_state", "continuity_end_state"}
         referenced_patch_shots = {
             sid
             for item in [*verified_findings, *verified_shot_findings]
@@ -219,10 +221,44 @@ class QwenDirectorCriticMixin:
                             continue
                         if scene_presence_ids is not None and any(cid not in scene_presence_ids for cid in value):
                             continue
+                    if field in {"continuity_character_ids"}:
+                        if roster_ids and any(cid not in roster_ids for cid in value):
+                            continue
                     current_list = [str(v).strip() for v in (current_shot.get(field, []) or []) if str(v).strip()]
                     provided_lists[field] = value
                     if value != current_list:
                         changed[field] = value
+                elif field in patchable_state_fields:
+                    if not isinstance(raw_value, dict):
+                        continue
+                    allowed_state_keys = {
+                        "location", "lighting", "environment", "props", "camera_side",
+                        "state_description", "environment_state_description", "character_ids",
+                    }
+                    if not set(raw_value).issubset(allowed_state_keys):
+                        continue
+                    normalized_state = {}
+                    valid_state = True
+                    for state_key, state_value in raw_value.items():
+                        if state_key == "props":
+                            if not isinstance(state_value, list) or not all(isinstance(v, str) and v.strip() for v in state_value):
+                                valid_state = False
+                                break
+                            normalized_state[state_key] = [v.strip() for v in state_value]
+                        elif state_key == "character_ids":
+                            if not isinstance(state_value, list) or not all(isinstance(v, str) and v.strip() for v in state_value):
+                                valid_state = False
+                                break
+                            normalized_state[state_key] = [v.strip() for v in state_value]
+                        else:
+                            if not isinstance(state_value, str):
+                                valid_state = False
+                                break
+                            normalized_state[state_key] = state_value.strip()
+                    if not valid_state:
+                        continue
+                    if normalized_state != (current_shot.get(field, {}) or {}):
+                        changed[field] = normalized_state
             if changed:
                 for field, value in provided_lists.items():
                     if field not in changed and field in {"character_ids", "action_character_ids"}:
@@ -237,6 +273,40 @@ class QwenDirectorCriticMixin:
             final_action_ids = [str(v) for v in changed.get("action_character_ids", current_action_ids or [])]
             if set(final_character_ids) != set(final_action_ids):
                 # The visual-subject contract must remain consistent after the patch.
+                continue
+            final_character_set = set(final_character_ids)
+            final_continuity_notes = str(changed.get("continuity_notes", current_shot.get("continuity_notes", "") or "")).strip()
+            final_continuity_char_ids = list(changed.get(
+                "continuity_character_ids",
+                current_shot.get("continuity_character_ids", []) or [],
+            ))
+            final_env_refs = list(changed.get(
+                "continuity_environment_refs",
+                current_shot.get("continuity_environment_refs", []) or [],
+            ))
+            if final_continuity_notes:
+                continuity_chars_ok = bool(final_continuity_char_ids) and set(final_continuity_char_ids).issubset(final_character_set)
+                environment_typed = not final_continuity_char_ids and bool(final_env_refs)
+                if not (continuity_chars_ok or environment_typed):
+                    continue
+            invalid_continuity = False
+            for state_field in patchable_state_fields:
+                if state_field not in changed:
+                    continue
+                state_value = changed[state_field]
+                state_character_ids = state_value.get("character_ids", []) or []
+                if state_character_ids:
+                    if roster_ids and any(cid not in roster_ids for cid in state_character_ids):
+                        invalid_continuity = True
+                        break
+                    if not set(state_character_ids).issubset(final_character_set):
+                        invalid_continuity = True
+                        break
+                state_description = str(state_value.get("state_description", "") or "").strip()
+                if state_description and not (state_character_ids and set(state_character_ids).issubset(final_character_set)):
+                    invalid_continuity = True
+                    break
+            if invalid_continuity:
                 continue
             filtered_patches.append({"shot_id": shot_id, "patch": changed})
         critique["shot_patches"] = filtered_patches
@@ -273,6 +343,40 @@ class QwenDirectorCriticMixin:
             ),
         }
         return critique
+
+    def verify_corrected_shots(
+        self,
+        *,
+        mode: str,
+        user_input: str,
+        plan: dict,
+        shot_ids: list[str],
+    ) -> dict:
+        """One bounded semantic verification pass over corrected shots only."""
+        if not isinstance(plan, dict) or not isinstance(shot_ids, list) or not shot_ids:
+            raise RuntimeError("Post-patch semantic verification requires affected shot IDs.")
+        wanted = {str(sid).strip() for sid in shot_ids if str(sid).strip()}
+        scenes = [scene for scene in (plan.get("scenes", []) or []) if isinstance(scene, dict)]
+        shots = [shot for shot in (plan.get("shots", []) or []) if isinstance(shot, dict)]
+        affected_shots = [shot for shot in shots if str(shot.get("shot_id", "") or "").strip() in wanted]
+        affected_scene_ids = {
+            str(shot.get("scene_id", "") or "").strip() for shot in affected_shots
+            if str(shot.get("scene_id", "") or "").strip()
+        }
+        affected_scenes = [
+            scene for scene in scenes
+            if str(scene.get("scene_id", "") or "").strip() in affected_scene_ids
+        ]
+        if not affected_shots or not affected_scenes:
+            raise RuntimeError("Post-patch semantic verification could not locate corrected shots/scenes.")
+        verification_plan = dict(plan)
+        verification_plan["scenes"] = affected_scenes
+        verification_plan["shots"] = affected_shots
+        verification_plan["_critique_verification_pass"] = True
+        result = self.critique_plan(mode=mode, user_input=user_input, plan=verification_plan)
+        if not isinstance(result, dict):
+            raise RuntimeError("Post-patch semantic verification returned no critique.")
+        return result
 
     def critique_plan(self, *, mode: str, user_input: str, plan: dict) -> dict | None:
         """Run the mandatory read-only cinematic critique with bounded scene-window fallback.
@@ -337,9 +441,21 @@ class QwenDirectorCriticMixin:
 
     SCORING AND PATCHES
     - overall_score is 1 (unusable) to 10 (no defects). status is "review" iff any typed finding exists.
-    - Add a shot_patch only for a typed finding referencing that shot_id. Patch only action, camera_shot,
-      camera_movement, lens_and_depth_of_field, composition_notes, mood, visual_prompt, overall_soundscape,
-      or non_diegetic_music. Never patch ids, characters, timing, lighting, color_temperature or continuity.
+    - Add a shot_patch only for a typed finding referencing that shot_id. Patch only action, visual_prompt,
+      action_character_ids, character_ids, continuity_notes, continuity_character_ids,
+      continuity_environment_refs, continuity_start_state, continuity_end_state, camera_shot,
+      camera_movement, lens_and_depth_of_field, composition_notes, mood, overall_soundscape, or
+      non_diegetic_music.
+    - character_ids and action_character_ids may be changed only together, using stable IDs authorized in
+      the shot's scene presence. `characters` is display-only and is derived by Python from stable IDs;
+      never patch `characters` independently. Do not patch scene_id, shot_id, timing, lighting,
+      color_temperature or production fields.
+    - Continuity patches must be typed: character-specific continuity_notes require non-empty
+      continuity_character_ids that are a subset of the shot's visible character_ids; character-specific
+      continuity state_description requires non-empty state character_ids that are a subset of visible
+      character_ids. Environment/object continuity uses environment_state_description and/or explicit
+      continuity_environment_refs. Never leave untyped character prose in continuity_notes or
+      state_description for an empty-character shot.
       Never return an identical patch. Return empty arrays when no concrete defect exists.
     """.strip()
 
@@ -542,7 +658,37 @@ class QwenDirectorCriticMixin:
                                         "action": {"type": "string"},
                                         "character_ids": {"type": "array", "items": {"type": "string"}},
                                         "action_character_ids": {"type": "array", "items": {"type": "string"}},
-                                        "characters": {"type": "array", "items": {"type": "string"}},
+                                        "continuity_notes": {"type": "string"},
+                                        "continuity_character_ids": {"type": "array", "items": {"type": "string"}},
+                                        "continuity_environment_refs": {"type": "array", "items": {"type": "string"}},
+                                        "continuity_start_state": {
+                                            "type": "object",
+                                            "properties": {
+                                                "location": {"type": "string"},
+                                                "lighting": {"type": "string"},
+                                                "environment": {"type": "string"},
+                                                "props": {"type": "array", "items": {"type": "string"}},
+                                                "camera_side": {"type": "string"},
+                                                "state_description": {"type": "string"},
+                                                "environment_state_description": {"type": "string"},
+                                                "character_ids": {"type": "array", "items": {"type": "string"}},
+                                            },
+                                            "additionalProperties": False,
+                                        },
+                                        "continuity_end_state": {
+                                            "type": "object",
+                                            "properties": {
+                                                "location": {"type": "string"},
+                                                "lighting": {"type": "string"},
+                                                "environment": {"type": "string"},
+                                                "props": {"type": "array", "items": {"type": "string"}},
+                                                "camera_side": {"type": "string"},
+                                                "state_description": {"type": "string"},
+                                                "environment_state_description": {"type": "string"},
+                                                "character_ids": {"type": "array", "items": {"type": "string"}},
+                                            },
+                                            "additionalProperties": False,
+                                        },
                                         "camera_shot": {"type": "string", "enum": list(CAMERA_SHOT_OPTIONS)},
                                         "camera_movement": {"type": "string", "enum": list(CAMERA_MOVEMENT_OPTIONS)},
                                         "lens_and_depth_of_field": {"type": "string"},
@@ -590,7 +736,10 @@ class QwenDirectorCriticMixin:
 
         windows: list[dict] = []
         retry_index = max(0, int(getattr(self, "_critique_retry_attempt", 0) or 0))
-        attempt_suffix = "" if retry_index == 0 else f"_retry{retry_index + 1}"
+        verification_suffix = "_verification" if bool(plan.get("_critique_verification_pass")) else ""
+        attempt_suffix = verification_suffix if verification_suffix else (
+            "" if retry_index == 0 else f"_retry{retry_index + 1}"
+        )
 
         def _run_window(scene_ids: list[str], part_number: int, parts_total: int) -> dict:
             scene_ids = [sid for sid in scene_ids if sid in scene_order]

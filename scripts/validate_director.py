@@ -6239,6 +6239,7 @@ def test_no_regex_module_in_semantic_story_planner_sources():
     mechanical_sources = (
         ROOT / "kaggle" / "bootstrap.py",
         ROOT / "pipeline" / "context_ir.py",
+        ROOT / "planner" / "qwen_director_scene.py",
         ROOT / "scripts" / "validate_project.py",
     )
     _assert(all("import re" in path.read_text(encoding="utf-8") for path in mechanical_sources),
@@ -7237,6 +7238,13 @@ def test_critic_receives_complete_h3_visual_contract_and_requires_subject_correc
                 "action": "An unoccupied archive doorway stands under cold light.",
                 "visual_prompt": "Empty archive doorway under cold light; no visible characters.",
                 "action_character_ids": [],
+                "continuity_notes": "Maintain unoccupied archive environment continuity; no visible characters.",
+                "continuity_character_ids": [],
+                "continuity_environment_refs": ["archive"],
+                "continuity_start_state": {
+                    "location": "archive",
+                    "environment_state_description": "The unoccupied archive doorway stands quiet.",
+                },
             },
         }],
     }
@@ -7309,8 +7317,12 @@ def test_critic_receives_complete_h3_visual_contract_and_requires_subject_correc
     applied = ProductionOrchestrator._apply_director_critic_patches(applied_plan, conflict_critique)
     shot = applied["shots"][0]
     _assert("Ines" not in shot["action"] and shot["action_character_ids"] == []
-            and "ines" not in shot["visual_prompt"].casefold(),
-            f"critic subject correction must apply cleanly: {shot!r}")
+            and "ines" not in shot["visual_prompt"].casefold()
+            and "ines" not in str(shot.get("continuity_notes", "")).casefold()
+            and "ines" not in str(shot.get("continuity_start_state", {})).casefold(),
+            f"critic subject+continuity correction must apply cleanly: {shot!r}")
+    _assert("Never patch ids, characters, timing, lighting, color_temperature or continuity." not in captured["system"],
+            "critic prompt must not contradict its typed continuity/ID patch permissions")
 
 
 def test_orchestrator_enforces_degraded_production_gate_and_director_propagates_flag():
@@ -7645,6 +7657,204 @@ def test_malformed_lena_blueprint_bounded_repair_adds_missing_records_and_fixes_
     _assert({item["entity_id"] for item in repaired_plan.entity_registry} >= {
         "ent_missing_station", "ent_missing_beacon",
     }, "Qwen-authored missing entity records must be retained in repaired registry")
+
+
+
+def test_context_ir_blocks_untyped_and_empty_typed_continuity_leaks():
+    from pipeline.context_ir import H3ContextIRCompiler
+    plan = {
+        "story": "The archive waits.",
+        "characters": [{"character_id": "char_001", "name": "Ines Vale", "aliases": ["Ines"]}],
+    }
+    shot = _context_ir_shot(
+        continuity_start_state={
+            "character_ids": [],
+            "state_description": "Ines Vale is standing beside the archive door.",
+            "location": "archive",
+        },
+        continuity_notes="Keep Ines Vale visible beside the archive door.",
+    )
+    ctx = H3ContextIRCompiler().compile(plan, shot)
+    for field in ("retention_analysis", "detailed_description", "context_ir_input"):
+        text = str(ctx.get(field, "")).casefold()
+        _assert("ines" not in text,
+                f"explicitly empty character_ids must not authorize character continuity prose in {field}: {ctx.get(field)!r}")
+    _assert("archive" in str(ctx["retention_analysis"]).casefold(),
+            "environment continuity must be preserved when character continuity is filtered")
+    untyped_notes = _context_ir_shot(
+        continuity_notes="Keep Ines Vale visible beside the archive door."
+    )
+    ctx2 = H3ContextIRCompiler().compile(plan, untyped_notes)
+    _assert("ines" not in str(ctx2["retention_analysis"]).casefold()
+            and "ines" not in str(ctx2["context_ir_input"]).casefold(),
+            "untyped continuity_notes must not leak character prose into H3 retention/prompt")
+    env_typed = _context_ir_shot(
+        continuity_notes="Maintain the unoccupied archive doorway and cold light.",
+        continuity_character_ids=[],
+        continuity_environment_refs=["archive"],
+    )
+    ctx3 = H3ContextIRCompiler().compile(plan, env_typed)
+    _assert("unoccupied archive doorway" in str(ctx3["retention_analysis"]).casefold(),
+            "explicitly typed environment continuity must remain available")
+    authorized_state = _context_ir_shot(
+        character_ids=["char_001"], characters=["Ines Vale"], action_character_ids=["char_001"],
+        action="Ines Vale waits by the archive door.",
+        visual_prompt="Ines Vale waits by the archive door.",
+        continuity_start_state={
+            "character_ids": ["char_001"], "state_description": "Ines Vale waits by the archive door.",
+            "location": "archive",
+        },
+        continuity_notes="Keep Ines Vale beside the archive door.",
+        continuity_character_ids=["char_001"],
+    )
+    ctx4 = H3ContextIRCompiler().compile(plan, authorized_state)
+    _assert("ines vale waits by the archive door" in str(ctx4["retention_analysis"]).casefold()
+            and "keep ines vale" in str(ctx4["retention_analysis"]).casefold(),
+            "authorized typed character continuity must be preserved for a visible character")
+
+
+def test_orchestrator_post_patch_verification_is_bounded_and_fails_on_remaining_conflict():
+    from pipeline.production_orchestrator import ProductionOrchestrator
+    from planner.qwen_director_critic import CRITIC_QUALITY_DIMENSIONS
+    plan = {
+        "shots": [{"shot_id": "scene_001_shot_001", "scene_id": "scene_001"}],
+        "scenes": [{"scene_id": "scene_001"}],
+        "director_critique_applied": [{"shot_id": "scene_001_shot_001", "field": "continuity_notes"}],
+    }
+    critique = {
+        "findings": [],
+        "shot_findings": [{
+            "shot_id": "scene_001_shot_001", "finding_code": "SUBJECT_VISIBILITY_CONFLICT",
+            "severity": "error", "story_evidence": "", "plan_evidence": "",
+            "explanation": "continuity conflict",
+        }],
+        "shot_patches": [{
+            "shot_id": "scene_001_shot_001",
+            "patch": {
+                "continuity_notes": "Unoccupied environment continuity.",
+                "continuity_character_ids": [],
+                "continuity_environment_refs": ["archive"],
+            },
+        }],
+    }
+    class VerifyDirector:
+        def __init__(self, responses):
+            self.calls = []
+            self.responses = list(responses)
+        def verify_corrected_shots(self, **kwargs):
+            self.calls.append(kwargs)
+            return self.responses.pop(0)
+    clean = {"findings": [], "shot_findings": [],
+             "critique_coverage": {"coverage_verified": True,
+                                   "quality_dimensions": list(CRITIC_QUALITY_DIMENSIONS)}}
+    orchestrator = ProductionOrchestrator.__new__(ProductionOrchestrator)
+    orchestrator.director = VerifyDirector([clean])
+    result = orchestrator._verify_corrected_critic_shots(
+        mode="ai_story", user_input="story", plan=plan, critique=critique,
+    )
+    _assert(result == clean and len(orchestrator.director.calls) == 1
+            and orchestrator.director.calls[0]["shot_ids"] == ["scene_001_shot_001"],
+            f"post-patch verification must make exactly one bounded targeted request: {orchestrator.director.calls!r}")
+    _assert(plan.get("director_critique_verification") == clean,
+            "verification result must be attached to the plan")
+    remaining = {
+        "findings": [],
+        "shot_findings": [{
+            "shot_id": "scene_001_shot_001", "finding_code": "SUBJECT_VISIBILITY_CONFLICT",
+            "severity": "error", "story_evidence": "", "plan_evidence": "",
+            "explanation": "contradiction remains",
+        }],
+        "shot_patches": [],
+    }
+    orchestrator2 = ProductionOrchestrator.__new__(ProductionOrchestrator)
+    orchestrator2.director = VerifyDirector([remaining])
+    try:
+        orchestrator2._verify_corrected_critic_shots(
+            mode="ai_story", user_input="story", plan=dict(plan), critique=critique,
+        )
+    except RuntimeError as exc:
+        _assert("Post-patch semantic verification found remaining SUBJECT_VISIBILITY_CONFLICT" in str(exc)
+                and len(orchestrator2.director.calls) == 1,
+                f"remaining contradiction after bounded verification must stop production: {exc}")
+    else:
+        raise AssertionError("remaining post-patch subject conflict must fail production")
+
+
+def test_critic_patch_permissions_include_typed_continuity_and_derive_characters():
+    import copy
+    from pipeline.production_orchestrator import ProductionOrchestrator
+    from planner.qwen_director import QwenDirector
+    plan = {
+        "characters": [
+            {"character_id": "char_001", "name": "Ines Vale"},
+            {"character_id": "char_002", "name": "Tomas Vale"},
+        ],
+        "scenes": [{"scene_id": "scene_001", "character_ids": ["char_001", "char_002"]}],
+        "shots": [{
+            "shot_id": "scene_001_shot_001", "scene_id": "scene_001",
+            "characters": [], "character_ids": [], "action_character_ids": [],
+            "action": "An empty archive.", "visual_prompt": "Empty archive.",
+            "continuity_notes": "Keep Ines Vale visible.",
+            "continuity_start_state": {"state_description": "Ines Vale waits."},
+            "camera_shot": "wide", "camera_movement": "static",
+            "lighting": "cold light", "location": "archive",
+        }],
+    }
+    critique = {
+        "overall_score": 4, "status": "review",
+        "findings": [],
+        "shot_findings": [{
+            "shot_id": "scene_001_shot_001", "finding_code": "SUBJECT_VISIBILITY_CONFLICT",
+            "severity": "error", "story_evidence": "", "plan_evidence": "",
+            "finding": "Continuity mentions an invisible character.",
+        }],
+        "shot_patches": [{
+            "shot_id": "scene_001_shot_001",
+            "patch": {
+                "character_ids": ["char_001"],
+                "action_character_ids": ["char_001"],
+                "action": "Ines Vale stands in the archive.",
+                "visual_prompt": "Ines Vale stands in the archive under cold light.",
+                "continuity_notes": "Keep Ines Vale in the archive.",
+                "continuity_character_ids": ["char_001"],
+                "continuity_start_state": {
+                    "location": "archive",
+                    "character_ids": ["char_001"],
+                    "state_description": "Ines Vale waits in the archive.",
+                },
+            },
+        }],
+    }
+    director = QwenDirector.__new__(QwenDirector)
+    reconciled = director._reconcile_critique(copy.deepcopy(critique), plan)
+    patch = reconciled["shot_patches"][0]["patch"]
+    _assert(patch.get("character_ids") == ["char_001"]
+            and patch.get("action_character_ids") == ["char_001"]
+            and patch.get("continuity_character_ids") == ["char_001"]
+            and "continuity_start_state" in patch,
+            f"typed continuity and ID patches must survive reconciliation: {reconciled!r}")
+    _assert("characters" not in patch,
+            "critic patches must not directly author display characters")
+    applied = ProductionOrchestrator._apply_director_critic_patches(copy.deepcopy(plan), reconciled)
+    shot = applied["shots"][0]
+    _assert(shot["character_ids"] == ["char_001"] and shot["action_character_ids"] == ["char_001"]
+            and shot["characters"] == ["Ines Vale"],
+            f"characters must be derived from patched stable IDs: {shot!r}")
+    # A continuity patch that leaves untyped character prose with empty IDs must be rejected.
+    bad = copy.deepcopy(critique)
+    bad["shot_patches"][0]["patch"] = {
+        "action": "Unoccupied archive.",
+        "visual_prompt": "Unoccupied archive under cold light.",
+        "continuity_notes": "Keep Ines Vale visible.",
+        "continuity_character_ids": [],
+        "continuity_environment_refs": [],
+    }
+    reconciled_bad = director._reconcile_critique(copy.deepcopy(bad), plan)
+    _assert(not reconciled_bad["shot_patches"],
+            f"untyped character continuity patch must be rejected: {reconciled_bad['shot_patches']!r}")
+    raw_source = (ROOT / "planner" / "qwen_director_critic.py").read_text(encoding="utf-8")
+    _assert("Never patch ids, characters, timing, lighting, color_temperature or continuity." not in raw_source,
+            "critic prompt must not contradict typed ID/continuity repair permissions")
 
 
 def main():

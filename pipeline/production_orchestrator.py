@@ -71,7 +71,7 @@ class ProductionOrchestrator:
 
     @staticmethod
     def _apply_director_critic_patches(plan: dict, critique: dict) -> dict:
-        """Apply only verified Qwen critic patches, preserving the visual-subject contract."""
+        """Apply only verified Qwen critic patches, preserving stable-ID contracts."""
         if not isinstance(plan, dict) or not isinstance(critique, dict):
             return plan
         allowed = {
@@ -84,15 +84,21 @@ class ProductionOrchestrator:
             "visual_prompt",
             "overall_soundscape",
             "non_diegetic_music",
+            "continuity_notes",
         }
-        allowed_lists = {"action_character_ids", "character_ids", "characters"}
+        allowed_lists = {
+            "action_character_ids", "character_ids",
+            "continuity_character_ids", "continuity_environment_refs",
+        }
+        allowed_states = {"continuity_start_state", "continuity_end_state"}
         shots = {str(s.get("shot_id", "")).strip(): s for s in plan.get("shots", []) or [] if isinstance(s, dict)}
         original_framing = {sid: str(s.get("camera_shot", "") or "") for sid, s in shots.items()}
-        roster_ids = {
-            str(item.get("character_id", "") or "").strip()
+        roster_by_id = {
+            str(item.get("character_id", "") or "").strip(): str(item.get("name", "") or "").strip()
             for item in (plan.get("characters", []) or [])
             if isinstance(item, dict) and str(item.get("character_id", "") or "").strip()
         }
+        roster_ids = set(roster_by_id)
         scene_by_id = {
             str(item.get("scene_id", "") or "").strip(): item
             for item in (plan.get("scenes", []) or [])
@@ -108,43 +114,110 @@ class ProductionOrchestrator:
                 patch = item.get("patch", {})
                 if shot is None or not isinstance(patch, dict):
                     continue
+                scene_id = str(shot.get("scene_id", "") or "").strip()
+                scene = scene_by_id.get(scene_id, {})
+                scene_presence_ids = None
+                if isinstance(scene, dict) and "character_ids" in scene:
+                    scene_presence_ids = {
+                        str(v).strip() for v in (scene.get("character_ids", []) or []) if str(v or "").strip()
+                    }
                 updates = {}
+                valid = True
                 for key, value in patch.items():
-                    if key in allowed and isinstance(value, str) and value.strip():
+                    if key in allowed and isinstance(value, str):
                         updates[key] = value.strip()
                     elif key in allowed_lists and isinstance(value, list):
                         if not all(isinstance(v, str) and v.strip() for v in value):
-                            continue
+                            valid = False
+                            break
                         normalized = [v.strip() for v in value]
                         if len(set(normalized)) != len(normalized):
-                            continue
+                            valid = False
+                            break
                         if key in {"character_ids", "action_character_ids"}:
                             if roster_ids and any(cid not in roster_ids for cid in normalized):
-                                continue
-                            scene_id = str(shot.get("scene_id", "") or "").strip()
-                            scene = scene_by_id.get(scene_id, {})
-                            if isinstance(scene, dict) and "character_ids" in scene:
-                                scene_ids = {
-                                    str(v).strip() for v in (scene.get("character_ids", []) or [])
-                                    if str(v or "").strip()
-                                }
-                                if any(cid not in scene_ids for cid in normalized):
-                                    continue
+                                valid = False
+                                break
+                            if scene_presence_ids is not None and any(cid not in scene_presence_ids for cid in normalized):
+                                valid = False
+                                break
+                        if key == "continuity_character_ids" and roster_ids and any(cid not in roster_ids for cid in normalized):
+                            valid = False
+                            break
                         updates[key] = normalized
-                if not updates:
+                    elif key in allowed_states and isinstance(value, dict):
+                        allowed_state_keys = {
+                            "location", "lighting", "environment", "props", "camera_side",
+                            "state_description", "environment_state_description", "character_ids",
+                        }
+                        if not set(value).issubset(allowed_state_keys):
+                            valid = False
+                            break
+                        state_norm = {}
+                        for state_key, state_value in value.items():
+                            if state_key in {"props", "character_ids"}:
+                                if not isinstance(state_value, list) or not all(isinstance(v, str) and v.strip() for v in state_value):
+                                    valid = False
+                                    break
+                                state_norm[state_key] = [v.strip() for v in state_value]
+                            else:
+                                if not isinstance(state_value, str):
+                                    valid = False
+                                    break
+                                state_norm[state_key] = state_value.strip()
+                        if not valid:
+                            break
+                        updates[key] = state_norm
+                if not valid or not updates:
                     continue
                 trial_character_ids = list(updates.get("character_ids", shot.get("character_ids", []) or []))
-                trial_action_ids = list(updates.get("action_character_ids", shot.get("action_character_ids", []) or []))
+                current_action_ids = shot.get("action_character_ids")
+                if current_action_ids is None and trial_character_ids and "action_character_ids" not in updates:
+                    current_action_ids = list(trial_character_ids)
+                trial_action_ids = list(updates.get("action_character_ids", current_action_ids or []))
                 if set(trial_character_ids) != set(trial_action_ids):
-                    # A critic patch may not leave action_character_ids inconsistent
-                    # with the shot's authorized visible character_ids.
+                    continue
+                final_character_set = set(trial_character_ids)
+                final_notes = str(updates.get("continuity_notes", shot.get("continuity_notes", "") or "")).strip()
+                final_cont_chars = list(updates.get(
+                    "continuity_character_ids", shot.get("continuity_character_ids", []) or [],
+                ))
+                final_env_refs = list(updates.get(
+                    "continuity_environment_refs", shot.get("continuity_environment_refs", []) or [],
+                ))
+                if final_notes:
+                    chars_ok = bool(final_cont_chars) and set(final_cont_chars).issubset(final_character_set)
+                    env_typed = not final_cont_chars and bool(final_env_refs)
+                    if not (chars_ok or env_typed):
+                        continue
+                invalid_continuity = False
+                for state_key in allowed_states:
+                    if state_key not in updates:
+                        continue
+                    state_value = updates[state_key]
+                    state_ids = state_value.get("character_ids", []) or []
+                    if state_ids and not set(state_ids).issubset(final_character_set):
+                        invalid_continuity = True
+                        break
+                    state_description = str(state_value.get("state_description", "") or "").strip()
+                    if state_description and not (state_ids and set(state_ids).issubset(final_character_set)):
+                        invalid_continuity = True
+                        break
+                if invalid_continuity:
                     continue
                 for key, value in updates.items():
-                    current = shot.get(key, [] if key in allowed_lists else "")
+                    current = shot.get(key, {} if key in allowed_states else ([] if key in allowed_lists else ""))
                     if current == value:
                         continue
-                    shot[key] = list(value) if key in allowed_lists else value
+                    shot[key] = deepcopy(value)
                     applied.append({"shot_id": shot["shot_id"], "field": key})
+                if "character_ids" in updates:
+                    derived_names = [
+                        roster_by_id.get(cid, cid) for cid in updates["character_ids"]
+                    ]
+                    if shot.get("characters", []) != derived_names:
+                        shot["characters"] = derived_names
+                        applied.append({"shot_id": shot["shot_id"], "field": "characters"})
         applied = ProductionOrchestrator._revert_critic_framing_regressions(plan, applied, original_framing)
         plan["director_critique_applied"] = applied
         return plan
@@ -202,7 +275,11 @@ class ProductionOrchestrator:
             and isinstance(item.get("patch"), dict)
             and any(
                 key in item["patch"]
-                for key in ("action", "visual_prompt", "action_character_ids", "character_ids", "characters")
+                for key in (
+                    "action", "visual_prompt", "action_character_ids", "character_ids",
+                    "continuity_notes", "continuity_character_ids", "continuity_environment_refs",
+                    "continuity_start_state", "continuity_end_state",
+                )
             )
         }
         uncorrected = sorted(conflict_shots - patched_shots)
@@ -211,6 +288,76 @@ class ProductionOrchestrator:
                 "Director critic reported SUBJECT_VISIBILITY_CONFLICT without a bounded Qwen correction "
                 f"shot_patch for shot(s): {uncorrected}"
             )
+
+    SUBJECT_PATCH_FIELDS = frozenset({
+        "action", "visual_prompt", "action_character_ids", "character_ids",
+        "continuity_notes", "continuity_character_ids", "continuity_environment_refs",
+        "continuity_start_state", "continuity_end_state",
+    })
+
+    def _verify_corrected_critic_shots(
+        self,
+        *,
+        mode: str,
+        user_input: str,
+        plan: dict,
+        critique: dict,
+    ) -> dict | None:
+        """One bounded Qwen verification pass after subject/continuity corrections."""
+        subject_codes = {"SUBJECT_VISIBILITY_CONFLICT"}
+        conflict_shot_ids = set()
+        for finding in [
+            *(critique.get("findings", []) or []),
+            *(critique.get("shot_findings", []) or []),
+        ]:
+            if isinstance(finding, dict) and str(finding.get("finding_code", "") or "").strip() in subject_codes:
+                sid = str(finding.get("shot_id", "") or "").strip()
+                if sid:
+                    conflict_shot_ids.add(sid)
+                for value in finding.get("shot_ids", []) or []:
+                    if str(value or "").strip():
+                        conflict_shot_ids.add(str(value).strip())
+        corrected_shot_ids = {
+            str(item.get("shot_id", "") or "").strip()
+            for item in (plan.get("director_critique_applied", []) or [])
+            if isinstance(item, dict)
+            and str(item.get("field", "") or "").strip() in self.SUBJECT_PATCH_FIELDS
+        }
+        corrected_shot_ids |= conflict_shot_ids
+        if not corrected_shot_ids:
+            return None
+        verify_method = getattr(self.director, "verify_corrected_shots", None)
+        if callable(verify_method):
+            verification = verify_method(
+                mode=mode,
+                user_input=user_input,
+                plan=plan,
+                shot_ids=sorted(corrected_shot_ids),
+            )
+        else:
+            verification = self._mandatory_director_critique(
+                mode=mode,
+                user_input=user_input,
+                plan=plan,
+            )
+        if not isinstance(verification, dict):
+            raise RuntimeError("Post-patch semantic verification returned no critique.")
+        plan["director_critique_verification"] = verification
+        remaining_conflicts = [
+            finding
+            for finding in [
+                *(verification.get("findings", []) or []),
+                *(verification.get("shot_findings", []) or []),
+            ]
+            if isinstance(finding, dict)
+            and str(finding.get("finding_code", "") or "").strip() in subject_codes
+        ]
+        if remaining_conflicts:
+            raise RuntimeError(
+                "Post-patch semantic verification found remaining SUBJECT_VISIBILITY_CONFLICT "
+                f"for shot(s): {sorted(corrected_shot_ids)}"
+            )
+        return verification
 
     @staticmethod
     def _framing_errors(plan: dict) -> list[str]:
@@ -1803,14 +1950,19 @@ class ProductionOrchestrator:
                 # identical plan or mutate compiler-derived fields needlessly.
                 if plan.get("director_critique_applied"):
                     from planner.cinematic_compiler import CinematicCompiler
-                    plan["shots"] = CinematicCompiler(
-                        character_names={
-                            str(c.get("name", "")).strip()
-                            for c in plan.get("characters", []) or []
-                            if isinstance(c, dict) and str(c.get("name", "")).strip()
-                        },
-                        characters=[c for c in (plan.get("characters", []) or []) if isinstance(c, dict)],
-                    ).compile_all(plan.get("scenes", []) or [], plan.get("shots", []) or [])
+                    try:
+                        plan["shots"] = CinematicCompiler(
+                            character_names={
+                                str(c.get("name", "")).strip()
+                                for c in plan.get("characters", []) or []
+                                if isinstance(c, dict) and str(c.get("name", "")).strip()
+                            },
+                            characters=[c for c in (plan.get("characters", []) or []) if isinstance(c, dict)],
+                        ).compile_all(plan.get("scenes", []) or [], plan.get("shots", []) or [])
+                    except Exception:
+                        plan["shots"] = pre_critic_shots
+                        plan["director_critique_applied"] = []
+                        raise
                     framing_errors = self._framing_errors(plan)
                     if framing_errors:
                         plan["shots"] = pre_critic_shots
@@ -1819,6 +1971,16 @@ class ProductionOrchestrator:
                             "critic patches reverted; they broke the cinematic coverage contract: "
                             + "; ".join(framing_errors[:3])
                         )
+
+                # One bounded Qwen verification pass for corrected subject/continuity
+                # shots. If a visual-presence contradiction remains, fail closed before
+                # any downstream production/H3 acceptance.
+                self._verify_corrected_critic_shots(
+                    mode=mode,
+                    user_input=user_input,
+                    plan=plan,
+                    critique=critique,
+                )
 
                 # This finalizer is independent of the optional critic. It runs after the full
                 # Director pass and captures the actual run, including every model-call trace.

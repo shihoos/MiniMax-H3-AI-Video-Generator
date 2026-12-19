@@ -550,32 +550,18 @@ class H3ContextIRCompiler:
         shot: dict[str, Any],
         continuity: Any,
     ) -> list[tuple[str, str]]:
-        """Return safe environment/object continuity entries for this shot.
+        """Return typed, visibility-validated continuity entries for this shot.
 
-        Typed continuity character_ids are checked against the shot's authorized
-        visible character IDs. Character-specific state_description is omitted
-        whenever it references unauthorized characters or when an empty-binding
-        shot has no explicit typed empty character reference.
+        Character-specific state_description requires a non-empty typed
+        character_ids list whose identities are all authorized visible IDs for
+        this shot. An empty/missing character_ids never authorizes character
+        prose. Environment/object continuity uses typed environment fields and
+        environment_state_description.
         """
         if not isinstance(continuity, dict):
             return []
         visible_keys = cls._visible_identity_keys(plan, shot)
         entries: list[tuple[str, Any]] = []
-        state_description = cls._clean(continuity.get("state_description"))
-        state_refs = None
-        for key in ("character_ids", "present_character_ids"):
-            if isinstance(continuity.get(key), list):
-                state_refs = continuity.get(key)
-                break
-        include_state = bool(state_description)
-        if include_state:
-            if not visible_keys:
-                include_state = bool(state_refs is not None and len(state_refs) == 0)
-            elif state_refs is not None:
-                state_keys: set[str] = set()
-                for ref in state_refs:
-                    state_keys |= cls._character_identity_keys(plan, ref)
-                include_state = state_keys.issubset(visible_keys)
         for key, label in (
             ("location", "location"),
             ("lighting", "lighting"),
@@ -585,9 +571,42 @@ class H3ContextIRCompiler:
             value = cls._clean(continuity.get(key))
             if value:
                 entries.append((label, value))
-        if include_state:
-            entries.append(("state", state_description))
+        environment_state = cls._clean(continuity.get("environment_state_description"))
+        if environment_state:
+            entries.append(("environment state", environment_state))
+        state_description = cls._clean(continuity.get("state_description"))
+        if state_description:
+            state_refs = continuity.get("character_ids")
+            if isinstance(state_refs, list) and len(state_refs) > 0 and visible_keys:
+                state_keys: set[str] = set()
+                for ref in state_refs:
+                    state_keys |= cls._character_identity_keys(plan, ref)
+                if state_keys and state_keys.issubset(visible_keys):
+                    entries.append(("state", state_description))
         return entries
+
+    @classmethod
+    def _typed_continuity_notes(cls, plan: dict[str, Any], shot: dict[str, Any]) -> str:
+        notes = cls._clean(shot.get("continuity_notes"))
+        if not notes:
+            return ""
+        visible_keys = cls._visible_identity_keys(plan, shot)
+        char_ids = shot.get("continuity_character_ids")
+        env_refs = shot.get("continuity_environment_refs")
+        if isinstance(char_ids, list) and char_ids:
+            char_keys: set[str] = set()
+            for ref in char_ids:
+                char_keys |= cls._character_identity_keys(plan, ref)
+            if visible_keys and char_keys and char_keys.issubset(visible_keys):
+                return notes
+            return ""
+        if isinstance(char_ids, list) and not char_ids:
+            if isinstance(env_refs, list) and any(cls._clean(v) for v in env_refs):
+                return notes
+            return ""
+        if isinstance(env_refs, list) and any(cls._clean(v) for v in env_refs):
+            return notes
+        return ""
 
     @classmethod
     def _retention_analysis(
@@ -607,8 +626,9 @@ class H3ContextIRCompiler:
         props = cls._list_text(continuity.get("props", [])) if isinstance(continuity, dict) else ""
         if props:
             required.append(f"Preserve required props: {props}.")
-        if cls._clean(shot.get("continuity_notes")):
-            required.append(f"Continuity notes: {cls._clean(shot.get('continuity_notes'))}.")
+        typed_notes = cls._typed_continuity_notes(plan or {}, shot)
+        if typed_notes:
+            required.append(f"Continuity notes: {typed_notes}.")
         if not required:
             required.append("Preserve established identity, wardrobe, setting, lighting, chronology, and scene-state continuity.")
         return " ".join(required)

@@ -676,6 +676,8 @@ class CinematicCompiler:
                     "non_diegetic_music": "",
                     "negative_prompt": "",
                     "continuity_notes": self.ENVIRONMENT_ONLY_CONTINUITY,
+                    "continuity_character_ids": [],
+                    "continuity_environment_refs": ["environment"],
                     "speaking_characters": [],
                     "speech_text": "",
                 }
@@ -995,6 +997,16 @@ class CinematicCompiler:
                     scene,
                     shot,
                 ),
+            "continuity_character_ids": (
+                list(shot.get("continuity_character_ids"))
+                if isinstance(shot.get("continuity_character_ids"), list)
+                else list(raw_character_ids)
+            ),
+            "continuity_environment_refs": (
+                [str(v).strip() for v in (shot.get("continuity_environment_refs") or []) if str(v).strip()]
+                if isinstance(shot.get("continuity_environment_refs"), list)
+                else ([] if raw_character_ids else ["environment"])
+            ),
 
             "speaking_characters":
                 (
