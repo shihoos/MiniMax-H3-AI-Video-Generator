@@ -17,6 +17,7 @@ from planner.story_blueprint_schema import (
     FATE_STATUSES,
     entity_registry_schema,
     normalize_surface,
+    source_fact_ledger_schema,
 )
 
 
@@ -205,6 +206,7 @@ class QwenDirectorRepairMixin:
         target_state_event_ids: list[str] | None = None,
         target_entity_ids: list[str] | None = None,
         new_entity_ids: list[str] | None = None,
+        include_source_fact_ledger: bool = False,
     ) -> dict:
         text = {"type": "string", "minLength": 1}
         ids = {"type": "array", "items": text}
@@ -353,6 +355,9 @@ class QwenDirectorRepairMixin:
                     "type": "array", "minItems": count, "maxItems": count, "items": registry_item,
                 }
             required.append("entity_registry")
+        if include_source_fact_ledger:
+            properties["source_fact_ledger"] = source_fact_ledger_schema()
+            required.append("source_fact_ledger")
         schema = {
             "type": "object", "properties": properties, "required": required,
             "additionalProperties": False,
@@ -518,6 +523,7 @@ class QwenDirectorRepairMixin:
                     if entity_id not in new_entity_ids:
                         new_entity_ids.append(entity_id)
         include_registry = bool(target_entity_ids or new_entity_ids)
+        include_source_fact_ledger = "source_fact_ledger" in codes
         registry_count = len(target_entity_ids) + len(new_entity_ids) if include_registry else 1
 
         response_format = self._patch_response_format(
@@ -531,6 +537,7 @@ class QwenDirectorRepairMixin:
             target_state_event_ids=target_event_ids,
             target_entity_ids=target_entity_ids,
             new_entity_ids=new_entity_ids,
+            include_source_fact_ledger=include_source_fact_ledger,
         )
         typed_request = {
             "issues": [str(item) for item in problem_list],
@@ -539,6 +546,7 @@ class QwenDirectorRepairMixin:
             "affected_character_ids": target_characters,
             "repair_setup_payoff_map": map_needed,
             "repair_cast_and_state_events": include_cast or include_events,
+            "repair_source_fact_ledger": include_source_fact_ledger,
             "affected_state_event_ids": target_event_ids,
             "affected_setup_payoff_ids": target_pair_ids,
             "affected_entity_ids": target_entity_ids,
@@ -554,6 +562,7 @@ class QwenDirectorRepairMixin:
                 "All on_screen_scenes must exactly match scenes whose appearances include a physical context and whose on_screen_character_ids include the character_id.",
                 "death_scene must be null unless fate_status is dead/terminated/destroyed.",
                 "For each listed new_entity_ids entry absent from entity_registry, return a complete Qwen-authored entity_registry record with that exact entity_id, canonical_name/aliases matching the display entity/actor used by its state events, grounded classification and evidence unless the state event is corrected to a valid existing registry reference.",
+                "When repair_source_fact_ledger is true, return the complete corrected source_fact_ledger array preserving fixed/optional/ambiguous certainty and exact source evidence_quote; never invent source facts or certainty.",
                 "Return the complete changed records required by the supplied JSON schema."
             ],
         }
@@ -877,6 +886,15 @@ class QwenDirectorRepairMixin:
                     raise RuntimeError(f"Repair omitted targeted entity_id(s) {missing_entities}.")
             working["entity_registry"] = old_registry
 
+        # --- Source fact ledger merge (Expand mode only) --------------------------------
+        if include_source_fact_ledger:
+            returned_ledger = patch.get("source_fact_ledger")
+            if not isinstance(returned_ledger, list):
+                raise RuntimeError("Repair omitted the required source_fact_ledger array.")
+            working["source_fact_ledger"] = copy.deepcopy(returned_ledger)
+        elif "source_fact_ledger" in patch:
+            raise RuntimeError("Repair returned source_fact_ledger without a source_fact_ledger finding.")
+
         self._last_patch_result = {
             "requested_scenes": affected,
             "returned_scenes": sorted(scene_by_number),
@@ -888,6 +906,7 @@ class QwenDirectorRepairMixin:
             "state_event_ids": target_event_ids,
             "entity_ids": target_entity_ids,
             "new_entity_ids": new_entity_ids,
+            "source_fact_ledger_repaired": include_source_fact_ledger,
         }
         if not validate:
             return working
@@ -899,6 +918,17 @@ class QwenDirectorRepairMixin:
                 mode, blueprint, user_input, source_character_names=source_character_names,
             )
         except RuntimeError as rejection:
+            from planner.qwen_director_runtime import (
+                InvalidModelJsonError, OutputSchemaInvalidError, OutputTruncatedError,
+                QwenJsonTruncated, RequestSchemaInvalidError, RequestTimeoutError,
+                StoryTruncated, TransportError,
+            )
+            if isinstance(rejection, (
+                InvalidModelJsonError, OutputSchemaInvalidError, OutputTruncatedError,
+                QwenJsonTruncated, StoryTruncated, RequestSchemaInvalidError,
+                TransportError, RequestTimeoutError,
+            )):
+                raise
             if self._accept_bookkeeping_remainder(blueprint):
                 return blueprint
             if not getattr(self, "_last_story_quality_errors", None) or blueprint is None:
@@ -930,6 +960,7 @@ class QwenDirectorRepairMixin:
                 "cast_identity", "cast_duplicate", "cast_presence", "character_fate",
                 "appearance_context", "cast_no_scenes", "cast_line", "state_event",
                 "object_custody", "missing_plot_fields", "setup_payoff_map",
+                "source_fact_ledger",
             }
             for item in current
         )

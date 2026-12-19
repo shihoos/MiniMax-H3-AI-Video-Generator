@@ -32,6 +32,7 @@ from planner.config import (
     STORY_WRITER_WORDS_PER_SCENE,
     STORY_TARGET_WORDS,
     STORY_MIN_WORDS,
+    story_scene_word_allocations,
     H3_FPS,
     H3_FRAMES_PER_SHOT,
 )
@@ -286,19 +287,9 @@ class QwenDirectorPromptMixin:
         minimum = int(STORY_MIN_WORDS)
         target = int(STORY_TARGET_WORDS)
         scene_cap = int(STORY_WRITER_WORDS_PER_SCENE)
-        base_schedule = [120, 125, 125, 130, 130, 130, 130, 130, 135, 135, 135, 135]
-        if n == len(base_schedule):
-            raw_total = sum(base_schedule)
-            scaled = [value * target / raw_total for value in base_schedule]
-            allocations = [int(value) for value in scaled]
-            remainder = target - sum(allocations)
-            order = sorted(range(n), key=lambda i: (scaled[i] - allocations[i], -i), reverse=True)
-            for index in order[:max(0, remainder)]:
-                allocations[index] += 1
-        else:
-            allocations = [target // n for _ in range(n)]
-            for index in range(target - sum(allocations)):
-                allocations[index] += 1
+        allocations = story_scene_word_allocations(n, target)
+        allocation_min = min(allocations)
+        allocation_max = max(allocations)
         scene_allocation = "; ".join(
             f"SCENE {index + 1:02d}: {words} words" for index, words in enumerate(allocations)
         )
@@ -326,7 +317,8 @@ class QwenDirectorPromptMixin:
               acceptance floor, NOT the drafting target.
             - Per-scene targets (these add up to {target}): {scene_allocation}.
             - Write one paragraph per scene. Every scene must be a developed paragraph of at least 120 words; normally aim for its printed allocation
-              (about 120-135 words). Twelve scenes at 120 words each provide a 1,440-word margin above the total floor.
+              (about {allocation_min}-{allocation_max} words across the twelve scenes, and not a flat per-scene number).
+              The twelve scene allocations sum to {target} words; the {minimum}-word acceptance floor remains a rejection boundary, not a drafting target.
             - Do not finish a scene after only a setup, one discovery or a short summary. Develop its planned event through
               2-4 connected dramatic beats and about 6-9 natural sentences. Include purposeful action, a specific complication
               or resistance, and an observable change/consequence, but vary the scene's rhythm and who drives it; do not
@@ -405,6 +397,19 @@ class QwenDirectorPromptMixin:
             )
         else:
             source_rule = "Preserve the supplied story facts, active cast, chronology and outcome; do not invent a new plot."
+        if mode == EXPAND_USER_STORY_MODE:
+            source_ledger_rule = (
+                "\n            - `source_fact_ledger`: REQUIRED for Expand mode. Return an array of source-fact records, each with unique stable `fact_id`, "
+                "category (character, relationship, setting_or_entity, chronology, decision_or_consequence, reveal_or_twist, character_outcome, must_not_contradict), "
+                "certainty (`fixed` = explicit source fact that must not be contradicted; `optional` = source detail that may be developed but not contradicted; "
+                "`ambiguous` = source detail that is unclear and must stay unresolved without invented certainty), concise `statement`, exact contiguous `evidence_quote` from the supplied source story, "
+                "and stable `character_ids`/`entity_ids` references (empty arrays when none). Every source character, relationship, location/entity, chronology fact, decision/consequence, reveal/twist, outcome and explicit must-not-contradict detail must be represented. "
+                "Python validates this ledger's shape, evidence and references only; Qwen authors every story fact."
+            )
+        else:
+            source_ledger_rule = (
+                "\n            - Do not emit `source_fact_ledger` outside Expand mode; the schema for this mode does not include it."
+            )
 
         return textwrap.dedent(f"""\
             You are the lead story architect for MiniMax H3. Design a complete causal blueprint before prose is written.
@@ -437,7 +442,7 @@ class QwenDirectorPromptMixin:
             OUTPUT CONTRACT — JSON only, exactly matching the supplied schema:
             - `cast`: identities Qwen decides need production representation: character_id, name, kind, embodiment, role, wants, pressure, voice, aliases, fate_status, death_scene, on_screen_scenes, appearances. `kind` is entity kind; `embodiment` is embodied/non_embodied/uncertain. Aliases are explicit alternate names only; never rely on first-name, surname, title or substring matching. `on_screen_scenes` must exactly match scenes where this character_id is in on_screen_character_ids; every physical scene must appear in both. `appearances` includes every physical appearance plus explicit non-physical contexts. `death_scene` is null unless fate_status is dead/terminated/destroyed. Every fate must agree with SCENES, state_events and RESOLUTION.
             - Required plot strings: logline, protagonist_goal, opposition, pressure, story_engine, reversal, climax_choice, resolution, relationships, named_entities, key_objects. Use `none` only for empty relationships/named_entities/key_objects. Every key_object must appear in a scene EVENT/state_event and affect action or state; do not infer a physical object from a pressure/resource phrase.
-            - Do NOT emit `continuity_ledger`; the application derives it after decoding.
+            - Do NOT emit `continuity_ledger`; the application derives it after decoding.{source_ledger_rule}
             - `setup_payoff_map`: each pair has unique stable `pair_id`, plant_scene, plant, payoff_scene, payoff; may be empty. Plant must be observable in its scene; payoff must reuse it in a consequential action in payoff_scene. A realization/decision pays off in the scene where reached, not later execution. Both plant and payoff wording must correspond to the referenced scene EVENT, not an adjacent/later scene. A mention, warning or repeated topic is not a payoff.
             - `protagonist`: exact canonical CAST name.
             - `entity_registry`: one record with unique stable `entity_id` for EVERY plot-relevant person, animal, embodied agent, remote system, non-present person, location, object, organization, force or consequential knowledge referenced anywhere in the plan, including places/forces such as storms/stations; do not omit plot-relevant entities. Every CAST identity must have one linked registry record whose `character_id` exactly equals its CAST `character_id`; records for entities not in CAST set `character_id` to null. Python validates this stable link and never links registry records to CAST by name or alias. Store aliases; classify from whole-story actions/relations, never from names or spelling. `location` means place/area/building/room; weather/forces like storms are `other`, not location. Do not invent objects from resource/pressure phrases. `other` is valid for clear uncommon types; `unresolved` only for genuine ambiguity. Preserve every entity, alias and state even when evidence is uncertain. Each `evidence` item is {{scene, field, quote}}: global fields `cast`, `opening`, `plot_field` use scene=0 (never an individual plot key like `reversal` as `field`); scene numbers are one-based (scene=1 is first, scene={n} is last); scene-local fields use that one-based number and field exactly one of `purpose`, `event`, `next_cause`, `entry_location`, `entry_character_ids`, `on_screen_character_ids`, `exit_location`, `exit_present_ids`, `scene_location` or `state_event`. Never use zero-based list indices. `quote` must be an exact contiguous substring from that single field/item (presence fields quote one character_id); never combine fields/items, paraphrase or cite another scene. Case/whitespace differences are immaterial; invalid evidence means unverified, not an invalid Qwen class.
@@ -461,7 +466,14 @@ class QwenDirectorPromptMixin:
         story: str,
         source_character_names: list[str] | None = None,
     ) -> str:
-        source_text = self._compact_story_context(story, DIRECTOR_STORY_CONTEXT_CHARS)
+        # Expand mode must preserve source facts from the complete supplied story. Do not
+        # heuristically compact it before the Qwen-authored source-fact ledger is built;
+        # the context preflight fails closed rather than silently dropping middle facts.
+        source_text = (
+            str(story or "").strip()
+            if mode == EXPAND_USER_STORY_MODE
+            else self._compact_story_context(story, DIRECTOR_STORY_CONTEXT_CHARS)
+        )
         result = "MODE: " + str(mode) + "\n\nSOURCE STORY / PREMISE:\n" + source_text
         if mode == EXPAND_USER_STORY_MODE:
             anchors = list(dict.fromkeys(
@@ -471,6 +483,14 @@ class QwenDirectorPromptMixin:
             ))
             if anchors:
                 result += "\n\nSOURCE CHARACTER ANCHORS (preserve; not a cast limit):\n" + ", ".join(anchors)
+            result += (
+                "\n\nEXPAND SOURCE-FACT LEDGER REQUIREMENT: before planning scenes, extract the complete `source_fact_ledger` "
+                "from the full source story above. Every fact needs a stable `fact_id`, category, certainty (`fixed`, `optional` or `ambiguous`), "
+                "concise statement, an exact contiguous `evidence_quote` copied from the source story, and stable `character_ids`/`entity_ids` "
+                "references using the CAST/registry IDs you author. Preserve source characters, relationships, locations/entities, chronology, "
+                "decisions/consequences, reveals/twists, established character outcomes and explicit must-not-contradict details. "
+                "Distinguish fixed facts from optional or ambiguous details; do not invent certainty for ambiguous material."
+            )
         result += (
             f"\n\nCreate the {DIRECTOR_STORY_SCENES}-scene causal blueprint only. "
             "Priority: build a genuinely developed story, not twelve short plot summaries. Before output, privately map "
@@ -558,19 +578,7 @@ class QwenDirectorPromptMixin:
         writer_total = int(STORY_TARGET_WORDS)
         per_scene = int(STORY_WORDS_PER_SCENE)
         scene_cap = int(STORY_WRITER_WORDS_PER_SCENE)
-        base_schedule = [120, 125, 125, 130, 130, 130, 130, 130, 135, 135, 135, 135]
-        if len(base_schedule) == int(DIRECTOR_STORY_SCENES):
-            raw_total = sum(base_schedule)
-            scaled = [value * writer_total / raw_total for value in base_schedule]
-            allocations = [int(value) for value in scaled]
-            remainder = writer_total - sum(allocations)
-            order = sorted(range(len(allocations)), key=lambda i: (scaled[i] - allocations[i], -i), reverse=True)
-            for index in order[:max(0, remainder)]:
-                allocations[index] += 1
-        else:
-            allocations = [writer_total // int(DIRECTOR_STORY_SCENES)] * int(DIRECTOR_STORY_SCENES)
-            for index in range(writer_total - sum(allocations)):
-                allocations[index] += 1
+        allocations = story_scene_word_allocations(int(DIRECTOR_STORY_SCENES), writer_total)
         allocation_text = "; ".join(
             f"Scene {index + 1:02d}: {words} words" for index, words in enumerate(allocations)
         )

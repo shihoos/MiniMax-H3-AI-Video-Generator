@@ -19,8 +19,13 @@ from planner.config import (
 )
 from planner.entity_resolver import EntityResolver
 from planner.story_blueprint_schema import PLOT_FIELD_LABELS, blueprint_response_format, parse_blueprint_json
-from planner.story_contracts import CONTRACTS_REVISION, StoryPlan, _fields_and_beats, audit_story_against_blueprint, build_plan, parse_cast, parse_scene_state, split_contract_findings, structural_finding, advisory_finding, validate_blueprint_state_contract, story_scene_blocks
+from planner.story_contracts import CONTRACTS_REVISION, StoryPlan, _fields_and_beats, audit_story_against_blueprint, build_plan, parse_cast, parse_scene_state, split_contract_findings, structural_finding, advisory_finding, validate_blueprint_state_contract, validate_source_fact_ledger, story_scene_blocks
 from planner.story_semantic_audit import format_story_audit_feedback, story_audit_schema, story_audit_system_prompt, validate_entity_assessments, validate_story_audit_result, validate_story_audit_coverage
+from planner.qwen_director_runtime import (
+    InvalidModelJsonError, OutputSchemaInvalidError, OutputTruncatedError, QwenJsonTruncated,
+    RequestSchemaInvalidError, RequestTimeoutError, SemanticAuditIncompleteError,
+    SemanticContractRejectedError, StoryTruncated, TransportError,
+)
 
 
 def _story_audit_required() -> bool:
@@ -190,7 +195,7 @@ class QwenDirectorStoryMixin:
         """
         return story, False
 
-    class _BlueprintRejected(RuntimeError):
+    class _BlueprintRejected(SemanticContractRejectedError):
         """A returned Architect plan failed a hard contract; retain the candidate for a targeted revision."""
 
         def __init__(self, message: str, blueprint: "StoryPlan | None" = None) -> None:
@@ -485,7 +490,13 @@ class QwenDirectorStoryMixin:
                 seed=self._stage_seed(mode, "architect"),
                 creative=False,
                 thinking_token_budget=int(DIRECTOR_STORY_PLAN_THINKING_BUDGET),
-                response_format=blueprint_response_format(DIRECTOR_STORY_SCENES) if structured else None,
+                response_format=(
+                    blueprint_response_format(
+                        DIRECTOR_STORY_SCENES,
+                        include_source_fact_ledger=(mode == EXPAND_USER_STORY_MODE),
+                    )
+                    if structured else None
+                ),
             )
         except StoryTruncated as exc:
             # Accept a complete 12-beat plan salvaged from a capped response; never
@@ -541,6 +552,12 @@ class QwenDirectorStoryMixin:
                 user_input,
                 source_character_names=source_character_names,
             )
+        except (
+            InvalidModelJsonError, OutputSchemaInvalidError, OutputTruncatedError,
+            QwenJsonTruncated, StoryTruncated, RequestSchemaInvalidError,
+            TransportError, RequestTimeoutError,
+        ):
+            raise
         except RuntimeError as rejection:
             # Failure only: keep the exact Architect output and a complete trace report.
             # This also covers normalization errors that occur before the contract validator runs.
@@ -641,6 +658,8 @@ class QwenDirectorStoryMixin:
                     code="dropped_source_character",
                 ))
         errors.extend(validate_blueprint_state_contract(blueprint, DIRECTOR_STORY_SCENES))
+        if mode == EXPAND_USER_STORY_MODE and str(source_story or "").strip():
+            errors.extend(validate_source_fact_ledger(blueprint, source_story or ""))
         errors, soft_findings = split_contract_findings(errors)
         if soft_findings:
             self._last_story_blueprint_warnings = list(dict.fromkeys(soft_findings))
@@ -654,7 +673,7 @@ class QwenDirectorStoryMixin:
             self._save_story_run_diagnostics(
                 status="failed", stage="ai_story_architect_validation", reason=reason,
             )
-            raise RuntimeError(reason)
+            raise SemanticContractRejectedError(reason)
         self._last_story_quality_errors = []
         self._save_story_run_diagnostics(status="passed", stage="ai_story_architect_validation")
 
@@ -806,7 +825,7 @@ class QwenDirectorStoryMixin:
                 "rejected_findings": ["no canonical StoryPlan supplied"],
                 "coverage_verified": False,
             }
-            raise RuntimeError("Qwen semantic story audit requires a canonical StoryPlan.")
+            raise SemanticAuditIncompleteError("Qwen semantic story audit requires a canonical StoryPlan.")
         if getattr(self, "_vllm_session", None) is None:
             self._last_story_semantic_audit = {
                 "status": "unavailable",
@@ -816,11 +835,11 @@ class QwenDirectorStoryMixin:
                 "coverage_verified": False,
                 "plan_fingerprint": story_blueprint.fingerprint,
             }
-            raise RuntimeError("Qwen semantic story audit requires the loaded Qwen runtime.")
+            raise SemanticAuditIncompleteError("Qwen semantic story audit requires the loaded Qwen runtime.")
         plan_data = story_blueprint.to_dict()
         paragraphs, boundary_errors = story_scene_blocks(story, DIRECTOR_STORY_SCENES)
         if boundary_errors:
-            raise RuntimeError("Qwen semantic story audit could not map story scene blocks: " + "; ".join(boundary_errors))
+            raise SemanticAuditIncompleteError("Qwen semantic story audit could not map story scene blocks: " + "; ".join(boundary_errors))
         cast_records_data = [item for item in (plan_data.get("cast", []) or []) if isinstance(item, dict)]
         state_events_data = [item for item in (plan_data.get("state_events", []) or []) if isinstance(item, dict)]
         pair_records_data = [item for item in (plan_data.get("setup_payoff_map", []) or []) if isinstance(item, dict)]
@@ -856,9 +875,9 @@ class QwenDirectorStoryMixin:
                 or int(pair.get("payoff_scene", 0) or 0) in assigned_set
             ]
             if any(not value for value in event_ids):
-                raise RuntimeError("Canonical StoryPlan state_events require stable state_event_id values for audit coverage.")
+                raise SemanticAuditIncompleteError("Canonical StoryPlan state_events require stable state_event_id values for audit coverage.")
             if any(not value for value in pair_ids):
-                raise RuntimeError("Canonical StoryPlan setup_payoff_map entries require stable pair_id values for audit coverage.")
+                raise SemanticAuditIncompleteError("Canonical StoryPlan setup_payoff_map entries require stable pair_id values for audit coverage.")
             assigned_event_entity_ids: set[str] = set()
             assigned_event_actor_ids: set[str] = set()
             for event in assigned_events:
@@ -996,7 +1015,7 @@ class QwenDirectorStoryMixin:
                 assigned_entity_ids=assignment["entity_ids"],
             )
             if not coverage_ok:
-                raise RuntimeError("Qwen semantic audit coverage invalid: " + "; ".join(coverage_issues))
+                raise SemanticAuditIncompleteError("Qwen semantic audit coverage invalid: " + "; ".join(coverage_issues))
             entity_assessments, entity_review_notes = validate_entity_assessments(
                 result, story, plan_data, DIRECTOR_STORY_SCENES,
                 assigned_entity_ids=assignment["entity_ids"],
@@ -1027,12 +1046,15 @@ class QwenDirectorStoryMixin:
             }
 
         def is_truncation_error(exc: Exception) -> bool:
-            if isinstance(exc, (QwenJsonTruncated, StoryTruncated)):
+            if isinstance(exc, (OutputTruncatedError, QwenJsonTruncated, StoryTruncated)):
                 return True
+            # Only genuine completion-limit evidence may split the audit; schema,
+            # JSON, transport, timeout and semantic failures must never be retried as
+            # if the model had been truncated.
             text = str(exc).casefold()
             return any(marker in text for marker in (
-                "truncat", "finish_reason=length", "finish reason: length", "completion hit its",
-                "output ceiling", "schema violation",
+                "finish_reason=length", "finish reason: length", "hit its token ceiling",
+                "hit the completion limit", "token ceiling",
             ))
 
         part_counter = [0]
@@ -1068,7 +1090,7 @@ class QwenDirectorStoryMixin:
                 "coverage_verified": False,
                 "plan_fingerprint": story_blueprint.fingerprint,
             }
-            raise RuntimeError(
+            raise SemanticAuditIncompleteError(
                 f"Required Qwen semantic story audit could not complete: {type(exc).__name__}: {exc}"
             ) from exc
 
@@ -1132,7 +1154,7 @@ class QwenDirectorStoryMixin:
                 "coverage_verified": False,
                 "plan_fingerprint": story_blueprint.fingerprint,
             }
-            raise RuntimeError("Qwen semantic audit merged coverage is incomplete: " + "; ".join(coverage_issues))
+            raise SemanticAuditIncompleteError("Qwen semantic audit merged coverage is incomplete: " + "; ".join(coverage_issues))
         feedback = format_story_audit_feedback(findings)
         raw_verdict = "pass" if all(part["verdict"] == "pass" for part in parts) else "review"
         if rejected or material_resolution["status"] == "rejected":
@@ -1191,6 +1213,22 @@ class QwenDirectorStoryMixin:
                 entity_ids=tuple(material_resolution.get("entity_ids", ())),
             )]
         return []
+
+    def _record_diagnostic_audit_incomplete(self, reason: str) -> None:
+        """Report incomplete diagnostic semantic coverage without inventing findings or data."""
+        audit = dict(getattr(self, "_last_story_semantic_audit", {}) or {})
+        audit["findings"] = list(audit.get("findings", []) or [])
+        audit["diagnostic_only"] = True
+        audit["verification_status"] = "DIAGNOSTIC_ONLY"
+        audit["diagnostic_complete"] = False
+        audit["status"] = "diagnostic_only_incomplete"
+        audit["coverage_verified"] = bool(audit.get("coverage_verified"))
+        audit["incomplete_coverage_reason"] = str(reason)
+        audit["rejected_findings"] = list(dict.fromkeys([
+            *(audit.get("rejected_findings", []) or []),
+            str(reason),
+        ]))
+        self._last_story_semantic_audit = audit
 
     def _generate_story_once_impl(
         self,
@@ -1253,13 +1291,19 @@ class QwenDirectorStoryMixin:
         try:
             raw = self._coerce_story_to_scene_paragraphs(raw)
         except ValueError as exc:
-            raise RuntimeError(failure_prefix + str(exc)) from exc
+            if story_blueprint is not None and mode in (AI_STORY_MODE, EXPAND_USER_STORY_MODE):
+                self._record_diagnostic_audit_incomplete(failure_prefix + str(exc))
+            raise SemanticContractRejectedError(failure_prefix + str(exc)) from exc
         if not str(raw or "").strip():
-            raise RuntimeError(failure_prefix + "Qwen returned an empty story after non-prose cleanup.")
+            if story_blueprint is not None and mode in (AI_STORY_MODE, EXPAND_USER_STORY_MODE):
+                self._record_diagnostic_audit_incomplete(failure_prefix + "Qwen returned an empty story after non-prose cleanup.")
+            raise SemanticContractRejectedError(failure_prefix + "Qwen returned an empty story after non-prose cleanup.")
         initial_blocks, initial_block_error = self._story_scene_blocks_for_validation(raw)
         self._last_story_draft = str(raw or "")
         if initial_block_error:
-            raise RuntimeError(failure_prefix + initial_block_error)
+            if story_blueprint is not None and mode in (AI_STORY_MODE, EXPAND_USER_STORY_MODE):
+                self._record_diagnostic_audit_incomplete(failure_prefix + initial_block_error)
+            raise SemanticContractRejectedError(failure_prefix + initial_block_error)
         self._last_story_draft = raw
 
         # Log output length before cleanup. The acceptance floor is checked after cleanup,
@@ -1291,8 +1335,43 @@ class QwenDirectorStoryMixin:
                 strict=True,
             )
             self._last_story_draft = str(candidate or "")
-        except RuntimeError:
-            raise
+        except RuntimeError as validation_exc:
+            self._last_story_draft = str(candidate or "")
+            if story_blueprint is not None and mode in (AI_STORY_MODE, EXPAND_USER_STORY_MODE) and str(candidate or "").strip():
+                try:
+                    diagnostic_findings = self._audit_story_semantics(candidate, story_blueprint, user_input)
+                except Exception as audit_exc:
+                    audit = dict(getattr(self, "_last_story_semantic_audit", {}) or {})
+                    audit["findings"] = list(audit.get("findings", []) or [])
+                    audit["diagnostic_only"] = True
+                    audit["verification_status"] = "DIAGNOSTIC_ONLY"
+                    audit["diagnostic_complete"] = False
+                    audit["coverage_verified"] = bool(audit.get("coverage_verified"))
+                    audit["incomplete_coverage_reason"] = f"{type(audit_exc).__name__}: {audit_exc}"
+                    audit["rejected_findings"] = list(dict.fromkeys([
+                        *(audit.get("rejected_findings", []) or []),
+                        f"{type(audit_exc).__name__}: {audit_exc}",
+                    ]))
+                    self._last_story_semantic_audit = audit
+                else:
+                    audit = dict(getattr(self, "_last_story_semantic_audit", {}) or {})
+                    audit["diagnostic_only"] = True
+                    audit["verification_status"] = "DIAGNOSTIC_ONLY"
+                    audit["diagnostic_complete"] = bool(audit.get("coverage_verified"))
+                    audit["diagnostic_findings"] = list(diagnostic_findings or [])
+                    audit["findings"] = list(audit.get("findings", []) or [])
+                    if diagnostic_findings and not audit["findings"]:
+                        audit["findings"] = [
+                            {"code": "semantic_audit", "message": str(item)}
+                            if not isinstance(item, dict) else item
+                            for item in diagnostic_findings
+                        ]
+                    self._last_story_semantic_audit = audit
+            self._last_story_quality_errors = list(dict.fromkeys([
+                *(getattr(self, "_last_story_quality_errors", None) or []),
+                str(validation_exc),
+            ]))
+            raise SemanticContractRejectedError(str(validation_exc)) from validation_exc
 
         # Preserve the Author's story verbatim. An exact repeated final sentence is
         # reported to the quality/audit layer for Qwen review, never silently edited.
@@ -1317,7 +1396,12 @@ class QwenDirectorStoryMixin:
         if candidate and not self._ends_cleanly(candidate):
             trimmed = self._trim_to_last_sentence(candidate)
             if not trimmed:
-                raise RuntimeError(
+                if story_blueprint is not None and mode in (AI_STORY_MODE, EXPAND_USER_STORY_MODE):
+                    self._record_diagnostic_audit_incomplete(
+                        failure_prefix + "The cleaned story ends mid-sentence and cannot be safely trimmed "
+                        "without a safe complete-sentence boundary."
+                    )
+                raise SemanticContractRejectedError(
                     failure_prefix + "The cleaned story ends mid-sentence and cannot be safely trimmed "
                     "without a safe complete-sentence boundary. No local retry or repair was attempted; "
                     "no Author prose revision is performed."
@@ -1327,11 +1411,14 @@ class QwenDirectorStoryMixin:
             word_count = count_words(candidate)
         final_blocks, final_block_error = self._story_scene_blocks_for_validation(candidate)
         if final_block_error:
-            raise RuntimeError(failure_prefix + final_block_error)
+            if story_blueprint is not None and mode in (AI_STORY_MODE, EXPAND_USER_STORY_MODE):
+                self._record_diagnostic_audit_incomplete(failure_prefix + final_block_error)
+            raise SemanticContractRejectedError(failure_prefix + final_block_error)
         self._last_story_scene_word_counts = {
             f"scene_{index:02d}": count_words(paragraph)
             for index, paragraph in enumerate(final_blocks, 1) if paragraph.strip()
         }
+        structural_errors: list[str] = []
         if word_count < self._story_min_words:
             reason = (
                 f"Final story has {word_count} words, below the configured minimum of "
@@ -1339,9 +1426,9 @@ class QwenDirectorStoryMixin:
                 "the existing conditional revision remains reserved for its configured quality/continuity findings."
             )
             self._last_story_quality_errors = [reason]
-            raise RuntimeError(failure_prefix + reason)
+            structural_errors.append(reason)
         if len(final_blocks) != DIRECTOR_STORY_SCENES:
-            raise RuntimeError(
+            structural_errors.append(
                 failure_prefix
                 + f"Final story topology must contain exactly {DIRECTOR_STORY_SCENES} scene blocks "
                 f"(got {len(final_blocks)}). No local paragraph reshaping was attempted; "
@@ -1349,9 +1436,62 @@ class QwenDirectorStoryMixin:
             )
         # Run the completion contract again after deterministic quote/stock cleanup.
         # It is local validation only; no repair request is ever sent.
-        self._validate_story_completion_contract(mode, candidate)
+        try:
+            self._validate_story_completion_contract(mode, candidate)
+        except RuntimeError as completion_exc:
+            structural_errors.append(str(completion_exc))
         blocking = self._story_hard_quality_errors(candidate, story_blueprint, user_input)
-        if not blocking and story_blueprint is not None and mode in (AI_STORY_MODE, EXPAND_USER_STORY_MODE):
+        if structural_errors:
+            blocking = list(dict.fromkeys([*structural_errors, *blocking]))
+        audit_enabled = story_blueprint is not None and mode in (AI_STORY_MODE, EXPAND_USER_STORY_MODE)
+
+        if audit_enabled and blocking:
+            # Diagnostic semantic audit on structural failure: findings and coverage
+            # are recorded as DIAGNOSTIC_ONLY, never accepted as production verification.
+            try:
+                diagnostic_findings = self._audit_story_semantics(candidate, story_blueprint, user_input)
+            except Exception as audit_exc:
+                audit = dict(getattr(self, "_last_story_semantic_audit", {}) or {})
+                audit["findings"] = list(audit.get("findings", []) or [])
+                audit["diagnostic_only"] = True
+                audit["verification_status"] = "DIAGNOSTIC_ONLY"
+                audit["diagnostic_complete"] = False
+                audit["coverage_verified"] = bool(audit.get("coverage_verified"))
+                audit["incomplete_coverage_reason"] = f"{type(audit_exc).__name__}: {audit_exc}"
+                audit["rejected_findings"] = list(dict.fromkeys([
+                    *(audit.get("rejected_findings", []) or []),
+                    f"{type(audit_exc).__name__}: {audit_exc}",
+                ]))
+                self._last_story_semantic_audit = audit
+            else:
+                audit = dict(getattr(self, "_last_story_semantic_audit", {}) or {})
+                audit["diagnostic_only"] = True
+                audit["verification_status"] = "DIAGNOSTIC_ONLY"
+                audit["diagnostic_complete"] = bool(audit.get("coverage_verified"))
+                audit["diagnostic_findings"] = list(diagnostic_findings or [])
+                audit["findings"] = list(audit.get("findings", []) or [])
+                if diagnostic_findings and not audit["findings"]:
+                    audit["findings"] = [
+                        {"code": "semantic_audit", "message": str(item)}
+                        if not isinstance(item, dict) else item
+                        for item in diagnostic_findings
+                    ]
+                self._last_story_semantic_audit = audit
+                blocking = list(dict.fromkeys([*blocking, *diagnostic_findings]))
+            self._last_story_quality_errors = list(blocking)
+            detail = "; ".join(str(item) for item in blocking[:12])
+            if structural_errors:
+                raise SemanticContractRejectedError(
+                    detail + ". No local repair or Author prose revision is performed. "
+                    "The diagnostic semantic audit is DIAGNOSTIC_ONLY and cannot promote a structurally invalid story."
+                )
+            raise SemanticContractRejectedError(
+                failure_prefix + "hard story-quality gate rejected the single Author draft: "
+                + detail + ". No local repair or Author prose revision is performed. "
+                "The diagnostic semantic audit is DIAGNOSTIC_ONLY."
+            )
+
+        if audit_enabled:
             try:
                 blocking.extend(self._audit_story_semantics(candidate, story_blueprint, user_input))
             except Exception as audit_exc:
@@ -1364,10 +1504,10 @@ class QwenDirectorStoryMixin:
                     "plan_fingerprint": story_blueprint.fingerprint,
                 }
                 self._last_story_quality_errors = [str(audit_exc)]
-                raise RuntimeError(
+                raise SemanticAuditIncompleteError(
                     f"Required Qwen semantic story audit could not complete: {type(audit_exc).__name__}: {audit_exc}"
                 ) from audit_exc
-        if story_blueprint is not None and mode in (AI_STORY_MODE, EXPAND_USER_STORY_MODE):
+        if audit_enabled:
             audit = getattr(self, "_last_story_semantic_audit", {}) or {}
             if str(audit.get("status", "") or "") != "pass" or not audit.get("coverage_verified"):
                 note = (
@@ -1375,10 +1515,18 @@ class QwenDirectorStoryMixin:
                     f"status={audit.get('status')}; rejected={list(audit.get('rejected_findings', []) or [])[:6]}"
                 )
                 self._last_story_quality_errors = list(blocking) + [note]
-                raise RuntimeError(failure_prefix + note)
+                if blocking:
+                    raise SemanticContractRejectedError(
+                        failure_prefix + "hard story-quality gate rejected the single Author draft: "
+                        + "; ".join(str(item) for item in blocking[:12]) + "; " + note
+                        + ". No local repair or Author prose revision is performed."
+                    )
+                if not audit.get("coverage_verified"):
+                    raise SemanticAuditIncompleteError(failure_prefix + note)
+                raise SemanticContractRejectedError(failure_prefix + note)
         self._last_story_quality_errors = list(blocking)
         if blocking:
-            raise RuntimeError(
+            raise SemanticContractRejectedError(
                 failure_prefix + "hard story-quality gate rejected the single Author draft: "
                 + "; ".join(str(item) for item in blocking[:12])
                 + ". No local repair or Author prose revision is performed."

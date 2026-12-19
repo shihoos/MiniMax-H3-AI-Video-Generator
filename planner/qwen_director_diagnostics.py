@@ -8,7 +8,7 @@ from pathlib import Path
 import time
 
 from planner.story_contracts import CONTRACTS_REVISION
-from planner.config import DIRECTOR_STORY_PLAN_MAX_TOKENS, DIRECTOR_STORY_SCENES, DIRECTOR_STORY_WRITER_MAX_TOKENS, DIRECTOR_STORY_WRITER_MIN_OUTPUT_TOKENS, STORY_ACCEPT_MIN_WORDS, STORY_ARCHITECT_REVISION_RETRIES, STORY_AUTHOR_REVISION_RETRIES, STORY_SCENE_HARD_FLOOR_WORDS
+from planner.config import DIRECTOR_STORY_MAX_TOKENS, DIRECTOR_STORY_PLAN_MAX_TOKENS, DIRECTOR_STORY_SCENES, DIRECTOR_STORY_WRITER_MAX_TOKENS, DIRECTOR_STORY_WRITER_MIN_OUTPUT_TOKENS, STORY_ACCEPT_MIN_WORDS, STORY_ARCHITECT_REVISION_RETRIES, STORY_AUTHOR_REVISION_RETRIES, STORY_MIN_WORDS, STORY_SCENE_HARD_FLOOR_WORDS, STORY_TARGET_WORDS, story_scene_word_allocations
 
 
 class QwenDirectorDiagnosticsMixin:
@@ -159,6 +159,7 @@ class QwenDirectorDiagnosticsMixin:
             )
             architect_calls = [c for c in calls if str(c.get("call_name", "")).endswith(("architecture_pass", "architecture_patch"))]
             author_calls = [c for c in calls if str(c.get("call_name", "")).endswith("story_text_pass")]
+            latest_author_call = author_calls[-1] if author_calls else {}
             character_calls = [c for c in calls if "character_entity_extraction" in str(c.get("call_name", ""))]
             semantic_audit_calls = [c for c in calls if "story_semantic_audit" in str(c.get("call_name", ""))]
             shot_calls = [c for c in calls if "shot_batch" in str(c.get("call_name", ""))]
@@ -176,6 +177,65 @@ class QwenDirectorDiagnosticsMixin:
             stage_timings["total_wall_seconds"] = round(elapsed, 2)
             author_failure_path = Path(getattr(self, "project_root", None) or Path.cwd()) / "story_author_last_failed.txt"
             rejected_draft_exists = author_failure_path.is_file()
+            allocations = story_scene_word_allocations()
+            scene_word_counts = dict(getattr(self, "_last_story_scene_word_counts", {}) or {})
+            per_scene_shortfall = {
+                f"scene_{index:02d}": max(0, int(allocation) - int(scene_word_counts.get(f"scene_{index:02d}", 0) or 0))
+                for index, allocation in enumerate(allocations, 1)
+            }
+            actual_words = (
+                int(word_count)
+                if word_count is not None
+                else int(
+                    (getattr(self, "_last_story_word_counts", {}) or {}).get("after_cleanup")
+                    or (getattr(self, "_last_story_word_counts", {}) or {}).get("after_raw_prose_normalization")
+                    or 0
+                )
+            )
+            audit_snapshot = deepcopy(getattr(self, "_last_story_semantic_audit", {}) or {})
+            configured_author_limit = min(int(DIRECTOR_STORY_MAX_TOKENS), int(DIRECTOR_STORY_WRITER_MAX_TOKENS))
+            completion_limit = int(
+                latest_author_call.get("max_tokens", configured_author_limit)
+                or configured_author_limit
+            )
+            completion_token_usage = int(
+                latest_author_call.get("completion_tokens", 0)
+                or (telemetry.get("completion_tokens", 0) if not author_calls else 0)
+                or 0
+            )
+            prompt_token_usage = int(
+                latest_author_call.get("prompt_tokens", 0)
+                or (telemetry.get("prompt_tokens", 0) if not author_calls else 0)
+                or 0
+            )
+            story_generation_telemetry = {
+                "target_words": int(STORY_TARGET_WORDS),
+                "minimum_words": int(STORY_MIN_WORDS),
+                "actual_words": actual_words,
+                "actual_words_per_scene": scene_word_counts,
+                "scene_allocations": {
+                    f"scene_{index:02d}": int(value) for index, value in enumerate(allocations, 1)
+                },
+                "per_scene_shortfall": per_scene_shortfall,
+                "completion_token_usage": completion_token_usage,
+                "configured_completion_limit": completion_limit,
+                "finish_reason": str(latest_author_call.get("finish_reason", "") or ""),
+                "prompt_tokens": prompt_token_usage,
+                "revision_count": int(accounting["total_story_revisions"]),
+                "author_revision_count": int(accounting["author_revision_cycles"]),
+                "architect_revision_count": int(accounting["architect_revision_cycles"]),
+                "author_request_count": len(author_calls),
+                "audit_coverage": {
+                    "status": str(audit_snapshot.get("status", "") or ""),
+                    "verification_status": str(audit_snapshot.get("verification_status", "") or ""),
+                    "coverage_verified": bool(audit_snapshot.get("coverage_verified", False)),
+                    "diagnostic_only": bool(audit_snapshot.get("diagnostic_only", False)),
+                    "diagnostic_complete": audit_snapshot.get("diagnostic_complete"),
+                    "finding_count": len(audit_snapshot.get("findings", []) or []),
+                    "rejected_finding_count": len(audit_snapshot.get("rejected_findings", []) or []),
+                    "coverage": deepcopy(audit_snapshot.get("coverage", {}) or {}),
+                },
+            }
             report = {
                 "schema": 3,
                 "contracts_revision": CONTRACTS_REVISION,
@@ -198,6 +258,18 @@ class QwenDirectorDiagnosticsMixin:
                 "required_minimum_words": int(getattr(self, "_story_min_words", STORY_ACCEPT_MIN_WORDS)),
                 "required_scene_minimum_words": int(STORY_SCENE_HARD_FLOOR_WORDS),
                 "scene_guidance_range_words": [120, 140],
+                "scene_allocation_range_words": [min(allocations), max(allocations)],
+                "target_words": int(STORY_TARGET_WORDS),
+                "actual_words": actual_words,
+                "actual_words_per_scene": scene_word_counts,
+                "completion_token_usage": completion_token_usage,
+                "configured_completion_limit": completion_limit,
+                "finish_reason": story_generation_telemetry["finish_reason"],
+                "prompt_tokens": prompt_token_usage,
+                "per_scene_shortfall": per_scene_shortfall,
+                "revision_count": int(accounting["total_story_revisions"]),
+                "audit_coverage": story_generation_telemetry["audit_coverage"],
+                "story_generation_telemetry": story_generation_telemetry,
                 "scenes_at_least_120_words": sum(
                     1 for value in (getattr(self, "_last_story_scene_word_counts", {}) or {}).values()
                     if int(value) >= 120
@@ -226,8 +298,8 @@ class QwenDirectorDiagnosticsMixin:
                     "author_max_tokens": DIRECTOR_STORY_WRITER_MAX_TOKENS,
                     "author_minimum_output_tokens": DIRECTOR_STORY_WRITER_MIN_OUTPUT_TOKENS,
                     "story_revision_policy": (
-                        "one conditional Architect revision cycle and one conditional Author quality/continuity revision cycle; "
-                        "under-minimum word count alone never triggers an Author revision"
+                        "one conditional Architect revision cycle; Author prose revisions are disabled "
+                        f"({int(STORY_AUTHOR_REVISION_RETRIES)} allowed); under-minimum word count alone never triggers a revision"
                     ),
                     "author_under_minimum_word_count_triggers_revision": False,
                     "patch_call_budget": self._PATCH_MAX_CALLS,

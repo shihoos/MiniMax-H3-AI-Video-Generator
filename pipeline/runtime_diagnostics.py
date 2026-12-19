@@ -20,7 +20,7 @@ class RuntimeDiagnostics:
     SAFE_H3_ENV_KEYS = {
         "H3_VLLM_HOST", "H3_VLLM_PORT", "H3_VLLM_MODEL",
         "H3_VLLM_SPECULATIVE_MODEL", "H3_VLLM_NUM_SPECULATIVE_TOKENS",
-        "H3_VLM_ENDPOINT", "H3_VLM_MODEL", "H3_VLM_TIMEOUT_SECONDS",
+        "H3_VLM_ENDPOINT", "H3_VLM_MODEL", "H3_VLM_TIMEOUT", "H3_VLM_TIMEOUT_SECONDS",
         "H3_INPUT_ROOT", "H3_PROFILE",
     }
 
@@ -107,6 +107,9 @@ class RuntimeDiagnostics:
             gpu_id = None
         profile = resolve_vram_profile(runtime_vram, gpu_id=gpu_id)
         features = dict(RUNTIME.get("features", {}) or {})
+        vlm_endpoint = os.getenv("H3_VLM_ENDPOINT", "").strip()
+        vlm_model = os.getenv("H3_VLM_MODEL", "").strip()
+        vlm_env_enabled = os.getenv("H3_VLM_ENABLED", "1" if features.get("vlm_enabled", True) else "0").strip().lower() in {"1", "true", "yes", "on"}
         report: dict[str, Any] = {
             "python": platform.python_version(),
             "features": {
@@ -124,6 +127,15 @@ class RuntimeDiagnostics:
                 "diagnostic_execution_mode": bool(features.get("diagnostic_execution_mode", True)),
                 "retake_execution_mode": bool(features.get("retake_execution_mode", True)),
                 "context_ir_required": bool(features.get("context_ir_required", True)),
+            },
+            "vlm_configuration": {
+                "enabled": bool(vlm_env_enabled),
+                "endpoint_configured": bool(vlm_endpoint),
+                "model_configured": bool(vlm_model),
+                "available": bool(vlm_env_enabled and vlm_endpoint and vlm_model),
+                "reference_analysis_enabled": bool(features.get("vlm_reference_analysis", True)),
+                "visual_qa_enabled": bool(features.get("vlm_visual_qa", True)),
+                "story_semantic_audit_independent": True,
             },
             "vram_profile": {
                 "name": profile.name,

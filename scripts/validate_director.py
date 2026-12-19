@@ -7857,6 +7857,269 @@ def test_critic_patch_permissions_include_typed_continuity_and_derive_characters
             "critic prompt must not contradict typed ID/continuity repair permissions")
 
 
+def test_story_word_allocations_are_shared_and_prompts_have_no_stale_flat_guidance():
+    from planner.config import (
+        AI_STORY_MODE, EXPAND_USER_STORY_MODE, DIRECTOR_STORY_SCENES,
+        STORY_TARGET_WORDS, story_scene_word_allocations,
+    )
+    from planner.qwen_director import QwenDirector
+    allocations = story_scene_word_allocations()
+    _assert(len(allocations) == DIRECTOR_STORY_SCENES and sum(allocations) == STORY_TARGET_WORDS,
+            f"canonical allocation must total the configured story target: {allocations!r}")
+    _assert(allocations == [148, 154, 154, 160, 160, 160, 160, 160, 166, 166, 166, 166],
+            f"configured allocation changed unexpectedly: {allocations!r}")
+    director = QwenDirector.__new__(QwenDirector)
+    for mode in (AI_STORY_MODE, EXPAND_USER_STORY_MODE):
+        system = director._story_text_system(mode)
+        writer = director._story_text_user(mode, "premise", story_blueprint=_story_blueprint_fixture())
+        _assert(f"about {min(allocations)}-{max(allocations)} words" in system,
+                f"{mode}: system prompt must derive the per-scene range from the shared allocation")
+        _assert("about 120-135 words" not in system and "Twelve scenes at 120 words each" not in system,
+                f"{mode}: stale flat 120-135 word guidance must be removed")
+        for index, expected in enumerate(allocations, 1):
+            _assert(f"SCENE {index:02d}: {expected} words" in system
+                    and f"Scene {index:02d}: {expected} words" in writer,
+                    f"{mode}: system and user prompts must derive the same per-scene allocation for scene {index}")
+
+
+def test_runtime_error_taxonomy_never_calls_schema_violation_truncation():
+    import json
+    import requests
+    from planner.qwen_director import QwenDirector
+    from planner.qwen_director_runtime import (
+        InvalidModelJsonError, OutputSchemaInvalidError, OutputTruncatedError,
+        QwenJsonTruncated, RequestSchemaInvalidError, RequestTimeoutError,
+        SemanticAuditIncompleteError, SemanticContractRejectedError, StoryTruncated,
+        TransportError,
+    )
+    _assert(StoryTruncated("x", partial="p").code == "OUTPUT_TRUNCATED"
+            and QwenJsonTruncated("x", partial="p").code == "OUTPUT_TRUNCATED"
+            and isinstance(StoryTruncated("x"), OutputTruncatedError),
+            "truncation classes must share the OUTPUT_TRUNCATED category")
+    _assert(InvalidModelJsonError("x").code == "INVALID_MODEL_JSON"
+            and OutputSchemaInvalidError("x").code == "OUTPUT_SCHEMA_INVALID"
+            and RequestSchemaInvalidError("x").code == "REQUEST_SCHEMA_INVALID"
+            and TransportError("x").code == "TRANSPORT_ERROR"
+            and RequestTimeoutError("x").code == "REQUEST_TIMEOUT"
+            and SemanticContractRejectedError("x").code == "SEMANTIC_CONTRACT_REJECTED"
+            and SemanticAuditIncompleteError("x").code == "SEMANTIC_AUDIT_INCOMPLETE",
+            "every runtime error category must expose its distinct code")
+    try:
+        QwenDirector._extract_json('{"cast":[],"scenes":[{"purpose":"unterminated')
+    except InvalidModelJsonError as exc:
+        _assert(exc.code == "INVALID_MODEL_JSON",
+                "unterminated JSON without finish_reason=length must be INVALID_MODEL_JSON, not truncation")
+    else:
+        raise AssertionError("unterminated JSON must fail closed")
+    class Response:
+        def __init__(self, status=200, text="", payload=None, exc=None):
+            self.status_code = status
+            self.text = text
+            self._payload = payload
+            self._exc = exc
+        def json(self):
+            if self._exc:
+                raise self._exc
+            return self._payload
+    class Session:
+        def __init__(self, value):
+            self.value = value
+        def post(self, *args, **kwargs):
+            if isinstance(self.value, Exception):
+                raise self.value
+            return self.value
+    class Tokenizer:
+        def apply_chat_template(self, *args, **kwargs):
+            return [1, 2, 3, 4]
+    def make_director(response):
+        director = QwenDirector.__new__(QwenDirector)
+        director._vllm_session = Session(response)
+        director._tokenizer = Tokenizer()
+        director._vllm_model_name = lambda: "qwen"
+        director._vllm_base_url = lambda: "http://localhost:1"
+        return director
+    for response, error_type, code in (
+        (requests.Timeout("timed out"), RequestTimeoutError, "REQUEST_TIMEOUT"),
+        (Response(400, '{"error":{"message":"Grammar error: Invalid type: json_schema"}}'),
+         RequestSchemaInvalidError, "REQUEST_SCHEMA_INVALID"),
+        (Response(503, "service unavailable"), TransportError, "TRANSPORT_ERROR"),
+        (Response(200, payload=None, exc=ValueError("not json")), TransportError, "TRANSPORT_ERROR"),
+    ):
+        try:
+            make_director(response)._post_chat(
+                messages=[{"role": "user", "content": "x"}],
+                temperature=0.1, top_p=0.9, max_tokens=10,
+            )
+        except error_type as exc:
+            _assert(exc.code == code, f"wrong error category: {exc.code!r}")
+        else:
+            raise AssertionError(f"expected {error_type.__name__}")
+    source = (ROOT / "planner" / "qwen_director_story.py").read_text(encoding="utf-8")
+    _assert('"schema violation"' not in source,
+            "semantic-audit splitting must not classify schema violations as token truncation")
+
+
+def test_expand_source_fact_ledger_is_qwen_authored_and_python_validates_structure():
+    import json
+    from planner.config import DIRECTOR_STORY_SCENES, EXPAND_USER_STORY_MODE, STORY_PLAN_BEAT_MIN_WORDS
+    from planner.qwen_director import QwenDirector
+    from planner.story_blueprint_schema import blueprint_response_format
+    from planner.story_contracts import StoryPlan, build_plan, validate_source_fact_ledger
+    source = "Lena Voss enters the flooded station. The station AI reports that Kai took the only seal. The storm closes the gate at midnight."
+    data = _blueprint_json_from_fixture()
+    cast_id = data["cast"][0]["character_id"]
+    data["source_fact_ledger"] = [
+        {"fact_id": "fact_001", "category": "character", "certainty": "fixed",
+         "statement": "Lena Voss enters the flooded station.",
+         "evidence_quote": "Lena Voss enters the flooded station.",
+         "character_ids": [cast_id], "entity_ids": []},
+        {"fact_id": "fact_002", "category": "chronology", "certainty": "fixed",
+         "statement": "The storm closes the gate at midnight.",
+         "evidence_quote": "The storm closes the gate at midnight.",
+         "character_ids": [], "entity_ids": []},
+        {"fact_id": "fact_003", "category": "reveal_or_twist", "certainty": "ambiguous",
+         "statement": "The station AI may be withholding a detail.",
+         "evidence_quote": "The station AI reports that Kai took the only seal.",
+         "character_ids": [], "entity_ids": []},
+    ]
+    plan = build_plan(json.loads(json.dumps(data)), DIRECTOR_STORY_SCENES, STORY_PLAN_BEAT_MIN_WORDS)
+    _assert(not validate_source_fact_ledger(plan, source), "valid ledger must pass structural validation")
+    restored = StoryPlan.from_dict(plan.to_dict())
+    _assert(restored.source_fact_ledger == plan.source_fact_ledger
+            and "SOURCE FACT LEDGER" in restored.render()
+            and "fixed" in restored.render() and "ambiguous" in restored.render(),
+            "ledger must round-trip and render into the Author plan context")
+    schema = blueprint_response_format(DIRECTOR_STORY_SCENES, include_source_fact_ledger=True)["json_schema"]["schema"]
+    _assert("source_fact_ledger" in schema["required"]
+            and "source_fact_ledger" in schema["properties"]
+            and "source_fact_ledger" not in blueprint_response_format(DIRECTOR_STORY_SCENES)["json_schema"]["schema"]["properties"],
+            "ledger must be required only by the Expand-mode blueprint schema")
+    bad = json.loads(json.dumps(data))
+    bad["source_fact_ledger"] = [dict(data["source_fact_ledger"][0], evidence_quote="Not in the source.",
+                                      character_ids=["char_missing"], certainty="optional"),
+                                 dict(data["source_fact_ledger"][1], fact_id="fact_001", certainty="unknown")]
+    bad_plan = build_plan(bad, DIRECTOR_STORY_SCENES, STORY_PLAN_BEAT_MIN_WORDS)
+    findings = [str(item) for item in validate_source_fact_ledger(bad_plan, source)]
+    _assert(any("evidence_quote" in item for item in findings)
+            and any("unknown CAST character_id" in item for item in findings)
+            and any("repeats fact_id" in item for item in findings)
+            and any("invalid certainty" in item for item in findings)
+            and any("no fact is marked certainty=fixed" in item for item in findings),
+            f"ledger validation must reject invented evidence, unknown references, duplicates and invalid certainty: {findings!r}")
+    director = QwenDirector.__new__(QwenDirector)
+    long_source = ("Opening fact: Lena Voss enters the flooded station. " + ("middle detail " * 1200)
+                   + "Final fact: the storm closes the gate at midnight.")
+    prompt = director._story_blueprint_user(EXPAND_USER_STORY_MODE, long_source, source_character_names=["Lena Voss"])
+    _assert("Opening fact: Lena Voss enters the flooded station." in prompt
+            and "Final fact: the storm closes the gate at midnight." in prompt
+            and "source_fact_ledger" in prompt,
+            "Expand Architect prompt must receive the full supplied source story and require the source-fact ledger")
+    system = director._story_blueprint_system(EXPAND_USER_STORY_MODE)
+    _assert("source_fact_ledger" in system and "certainty" in system and "evidence_quote" in system,
+            "Expand Architect system prompt must define the Qwen-authored ledger contract")
+
+
+
+def test_diagnostic_semantic_audit_runs_on_structural_failure_but_never_verifies():
+    from planner.config import AI_STORY_MODE, DIRECTOR_STORY_SCENES, STORY_PLAN_BEAT_MIN_WORDS
+    from planner.qwen_director import QwenDirector
+    from planner.qwen_director_runtime import SemanticContractRejectedError
+    from planner.story_contracts import build_plan, structural_finding
+    plan = build_plan(_blueprint_json_from_fixture(), DIRECTOR_STORY_SCENES, STORY_PLAN_BEAT_MIN_WORDS)
+    story = "\n\n".join(
+        "Scene %02d. Ines examines the archive ledger and records a measurement while the tide turns." % index
+        for index in range(1, DIRECTOR_STORY_SCENES + 1)
+    )
+    director = QwenDirector.__new__(QwenDirector)
+    director._story_min_words = 1400
+    director._save_story_run_diagnostics = lambda **kwargs: None
+    director._save_failed_story_draft = lambda *args, **kwargs: None
+    director._chat_text = lambda *args, **kwargs: story
+    director._validate_story_output_contracts = lambda _mode, _input, candidate, **_kwargs: candidate
+    audit_calls = []
+    def fake_audit(story_text, blueprint, source_story):
+        audit_calls.append(blueprint.fingerprint)
+        director._last_story_semantic_audit = {
+            "status": "review", "findings": [{"code": "STORY_CONTRADICTION"}],
+            "rejected_findings": [], "coverage_verified": True, "coverage": {},
+        }
+        return [structural_finding("SEMANTIC_AUDIT [review]: contradiction found", code="semantic_audit")]
+    director._audit_story_semantics = fake_audit
+    try:
+        director._generate_story_once(
+            AI_STORY_MODE, "premise", "system", "user",
+            temperature=0.7, top_p=0.9, source_character_names=[], story_blueprint=plan,
+        )
+    except SemanticContractRejectedError as exc:
+        _assert(exc.code == "SEMANTIC_CONTRACT_REJECTED",
+                "structural failure must not escape as a verified success")
+    else:
+        raise AssertionError("structurally invalid story must never be accepted")
+    _assert(audit_calls == [plan.fingerprint],
+            "diagnostic semantic audit must still run when structural checks fail")
+    audit = director._last_story_semantic_audit
+    _assert(audit.get("verification_status") == "DIAGNOSTIC_ONLY"
+            and audit.get("diagnostic_only") is True and audit.get("diagnostic_complete") is True
+            and audit.get("findings"),
+            f"diagnostic audit findings must be recorded as DIAGNOSTIC_ONLY: {audit!r}")
+
+
+def test_story_generation_telemetry_records_measurements_without_tuning_config():
+    import json
+    from pathlib import Path as _Path
+    import tempfile
+    from planner.config import (
+        DIRECTOR_STORY_SCENES, DIRECTOR_STORY_WRITER_MAX_TOKENS, STORY_TARGET_WORDS,
+        story_scene_word_allocations,
+    )
+    from planner.qwen_director import QwenDirector
+    root = _Path(tempfile.mkdtemp())
+    try:
+        director = QwenDirector.__new__(QwenDirector)
+        director.project_root = root
+        director._story_mode = "ai_story"
+        director._story_run_id = "run_test"
+        director._story_started_at = 0.0
+        director._story_min_words = 1400
+        director._last_story_word_counts = {"after_cleanup": 1234}
+        director._last_story_scene_word_counts = {f"scene_{i:02d}": 100 for i in range(1, DIRECTOR_STORY_SCENES + 1)}
+        director._last_story_semantic_audit = {
+            "status": "pass", "verification_status": "VERIFIED", "coverage_verified": True,
+            "findings": [], "rejected_findings": [], "coverage": {"scene_numbers": list(range(1, 13))},
+        }
+        director._qwen_telemetry = {
+            "prompt_tokens": 500, "completion_tokens": 1200, "calls": [{
+                "call_name": "ai_story_text_pass", "prompt_tokens": 500,
+                "completion_tokens": 1200, "max_tokens": DIRECTOR_STORY_WRITER_MAX_TOKENS,
+                "finish_reason": "stop",
+            }],
+        }
+        director._save_story_run_diagnostics(status="passed", stage="ai_story_author_validation", word_count=1234)
+        report = director._last_story_run_report
+        telemetry = report["story_generation_telemetry"]
+        allocations = story_scene_word_allocations()
+        _assert(report["target_words"] == STORY_TARGET_WORDS == telemetry["target_words"]
+                and report["actual_words"] == telemetry["actual_words"] == 1234,
+                "telemetry must record target and actual words")
+        _assert(telemetry["actual_words_per_scene"] == director._last_story_scene_word_counts
+                and telemetry["per_scene_shortfall"][f"scene_{DIRECTOR_STORY_SCENES:02d}"] == allocations[-1] - 100,
+                "telemetry must record actual words per scene and per-scene shortfall")
+        _assert(report["completion_token_usage"] == telemetry["completion_token_usage"] == 1200
+                and report["configured_completion_limit"] == DIRECTOR_STORY_WRITER_MAX_TOKENS
+                and report["finish_reason"] == "stop" and report["prompt_tokens"] == 500,
+                "telemetry must record Author token usage, configured limit, finish reason and prompt tokens")
+        _assert(report["revision_count"] == 0 and telemetry["revision_count"] == 0
+                and telemetry["audit_coverage"]["verification_status"] == "VERIFIED"
+                and telemetry["audit_coverage"]["coverage_verified"] is True,
+                "telemetry must record revision count and audit coverage")
+        saved = json.loads((root / "diagnostics" / "ai_story" / "run_test_story_run_diagnostics.json").read_text(encoding="utf-8"))
+        _assert(saved["story_generation_telemetry"]["target_words"] == STORY_TARGET_WORDS,
+                "telemetry must persist to the diagnostics JSON")
+    finally:
+        import shutil
+        shutil.rmtree(root, ignore_errors=True)
+
+
 def main():
     import inspect
     tests = [

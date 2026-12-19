@@ -32,6 +32,7 @@ from planner.story_blueprint_schema import (
 )
 from planner.story_blueprint_schema import (
     normalize_entity_registry, effective_entity_class, normalize_surface,
+    SOURCE_FACT_CATEGORIES, SOURCE_FACT_CERTAINTIES,
 )
 
 
@@ -196,6 +197,7 @@ class StoryPlan:
     state_events: tuple[Mapping[str, Any], ...] = ()
     entity_registry: tuple[Mapping[str, Any], ...] = ()
     entity_diagnostics: tuple[str, ...] = ()
+    source_fact_ledger: tuple[Mapping[str, Any], ...] = ()
 
     def to_dict(self) -> dict[str, Any]:
         """Return a detached JSON-safe canonical snapshot; never serialize rendered text."""
@@ -209,6 +211,7 @@ class StoryPlan:
             "state_events": _thaw(self.state_events),
             "entity_registry": _thaw(self.entity_registry),
             "entity_diagnostics": list(self.entity_diagnostics),
+            "source_fact_ledger": _thaw(self.source_fact_ledger),
         }
 
     @classmethod
@@ -235,6 +238,7 @@ class StoryPlan:
             [dict(item) for item in payload.get("setup_payoff_map", ())],
             [dict(item) for item in payload.get("state_events", ())],
             [dict(item) for item in payload.get("entity_registry", ())], diagnostics,
+            [dict(item) for item in (payload.get("source_fact_ledger", ()) or ())],
         )
 
     @property
@@ -251,6 +255,7 @@ class StoryPlan:
             [dict(item) for item in self.state_events],
             [dict(item) for item in self.entity_registry],
             list(self.entity_diagnostics),
+            [dict(item) for item in self.source_fact_ledger],
             include_entity_diagnostics=include_entity_diagnostics,
         )
 
@@ -277,6 +282,7 @@ class StoryPlan:
             [dict(item) for item in self.state_events],
             [dict(item) for item in self.entity_registry],
             list(self.entity_diagnostics),
+            [dict(item) for item in self.source_fact_ledger],
         )
 
 
@@ -525,6 +531,27 @@ def build_plan(
                 )
             previous_holder = event["to_state"].casefold()
 
+    raw_ledger = data.get("source_fact_ledger")
+    if raw_ledger is None:
+        source_fact_ledger: list[dict[str, Any]] = []
+    elif not isinstance(raw_ledger, list):
+        source_fact_ledger = [{"_malformed_ledger_type": type(raw_ledger).__name__}]
+    else:
+        source_fact_ledger = []
+        for index, item in enumerate(raw_ledger):
+            if not isinstance(item, dict):
+                source_fact_ledger.append({"_malformed_fact_index": str(index)})
+                continue
+            source_fact_ledger.append({
+                "fact_id": str(item.get("fact_id", "") or "").strip(),
+                "category": str(item.get("category", "") or "").strip().casefold(),
+                "certainty": str(item.get("certainty", "") or "").strip().casefold(),
+                "statement": str(item.get("statement", "") or "").strip(),
+                "evidence_quote": str(item.get("evidence_quote", "") or "").strip(),
+                "character_ids": [str(v).strip() for v in (item.get("character_ids", ()) or ()) if str(v).strip()],
+                "entity_ids": [str(v).strip() for v in (item.get("entity_ids", ()) or ()) if str(v).strip()],
+            })
+
     return _assemble_plan(
         [{
             **r,
@@ -534,6 +561,7 @@ def build_plan(
             "appearances": [dict(item) for item in (r.get("appearances", ()) or ())],
         } for r in cast],
         fields, states, protagonist, setup_payoff_map, state_events, entity_registry, plan_entity_diagnostics,
+        source_fact_ledger,
     )
 
 
@@ -552,6 +580,7 @@ def _assemble_plan(
     state_events: list[dict[str, Any]] | tuple[dict[str, Any], ...] = (),
     entity_registry: list[dict[str, Any]] | tuple[dict[str, Any], ...] = (),
     entity_diagnostics: list[str] | tuple[str, ...] = (),
+    source_fact_ledger: list[dict[str, Any]] | tuple[dict[str, Any], ...] = (),
 ) -> StoryPlan:
     """Freeze the normalised plan: a read-only deep copy, so nothing can change it after validation."""
     return StoryPlan(
@@ -563,7 +592,109 @@ def _assemble_plan(
         state_events=_freeze(list(state_events)),
         entity_registry=_freeze(list(entity_registry)),
         entity_diagnostics=tuple(str(item) for item in entity_diagnostics),
+        source_fact_ledger=_freeze(list(source_fact_ledger)),
     )
+
+
+def validate_source_fact_ledger(blueprint: StoryPlan, source_story: str = "") -> list[str]:
+    """Validate the Qwen-authored Expand source-fact ledger structurally.
+
+    Python checks fact shape, stable IDs, source-evidence grounding and CAST/registry
+    references only. It never authors, rewrites or infers source facts.
+    """
+    plan = _require_plan(blueprint)
+    findings: list[ContractFinding] = []
+    seen_codes: set[tuple[str, str]] = set()
+
+    def add(message: str, *, fields_: tuple[str, ...] = (), characters: tuple[str, ...] = (), entity_ids: tuple[str, ...] = (), code: str = "source_fact_ledger") -> None:
+        key = (code, message)
+        if key in seen_codes:
+            return
+        seen_codes.add(key)
+        findings.append(structural_finding(message, code=code, fields=fields_, characters=characters, entity_ids=entity_ids))
+
+    ledger = list(plan.source_fact_ledger or ())
+    if not ledger:
+        add(
+            "Expand mode requires a non-empty Qwen-authored source_fact_ledger with stable fact_id, category, certainty (fixed/optional/ambiguous), statement and exact source evidence_quote.",
+            fields_=("source_fact_ledger",),
+        )
+        return findings
+    cast_ids = {
+        normalize_surface(item.get("character_id")): str(item.get("character_id", "") or "").strip()
+        for item in parse_cast(plan)
+        if str(item.get("character_id", "") or "").strip()
+    }
+    entity_ids = {
+        normalize_surface(item.get("entity_id")): str(item.get("entity_id", "") or "").strip()
+        for item in plan.entity_registry
+        if isinstance(item, Mapping) and str(item.get("entity_id", "") or "").strip()
+    }
+    source_norm = collapse_ws(source_story).casefold()
+    seen_fact_ids: set[str] = set()
+    fixed_count = 0
+    for index, raw_fact in enumerate(ledger, 1):
+        if not isinstance(raw_fact, Mapping):
+            add(f"source_fact_ledger item {index} must be an object.", fields_=("source_fact_ledger",))
+            continue
+        if "_malformed_ledger_type" in raw_fact or "_malformed_fact_index" in raw_fact:
+            add(f"source_fact_ledger item {index} is malformed and cannot be validated.", fields_=("source_fact_ledger",))
+            continue
+        fact_id = str(raw_fact.get("fact_id", "") or "").strip()
+        category = str(raw_fact.get("category", "") or "").strip().casefold()
+        certainty = str(raw_fact.get("certainty", "") or "").strip().casefold()
+        statement = str(raw_fact.get("statement", "") or "").strip()
+        evidence_quote = str(raw_fact.get("evidence_quote", "") or "").strip()
+        fact_character_ids = [str(value).strip() for value in (raw_fact.get("character_ids", ()) or ()) if str(value).strip()]
+        fact_entity_ids = [str(value).strip() for value in (raw_fact.get("entity_ids", ()) or ()) if str(value).strip()]
+        fields_for_fact = (f"source_fact_ledger[{fact_id or index}].fact_id",)
+        if not fact_id:
+            add(f"source_fact_ledger item {index} is missing a stable fact_id.", fields_=("source_fact_ledger",))
+        elif normalize_surface(fact_id) in seen_fact_ids:
+            add(f"source_fact_ledger repeats fact_id {fact_id!r}.", fields_=fields_for_fact)
+        else:
+            seen_fact_ids.add(normalize_surface(fact_id))
+        if category not in SOURCE_FACT_CATEGORIES:
+            add(
+                f"source_fact_ledger fact {fact_id or index} has invalid category {category!r}; expected one of {sorted(SOURCE_FACT_CATEGORIES)}.",
+                fields_=fields_for_fact,
+            )
+        if certainty not in SOURCE_FACT_CERTAINTIES:
+            add(
+                f"source_fact_ledger fact {fact_id or index} has invalid certainty {certainty!r}; expected one of {sorted(SOURCE_FACT_CERTAINTIES)}.",
+                fields_=fields_for_fact,
+            )
+        elif certainty == "fixed":
+            fixed_count += 1
+        if not statement:
+            add(f"source_fact_ledger fact {fact_id or index} has an empty statement.", fields_=fields_for_fact)
+        if not evidence_quote:
+            add(f"source_fact_ledger fact {fact_id or index} has empty source evidence_quote.", fields_=fields_for_fact)
+        elif source_norm and collapse_ws(evidence_quote).casefold() not in source_norm:
+            add(
+                f"source_fact_ledger fact {fact_id or index} evidence_quote is not an exact excerpt from the supplied source story.",
+                fields_=fields_for_fact,
+            )
+        for character_id in fact_character_ids:
+            if normalize_surface(character_id) not in cast_ids:
+                add(
+                    f"source_fact_ledger fact {fact_id or index} references unknown CAST character_id {character_id!r}.",
+                    characters=(character_id,),
+                    fields_=fields_for_fact,
+                )
+        for entity_id in fact_entity_ids:
+            if normalize_surface(entity_id) not in entity_ids:
+                add(
+                    f"source_fact_ledger fact {fact_id or index} references unknown registry entity_id {entity_id!r}.",
+                    entity_ids=(entity_id,),
+                    fields_=fields_for_fact,
+                )
+    if fixed_count < 1:
+        add(
+            "source_fact_ledger must distinguish fixed source facts from optional/ambiguous details; no fact is marked certainty=fixed.",
+            fields_=("source_fact_ledger",),
+        )
+    return findings
 
 
 def _state_id_tokens(value: str) -> list[str]:

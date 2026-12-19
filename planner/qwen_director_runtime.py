@@ -172,20 +172,74 @@ _STAGE_SPACE_LOCK = threading.Lock()
 _STAGE_RESERVED_BYTES = 0
 
 
-class StoryTruncated(RuntimeError):
+class QwenDirectorError(RuntimeError):
+    """Base class for typed Qwen Director runtime failures."""
+
+    code = "QWEN_DIRECTOR_ERROR"
+
+    def __init__(self, message: str):
+        super().__init__(message)
+        self.code = str(getattr(type(self), "code", "QWEN_DIRECTOR_ERROR"))
+
+
+class OutputTruncatedError(QwenDirectorError):
+    """Qwen stopped because the configured completion token limit was reached."""
+
+    code = "OUTPUT_TRUNCATED"
+
+    def __init__(self, message: str, partial: str = ""):
+        super().__init__(message)
+        self.partial = partial
+
+
+class StoryTruncated(OutputTruncatedError):
     """Raised when a text pass stops on the token cap; carries the partial text."""
 
-    def __init__(self, message: str, partial: str = ""):
-        super().__init__(message)
-        self.partial = partial
 
-
-class QwenJsonTruncated(RuntimeError):
+class QwenJsonTruncated(OutputTruncatedError):
     """Raised when structured Qwen output hits the token cap before completion."""
 
-    def __init__(self, message: str, partial: str = ""):
-        super().__init__(message)
-        self.partial = partial
+
+class InvalidModelJsonError(QwenDirectorError):
+    """The model response was not valid JSON."""
+
+    code = "INVALID_MODEL_JSON"
+
+
+class OutputSchemaInvalidError(QwenDirectorError):
+    """The model response was JSON but did not satisfy the requested schema."""
+
+    code = "OUTPUT_SCHEMA_INVALID"
+
+
+class RequestSchemaInvalidError(QwenDirectorError):
+    """The request or structured-output schema could not be sent/validated."""
+
+    code = "REQUEST_SCHEMA_INVALID"
+
+
+class TransportError(QwenDirectorError):
+    """The HTTP/transport layer failed before a usable model response was received."""
+
+    code = "TRANSPORT_ERROR"
+
+
+class RequestTimeoutError(QwenDirectorError):
+    """The vLLM request timed out."""
+
+    code = "REQUEST_TIMEOUT"
+
+
+class SemanticContractRejectedError(QwenDirectorError):
+    """The returned story/plan violated a hard structural or semantic contract."""
+
+    code = "SEMANTIC_CONTRACT_REJECTED"
+
+
+class SemanticAuditIncompleteError(QwenDirectorError):
+    """The mandatory semantic audit could not establish complete coverage."""
+
+    code = "SEMANTIC_AUDIT_INCOMPLETE"
 
 # Pin the Director sampling stream at the request layer as well as the server layer.
 # This removes run-to-run RNG-state drift while preserving the existing temperature/top-p profile.
@@ -1933,7 +1987,7 @@ class QwenDirectorRuntimeMixin:
         value = re.sub(r"^```(?:json)?\s*", "", value, flags=re.IGNORECASE)
         value = re.sub(r"\s*```$", "", value).strip()
         if not value:
-            raise RuntimeError("Qwen director returned an empty JSON response.")
+            raise InvalidModelJsonError("Qwen director returned an empty JSON response.")
 
         try:
             result = json.loads(value)
@@ -1941,13 +1995,13 @@ class QwenDirectorRuntimeMixin:
                 return result
             if isinstance(result, list):
                 return {"items": result}
-            raise RuntimeError("Qwen director output must be a JSON object or array.")
+            raise InvalidModelJsonError("Qwen director output must be a JSON object or array.")
         except json.JSONDecodeError as initial_error:
             first_error = initial_error
 
         start_index = next((index for index, char in enumerate(value) if char in "{["), -1)
         if start_index < 0:
-            raise RuntimeError("Qwen director returned invalid JSON: no object or array found.") from first_error
+            raise InvalidModelJsonError("Qwen director returned invalid JSON: no object or array found.") from first_error
         opening = value[start_index]
         close_char = "}" if opening == "{" else "]"
         depth = 0
@@ -1975,14 +2029,16 @@ class QwenDirectorRuntimeMixin:
                     end_index = index
                     break
         if end_index < 0:
-            raise QwenJsonTruncated(
+            # No finish_reason=length evidence exists here, so this is malformed model JSON,
+            # not an output-token truncation. Only the runtime completion response can classify
+            # a genuine token-limit truncation.
+            raise InvalidModelJsonError(
                 "Qwen director JSON response is incomplete or unterminated "
-                f"(finish_reason not reported as length; opening {opening!r} at offset {start_index}).",
-                partial=value,
+                f"(finish_reason not reported as length; opening {opening!r} at offset {start_index})."
             )
         trailing = value[end_index + 1:].strip()
         if trailing:
-            raise RuntimeError(
+            raise InvalidModelJsonError(
                 "Qwen director returned trailing content after the JSON value; "
                 f"refusing partial extraction ({trailing[:120]!r})."
             )
@@ -1990,14 +2046,14 @@ class QwenDirectorRuntimeMixin:
         try:
             result = json.loads(candidate)
         except json.JSONDecodeError as exc:
-            raise RuntimeError(
+            raise InvalidModelJsonError(
                 f"Qwen director returned invalid JSON ({exc.msg} at pos {exc.pos})."
             ) from exc
         if isinstance(result, dict):
             return result
         if isinstance(result, list):
             return {"items": result}
-        raise RuntimeError("Qwen director output must be a JSON object or array.")
+        raise InvalidModelJsonError("Qwen director output must be a JSON object or array.")
 
     @classmethod
     def _validate_json_schema(cls, payload, schema: dict, path: str = "$") -> None:
@@ -2176,22 +2232,40 @@ class QwenDirectorRuntimeMixin:
 
         url = self._vllm_base_url() + "/chat/completions"
         timeout = float(os.getenv("H3_DIRECTOR_VLLM_REQUEST_TIMEOUT", "1800"))
-        response = self._vllm_session.post(url, json=payload, timeout=timeout)
+        try:
+            response = self._vllm_session.post(url, json=payload, timeout=timeout)
+        except Exception as exc:
+            timeout_marker = f"{type(exc).__name__} {exc}".casefold()
+            if isinstance(exc, TimeoutError) or "timeout" in timeout_marker or "timed out" in timeout_marker:
+                raise RequestTimeoutError(
+                    f"vLLM request timed out after {timeout}s: {type(exc).__name__}: {exc}"
+                ) from exc
+            raise TransportError(
+                f"vLLM transport request failed: {type(exc).__name__}: {exc}"
+            ) from exc
         # Deliberately do not retry a rejected completion with weakened sampling.
         # The pinned vLLM 0.35 API supports top_k, min_p and presence_penalty;
         # a compatibility retry would silently change the author's sampling
         # contract and make a supposedly single-pass story issue two requests.
         if response.status_code >= 400:
             body = response.text[:4000]
-            raise RuntimeError(
+            body_lower = body.casefold()
+            if response.status_code == 400 and any(
+                marker in body_lower
+                for marker in ("grammar error", "json_schema", "response_format", "schema")
+            ):
+                raise RequestSchemaInvalidError(
+                    f"vLLM rejected the request/response schema with HTTP {response.status_code}: {body}"
+                )
+            raise TransportError(
                 f"vLLM request failed with HTTP {response.status_code}: {body}"
             )
 
         try:
             return response.json()
         except ValueError as exc:
-            raise RuntimeError(
-                "vLLM returned a non-JSON response."
+            raise TransportError(
+                "vLLM returned a non-JSON transport response."
             ) from exc
 
     @staticmethod
@@ -2203,7 +2277,7 @@ class QwenDirectorRuntimeMixin:
         inside another envelope.
         """
         if not isinstance(response_schema, dict):
-            raise RuntimeError(
+            raise RequestSchemaInvalidError(
                 f"Qwen structured-output schema for {call_name} must be a JSON object."
             )
         default_name = re.sub(r"[^a-zA-Z0-9_-]+", "_", str(call_name or "director_json"))[:64] or "director_json"
@@ -2220,11 +2294,11 @@ class QwenDirectorRuntimeMixin:
                 strict_present = "strict" in response_schema
                 strict_value = bool(response_schema.get("strict"))
             else:
-                raise RuntimeError(
+                raise RequestSchemaInvalidError(
                     f"Qwen structured-output response_format for {call_name} is missing its inner schema."
                 )
             if raw_schema.get("type") == "json_schema":
-                raise RuntimeError(
+                raise RequestSchemaInvalidError(
                     f"Qwen structured-output schema for {call_name} is nested twice as json_schema."
                 )
             normalized = {
@@ -2239,7 +2313,7 @@ class QwenDirectorRuntimeMixin:
             return raw_schema, normalized
         raw_schema = response_schema
         if raw_schema.get("type") == "json_schema":
-            raise RuntimeError(
+            raise RequestSchemaInvalidError(
                 f"Qwen structured-output schema for {call_name} is malformed."
             )
         normalized = {
@@ -2324,7 +2398,7 @@ class QwenDirectorRuntimeMixin:
         response_format = None
         if json_mode:
             if response_schema is None:
-                raise RuntimeError(
+                raise RequestSchemaInvalidError(
                     f"No JSON schema supplied for {call_name}."
                 )
             raw_response_schema, response_format = self._normalize_response_format(
@@ -2467,7 +2541,7 @@ class QwenDirectorRuntimeMixin:
                 response["choices"][0]["message"]["content"] or ""
             )
         except (KeyError, IndexError, TypeError) as exc:
-            raise RuntimeError(
+            raise InvalidModelJsonError(
                 "Qwen director returned an unexpected completion structure."
             ) from exc
 
@@ -2482,7 +2556,7 @@ class QwenDirectorRuntimeMixin:
             )
 
         if not content.strip():
-            raise RuntimeError(
+            raise InvalidModelJsonError(
                 "Qwen returned an empty response."
             )
 
@@ -2497,21 +2571,23 @@ class QwenDirectorRuntimeMixin:
             parsed = self._extract_json(content)
         except QwenJsonTruncated:
             raise
-        except RuntimeError as exc:
-            raise RuntimeError(
+        except InvalidModelJsonError:
+            raise
+        except Exception as exc:
+            raise InvalidModelJsonError(
                 f"Qwen JSON decode failed for {call_name} "
                 f"(finish_reason={finish_reason or 'unknown'}, completion_tokens={completion_tokens}): {exc}"
             ) from exc
 
         if not parsed:
-            raise RuntimeError(
+            raise InvalidModelJsonError(
                 f"Qwen returned an empty JSON object for {call_name}."
             )
         if raw_response_schema is not None:
             try:
                 self._validate_json_schema(parsed, raw_response_schema)
             except RuntimeError as exc:
-                raise RuntimeError(
+                raise OutputSchemaInvalidError(
                     f"Qwen response for {call_name} did not match the requested JSON schema: {exc}"
                 ) from exc
 
@@ -2715,7 +2791,7 @@ class QwenDirectorRuntimeMixin:
             IndexError,
             TypeError,
         ) as exc:
-            raise RuntimeError(
+            raise InvalidModelJsonError(
                 "Qwen director returned an "
                 "unexpected completion structure."
             ) from exc
@@ -2743,8 +2819,8 @@ class QwenDirectorRuntimeMixin:
             content = re.split(r"<think>", content, maxsplit=1, flags=re.IGNORECASE)[0].strip()
 
         if not content:
-            raise RuntimeError(
-                "Qwen returned an empty response."
+            raise OutputSchemaInvalidError(
+                "Qwen returned an empty text response."
             )
 
         return content

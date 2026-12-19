@@ -27,6 +27,12 @@ APPEARANCE_CONTEXTS = frozenset({
     "physical", "flashback", "recording", "hologram", "memory", "remote_voice",
 })
 CAST_EMBODIMENTS = frozenset({"embodied", "non_embodied", "uncertain"})
+SOURCE_FACT_CATEGORIES = frozenset({
+    "character", "relationship", "setting_or_entity", "chronology",
+    "decision_or_consequence", "reveal_or_twist", "character_outcome",
+    "must_not_contradict",
+})
+SOURCE_FACT_CERTAINTIES = frozenset({"fixed", "optional", "ambiguous"})
 EVIDENCE_FIELDS = frozenset({
     "event", "purpose", "next_cause", "entry_location", "entry_character_ids",
     "on_screen_character_ids", "exit_location", "exit_present_ids", "scene_location",
@@ -92,7 +98,34 @@ def entity_registry_schema(scene_count: int) -> dict:
     }
     return {"type": "array", "items": entity_record}
 
-def blueprint_json_schema(scene_count: int) -> dict:
+def source_fact_ledger_schema() -> dict:
+    """Strict schema for the Expand-mode Qwen-authored source-fact ledger.
+
+    Each fact records the source category, whether it is fixed/optional/ambiguous, an exact
+    source quote as evidence, and any stable CAST/entity IDs it references. Python validates
+    this ledger structurally and against the original source; it never authors or invents facts.
+    """
+    fact = {
+        "type": "object",
+        "properties": {
+            "fact_id": {"type": "string", "minLength": 1},
+            "category": {"type": "string", "enum": sorted(SOURCE_FACT_CATEGORIES)},
+            "certainty": {"type": "string", "enum": sorted(SOURCE_FACT_CERTAINTIES)},
+            "statement": {"type": "string", "minLength": 1},
+            "evidence_quote": {"type": "string", "minLength": 1},
+            "character_ids": {"type": "array", "items": {"type": "string", "minLength": 1}},
+            "entity_ids": {"type": "array", "items": {"type": "string", "minLength": 1}},
+        },
+        "required": [
+            "fact_id", "category", "certainty", "statement", "evidence_quote",
+            "character_ids", "entity_ids",
+        ],
+        "additionalProperties": False,
+    }
+    return {"type": "array", "minItems": 1, "items": fact}
+
+
+def blueprint_json_schema(scene_count: int, *, include_source_fact_ledger: bool = False) -> dict:
     def text() -> dict:
         # Qwen owns field length/detail; the schema checks only presence and type.
         return {"type": "string", "minLength": 1}
@@ -200,6 +233,8 @@ def blueprint_json_schema(scene_count: int) -> dict:
     properties["state_events"] = {"type": "array", "items": state_event}
     properties["opening"] = opening
     properties["scenes"] = {"type": "array", "minItems": int(scene_count), "maxItems": int(scene_count), "items": scene_item}
+    if include_source_fact_ledger:
+        properties["source_fact_ledger"] = source_fact_ledger_schema()
     return {
         "type": "object",
         "properties": properties,
@@ -208,10 +243,14 @@ def blueprint_json_schema(scene_count: int) -> dict:
     }
 
 
-def blueprint_response_format(scene_count: int) -> dict:
+def blueprint_response_format(scene_count: int, *, include_source_fact_ledger: bool = False) -> dict:
     return {
         "type": "json_schema",
-        "json_schema": {"name": "story_blueprint", "strict": True, "schema": blueprint_json_schema(scene_count)},
+        "json_schema": {
+            "name": "story_blueprint",
+            "strict": True,
+            "schema": blueprint_json_schema(scene_count, include_source_fact_ledger=include_source_fact_ledger),
+        },
     }
 
 
@@ -223,7 +262,8 @@ def parse_blueprint_json(raw: str) -> dict | None:
     try:
         data = json.loads(text)
     except ValueError as exc:
-        raise RuntimeError(f"Story Architect returned malformed JSON ({exc}).") from exc
+        from planner.qwen_director_runtime import InvalidModelJsonError
+        raise InvalidModelJsonError(f"Story Architect returned malformed JSON ({exc}).") from exc
     return data if isinstance(data, dict) else None
 
 
@@ -463,6 +503,7 @@ def format_blueprint(
     cast: list[dict], fields: dict[str, str], states: dict[int, dict[str, str]],
     protagonist: str = "", state_events: list[dict] | tuple[dict, ...] = (),
     entity_registry: list[dict] | tuple[dict, ...] = (), entity_diagnostics: list[str] | tuple[str, ...] = (),
+    source_fact_ledger: list[dict] | tuple[dict, ...] = (),
     *, include_entity_diagnostics: bool = True,
 ) -> str:
     """The text the Author prompt and diagnostics read. One-way: rendered from the structured plan, never re-parsed.
@@ -520,6 +561,20 @@ def format_blueprint(
                 value = display_presence(value)
             rendered_fields.append(f"{key.upper()}={value}")
         lines.append(f"SCENE {number:02d}: " + "; ".join(rendered_fields))
+    if source_fact_ledger:
+        lines.append("SOURCE FACT LEDGER (Qwen-authored source fidelity contract; fixed=must preserve, optional=may develop if non-contradictory, ambiguous=handle explicitly without inventing certainty):")
+        for fact in source_fact_ledger:
+            lines.append(
+                "- {fact_id} | {category} | {certainty} | {statement} | source_evidence={evidence_quote} | characters={characters} | entities={entities}".format(
+                    fact_id=str(fact.get("fact_id", "") or ""),
+                    category=str(fact.get("category", "") or ""),
+                    certainty=str(fact.get("certainty", "") or ""),
+                    statement=str(fact.get("statement", "") or ""),
+                    evidence_quote=str(fact.get("evidence_quote", "") or ""),
+                    characters=", ".join(str(v) for v in (fact.get("character_ids", ()) or ())) or "none",
+                    entities=", ".join(str(v) for v in (fact.get("entity_ids", ()) or ())) or "none",
+                )
+            )
     if state_events:
         lines.append("CRITICAL STATE EVENTS (authoritative continuity memory):")
         for event in state_events:

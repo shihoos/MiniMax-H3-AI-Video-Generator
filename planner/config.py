@@ -250,6 +250,36 @@ if not 0.0 <= DIRECTOR_STORY_WRITER_MIN_P <= 1.0:
 if not -2.0 <= DIRECTOR_STORY_PRESENCE_PENALTY <= 2.0:
     raise RuntimeError("Story presence_penalty must be in [-2, 2].")
 
+
+def story_scene_word_allocations(scene_count: int | None = None, target_words: int | None = None) -> list[int]:
+    """Return the canonical per-scene word allocation derived from runtime config.
+
+    Prompts, validation and telemetry all read this same schedule. The schedule is a
+    drafting guidance allocation only; it never replaces the story minimum/acceptance gate.
+    """
+    n = int(DIRECTOR_STORY_SCENES if scene_count is None else scene_count)
+    target = int(STORY_TARGET_WORDS if target_words is None else target_words)
+    if n < 1:
+        raise ValueError("scene_count must be positive")
+    base_schedule = [120, 125, 125, 130, 130, 130, 130, 130, 135, 135, 135, 135]
+    if n == len(base_schedule):
+        raw_total = sum(base_schedule)
+        scaled = [value * target / raw_total for value in base_schedule]
+        allocations = [int(value) for value in scaled]
+        remainder = target - sum(allocations)
+        order = sorted(range(n), key=lambda i: (scaled[i] - allocations[i], -i), reverse=True)
+        for index in order[:max(0, remainder)]:
+            allocations[index] += 1
+        if remainder < 0:
+            order = sorted(range(n), key=lambda i: (scaled[i] - allocations[i], i))
+            for index in order[:abs(remainder)]:
+                allocations[index] = max(0, allocations[index] - 1)
+        return allocations
+    allocations = [target // n for _ in range(n)]
+    for index in range(target - sum(allocations)):
+        allocations[index] += 1
+    return allocations
+
 DIRECTOR_VLLM_TENSOR_PARALLEL_SIZE = int(
     os.getenv(
         "H3_DIRECTOR_VLLM_TENSOR_PARALLEL_SIZE",
