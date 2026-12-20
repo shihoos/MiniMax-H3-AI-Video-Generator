@@ -45,20 +45,38 @@ class GroqProvider:
         }
         if response_format is not None:
             payload["response_format"] = response_format
-        response = requests.post(
-            f"{self.base_url}/chat/completions",
-            headers={
-                "Authorization": f"Bearer {self.api_key}",
-                "Content-Type": "application/json",
-            },
-            json=payload,
-            timeout=self.timeout,
-        )
+        try:
+            response = requests.post(
+                f"{self.base_url}/chat/completions",
+                headers={
+                    "Authorization": f"Bearer {self.api_key}",
+                    "Content-Type": "application/json",
+                },
+                json=payload,
+                timeout=self.timeout,
+            )
+        except requests.Timeout as exc:
+            raise RuntimeError("Groq request timed out.") from exc
+        except requests.RequestException as exc:
+            raise RuntimeError(f"Groq request failed: {exc}") from exc
+        if response.status_code == 429:
+            raise RuntimeError("Groq rate limit reached; wait and retry. No automatic story repair loop is used.")
         if response.status_code >= 400:
-            raise RuntimeError(f"Groq request failed with HTTP {response.status_code}: {response.text[:2000]}")
+            raise RuntimeError(
+                f"Groq request failed with HTTP {response.status_code}: {response.text[:2000]}"
+            )
         try:
             data = response.json()
-            return str(data["choices"][0]["message"]["content"] or "")
+            choice = data["choices"][0]
+            finish_reason = str(choice.get("finish_reason", "") or "").strip().lower()
+            if finish_reason == "length":
+                raise RuntimeError(
+                    "Groq completion was truncated (finish_reason=length); "
+                    "the response was rejected instead of silently repairing it."
+                )
+            return str(choice["message"]["content"] or "")
+        except RuntimeError:
+            raise
         except (ValueError, KeyError, IndexError, TypeError) as exc:
             raise RuntimeError("Groq returned an unexpected completion response.") from exc
 

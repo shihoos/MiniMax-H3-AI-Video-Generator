@@ -246,43 +246,13 @@ jobs:
           H3_GRADIO_SHARE: "0"
         run: |
           python - <<'PY'
-          from pathlib import Path
-
-          from planner.production_planner import (
-              ProductionPlanner,
-          )
-
-          planner = ProductionPlanner(
-              Path(".").resolve()
-          )
-
-          cases = [
-              (
-                  "ai_story",
-                  "A scientist discovers a strange signal beneath a ruined city.",
-              ),
-              (
-                  "expand_user_story",
-                  "A lone man walks through an endless abyss at the edge of a collapsing world.",
-              ),
-              (
-                  "preserve_user_story",
-                  "A lone man walks through an endless abyss at the edge of a collapsing world.",
-              ),
-          ]
-
-          for mode, story in cases:
-              plan = planner.build(
-                  mode=mode,
-                  user_input=story,
-                  workflow_mode="ref2va",
-                  profile="base",
-              )
-
-              assert isinstance(plan, dict)
-              assert "scenes" in plan
-              assert "shots" in plan
-
+          from planner.production_compiler import ProductionCompiler
+          from planner.production_schema import ProductionPlan, production_json_schema
+          schema = production_json_schema()
+          assert isinstance(schema, dict) and "properties" in schema
+          assert "uniqueItems" not in str(schema)
+          assert hasattr(ProductionPlan, "model_validate")
+          assert callable(ProductionCompiler().compile)
           print("Planner smoke tests PASSED.")
           PY
 
@@ -293,8 +263,11 @@ jobs:
         run: |
           python - <<'PY'
           modules = [
-              "planner.production_planner",
-              "planner.qwen_director",
+              "planner.production_schema",
+              "planner.story_director",
+              "planner.groq_provider",
+              "planner.production_compiler",
+              "planner.qwen_director_runtime",
               "pipeline.production_orchestrator",
               "pipeline.identity_anchor_store",
               "pipeline.h3_scene_continuity",

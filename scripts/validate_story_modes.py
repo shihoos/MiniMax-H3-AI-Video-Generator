@@ -115,12 +115,35 @@ def test_production_compiler_produces_runtime_plan():
             "compiler must attach runtime character names without changing stable IDs")
     _assert(plan["shots"][0]["frames_per_shot"] > 0 and plan["shots"][0]["h3_effective_duration_seconds"] > 0,
             "compiler must provide H3 timing defaults")
+    _assert(plan["shots"][0]["order"] == 1 and plan["scenes"][0]["order"] == 1,
+            "compiler must map shot_number/scene_number to runtime order")
+    _assert(plan["shots"][0]["camera_angle"] == "eye level",
+            "compiler must preserve camera_angle through runtime binding")
+    _assert(plan["shots"][0]["duration_seconds"] > 0,
+            "compiler must provide a runtime duration")
+
+
+def test_runtime_contracts_accept_action_subset_and_remote_dialogue():
+    data = _fixture()
+    data["shots"][0]["action_character_ids"] = []
+    data["shots"][0]["dialogue_events"] = [{
+        "speaker_id": "narrator", "speaker": "Narrator", "text": "The storm closes in.",
+        "delivery": "voice_over",
+    }]
+    plan = ProductionPlan.model_validate(data)
+    runtime = compile_production_plan(plan)
+    _assert(runtime["shots"][0]["action_character_ids"] == [], "empty action subset must survive compilation")
+    _assert(runtime["shots"][0]["dialogue_events"][0]["speaker_id"] == "narrator",
+            "remote/narrator dialogue identity must survive compilation")
+    _assert(runtime["shots"][0]["dialogue_events"][0]["delivery"] == "voice_over",
+            "extended dialogue delivery types must survive compilation")
 
 
 def main():
     tests = [test_production_schema_is_shared_and_provider_compatible,
              test_qwen_conversion_uses_four_calls_and_no_repair_agent,
-             test_production_compiler_produces_runtime_plan]
+             test_production_compiler_produces_runtime_plan,
+             test_runtime_contracts_accept_action_subset_and_remote_dialogue]
     for test in tests:
         test()
     print(f"Story mode validation PASSED ({len(tests)} checks).")

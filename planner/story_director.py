@@ -19,6 +19,7 @@ from planner.production_schema import (
     ProductionPlan,
     ProductionScene,
     ProductionShot,
+    clean_provider_schema,
 )
 
 
@@ -50,9 +51,9 @@ class StoryDirector:
 
     def _backend(self):
         if self.backend is None:
-            from planner.legacy.qwen_director import QwenDirector
+            from planner.qwen_director_runtime import LocalQwenClient
 
-            self.backend = QwenDirector(Path(__file__).resolve().parents[1])
+            self.backend = LocalQwenClient(Path(__file__).resolve().parents[1])
         return self.backend
 
     @staticmethod
@@ -71,15 +72,17 @@ class StoryDirector:
             "You are a cinematic shot director, not a story writer. For the supplied four scenes, create "
             "exactly three production shots per scene (12 total). Preserve the supplied story, characters, "
             "scene order, dialogue and continuity. Use stable character_ids from the supplied roster. "
-            "action_character_ids must equal character_ids; use [] only for a truly character-free "
-            "environment/object shot. Camera direction is allowed; do not invent plot events. Return JSON "
-            "matching the schema."
+            "action_character_ids must be a subset of character_ids and may be empty when nobody acts; "
+            "use [] for a truly character-free environment/object shot. Camera direction is allowed; do not "
+            "invent plot events. Return JSON matching the schema."
         )
 
     @staticmethod
     def _call_json(backend: Any, system: str, user: str, schema: dict, call_name: str) -> dict:
         if not hasattr(backend, "_chat_json"):
             raise RuntimeError("Local Qwen story director backend does not expose _chat_json.")
+        if getattr(backend, "_vllm_session", None) is None and hasattr(backend, "load"):
+            backend.load()
         return backend._chat_json(
             system,
             user,
@@ -113,12 +116,15 @@ class StoryDirector:
             backend,
             self._overview_system_prompt(),
             json.dumps({"story": story}, ensure_ascii=False),
-            ProductionOverview.model_json_schema(),
+            clean_provider_schema(ProductionOverview.model_json_schema()),
             "story_director_overview",
         )
         overview = ProductionOverview.model_validate(overview_raw)
         if len(overview.scenes) != PRODUCTION_SCENE_COUNT:
             raise ValueError(f"Qwen scene conversion must return exactly {PRODUCTION_SCENE_COUNT} scenes.")
+        overview.scenes = sorted(overview.scenes, key=lambda item: int(item.scene_number))
+        if [item.scene_number for item in overview.scenes] != list(range(1, PRODUCTION_SCENE_COUNT + 1)):
+            raise ValueError("Qwen scene conversion must return scene_number values 1..12.")
         # Preserve the user's exact story; Qwen may not rewrite or replace it.
         overview.story = story
         if title:
@@ -128,8 +134,9 @@ class StoryDirector:
         for batch_index, scene_numbers in enumerate(self.BATCHES, 1):
             progress("Planning shots", f"scenes {scene_numbers[0]:02d}-{scene_numbers[-1]:02d}")
             scenes = [
-                overview.scenes[number - 1].model_dump(mode="python")
+                scene.model_dump(mode="python")
                 for number in scene_numbers
+                for scene in [overview.scenes[number - 1]]
             ]
             payload = {
                 "story": story,
@@ -140,13 +147,19 @@ class StoryDirector:
                 backend,
                 self._shot_system_prompt(),
                 json.dumps(payload, ensure_ascii=False),
-                ProductionShotBatch.model_json_schema(),
+                clean_provider_schema(ProductionShotBatch.model_json_schema()),
                 f"story_director_shots_{batch_index}",
             )
             batch = ProductionShotBatch.model_validate(batch_raw)
+            expected_scene_ids = {scene["scene_id"] for scene in scenes}
             for shot in batch.shots:
-                if shot.scene_id not in {item.scene_id for item in overview.scenes}:
-                    raise ValueError(f"Qwen shot references unknown scene_id {shot.scene_id!r}")
+                if shot.scene_id not in expected_scene_ids:
+                    raise ValueError(f"Qwen shot references scene_id outside the requested batch: {shot.scene_id!r}")
+            counts = {scene_id: 0 for scene_id in expected_scene_ids}
+            for shot in batch.shots:
+                counts[shot.scene_id] += 1
+            if set(counts.values()) != {PRODUCTION_SHOTS_PER_SCENE}:
+                raise ValueError("Qwen must return exactly three shots for each requested scene.")
             all_shots.extend(batch.shots)
 
         plan = ProductionPlan(

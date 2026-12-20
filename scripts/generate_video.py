@@ -296,15 +296,23 @@ def main():
 
     parser.add_argument(
         "--mode",
-        default="preserve_user_story",
+        default="local_qwen",
         choices=[
-            "ai_story",
-            "preserve_user_story",
-            "expand_user_story",
+            "local_qwen",
+            "groq",
+            "imported_json",
         ],
-        help=(
-            "Story direction mode."
-        ),
+        help="Production input mode: local Qwen conversion, Groq generation, or imported JSON.",
+    )
+    parser.add_argument(
+        "--instruction",
+        default=None,
+        help="Groq story instruction (mode=groq).",
+    )
+    parser.add_argument(
+        "--production-json",
+        default=None,
+        help="Path to a canonical production JSON file (mode=imported_json).",
     )
 
     parser.add_argument(
@@ -424,29 +432,29 @@ def main():
 
     else:
 
-        if not args.story:
+        if args.mode == "imported_json":
+            if not args.production_json:
+                raise RuntimeError("--production-json is required for mode=imported_json.")
+            from planner.production_schema import parse_production_json
+            production = parse_production_json(Path(args.production_json).read_text(encoding="utf-8"))
+        elif args.mode == "groq":
+            from planner.groq_provider import GroqProvider
+            provider = GroqProvider()
+            story = provider.generate_story(args.instruction or args.story or "")
+            production = provider.convert_story(story)
+        else:
+            if not args.story:
+                raise RuntimeError("--story is required for mode=local_qwen.")
+            from planner.story_director import StoryDirector
+            production = StoryDirector().convert_story(args.story)
 
-            raise RuntimeError(
-                "--story is required unless "
-                "--plan is supplied."
-            )
-
-        from pipeline.production_orchestrator import (
-            ProductionOrchestrator,
-        )
-
-        orchestrator = (
-            ProductionOrchestrator()
-        )
-
-        plan = (
-            orchestrator
-            .create_production_plan(
-                mode=args.mode,
-                user_input=args.story,
-                workflow_mode="auto",
-                profile=args.profile,
-            )
+        from pipeline.production_orchestrator import ProductionOrchestrator
+        orchestrator = ProductionOrchestrator()
+        plan = orchestrator.create_production_plan_from_json(
+            production,
+            input_mode=args.mode,
+            workflow_mode="auto",
+            profile=args.profile,
         )
 
         plan_path = (

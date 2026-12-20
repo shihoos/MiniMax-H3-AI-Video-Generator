@@ -82,6 +82,7 @@ class Shot:
     action: str = ""
 
     camera_shot: str = ""
+    camera_angle: str = ""
     camera_movement: str = ""
 
     lens_and_depth_of_field: str = ""
@@ -545,6 +546,7 @@ class Shot:
 
         cinematography = (
             f"Shot: {self.camera_shot}; "
+            f"Angle: {self.camera_angle}; "
             f"Movement: {self.camera_movement}; "
             f"Lens/DOF: {self.lens_and_depth_of_field}; "
             f"Composition: {self.composition_notes}; "
@@ -716,6 +718,7 @@ class Shot:
             "weather": self.weather,
             "action": self.action,
             "camera_shot": self.camera_shot,
+            "camera_angle": self.camera_angle,
             "camera_movement": self.camera_movement,
             "lens_and_depth_of_field": self.lens_and_depth_of_field,
             "composition_notes": self.composition_notes,

@@ -10,7 +10,7 @@ from pathlib import Path
 from typing import Any
 
 from pipeline.vram_profile import resolve_vram_profile
-from planner.config import RUNTIME, director_critic_enabled
+from planner.config import RUNTIME
 
 
 class RuntimeDiagnostics:
@@ -40,6 +40,15 @@ class RuntimeDiagnostics:
             except ValueError:
                 pass
         return text
+
+    @staticmethod
+    def _groq_status() -> dict[str, Any]:
+        try:
+            from planner.settings import get_groq_settings
+            settings = get_groq_settings()
+            return {"configured": bool(settings.available), "model": str(settings.groq_model or "")}
+        except Exception as exc:
+            return {"configured": False, "error": str(exc)}
 
     @classmethod
     def _safe_environment(cls) -> dict[str, str]:
@@ -125,7 +134,6 @@ class RuntimeDiagnostics:
                 "vlm_qa_required": bool(features.get("vlm_qa_required", False)),
                 "vlm_reference_analysis": bool(features.get("vlm_reference_analysis", True)),
                 "vlm_visual_qa": bool(features.get("vlm_visual_qa", True)),
-                "director_critic": director_critic_enabled(),
                 "selective_retake": bool(features.get("selective_retake", True)),
                 "auto_retake": bool(features.get("auto_retake", True)),
                 "max_auto_retakes_per_shot": int(features.get("max_auto_retakes_per_shot", 1) or 0),
@@ -175,6 +183,13 @@ class RuntimeDiagnostics:
             "director_speculative_method": str((RUNTIME.get("director", {}) or {}).get("speculative_method", "")),
             "director_speculative_model_path": str((RUNTIME.get("director", {}) or {}).get("speculative_model_path", "")),
             "director_speculative_tokens": int((RUNTIME.get("director", {}) or {}).get("speculative_tokens", 0) or 0),
+            "providers": {
+                "local_qwen": {
+                    "backend": str((RUNTIME.get("director", {}) or {}).get("backend", "")),
+                    "configured": bool((RUNTIME.get("director", {}) or {}).get("model_path")),
+                },
+                "groq": self._groq_status(),
+            },
             "vllm": self._isolated_vllm_version(),
             "environment": self._safe_environment(),
             "nvidia_smi": self._command(["nvidia-smi", "--query-gpu=index,name,memory.total,driver_version", "--format=csv,noheader"]),

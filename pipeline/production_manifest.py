@@ -15,7 +15,7 @@ from pipeline.production_checkpoint import ProductionCheckpoint
 class ProductionManifest:
     """Immutable-ish audit artifact describing exactly what produced a film."""
 
-    VERSION = 4
+    VERSION = 5
 
     def __init__(self, project_root: Path):
         self.project_root = Path(project_root).resolve()
@@ -119,8 +119,8 @@ class ProductionManifest:
         director_model = model_manifest.get("director")
         if not isinstance(production_models, dict) or not production_models:
             raise RuntimeError("Production model provenance is missing the production model inventory.")
-        if not isinstance(director_model, dict) or not (director_model.get("path") or director_model.get("filename")):
-            raise RuntimeError("Production model provenance is missing the Director model path.")
+        if not isinstance(director_model, dict):
+            director_model = {}
 
         effective_prompts: dict[str, str] = {}
         context_ir_artifacts: dict[str, dict[str, Any]] = {}
@@ -192,6 +192,8 @@ class ProductionManifest:
 
         manifest = {
             "version": self.VERSION,
+            "production_source": str(plan.get("production_source") or plan.get("input_mode") or "imported_json"),
+            "production_schema_version": str(plan.get("production_schema_version") or ""),
             "production_id": str(plan.get("production_id", "")),
             "plan_sha256": ProductionCheckpoint.plan_digest(plan),
             "story_sha256": ProductionCheckpoint.digest_text(str(plan.get("story", "") or "")),

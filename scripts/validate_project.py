@@ -48,8 +48,6 @@ REQUIRED_FILES = [
     "planner/story_director.py",
     "planner/groq_provider.py",
     "planner/production_compiler.py",
-    "planner/legacy/production_planner.py",
-    "planner/legacy/qwen_director.py",
     "planner/qwen_director_runtime.py",
 
     # --------------------------------------------------------
@@ -127,9 +125,11 @@ REQUIRED_FILES = [
 
 RUNTIME_IMPORTS = [
     # Planner
-    "planner.legacy.production_planner",
-    "planner.legacy.qwen_director",
-    "planner.legacy.cinematic_compiler",
+    "planner.production_schema",
+    "planner.story_director",
+    "planner.groq_provider",
+    "planner.production_compiler",
+    "planner.qwen_director_runtime",
 
     # Pipeline
     "pipeline.production_orchestrator",
@@ -709,17 +709,18 @@ def validate_h3_builder_behavior() -> None:
 
 
 def validate_short_story_planner_contract() -> None:
-    """Exercise the deterministic planner's minimum four-unit behavior without loading Qwen."""
-    from planner.legacy.production_planner import ProductionPlanner
-    planner = ProductionPlanner(ROOT)
-    for text in ("John enters the room.", "John enters the room and sees a light."):
-        units = planner._split_story(text)
-        rebalanced = planner._rebalance_story_units(units)
-        require(len(rebalanced) >= 4, "ProductionPlanner must create at least four planning units for non-empty short stories.")
-        joined = " ".join(unit.text for unit in rebalanced).strip()
-        original = planner._clean_text(text)
-        require(original in joined or joined in original or len(original.split()) <= 2, "Short-story rebalancing must preserve the source narrative text.")
-    print("PASS short-story planner contract")
+    """Verify the canonical production model and compiler are the only intake path."""
+    from planner.production_compiler import ProductionCompiler
+    from planner.production_schema import (
+        PRODUCTION_SCENE_COUNT,
+        PRODUCTION_SHOT_COUNT,
+        ProductionPlan,
+    )
+    require(PRODUCTION_SCENE_COUNT == 12 and PRODUCTION_SHOT_COUNT == 36,
+            "Production topology must remain 12 scenes x 3 shots.")
+    require(callable(ProductionCompiler().compile), "ProductionCompiler.compile is missing.")
+    require(hasattr(ProductionPlan, "model_validate"), "ProductionPlan must remain a Pydantic model.")
+    print("PASS canonical production planner contract")
 
 
 def validate_runtime_config_alignment() -> None:
@@ -907,9 +908,9 @@ def validate_production_orchestrator_contract() -> None:
     path = ROOT / "pipeline" / "production_orchestrator.py"
     tree = ast.parse(path.read_text(encoding="utf-8"), filename=str(path))
     enforce = _find_function(tree, "_enforce_production_contracts")
-    create = _find_function(tree, "create_production_plan")
+    create = _find_function(tree, "create_production_plan_from_json")
     require(enforce is not None, "ProductionOrchestrator._enforce_production_contracts() is missing.")
-    require(create is not None, "ProductionOrchestrator.create_production_plan() is missing.")
+    require(create is not None, "ProductionOrchestrator.create_production_plan_from_json() is missing.")
 
     repair_calls = [
         node
@@ -927,13 +928,6 @@ def validate_production_orchestrator_contract() -> None:
         "Deterministic continuity fallback is missing from _enforce_production_contracts.",
     )
 
-    unload_lines = [
-        node.lineno
-        for node in ast.walk(create)
-        if isinstance(node, ast.Call)
-        and isinstance(node.func, ast.Attribute)
-        and node.func.attr == "unload"
-    ]
     enforce_lines = [
         node.lineno
         for node in ast.walk(create)
@@ -941,12 +935,13 @@ def validate_production_orchestrator_contract() -> None:
         and isinstance(node.func, ast.Attribute)
         and node.func.attr == "_enforce_production_contracts"
     ]
-    require(unload_lines, "create_production_plan() must unload the director.")
-    require(enforce_lines, "create_production_plan() must call deterministic production enforcement.")
-    require(
-        min(unload_lines) < min(enforce_lines),
-        "Qwen director must be unloaded before deterministic production enforcement.",
-    )
+    require(enforce_lines, "create_production_plan_from_json() must call deterministic production enforcement.")
+    rejected_legacy = [
+        node for node in ast.walk(create)
+        if isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute)
+        and node.func.attr in {"enrich_plan", "critique_plan"}
+    ]
+    require(not rejected_legacy, "The production finalizer must not call Qwen enrichment or critique.")
     print("PASS production orchestrator deterministic contract")
 
 
@@ -1543,8 +1538,9 @@ def validate_gradio_ui() -> None:
 
     require(_find_function(tree, "build_app") is not None, "Gradio build_app() is missing.")
     require(_find_function(tree, "serve_storyboard_gradio") is not None, "Gradio serve_storyboard_gradio() is missing.")
-    require("Your Story" in normalized, "Gradio story input is missing.")
-    require(all(value in normalized for value in ("AI Story", "Expand Story", "Preserve Story")), "Gradio story-mode controls are incomplete.")
+    require("Completed story" in normalized, "Gradio story input is missing.")
+    require(all(value in normalized for value in ("local_qwen", "groq", "imported_json")),
+            "Gradio three-mode input controls are incomplete.")
     require("Generate Storyboard" in normalized and "Approve & Generate Video" in normalized, "Gradio production controls are incomplete.")
 
     print("PASS Gradio UI contract")
@@ -1609,7 +1605,7 @@ def validate_plan_persistence_boundary() -> None:
 
     orchestrator_tree = ast.parse(orchestrator_text, filename=str(orchestrator_path))
     cli_tree = ast.parse(cli_text, filename=str(cli_path))
-    require(_find_function(orchestrator_tree, "create_production_plan") is not None, "ProductionOrchestrator plan method is missing.")
+    require(_find_function(orchestrator_tree, "create_production_plan_from_json") is not None, "ProductionOrchestrator plan method is missing.")
     require(_find_function(cli_tree, "create_cli_plan_path") is not None, "CLI plan persistence helper is missing.")
     require("story_preview.json" in cli_text, "CLI plan filename is missing.")
     require("save_plan(" in cli_text, "CLI save_plan() call is missing.")
@@ -1647,7 +1643,7 @@ def validate_examples() -> None:
     require(isinstance(data, dict), "Production example must be a JSON object.")
     for key in ("story_mode", "workflow_mode", "profile", "upscale_enabled", "story"):
         require(key in data, f"Production example is missing {key}.")
-    require(data["story_mode"] in {"ai_story", "expand_user_story", "preserve_user_story"}, "Example story_mode is invalid.")
+    require(data["story_mode"] in {"local_qwen", "groq", "imported_json"}, "Example story_mode is invalid.")
     require(data["workflow_mode"] in {"auto", "ref2va", "turbo_ref2va", "upscale"}, "Example workflow_mode is invalid.")
     require(data["profile"] in {"base", "turbo", "upscale"}, "Example profile is invalid.")
     require(isinstance(data["upscale_enabled"], bool), "Example upscale_enabled must be boolean.")

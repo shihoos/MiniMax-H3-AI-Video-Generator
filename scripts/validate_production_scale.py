@@ -53,12 +53,11 @@ def main() -> None:
         check(ProductionCheckpoint.plan_digest(checkpoint_plan) == digest_plan,
               "plan_digest must ignore per-shot runtime telemetry and compiled artifacts.")
         for required_fingerprint in (
-            "planner/legacy/qwen_director_dialogue.py",
-            "planner/legacy/qwen_director_critic.py",
-            "planner/legacy/qwen_director_shots.py",
-            "planner/legacy/qwen_director_repair.py",
-            "planner/legacy/qwen_director_diagnostics.py",
-            "planner/legacy/qwen_director_story.py",
+            "planner/production_schema.py",
+            "planner/story_director.py",
+            "planner/groq_provider.py",
+            "planner/production_compiler.py",
+            "planner/qwen_director_runtime.py",
             "schemas/shot.py",
             "pipeline/continuity_ledger.py",
         ):
@@ -87,39 +86,6 @@ def main() -> None:
         key_b = cache_probe._cache_key(seed=22, **cache_args)
         check(key_a != key_b, "Qwen response cache key must include the per-request stage seed.")
         check(key_a == cache_probe._cache_key(seed=11, **cache_args), "Qwen cache key must be deterministic.")
-
-        import yaml as _yaml
-        from planner.legacy.qwen_director import QwenDirector
-        director = QwenDirector.__new__(QwenDirector)
-        provenance = {
-            "_director_run_seed": 424242,
-            "_director_stage_seeds": {"architect": 101, "production_critique": 202},
-            "_director_plan_fingerprint": "abc123",
-            "_director_schema_version": "4.2",
-            "_canonical_story_plan": {"cast": []},
-            "_story_semantic_audit": {"status": "verified"},
-            "_canonical_character_roster_verified": True,
-            "story": "A story.",
-            "characters": [],
-            "scenes": [],
-            "shots": [],
-        }
-        director.generate = lambda **kwargs: {"enabled": True, "plan": provenance, "director_notes": ""}
-        merged_plan = director.enrich_plan(
-            mode="ai_story",
-            user_input="premise",
-            base_plan={"characters": [], "scenes": [], "shots": [], "story": ""},
-        )
-        for key in (
-            "_director_run_seed",
-            "_director_stage_seeds",
-            "_director_plan_fingerprint",
-            "_director_schema_version",
-            "_canonical_story_plan",
-            "_story_semantic_audit",
-        ):
-            check(merged_plan.get(key) == provenance[key],
-                  f"enrich_plan dropped Director provenance field {key}.")
 
         cache = StoryboardCache(root)
         digest = cache.digest({"shot": "same"})

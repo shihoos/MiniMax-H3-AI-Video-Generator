@@ -275,7 +275,7 @@ def main() -> None:
     assert director_runtime["model_path"] == "/kaggle/input/qwen3-14b-awq"
     assert int(director_runtime["tensor_parallel_size"]) == 2
     assert float(director_runtime["gpu_memory_utilization"]) > 0
-    assert "director_critic: true" in runtime
+    assert "director_critic" not in runtime
     assert "timeline_version: 1" in runtime
     assert "ref2va_scheduler: beta" in runtime
     assert "turbo_scheduler: simple" in runtime

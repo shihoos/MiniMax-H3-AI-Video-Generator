@@ -161,14 +161,9 @@ class ProductionController:
         )
 
         mode_labels = {
-            "ai_story":
-                "AI Story",
-
-            "expand_user_story":
-                "Expand Story",
-
-            "preserve_user_story":
-                "Preserve Story",
+            "local_qwen": "Local Qwen",
+            "groq": "Groq",
+            "imported_json": "Imported JSON",
         }
 
         label = mode_labels.get(
@@ -642,28 +637,37 @@ class ProductionController:
         mode: str,
         resume_id: str | None = None,
         progress_callback=None,
+        instruction: str = "",
+        production_json: str = "",
     ):
 
         story = str(
             story or ""
         ).strip()
+        mode = str(mode or "local_qwen").strip()
+        if mode in {"ai_story", "expand_user_story", "preserve_user_story"}:
+            mode = "local_qwen" if story else "groq"
+        instruction = str(instruction or "").strip()
+        production_json = str(production_json or "").strip()
 
         resume_id = str(
             resume_id or ""
         ).strip()
 
-        if not story:
-
+        if mode == "imported_json" and not production_json:
             return (
-                "### ERROR\nPlease write a story or premise.",
-                "",
-                "",
-                "",
-                "",
-                None,
-                "",
-                self._draft_choices(),
-                {},
+                "### ERROR\nPlease paste production JSON.",
+                "", "", "", "", None, "", self._draft_choices(), {},
+            )
+        if mode == "groq" and not (instruction or story):
+            return (
+                "### ERROR\nPlease provide a Groq story instruction.",
+                "", "", "", "", None, "", self._draft_choices(), {},
+            )
+        if mode == "local_qwen" and not story:
+            return (
+                "### ERROR\nPlease write a completed story or premise.",
+                "", "", "", "", None, "", self._draft_choices(), {},
             )
 
         if not self._lock.acquire(
@@ -686,42 +690,36 @@ class ProductionController:
 
         try:
 
-            os.environ.setdefault(
-                "H3_DIRECTOR_ENABLED",
-                "1",
-            )
+            from pipeline.production_orchestrator import ProductionOrchestrator
 
-            from planner.config import (
-                director_enabled,
-            )
+            orchestrator = ProductionOrchestrator()
 
-            if not director_enabled():
-
-                raise RuntimeError(
-                    "Qwen director is disabled."
+            if mode == "imported_json":
+                from planner.production_schema import parse_production_json
+                production = parse_production_json(production_json)
+                story = production.story
+            elif mode == "groq":
+                from planner.groq_provider import GroqProvider
+                provider = GroqProvider()
+                story = provider.generate_story(
+                    instruction or story,
+                    progress_callback=lambda stage, detail="": progress_callback(stage + (" · " + detail if detail else "")) if callable(progress_callback) else None,
+                )
+                production = provider.convert_story(story)
+            else:
+                from planner.story_director import StoryDirector
+                production = StoryDirector().convert_story(
+                    story,
+                    progress_callback=lambda stage, detail="": progress_callback(stage + (" · " + detail if detail else "")) if callable(progress_callback) else None,
                 )
 
-            from pipeline.production_orchestrator import (
-                ProductionOrchestrator,
-            )
-
-            orchestrator = (
-                ProductionOrchestrator()
-            )
-
-            plan = (
-                orchestrator
-                .create_production_plan(
-                    mode=mode,
-                    user_input=story,
-                    workflow_mode="auto",
-                    profile="turbo",
-                    resume_session_id=(
-                        resume_id
-                        or None
-                    ),
-                    progress_callback=progress_callback,
-                )
+            plan = orchestrator.create_production_plan_from_json(
+                production,
+                production_id=resume_id or "",
+                input_mode=mode,
+                workflow_mode="auto",
+                profile="turbo",
+                progress_callback=lambda stage, detail="": progress_callback(stage + (" · " + detail if detail else "")) if callable(progress_callback) else None,
             )
 
             scenes = (
@@ -813,12 +811,6 @@ class ProductionController:
 
             traceback.print_exc()
             qwen_metrics = {}
-            try:
-                director = getattr(orchestrator, "director", None)
-                if director is not None:
-                    qwen_metrics = director._story_run_ui_payload()
-            except Exception:
-                qwen_metrics = {}
 
             details = (
                 f"{type(exc).__name__}: {exc}\n\n"
@@ -1445,7 +1437,7 @@ class ProductionController:
 def build_app(
     controller: ProductionController | None = None,
     initial_story: str | None = None,
-    initial_mode: str = "ai_story",
+    initial_mode: str = "local_qwen",
 ):
     try:
 
@@ -1505,6 +1497,8 @@ def build_app(
         story_value: str,
         mode_value: str,
         resume_id_value: str,
+        instruction_value: str = "",
+        production_json_value: str = "",
     ):
         # Run the existing synchronous controller in a worker thread while
         # the Gradio callback yields heartbeat/status frames. This keeps the
@@ -1533,6 +1527,8 @@ def build_app(
                     mode_value,
                     resume_id_value,
                     progress_callback=progress_callback,
+                    instruction=instruction_value,
+                    production_json=production_json_value,
                 )
             except Exception as exc:  # controller already formats normal failures
                 error_holder["error"] = exc
@@ -1576,11 +1572,15 @@ def build_app(
         story_value: str,
         mode_value: str,
         resume_id_value: str,
+        instruction_value: str = "",
+        production_json_value: str = "",
     ):
         yield from _stream_generation_ui(
             story_value,
             mode_value,
             resume_id_value,
+            instruction_value,
+            production_json_value,
         )
 
     def preview_latest_ui(
@@ -1654,30 +1654,46 @@ def build_app(
         with gr.Column(elem_classes=["h3-shell"]):
             gr.HTML(
                 "<div class='h3-hero'><div class='h3-title'>MiniMax H3 Film Studio</div>"
-                "<div class='h3-subtitle'>Story → entities → Qwen Director → cinematic compiler → H3 → visual QA → retake → upscale → final film</div></div>"
+                "<div class='h3-subtitle'>Three input modes → canonical production JSON → production finalizer → H3 → visual QA → retake → upscale → final film</div></div>"
             )
 
             with gr.Tabs():
                 with gr.Tab("🎬 Studio", id="studio"):
-                    story = gr.Textbox(
-                        label="Your Story",
-                        value=initial_story or "",
-                        placeholder="Describe the story, characters, world and desired outcome…",
-                        lines=10,
+                    mode = gr.Radio(
+                        choices=[
+                            ("1 · Convert my story with local Qwen", "local_qwen"),
+                            ("2 · Create with Groq", "groq"),
+                            ("3 · Paste production JSON", "imported_json"),
+                        ],
+                        value=initial_mode if initial_mode in {"local_qwen", "groq", "imported_json"} else "local_qwen",
+                        label="Production Input Mode",
+                        info="Every mode produces the same canonical production JSON and uses the same H3 production finalizer.",
                     )
                     with gr.Row():
-                        mode = gr.Radio(
-                            choices=[("AI Story", "ai_story"), ("Expand Story", "expand_user_story"), ("Preserve Story", "preserve_user_story")],
-                            value=initial_mode if initial_mode in {"ai_story", "expand_user_story", "preserve_user_story"} else "ai_story",
-                            label="Story Mode",
-                            info="AI Story creates from the premise. Expand enriches it. Preserve keeps the supplied story and structures it for production.",
-                        )
-                        resume_id = gr.Textbox(
-                            label="Resume Production ID (optional)",
-                            value="",
-                            placeholder="production_YYYYMMDD_…",
-                            lines=1,
-                        )
+                        with gr.Column():
+                            story = gr.Textbox(
+                                label="Completed story (Option 1) / editable story (Option 2)",
+                                value=initial_story or "",
+                                placeholder="Paste a completed story or edit the Groq-generated story…",
+                                lines=12,
+                            )
+                        with gr.Column():
+                            instruction = gr.Textbox(
+                                label="Groq story instruction (Option 2)",
+                                placeholder="Genre, concept, characters, setting, tone…",
+                                lines=5,
+                            )
+                            production_json = gr.Code(
+                                label="Paste production JSON (Option 3)",
+                                language="json",
+                                lines=8,
+                            )
+                    resume_id = gr.Textbox(
+                        label="Resume Production ID (optional; incompatible old checkpoints are rejected)",
+                        value="",
+                        placeholder="production_YYYYMMDD_…",
+                        lines=1,
+                    )
                     with gr.Row(elem_classes=["h3-actions"]):
                         generate = gr.Button("Generate Storyboard", variant="primary")
                         regenerate = gr.Button("Regenerate")
@@ -1702,7 +1718,7 @@ def build_app(
                                 scenes = gr.Markdown()
                     with gr.Accordion("Shots & Director Plan", open=True):
                         shots = gr.Markdown()
-                    with gr.Accordion("Qwen Diagnostics", open=False):
+                    with gr.Accordion("Provider Diagnostics", open=False):
                         qwen_metrics_panel = gr.JSON(label="Run metrics and actionable findings")
                     with gr.Row():
                         shot_selector = gr.Dropdown(label="Selected Shot", choices=[], value=None, interactive=True)
@@ -1767,8 +1783,8 @@ def build_app(
 
             generation_outputs = [status, characters, scenes, shots, result_status, final_video, session_plan_path, saved_draft, qwen_metrics_panel]
 
-            generate.click(fn=generate_storyboard_ui, inputs=[story, mode, resume_id], outputs=generation_outputs)
-            regenerate.click(fn=regenerate_storyboard_ui, inputs=[story, mode, resume_id], outputs=generation_outputs)
+            generate.click(fn=generate_storyboard_ui, inputs=[story, mode, resume_id, instruction, production_json], outputs=generation_outputs)
+            regenerate.click(fn=regenerate_storyboard_ui, inputs=[story, mode, resume_id, instruction, production_json], outputs=generation_outputs)
             preview.click(fn=controller.preview_saved, inputs=[saved_draft], outputs=[status, characters, scenes, shots, result_status, final_video, session_plan_path])
             latest.click(fn=preview_latest_ui, inputs=[mode], outputs=[saved_draft, status, characters, scenes, shots, result_status, final_video, session_plan_path])
             refresh.click(fn=refresh_saved_drafts_ui, inputs=[saved_draft], outputs=[saved_draft])
@@ -1805,7 +1821,7 @@ def serve_storyboard_gradio(
     plan_path: Path | None = None,
     wait_for_approval: bool = False,
     initial_story: str | None = None,
-    initial_mode: str = "ai_story",
+    initial_mode: str = "local_qwen",
 ):
 
     del plan_path

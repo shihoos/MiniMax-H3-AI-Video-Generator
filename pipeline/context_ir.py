@@ -817,9 +817,10 @@ class H3ContextIRCompiler:
         visible_ids = [cls._clean(v) for v in (shot.get("character_ids", []) or []) if cls._clean(v)]
         if "action_character_ids" in shot:
             action_ids = [cls._clean(v) for v in (shot.get("action_character_ids", []) or []) if cls._clean(v)]
-            if set(action_ids) != set(visible_ids):
+            if not set(action_ids).issubset(set(visible_ids)):
                 raise ValueError(
-                    f"Context-IR shot action_character_ids {action_ids!r} must equal visible character_ids {visible_ids!r}."
+                    f"Context-IR shot action_character_ids {action_ids!r} must be a subset "
+                    f"of visible character_ids {visible_ids!r}."
                 )
         elif "character_ids" in shot and not visible_ids and (
             cls._clean(shot.get("action"))
@@ -883,7 +884,7 @@ class H3ContextIRCompiler:
         instruction = cls._clean(shot.get("context_ir_instruction"))
         if action: lines.append(f"Desired visual action: {action}")
         if instruction and instruction not in action: lines.append(f"Special generation instruction: {instruction}")
-        camera = ", ".join(x for x in (cls._clean(shot.get("camera_shot")), cls._clean(shot.get("camera_movement")), cls._clean(shot.get("lens_and_depth_of_field")), cls._clean(shot.get("composition_notes"))) if x)
+        camera = ", ".join(x for x in (cls._clean(shot.get("camera_shot")), cls._clean(shot.get("camera_angle")), cls._clean(shot.get("camera_movement")), cls._clean(shot.get("lens_and_depth_of_field")), cls._clean(shot.get("composition_notes"))) if x)
         if camera: lines.append(f"Camera and composition: {camera}.")
         lighting = ", ".join(x for x in (cls._clean(shot.get("lighting")), cls._clean(shot.get("color_temperature")), cls._clean(shot.get("style")), cls._clean(shot.get("visual_style"))) if x)
         if lighting: lines.append(f"Lighting and visual style: {lighting}.")
@@ -1034,7 +1035,7 @@ class H3ContextIRCompiler:
             "non_diegetic_music":non_diegetic_music,
             "scene":{"scene_id":self._clean(shot.get("scene_id")),"location":self._clean(shot.get("location")),"time_of_day":self._clean(shot.get("time_of_day")),"weather":self._clean(shot.get("weather")),"mood":self._clean(shot.get("mood"))},
             "context_ir_input":self._canonical_input_prompt(plan,shot,refs),
-            "shot":{"shot_id":self._clean(shot.get("shot_id")),"duration_seconds":float(shot.get("duration_seconds",0.0) or 0.0),"camera":{"shot":self._clean(shot.get("camera_shot")),"movement":self._clean(shot.get("camera_movement")),"lens":self._clean(shot.get("lens_and_depth_of_field"))},"composition":self._clean(shot.get("composition_notes")),"lighting":self._clean(shot.get("lighting")),"action":self._clean(shot.get("action"))},
+            "shot":{"shot_id":self._clean(shot.get("shot_id")),"duration_seconds":float(shot.get("duration_seconds",0.0) or 0.0),"camera":{"shot":self._clean(shot.get("camera_shot")),"angle":self._clean(shot.get("camera_angle")),"movement":self._clean(shot.get("camera_movement")),"lens":self._clean(shot.get("lens_and_depth_of_field"))},"composition":self._clean(shot.get("composition_notes")),"lighting":self._clean(shot.get("lighting")),"action":self._clean(shot.get("action"))},
             "continuity":shot.get("continuity_start_state",{}) or {},"references":reference_rows,"speakers":speaker_map,"dialogue":dialogue_rows,"audio":{"soundscape":self._soundscape(shot,refs),"music":self._music(shot,refs)},
             "context_ir_provenance": {
                 "backend": "local_compiler",

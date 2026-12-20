@@ -667,21 +667,10 @@ def feature_enabled(name: str, default: bool = False) -> bool:
     return str(value).strip().lower() in {"1", "true", "yes", "on"}
 
 
-def director_critic_enabled() -> bool:
-    """Director plan critique is a mandatory production verification gate.
-
-    The runtime manifest controls the configured feature; no environment switch may
-    silently disable mandatory review. An explicit runtime false fails closed in the
-    critic instead of skipping.
-    """
-    return feature_enabled("director_critic", True)
-
-
 H3_LIVE_PREVIEW = feature_enabled("live_preview", True)
 H3_CONTEXT_IR_VERSION = int(os.getenv("H3_CONTEXT_IR_VERSION", str(RUNTIME.get("features", {}).get("context_ir_version", 2))))
 H3_VLM_ENABLED = feature_enabled("vlm_enabled", True)
 H3_QA_ENABLED = feature_enabled("qa_enabled", True)
-H3_DIRECTOR_CRITIC = director_critic_enabled()
 H3_VLM_REFERENCE_ANALYSIS = feature_enabled("vlm_reference_analysis", True)
 H3_VLM_VISUAL_QA = feature_enabled("vlm_visual_qa", True)
 H3_VLM_QA_REQUIRED = feature_enabled("vlm_qa_required", False)
@@ -776,14 +765,14 @@ validate_runtime_values()
 # STORY MODES
 # ============================================================
 
-AI_STORY_MODE = "ai_story"
-PRESERVE_USER_STORY_MODE = "preserve_user_story"
-EXPAND_USER_STORY_MODE = "expand_user_story"
+LOCAL_QWEN_MODE = "local_qwen"
+GROQ_MODE = "groq"
+IMPORTED_JSON_MODE = "imported_json"
 
 VALID_STORY_MODES = {
-    AI_STORY_MODE,
-    PRESERVE_USER_STORY_MODE,
-    EXPAND_USER_STORY_MODE,
+    LOCAL_QWEN_MODE,
+    GROQ_MODE,
+    IMPORTED_JSON_MODE,
 }
 
 

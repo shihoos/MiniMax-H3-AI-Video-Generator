@@ -2904,12 +2904,52 @@ def prewarm_director_server(project_root: str) -> None:
     planner starts the server itself as before.
     """
     try:
-        from planner.legacy.qwen_director import QwenDirector
-
-        director = QwenDirector(Path(project_root))
+        director = LocalQwenClient(Path(project_root))
         if not director.available:
             return
         director.load()
     except BaseException as exc:
         print(f"[QWEN] early Director start skipped: {type(exc).__name__}: {exc}", flush=True)
         raise SystemExit(1)
+
+
+class LocalQwenClient(QwenDirectorRuntimeMixin):
+    """Minimal local-Qwen JSON inference client for story interpretation.
+
+    This intentionally exposes only the vLLM runtime and JSON completion
+    methods. It has no Architect, Author, critic, repair or story-writing
+    workflow.
+    """
+
+    def __init__(self, project_root: Path):
+        self.project_root = Path(project_root).resolve()
+        self._vllm_session = None
+        self._model_path = self._find_model() if director_enabled() else None
+        self._tokenizer = None
+        self._vllm_process = None
+        self._vllm_log_handle = None
+        self._vllm_log_path = None
+        self._cache_dir = self._optional_directory_env("H3_DIRECTOR_CACHE_DIR")
+        self._cache_namespace = "minimax-h3-qwen-production-json-v1"
+        self._trace_dir = self._optional_directory_env("H3_DIRECTOR_TRACE_DIR")
+        self._progress_callback = None
+        self._run_seed = 0
+        self._stage_seeds: dict[str, int] = {}
+        self._qwen_telemetry = {
+            "calls": [],
+            "total_elapsed_seconds": 0.0,
+            "prompt_tokens": 0,
+            "completion_tokens": 0,
+            "retries": 0,
+            "cache_hits": 0,
+            "deterministic_recoveries": 0,
+            "deterministic_fallbacks": 0,
+            "qwen_repair_events": 0,
+            "recovery_warnings": 0,
+            "recovery_events": [],
+            "architect_revision_cycles": 0,
+            "author_revision_cycles": 0,
+        }
+
+    def set_progress_callback(self, callback=None) -> None:
+        self._progress_callback = callback if callable(callback) else None

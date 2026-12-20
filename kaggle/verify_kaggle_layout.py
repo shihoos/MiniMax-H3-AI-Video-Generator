@@ -514,79 +514,14 @@ def verify_custom_nodes() -> None:
 
 
 def verify_planner() -> None:
-    """Verify the structural planner contract and Qwen-owned cast boundary.
-
-    Deterministic regex cast detection was removed when Qwen became the sole
-    authority for character identity and membership. This verifier must check
-    the current boundary instead of requiring the retired detector.
-    """
-    path = ROOT / "planner/legacy/production_planner.py"
-    require_file(path)
-
-    source = path.read_text(encoding="utf-8")
-    ast.parse(source, filename=str(path))
-
-    for forbidden in (
-        "coordinated_name_pattern",
-        "detect_character_descriptors",
-        "derive_on_screen_scenes",
-        "_name_is_present",
-        "strip_honorific",
-        "_TITLE_PREFIX_RE",
-        "contextual_generic_alias",
-    ):
-        if forbidden in source:
-            fail(
-                "production_planner.py must not reintroduce deterministic "
-                f"character inference helper: {forbidden}"
-            )
-
-    from planner.legacy.production_planner import ProductionPlanner
-
-    planner = ProductionPlanner(ROOT)
-    story = (
-        "Mira, a systems engineer, and Arun, "
-        "her specialist, arrive at the station."
-    )
-    units = planner._split_story(story)
-    rebalanced = planner._rebalance_story_units(units)
-    if len(rebalanced) < 4:
-        fail(
-            "ProductionPlanner must produce at least four structural "
-            f"planning units for a non-empty short story, got {len(rebalanced)}"
-        )
-
-    if planner.build(
-        mode="preserve_user_story",
-        user_input=story,
-        workflow_mode="ref2va",
-        profile="base",
-    ).get("characters"):
-        fail(
-            "ProductionPlanner must not invent characters before Qwen "
-            "semantic extraction supplies the canonical roster"
-        )
-
-    try:
-        planner.create_characters(
-            story,
-            qwen_character_extractor=None,
-        )
-    except RuntimeError as exc:
-        message = str(exc).lower()
-        if "qwen" not in message or "required" not in message:
-            fail(
-                "ProductionPlanner missing-extractor failure must identify "
-                f"the required Qwen semantic extraction: {exc}"
-            )
-    else:
-        fail(
-            "ProductionPlanner must fail closed when Qwen semantic "
-            "character extraction is unavailable"
-        )
-
+    """Verify the canonical production schema and compiler boundary."""
+    from planner.production_schema import PRODUCTION_SCENE_COUNT, PRODUCTION_SHOT_COUNT, ProductionPlan
+    from planner.production_compiler import ProductionCompiler
+    if PRODUCTION_SCENE_COUNT != 12 or PRODUCTION_SHOT_COUNT != 36:
+        fail("Production topology must remain 12 scenes x 3 shots.")
+    if not hasattr(ProductionPlan, "model_validate") or not callable(ProductionCompiler().compile):
+        fail("Canonical production planner/compiler is unavailable.")
     print("[PASS] Production planner")
-
 
 def verify_python() -> None:
     roots = [

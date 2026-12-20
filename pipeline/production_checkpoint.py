@@ -26,7 +26,7 @@ class ProductionCheckpoint:
     processes on Linux/Kaggle as well.
     """
 
-    VERSION = 3
+    VERSION = 4
     FILENAME = "director_checkpoint.json"
     LOCK_FILENAME = ".director_checkpoint.lock"
 
@@ -150,29 +150,16 @@ class ProductionCheckpoint:
         return cls.digest_object(normalized)
 
     DIRECTOR_FINGERPRINT_FILES = (
-        "planner/legacy/qwen_director.py",
         "planner/qwen_director_runtime.py",
-        "planner/legacy/qwen_director_prompts.py",
-        "planner/legacy/qwen_director_scene.py",
-        "planner/legacy/qwen_director_sanitize.py",
-        "planner/legacy/qwen_director_dialogue.py",
-        "planner/legacy/qwen_director_critic.py",
-        "planner/legacy/qwen_director_shots.py",
-        "planner/legacy/qwen_director_repair.py",
-        "planner/legacy/qwen_director_diagnostics.py",
-        "planner/legacy/qwen_director_story.py",
-        "planner/legacy/story_contracts.py",
-        "planner/legacy/story_blueprint_schema.py",
-        "planner/legacy/story_semantic_audit.py",
-        "planner/legacy/cinematic_compiler.py",
-        "planner/legacy/production_planner.py",
         "planner/entity_resolver.py",
         "planner/config.py",
+        "planner/settings.py",
         "planner/production_schema.py",
         "planner/story_director.py",
         "planner/groq_provider.py",
         "planner/production_compiler.py",
         "configs/runtime_versions.yaml",
+        "pipeline/production_orchestrator.py",
         "pipeline/dialogue_timeline.py",
         "pipeline/continuity_ledger.py",
         "pipeline/context_ir.py",
@@ -201,10 +188,6 @@ class ProductionCheckpoint:
             H3_FRAMES_PER_SHOT,
             STORY_TARGET_WORDS,
             STORY_MIN_WORDS,
-            DIRECTOR_STORY_MAX_TOKENS,
-            DIRECTOR_STORY_PLAN_MAX_TOKENS,
-            DIRECTOR_STORY_PLAN_THINKING_BUDGET,
-            DIRECTOR_STORY_WRITER_MAX_TOKENS,
         )
         effective_settings = {
             "story_scenes": DIRECTOR_STORY_SCENES,
@@ -213,10 +196,6 @@ class ProductionCheckpoint:
             "frames_per_shot": H3_FRAMES_PER_SHOT,
             "story_target_words": STORY_TARGET_WORDS,
             "story_minimum_words": STORY_MIN_WORDS,
-            "story_max_tokens": DIRECTOR_STORY_MAX_TOKENS,
-            "story_plan_max_tokens": DIRECTOR_STORY_PLAN_MAX_TOKENS,
-            "story_thinking_token_budget": DIRECTOR_STORY_PLAN_THINKING_BUDGET,
-            "story_writer_max_tokens": DIRECTOR_STORY_WRITER_MAX_TOKENS,
         }
         material += "runtime-settings:" + repr(sorted(effective_settings.items())) + "\n"
         return cls.digest_text(material)
@@ -333,24 +312,12 @@ class ProductionCheckpoint:
             version = int(data.get("checkpoint_version", 0))
         except (TypeError, ValueError) as exc:
             raise RuntimeError("Production checkpoint version is invalid.") from exc
-        if version not in {1, 2, self.VERSION}:
-            raise RuntimeError(f"Unsupported production checkpoint version: {version}.")
-
-        # Migrate legacy checkpoints in memory. Rendering resume is rejected by
-        # ProductionRunner if the semantic plan fingerprint is unavailable.
-        if version in {1, 2}:
-            if not str(data.get("user_input", "") or "").strip():
-                for candidate in (data.get("director_plan"), data.get("base_plan")):
-                    if isinstance(candidate, dict):
-                        story = str(candidate.get("story", "") or "").strip()
-                        if story:
-                            data["user_input"] = story
-                            break
-            user_input = str(data.get("user_input", "") or "").strip()
-            if user_input:
-                data.setdefault("user_input_sha256", self.digest_text(user_input))
-            data["checkpoint_version"] = self.VERSION
-
+        if version != self.VERSION:
+            raise RuntimeError(
+                f"Incompatible production checkpoint version {version}; "
+                f"this simplified production schema requires version {self.VERSION}. "
+                "Start a new production instead of resuming the old plan."
+            )
         return data
 
     def load(self, session_id: str) -> dict[str, Any]:

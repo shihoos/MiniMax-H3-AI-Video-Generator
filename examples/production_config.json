@@ -1,5 +1,5 @@
 {
-  "story_mode": "preserve_user_story",
+  "story_mode": "local_qwen",
   "workflow_mode": "auto",
   "profile": "turbo",
   "upscale_enabled": true,

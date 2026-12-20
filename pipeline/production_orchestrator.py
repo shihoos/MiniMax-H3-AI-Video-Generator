@@ -20,7 +20,6 @@ from planner.config import (
     DELIVERY_FPS,
     DELIVERY_HEIGHT,
     DELIVERY_WIDTH,
-    director_critic_enabled,
     H3_VLM_REFERENCE_ANALYSIS,
     H3_FPS,
     H3_FRAMES_PER_SHOT,
@@ -36,18 +35,11 @@ from planner.config import (
     WORKFLOW_REF2VA,
     WORKFLOW_TURBO_REF2VA,
     ensure_directories,
-    PRESERVE_USER_STORY_MODE,
     UPSCALE_HEIGHT,
     UPSCALE_WIDTH,
 )
 from planner.entity_resolver import EntityResolver
 
-from planner.legacy.production_planner import (
-    ProductionPlanner,
-)
-from planner.legacy.qwen_director import (
-    QwenDirector,
-)
 from pipeline.dialogue_timeline import DialogueTimeline
 from pipeline.continuity_ledger import ContinuityLedger, ContinuityViolation
 from pipeline.storyboard_reference_builder import StoryboardReferenceBuilder
@@ -64,338 +56,7 @@ from schemas.shot import (
 )
 
 
-DIRECTOR_CRITIQUE_MAX_ATTEMPTS = 2
-
-
 class ProductionOrchestrator:
-
-    @staticmethod
-    def _apply_director_critic_patches(plan: dict, critique: dict) -> dict:
-        """Apply only verified Qwen critic patches, preserving stable-ID contracts."""
-        if not isinstance(plan, dict) or not isinstance(critique, dict):
-            return plan
-        allowed = {
-            "action",
-            "camera_shot",
-            "camera_movement",
-            "lens_and_depth_of_field",
-            "composition_notes",
-            "mood",
-            "visual_prompt",
-            "overall_soundscape",
-            "non_diegetic_music",
-            "continuity_notes",
-        }
-        allowed_lists = {
-            "action_character_ids", "character_ids",
-            "continuity_character_ids", "continuity_environment_refs",
-        }
-        allowed_states = {"continuity_start_state", "continuity_end_state"}
-        shots = {str(s.get("shot_id", "")).strip(): s for s in plan.get("shots", []) or [] if isinstance(s, dict)}
-        original_framing = {sid: str(s.get("camera_shot", "") or "") for sid, s in shots.items()}
-        roster_by_id = {
-            str(item.get("character_id", "") or "").strip(): str(item.get("name", "") or "").strip()
-            for item in (plan.get("characters", []) or [])
-            if isinstance(item, dict) and str(item.get("character_id", "") or "").strip()
-        }
-        roster_ids = set(roster_by_id)
-        scene_by_id = {
-            str(item.get("scene_id", "") or "").strip(): item
-            for item in (plan.get("scenes", []) or [])
-            if isinstance(item, dict) and str(item.get("scene_id", "") or "").strip()
-        }
-        changes = critique.get("shot_patches", []) or []
-        applied = []
-        if isinstance(changes, list):
-            for item in changes:
-                if not isinstance(item, dict):
-                    continue
-                shot = shots.get(str(item.get("shot_id", "")).strip())
-                patch = item.get("patch", {})
-                if shot is None or not isinstance(patch, dict):
-                    continue
-                scene_id = str(shot.get("scene_id", "") or "").strip()
-                scene = scene_by_id.get(scene_id, {})
-                scene_presence_ids = None
-                if isinstance(scene, dict) and "character_ids" in scene:
-                    scene_presence_ids = {
-                        str(v).strip() for v in (scene.get("character_ids", []) or []) if str(v or "").strip()
-                    }
-                updates = {}
-                valid = True
-                for key, value in patch.items():
-                    if key in allowed and isinstance(value, str):
-                        updates[key] = value.strip()
-                    elif key in allowed_lists and isinstance(value, list):
-                        if not all(isinstance(v, str) and v.strip() for v in value):
-                            valid = False
-                            break
-                        normalized = [v.strip() for v in value]
-                        if len(set(normalized)) != len(normalized):
-                            valid = False
-                            break
-                        if key in {"character_ids", "action_character_ids"}:
-                            if roster_ids and any(cid not in roster_ids for cid in normalized):
-                                valid = False
-                                break
-                            if scene_presence_ids is not None and any(cid not in scene_presence_ids for cid in normalized):
-                                valid = False
-                                break
-                        if key == "continuity_character_ids" and roster_ids and any(cid not in roster_ids for cid in normalized):
-                            valid = False
-                            break
-                        updates[key] = normalized
-                    elif key in allowed_states and isinstance(value, dict):
-                        allowed_state_keys = {
-                            "location", "lighting", "environment", "props", "camera_side",
-                            "state_description", "environment_state_description", "character_ids",
-                        }
-                        if not set(value).issubset(allowed_state_keys):
-                            valid = False
-                            break
-                        state_norm = {}
-                        for state_key, state_value in value.items():
-                            if state_key in {"props", "character_ids"}:
-                                if not isinstance(state_value, list) or not all(isinstance(v, str) and v.strip() for v in state_value):
-                                    valid = False
-                                    break
-                                state_norm[state_key] = [v.strip() for v in state_value]
-                            else:
-                                if not isinstance(state_value, str):
-                                    valid = False
-                                    break
-                                state_norm[state_key] = state_value.strip()
-                        if not valid:
-                            break
-                        updates[key] = state_norm
-                if not valid or not updates:
-                    continue
-                trial_character_ids = list(updates.get("character_ids", shot.get("character_ids", []) or []))
-                current_action_ids = shot.get("action_character_ids")
-                if current_action_ids is None and trial_character_ids and "action_character_ids" not in updates:
-                    current_action_ids = list(trial_character_ids)
-                trial_action_ids = list(updates.get("action_character_ids", current_action_ids or []))
-                if set(trial_character_ids) != set(trial_action_ids):
-                    continue
-                final_character_set = set(trial_character_ids)
-                final_notes = str(updates.get("continuity_notes", shot.get("continuity_notes", "") or "")).strip()
-                final_cont_chars = list(updates.get(
-                    "continuity_character_ids", shot.get("continuity_character_ids", []) or [],
-                ))
-                final_env_refs = list(updates.get(
-                    "continuity_environment_refs", shot.get("continuity_environment_refs", []) or [],
-                ))
-                if final_notes:
-                    chars_ok = bool(final_cont_chars) and set(final_cont_chars).issubset(final_character_set)
-                    env_typed = not final_cont_chars and bool(final_env_refs)
-                    if not (chars_ok or env_typed):
-                        continue
-                invalid_continuity = False
-                for state_key in allowed_states:
-                    if state_key not in updates:
-                        continue
-                    state_value = updates[state_key]
-                    state_ids = state_value.get("character_ids", []) or []
-                    if state_ids and not set(state_ids).issubset(final_character_set):
-                        invalid_continuity = True
-                        break
-                    state_description = str(state_value.get("state_description", "") or "").strip()
-                    if state_description and not (state_ids and set(state_ids).issubset(final_character_set)):
-                        invalid_continuity = True
-                        break
-                if invalid_continuity:
-                    continue
-                for key, value in updates.items():
-                    current = shot.get(key, {} if key in allowed_states else ([] if key in allowed_lists else ""))
-                    if current == value:
-                        continue
-                    shot[key] = deepcopy(value)
-                    applied.append({"shot_id": shot["shot_id"], "field": key})
-                if "character_ids" in updates:
-                    derived_names = [
-                        roster_by_id.get(cid, cid) for cid in updates["character_ids"]
-                    ]
-                    if shot.get("characters", []) != derived_names:
-                        shot["characters"] = derived_names
-                        applied.append({"shot_id": shot["shot_id"], "field": "characters"})
-        applied = ProductionOrchestrator._revert_critic_framing_regressions(plan, applied, original_framing)
-        plan["director_critique_applied"] = applied
-        return plan
-
-    @staticmethod
-    def _enforce_production_not_degraded(plan: dict) -> None:
-        """Fail closed when emergency Python fallback shots make production degraded."""
-        if not isinstance(plan, dict):
-            return
-        coverage = plan.get("_creative_shot_coverage", {})
-        coverage_degraded = isinstance(coverage, dict) and (
-            coverage.get("degraded") is True
-            or coverage.get("complete") is False
-            or str(coverage.get("status", "") or "").strip().lower() == "degraded"
-        )
-        if plan.get("_production_degraded") is True or coverage_degraded:
-            failed_scenes = (
-                coverage.get("missing_recovery_failed_scenes", [])
-                if isinstance(coverage, dict) else []
-            )
-            fallback_count = (
-                coverage.get("fallback_environment_shots", 0)
-                if isinstance(coverage, dict) else "unknown"
-            )
-            raise RuntimeError(
-                "Production plan is degraded and cannot proceed as fully Qwen-authored output: "
-                f"fallback_environment_shots={fallback_count}; "
-                f"missing_recovery_failed_scenes={failed_scenes!r}"
-            )
-
-    @staticmethod
-    def _check_subject_visibility_conflicts_corrected(critique: dict, plan: dict) -> None:
-        """A subject/presence contradiction must carry a Qwen-authored correction patch."""
-        if not isinstance(critique, dict):
-            return
-        conflict_shots = set()
-        for finding in [*(critique.get("findings", []) or []), *(critique.get("shot_findings", []) or [])]:
-            if not isinstance(finding, dict):
-                continue
-            if str(finding.get("finding_code", "") or "").strip() != "SUBJECT_VISIBILITY_CONFLICT":
-                continue
-            sid = str(finding.get("shot_id", "") or "").strip()
-            if sid:
-                conflict_shots.add(sid)
-            for shot_id in finding.get("shot_ids", []) or []:
-                shot_id = str(shot_id or "").strip()
-                if shot_id:
-                    conflict_shots.add(shot_id)
-        if not conflict_shots:
-            return
-        patched_shots = {
-            str(item.get("shot_id", "") or "").strip()
-            for item in (critique.get("shot_patches", []) or [])
-            if isinstance(item, dict)
-            and isinstance(item.get("patch"), dict)
-            and any(
-                key in item["patch"]
-                for key in (
-                    "action", "visual_prompt", "action_character_ids", "character_ids",
-                    "continuity_notes", "continuity_character_ids", "continuity_environment_refs",
-                    "continuity_start_state", "continuity_end_state",
-                )
-            )
-        }
-        uncorrected = sorted(conflict_shots - patched_shots)
-        if uncorrected:
-            raise RuntimeError(
-                "Director critic reported SUBJECT_VISIBILITY_CONFLICT without a bounded Qwen correction "
-                f"shot_patch for shot(s): {uncorrected}"
-            )
-
-    SUBJECT_PATCH_FIELDS = frozenset({
-        "action", "visual_prompt", "action_character_ids", "character_ids",
-        "continuity_notes", "continuity_character_ids", "continuity_environment_refs",
-        "continuity_start_state", "continuity_end_state",
-    })
-
-    def _verify_corrected_critic_shots(
-        self,
-        *,
-        mode: str,
-        user_input: str,
-        plan: dict,
-        critique: dict,
-    ) -> dict | None:
-        """One bounded Qwen verification pass after subject/continuity corrections."""
-        subject_codes = {"SUBJECT_VISIBILITY_CONFLICT"}
-        conflict_shot_ids = set()
-        for finding in [
-            *(critique.get("findings", []) or []),
-            *(critique.get("shot_findings", []) or []),
-        ]:
-            if isinstance(finding, dict) and str(finding.get("finding_code", "") or "").strip() in subject_codes:
-                sid = str(finding.get("shot_id", "") or "").strip()
-                if sid:
-                    conflict_shot_ids.add(sid)
-                for value in finding.get("shot_ids", []) or []:
-                    if str(value or "").strip():
-                        conflict_shot_ids.add(str(value).strip())
-        corrected_shot_ids = {
-            str(item.get("shot_id", "") or "").strip()
-            for item in (plan.get("director_critique_applied", []) or [])
-            if isinstance(item, dict)
-            and str(item.get("field", "") or "").strip() in self.SUBJECT_PATCH_FIELDS
-        }
-        corrected_shot_ids |= conflict_shot_ids
-        if not corrected_shot_ids:
-            return None
-        verify_method = getattr(self.director, "verify_corrected_shots", None)
-        if callable(verify_method):
-            verification = verify_method(
-                mode=mode,
-                user_input=user_input,
-                plan=plan,
-                shot_ids=sorted(corrected_shot_ids),
-            )
-        else:
-            verification = self._mandatory_director_critique(
-                mode=mode,
-                user_input=user_input,
-                plan=plan,
-            )
-        if not isinstance(verification, dict):
-            raise RuntimeError("Post-patch semantic verification returned no critique.")
-        plan["director_critique_verification"] = verification
-        remaining_conflicts = [
-            finding
-            for finding in [
-                *(verification.get("findings", []) or []),
-                *(verification.get("shot_findings", []) or []),
-            ]
-            if isinstance(finding, dict)
-            and str(finding.get("finding_code", "") or "").strip() in subject_codes
-        ]
-        if remaining_conflicts:
-            raise RuntimeError(
-                "Post-patch semantic verification found remaining SUBJECT_VISIBILITY_CONFLICT "
-                f"for shot(s): {sorted(corrected_shot_ids)}"
-            )
-        return verification
-
-    @staticmethod
-    def _framing_errors(plan: dict) -> list[str]:
-        """Framing-diversity errors per scene, using the Director's own contract."""
-        from planner.legacy.story_contracts import validate_cinematic_coverage
-        scenes: dict[str, list[dict]] = {}
-        for shot in plan.get("shots", []) or []:
-            if isinstance(shot, dict):
-                scenes.setdefault(str(shot.get("scene_id", "") or ""), []).append(shot)
-        errors: list[str] = []
-        for scene_id, group in scenes.items():
-            errors.extend(
-                e for e in validate_cinematic_coverage(group, scene_id) if "distinct framings" in e
-            )
-        return errors
-
-    @staticmethod
-    def _revert_critic_framing_regressions(plan: dict, applied: list, original_framing: dict) -> list:
-        """The Director guarantees three distinct framings per scene; a critic camera_shot patch may not undo that."""
-        if not any(item.get("field") == "camera_shot" for item in applied):
-            return applied
-        by_id = {str(s.get("shot_id", "")).strip(): s for s in plan.get("shots", []) or [] if isinstance(s, dict)}
-        patched_scenes = {
-            str(by_id[item["shot_id"]].get("scene_id", "") or "")
-            for item in applied
-            if item.get("field") == "camera_shot" and item.get("shot_id") in by_id
-        }
-        broken = {e.split(":", 1)[0] for e in ProductionOrchestrator._framing_errors(plan)}
-        reverted: set[str] = set()
-        for item in applied:
-            if item.get("field") != "camera_shot" or item.get("shot_id") not in by_id:
-                continue
-            shot = by_id[item["shot_id"]]
-            scene_id = str(shot.get("scene_id", "") or "")
-            if scene_id in patched_scenes and scene_id in broken:
-                shot["camera_shot"] = original_framing[item["shot_id"]]
-                reverted.add(item["shot_id"])
-        return [i for i in applied if not (i.get("field") == "camera_shot" and i.get("shot_id") in reverted)]
 
     def __init__(
         self,
@@ -409,19 +70,12 @@ class ProductionOrchestrator:
             .parents[1]
         )
 
-        self.planner = ProductionPlanner(
-            self.project_root
-        )
-
         self.references = (
             ReferenceManager(
                 self.project_root
             )
         )
 
-        self.director = QwenDirector(
-            self.project_root
-        )
         self.vlm = VLMAnalyzer()
         self.runtime_diagnostics = RuntimeDiagnostics(self.project_root)
         self.manifest = ProductionManifest(self.project_root)
@@ -979,6 +633,11 @@ class ProductionOrchestrator:
 
                 characters=names,
                 character_ids=selected_ids,
+                action_character_ids=[
+                    str(value).strip()
+                    for value in (raw.get("action_character_ids", []) or [])
+                    if str(value).strip() in set(selected_ids)
+                ],
 
                 location=str(
                     raw.get(
@@ -994,11 +653,22 @@ class ProductionOrchestrator:
                     )
                 ),
 
+                time_of_day=str(raw.get("time_of_day", "") or ""),
+                weather=str(raw.get("weather", "") or ""),
+
                 camera_shot=str(
                     raw.get(
                         "camera_shot",
                         "",
                     )
+                ),
+
+                camera_angle=str(
+                    raw.get(
+                        "camera_angle",
+                        "",
+                    )
+                    or ""
                 ),
 
                 camera_movement=str(
@@ -1217,6 +887,8 @@ class ProductionOrchestrator:
                     or {}
                 ),
 
+                continuity_character_ids=list(raw.get("continuity_character_ids", []) or []),
+                continuity_environment_refs=list(raw.get("continuity_environment_refs", []) or []),
                 continuity_start_state=dict(
                     raw.get(
                         "continuity_start_state",
@@ -1354,6 +1026,9 @@ class ProductionOrchestrator:
         store = self._checkpoint_store()
         state = {
             "mode": mode,
+            "input_mode": str((director_plan or {}).get("input_mode") or mode),
+            "production_source": str((director_plan or {}).get("production_source") or (director_plan or {}).get("input_mode") or mode),
+            "production_schema_version": str((director_plan or {}).get("production_schema_version") or ""),
             "user_input": str(user_input or ""),
             "user_input_sha256": store.digest_text(user_input),
             "plan_sha256": (
@@ -1718,364 +1393,55 @@ class ProductionOrchestrator:
                 character_dicts,
             )
 
-    @staticmethod
-    def _validate_director_critique(critique):
-        if not isinstance(critique, dict):
-            raise RuntimeError("Director critique returned no result.")
-        if not isinstance(critique.get("critique_coverage"), dict) or not critique["critique_coverage"].get("coverage_verified"):
-            raise RuntimeError("Director critique is missing its verified coverage manifest.")
-        from planner.legacy.qwen_director_critic import CRITIC_QUALITY_DIMENSIONS
-        covered_dimensions = set(critique["critique_coverage"].get("quality_dimensions", []) or [])
-        missing_dimensions = sorted(set(CRITIC_QUALITY_DIMENSIONS) - covered_dimensions)
-        if missing_dimensions:
-            raise RuntimeError(
-                "Director critique coverage manifest is missing required quality dimensions: "
-                + ", ".join(missing_dimensions)
-            )
-        return critique
-
-    def _mandatory_director_critique(self, *, mode: str, user_input: str, plan: dict) -> dict:
-        """Run mandatory critique with one bounded retry before failing closed."""
-        if not director_critic_enabled():
-            raise RuntimeError("Director critique is mandatory but disabled in the runtime manifest.")
-        max_attempts = max(1, int(DIRECTOR_CRITIQUE_MAX_ATTEMPTS))
-        last_error: Exception | None = None
-        for attempt in range(1, max_attempts + 1):
-            try:
-                try:
-                    setattr(self.director, "_critique_retry_attempt", attempt - 1)
-                except Exception:
-                    pass
-                critique = self.director.critique_plan(
-                    mode=mode,
-                    user_input=user_input,
-                    plan=plan,
-                )
-                critique = self._validate_director_critique(critique)
-                self._check_subject_visibility_conflicts_corrected(critique, plan)
-                plan["_director_critique_attempts"] = attempt
-                return critique
-            except Exception as exc:
-                last_error = exc
-                if attempt >= max_attempts:
-                    break
-                print(
-                    f"[DIRECTOR] critic attempt {attempt}/{max_attempts} failed: "
-                    f"{type(exc).__name__}: {str(exc)[:240]}; retrying once",
-                    flush=True,
-                )
-            finally:
-                try:
-                    setattr(self.director, "_critique_retry_attempt", 0)
-                except Exception:
-                    pass
-        raise RuntimeError(
-            f"Director critique failed closed after {max_attempts} bounded attempt(s): {last_error}"
-        ) from last_error
-
     def create_production_plan_from_json(
         self,
         production,
         *,
         production_id: str = "",
+        input_mode: str = "imported_json",
+        workflow_mode: str = WORKFLOW_AUTO,
+        profile: str = "turbo",
         progress_callback=None,
     ) -> dict:
-        """Accept a prepared production JSON plan without Qwen enrichment or critic."""
+        """Run every input mode through the one shared H3 production finalizer."""
         from planner.production_compiler import compile_production_plan
-        if callable(progress_callback):
-            progress_callback("Preparing production", "compiling canonical JSON")
-        plan = compile_production_plan(production)
-        resolved_id = str(production_id or plan.get("title") or "production_json").strip()
-        plan["production_id"] = self._resolve_production_id({"production_id": resolved_id})
+
+        def progress(stage: str, detail: str = "") -> None:
+            if callable(progress_callback):
+                progress_callback(stage, detail)
+
+        progress("Preparing production", "compiling canonical JSON")
+        plan = compile_production_plan(production, input_mode=input_mode)
+        production_id = str(production_id or "").strip() or self._new_session_id()
+        plan["production_id"] = production_id
+        plan["input_mode"] = str(input_mode or "imported_json")
         plan["approval"] = dict(plan.get("approval", {}) or {})
         plan["approval"].setdefault("status", "draft")
-        return plan
-
-    def create_production_plan(
-        self,
-        mode: str,
-        user_input: str,
-        workflow_mode: str = WORKFLOW_AUTO,
-        profile: str = "base",
-        resume_session_id: str | None = None,
-        progress_callback=None,
-    ) -> dict:
+        plan.setdefault("profile", profile)
+        plan.setdefault("workflow_mode", workflow_mode)
+        plan.setdefault("story", str(getattr(production, "story", "") or ""))
+        base_plan = deepcopy(plan)
 
         checkpoint_store = self._checkpoint_store()
-
-        if resume_session_id:
-
-            state = self._load_resume_state(
-                resume_session_id,
-                mode,
-                user_input,
-                workflow_mode,
-                profile,
-            )
-
-            production_id = str(
-                resume_session_id
-            )
-
-            base_plan = deepcopy(
-                state[
-                    "base_plan"
-                ]
-            )
-
-            # Resumed sessions must preserve the checkpointed canonical roster
-            # just like fresh sessions do.
-            canonical_characters = deepcopy(
-                base_plan.get("characters", [])
-                or []
-            )
-
-            director_resume_state = deepcopy(
-                state
-            )
-
-        else:
-
-            production_id = self._new_session_id()
-
-            base_plan = (
-                self.planner.build(
-                    mode=mode,
-                    user_input=user_input,
-                    workflow_mode=workflow_mode,
-                    profile=profile,
-                )
-            )
-
-            # The planner owns the canonical character roster. Keep an
-            # immutable boundary copy so a director/enrichment pass can never
-            # replace or erase deterministic character identities downstream.
-            canonical_characters = deepcopy(base_plan.get("characters", []) or [])
-
-            director_resume_state = None
-
-            try:
-                self._save_checkpoint(
-                    production_id,
-                    mode=mode,
-                    user_input=user_input,
-                    workflow_mode=workflow_mode,
-                    profile=profile,
-                    status="running",
-                    stage="initialized",
-                    base_plan=deepcopy(base_plan),
-                    director_plan={},
-                )
-            except Exception as checkpoint_error:
-                raise RuntimeError(
-                    "Initial production checkpoint could not be persisted: "
-                    + str(checkpoint_error)
-                ) from checkpoint_error
-
-        # Optional VLM context enrichment. The VLM describes visible references
-        # only; it never changes canonical characters or production topology.
-        try:
-            reference_paths: list[str] = []
-            for character in base_plan.get("characters", []) or []:
-                if not isinstance(character, dict):
-                    continue
-                for path in character.get("reference_paths", []) or []:
-                    if str(path).strip() and str(path) not in reference_paths:
-                        reference_paths.append(str(path))
-            if H3_VLM_REFERENCE_ANALYSIS and self.vlm.available and reference_paths:
-                raw_visual_context = self.vlm.describe_references(reference_paths[:H3_MAX_REFERENCE_IMAGES])
-                visual_context: dict[str, dict] = {}
-                for character in base_plan.get("characters", []) or []:
-                    if not isinstance(character, dict):
-                        continue
-                    character_name = str(character.get("name", "") or "").strip()
-                    for path in character.get("reference_paths", []) or []:
-                        path_text = str(path or "").strip()
-                        if not path_text or path_text not in raw_visual_context:
-                            continue
-                        analysis = dict(raw_visual_context[path_text])
-                        analysis["character_name"] = character_name
-                        analysis["reference_path"] = path_text
-                        visual_context[f"{character_name}::{path_text}"] = analysis
-                if visual_context:
-                    base_plan["reference_visual_analysis"] = visual_context
-                    self.director.set_reference_visual_context(visual_context)
-        except Exception as exc:
-            base_plan["reference_visual_analysis_warning"] = str(exc)
-
-        try:
-
-            try:
-                if callable(progress_callback):
-                    self.director.set_progress_callback(progress_callback)
-                plan = self.director.enrich_plan(
-                    mode=mode,
-                    user_input=user_input,
-                    base_plan=base_plan,
-                    checkpoint_session_id=production_id,
-                    resume_state=director_resume_state,
-                )
-
-                print(f"[DIRECTOR] roster={len(plan.get('characters', []) or [])} scenes={len(plan.get('scenes', []) or [])}", flush=True)
-
-                # Canonical entity boundary: raw creative output may never
-                # replace the canonical roster. A roster is accepted from the
-                # Director only when generate() explicitly marked it as verified
-                # after deterministic + semantic reconciliation.
-                if (
-                    isinstance(plan, dict)
-                    and plan.get("_canonical_character_roster_verified") is True
-                    and isinstance(plan.get("characters"), list)
-                ):
-                    canonical_characters = deepcopy(plan.get("characters", []) or [])
-                else:
-                    plan["characters"] = deepcopy(canonical_characters or base_plan.get("characters", []) or [])
-
-                # Degraded production gate: emergency Python fallback shots must never
-                # be accepted as a fully Qwen-authored successful production.
-                self._enforce_production_not_degraded(plan)
-
-                # Director critique is mandatory and fail-closed. One bounded retry
-                # runs before the run is aborted; incomplete coverage can never pass.
-                critique = self._mandatory_director_critique(
-                    mode=mode,
-                    user_input=user_input,
-                    plan=plan,
-                )
-                if isinstance(plan, dict):
-                    plan["_director_run_seed"] = int(
-                        getattr(self.director, "_run_seed", 0)
-                        or plan.get("_director_run_seed", 0)
-                        or 0
-                    )
-                    plan["_director_stage_seeds"] = dict(
-                        getattr(self.director, "_stage_seeds", {})
-                        or plan.get("_director_stage_seeds", {})
-                        or {}
-                    )
-                plan["director_critique"] = critique
-                pre_critic_shots = deepcopy(plan.get("shots", []) or [])
-                plan = self._apply_director_critic_patches(plan, critique)
-
-                # Critique is read-only with respect to canonical entities.
-                # Preserve the already verified roster (or fall back to the
-                # planner roster if verification is absent).
-                if plan.get("_canonical_character_roster_verified") is not True:
-                    plan["characters"] = deepcopy(canonical_characters)
-
-                # Recompile only if the critic produced a real, changed, whitelisted
-                # shot-field patch. A findings-only/empty critique must not rebuild an
-                # identical plan or mutate compiler-derived fields needlessly.
-                if plan.get("director_critique_applied"):
-                    from planner.legacy.cinematic_compiler import CinematicCompiler
-                    try:
-                        plan["shots"] = CinematicCompiler(
-                            character_names={
-                                str(c.get("name", "")).strip()
-                                for c in plan.get("characters", []) or []
-                                if isinstance(c, dict) and str(c.get("name", "")).strip()
-                            },
-                            characters=[c for c in (plan.get("characters", []) or []) if isinstance(c, dict)],
-                        ).compile_all(plan.get("scenes", []) or [], plan.get("shots", []) or [])
-                    except Exception:
-                        plan["shots"] = pre_critic_shots
-                        plan["director_critique_applied"] = []
-                        raise
-                    framing_errors = self._framing_errors(plan)
-                    if framing_errors:
-                        plan["shots"] = pre_critic_shots
-                        plan["director_critique_applied"] = []
-                        plan["director_critique_warning"] = (
-                            "critic patches reverted; they broke the cinematic coverage contract: "
-                            + "; ".join(framing_errors[:3])
-                        )
-
-                # One bounded Qwen verification pass for corrected subject/continuity
-                # shots. If a visual-presence contradiction remains, fail closed before
-                # any downstream production/H3 acceptance.
-                self._verify_corrected_critic_shots(
-                    mode=mode,
-                    user_input=user_input,
-                    plan=plan,
-                    critique=critique,
-                )
-
-                # This finalizer is independent of the optional critic. It runs after the full
-                # Director pass and captures the actual run, including every model-call trace.
-                try:
-                    self.director._print_qwen_summary("FINAL")
-                    story_words = len(str(plan.get("story", "") or "").split()) if isinstance(plan, dict) else None
-                    self.director._save_story_run_diagnostics(
-                        status="passed", stage="director_run_completed", word_count=story_words,
-                    )
-                    if isinstance(plan, dict):
-                        plan["_qwen_story_metrics"] = self.director._story_run_ui_payload()
-                except Exception as telemetry_error:
-                    print(f"[QWEN] final_diagnostics_warning={telemetry_error}", flush=True)
-
-            except Exception as exc:
-                try:
-                    self.director._print_qwen_summary("FINAL")
-                    self.director._save_story_run_diagnostics(
-                        status="failed", stage="director_run_failed", reason=f"{type(exc).__name__}: {exc}",
-                    )
-                except Exception:
-                    pass
-
-                try:
-                    state = checkpoint_store.load(
-                        production_id
-                    )
-                    state["status"] = "failed"
-                    state["stage"] = "director"
-                    state["error"] = str(exc)
-                    state["updated_at"] = datetime.now().isoformat()
-                    checkpoint_store.save(
-                        production_id,
-                        state,
-                    )
-                except Exception:
-                    pass
-
-                raise
-
-        finally:
-
-            self.director.unload()
-
-        if mode == PRESERVE_USER_STORY_MODE:
-
-            plan["story"] = base_plan["story"]
-
-        # Final invariant: downstream production may use a Director roster only
-        # when the Director marked it verified after deterministic + semantic
-        # reconciliation. Otherwise retain the planner/checkpoint roster.
-        if plan.get("_canonical_character_roster_verified") is not True:
-            plan["characters"] = deepcopy(canonical_characters)
-
-        characters = self._character_objects(
-            plan.get(
-                "characters",
-                [],
-            )
+        self._save_checkpoint(
+            production_id,
+            mode=str(input_mode or "imported_json"),
+            user_input=str(plan.get("story", "") or ""),
+            workflow_mode=workflow_mode,
+            profile=profile,
+            status="running",
+            stage="production_plan",
+            base_plan=deepcopy(base_plan),
+            director_plan={},
         )
 
-        # Snapshot the already-verified Director dialogue before any deterministic
-        # timing/continuity pass. Those downstream passes may change timestamps but
-        # must never silently remove or rewrite explicit spoken text.
+        characters = self._character_objects(plan.get("characters", []) or [])
         dialogue_contract = self._snapshot_dialogue_contract(plan)
-
-        # Deterministic production-enforcement passes. Qwen remains the
-        # creative source, while timing and continuity are finalized here.
-        plan["production_id"] = production_id
         plan = self._enforce_production_contracts(plan, characters)
         self._assert_dialogue_contract_preserved(dialogue_contract, plan)
         ensure_plan_lineage(plan, production_id)
         character_dicts = [character.to_dict() for character in characters]
 
-        # Finalize scene-boundary flags before building the storyboard manifest.
-        # The manifest and all downstream reference contracts must see the same
-        # final scene-boundary semantics.
         previous_by_scene = {}
         for shot in plan.get("shots", []):
             scene_id = str(shot.get("scene_id", "")).strip()
@@ -2090,10 +1456,7 @@ class ProductionOrchestrator:
         storyboard = StoryboardReferenceBuilder(
             self.project_root,
             production_id,
-        ).build(
-            plan,
-            character_dicts,
-        )
+        ).build(plan, character_dicts)
         plan["storyboard_reference"] = storyboard["path"]
         plan["storyboard_reference_manifest"] = storyboard["manifest_path"]
 
@@ -2138,36 +1501,16 @@ class ProductionOrchestrator:
 
         ProductionTimeline(plan).build()
         ProductionTimeline.validate(plan)
-
-        # Persist only metadata that reflects the fully enriched, rebound and
-        # timeline-canonicalized production plan. The planner's initial counts
-        # describe the pre-Director skeleton and are therefore stale here.
-        self._finalize_plan_metadata(
-            plan,
-            characters,
-        )
-
+        self._finalize_plan_metadata(plan, characters)
         plan["delivery_width"] = DELIVERY_WIDTH
         plan["delivery_height"] = DELIVERY_HEIGHT
         plan["delivery_fps"] = DELIVERY_FPS
-        plan["upscale_width"] = int(
-            plan.get(
-                "upscale_width",
-                UPSCALE_WIDTH,
-            )
-        )
-        plan["upscale_height"] = int(
-            plan.get(
-                "upscale_height",
-                UPSCALE_HEIGHT,
-            )
-        )
+        plan["upscale_width"] = int(plan.get("upscale_width", UPSCALE_WIDTH))
+        plan["upscale_height"] = int(plan.get("upscale_height", UPSCALE_HEIGHT))
 
         try:
             diagnostics_path = (
-                self.project_root
-                / "data" / "production" / production_id
-                / "runtime_diagnostics.json"
+                self.project_root / "data" / "production" / production_id / "runtime_diagnostics.json"
             )
             plan["runtime_diagnostics"] = self.runtime_diagnostics.write(diagnostics_path)
         except Exception as diagnostics_error:
@@ -2176,55 +1519,22 @@ class ProductionOrchestrator:
         model_manifest = plan.get("model_manifest")
         if not isinstance(model_manifest, dict):
             model_manifest = self.manifest.default_model_manifest()
-        if not model_manifest.get("production") or not model_manifest.get("director"):
-            fallback_model_manifest = self.manifest.default_model_manifest()
-            if fallback_model_manifest.get("production") and fallback_model_manifest.get("director"):
-                model_manifest = fallback_model_manifest
-            else:
-                raise RuntimeError(
-                    "Production model provenance is incomplete before manifest creation."
-                )
         plan["model_manifest"] = deepcopy(model_manifest)
         plan["production_manifest"] = self.manifest.build(plan)
         plan["preview_ready"] = True
         plan["created_at"] = datetime.now().isoformat()
         plan["production_id"] = production_id
 
-        plan.setdefault(
-            "profile",
-            profile,
-        )
-        plan.setdefault(
-            "workflow_mode",
-            workflow_mode,
-        )
+        session_dir = checkpoint_store.session_dir(production_id)
+        plan_path = session_dir / "story_preview.json"
+        self._write_storyboard(plan_path, plan)
+        self.manifest.write(plan, session_dir / "production_manifest.json", require_context_ir_results=False)
 
-        # This is the durable final storyboard used by the UI/render boundary.
-        session_dir = checkpoint_store.session_dir(
-            production_id
-        )
-        plan_path = (
-            session_dir
-            / "story_preview.json"
-        )
-        self._write_storyboard(
-            plan_path,
-            plan,
-        )
-        self.manifest.write(
-            plan,
-            session_dir / "production_manifest.json",
-            require_context_ir_results=False,
-        )
-
-        # Mark the planning stage READY. Rendering is a separate persisted
-        # stage owned by ProductionRunner; do not claim production completed
-        # until the final H3 video has actually been assembled.
         try:
             self._save_checkpoint(
                 production_id,
-                mode=mode,
-                user_input=user_input,
+                mode=str(input_mode or "imported_json"),
+                user_input=str(plan.get("story", "") or ""),
                 workflow_mode=workflow_mode,
                 profile=profile,
                 status="ready",
@@ -2234,15 +1544,13 @@ class ProductionOrchestrator:
                 completed_scene_ids=[],
             )
         except Exception as exc:
-            raise RuntimeError(
-                "Production plan checkpoint could not be persisted: "
-                + str(exc)
-            ) from exc
+            raise RuntimeError("Production plan checkpoint could not be persisted: " + str(exc)) from exc
 
+        progress("Production ready", f"{len(plan.get('scenes', []))} scenes, {len(plan.get('shots', []))} shots")
         return plan
 
     def unload_models(
         self,
-    ):
-
-        self.director.unload()
+    ) -> None:
+        # No creative model is held by the provider-independent orchestrator.
+        return None

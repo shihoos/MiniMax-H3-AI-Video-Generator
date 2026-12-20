@@ -15,7 +15,6 @@ def render_shot_card(plan: dict[str, Any], shot_id: str | None) -> str:
         return "### Select a shot\nChoose a shot from the timeline to inspect its prompt, references, continuity, QA and retake state."
     q = shot.get("quality_gate", {}) or {}
     vf = shot.get("visual_feedback", {}) or {}
-    critique = shot.get("director_critique", {}) or plan.get("director_critique", {}) or {}
     findings = list(q.get("findings", []) or [])
     return (
         f"## {wanted}\n"
@@ -23,7 +22,6 @@ def render_shot_card(plan: dict[str, Any], shot_id: str | None) -> str:
         f"### Prompt\n{shot.get('h3_prompt') or shot.get('visual_prompt') or 'No prompt available.'}\n\n"
         f"### References\n{', '.join(str(x) for x in (shot.get('reference_bindings', []) or [])) or 'No references.'}\n\n"
         f"### Continuity\n{json.dumps(shot.get('continuity_start_state', {}) or {}, ensure_ascii=False)}\n\n"
-        f"### Critic\n{json.dumps(critique, ensure_ascii=False) if critique else 'No critic findings.'}\n\n"
         f"### VLM / QA\n**Status:** {q.get('status','unknown')} · **Score:** {q.get('overall_score','—')} · **Evidence:** {q.get('evidence_level','unknown')}\n\n"
         f"**Findings:** {'; '.join(findings) if findings else 'None.'}\n\n"
         f"**VLM warning:** {vf.get('vision_warning','None.')}\n"

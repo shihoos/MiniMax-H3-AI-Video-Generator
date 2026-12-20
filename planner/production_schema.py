@@ -18,9 +18,30 @@ PRODUCTION_SHOTS_PER_SCENE = 3
 PRODUCTION_SHOT_COUNT = PRODUCTION_SCENE_COUNT * PRODUCTION_SHOTS_PER_SCENE
 
 
+def clean_provider_schema(schema: dict[str, Any]) -> dict[str, Any]:
+    """Strip keywords rejected by the pinned vLLM structured-output backend."""
+    import copy
+    cleaned = copy.deepcopy(schema)
+
+    def clean(node: Any) -> Any:
+        if isinstance(node, dict):
+            node.pop("uniqueItems", None)
+            for value in list(node.values()):
+                clean(value)
+        elif isinstance(node, list):
+            for item in node:
+                clean(item)
+        return node
+
+    return clean(cleaned)
+
+
 class DeliveryType(str, Enum):
     IN_PERSON = "in_person"
     REMOTE = "remote"
+    VOICE_OVER = "voice_over"
+    RECORDED = "recorded"
+    INNER_MONOLOGUE = "inner_monologue"
 
 
 class ProductionModel(BaseModel):
@@ -29,20 +50,7 @@ class ProductionModel(BaseModel):
     @classmethod
     def json_schema_for_vllm(cls) -> dict[str, Any]:
         """Return a provider-compatible schema (no vLLM-unsupported keywords)."""
-        schema = cls.model_json_schema()
-
-        def clean(node: Any) -> Any:
-            if isinstance(node, dict):
-                for unsupported in ("uniqueItems",):
-                    node.pop(unsupported, None)
-                for key, value in list(node.items()):
-                    clean(value)
-            elif isinstance(node, list):
-                for item in node:
-                    clean(item)
-            return node
-
-        return clean(schema)
+        return clean_provider_schema(cls.model_json_schema())
 
 
 class ProductionCharacter(ProductionModel):
@@ -50,7 +58,8 @@ class ProductionCharacter(ProductionModel):
     name: str = Field(min_length=1)
     aliases: list[str] = Field(default_factory=list)
     description: str = ""
-    role: str = ""
+    role: str = "story character"
+    personality: str = ""
     appearance: dict[str, Any] = Field(default_factory=dict)
     clothing: dict[str, Any] = Field(default_factory=dict)
     distinctive_features: list[str] = Field(default_factory=list)
@@ -71,6 +80,7 @@ class ProductionScene(ProductionModel):
     scene_number: int = Field(ge=1, le=PRODUCTION_SCENE_COUNT)
     location: str = ""
     time_of_day: str = ""
+    weather: str = ""
     description: str = ""
     character_ids: list[str] = Field(default_factory=list)
     continuity_notes: str = ""
@@ -109,19 +119,26 @@ class ProductionShot(ProductionModel):
     visual_prompt: str = ""
     dialogue_events: list[ProductionDialogue] = Field(default_factory=list)
     continuity_notes: str = ""
+    continuity_character_ids: list[str] = Field(default_factory=list)
+    continuity_environment_refs: list[str] = Field(default_factory=list)
     continuity_start_state: dict[str, Any] = Field(default_factory=dict)
     continuity_end_state: dict[str, Any] = Field(default_factory=dict)
     duration_seconds: float = 5.875
+    time_of_day: str = ""
+    weather: str = ""
     location: str = ""
     negative_prompt: str = ""
     overall_soundscape: str = ""
     non_diegetic_music: str = ""
 
     @model_validator(mode="after")
-    def action_subjects_match(self):
-        if list(self.character_ids) != list(self.action_character_ids):
+    def action_subjects_are_visible(self):
+        visible = set(self.character_ids)
+        unknown = [cid for cid in self.action_character_ids if cid not in visible]
+        if unknown:
             raise ValueError(
-                "action_character_ids must equal character_ids; use [] for strictly environment/object shots"
+                "action_character_ids must be a subset of character_ids; "
+                "use [] for strictly environment/object shots"
             )
         return self
 
@@ -136,6 +153,11 @@ class ProductionPlan(ProductionModel):
 
     @model_validator(mode="after")
     def validate_production_graph(self):
+        if str(self.schema_version) != PRODUCTION_SCHEMA_VERSION:
+            raise ValueError(
+                f"unsupported production schema_version {self.schema_version!r}; "
+                f"expected {PRODUCTION_SCHEMA_VERSION!r}"
+            )
         character_ids = [item.character_id for item in self.characters]
         if len(character_ids) != len(set(character_ids)):
             raise ValueError("character_ids must be unique")
@@ -165,11 +187,8 @@ class ProductionPlan(ProductionModel):
             unknown = [cid for cid in shot.character_ids if cid not in known_characters]
             if unknown:
                 raise ValueError(f"shot {shot.shot_id} references unknown character_ids {unknown}")
-            for event in shot.dialogue_events:
-                if event.speaker_id not in known_characters:
-                    raise ValueError(
-                        f"shot {shot.shot_id} dialogue speaker_id {event.speaker_id!r} is not a known character"
-                    )
+            # Remote-only/narrator/recorded speakers are valid dialogue
+            # identities even when they are not physically visible cast.
             if shot.shot_number in per_scene[shot.scene_id]:
                 raise ValueError(f"scene {shot.scene_id} repeats shot_number {shot.shot_number}")
             per_scene[shot.scene_id].add(shot.shot_number)
