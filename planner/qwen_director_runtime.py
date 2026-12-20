@@ -89,11 +89,12 @@ def _h3_probe_host(host: str, port: int, timeout: float = 0.25) -> bool:
         return False
 
 
-# H3_V6_PARALLEL_STAGING: Kaggle's /kaggle/input is a GCSFUSE mount. One sequential reader gets ~10-15 MB/s per stream, and
-# two tensor-parallel workers each read every shard, so loading straight from it took 6+ minutes per shard. Copying the
-# checkpoint once with many concurrent ranged reads, then loading from local disk, restores the ~5 minute start.
+# Direct checkpoint loading from the configured mount is the default architecture.
+# H3_V6_PARALLEL_STAGING is an explicit startup-speed opt-in (H3_DIRECTOR_STAGE_LOCAL=1 or auto):
+# when enabled on Kaggle's network-backed mount, copy the checkpoint once with parallel ranged reads
+# and load from local disk. It is never enabled implicitly.
 def _stage_mode() -> str:
-    value = os.getenv("H3_DIRECTOR_STAGE_LOCAL", "auto").strip().lower()
+    value = os.getenv("H3_DIRECTOR_STAGE_LOCAL", "0").strip().lower()
     if value in {"1", "true", "yes", "on"}:
         return "on"
     if value in {"0", "false", "no", "off"}:
@@ -452,7 +453,8 @@ class QwenDirectorRuntimeMixin:
         """Return a local copy of a /kaggle/input checkpoint (copied once with parallel ranged reads and reused).
 
         Falls back to the original path when staging is off, not needed, impossible (space), or fails.
-        H3_DIRECTOR_STAGE_LOCAL=0 forces direct loading; =1 forces staging. Scratch is /kaggle/tmp or /tmp.
+        Direct loading is the default (H3_DIRECTOR_STAGE_LOCAL=0); =1 or auto explicitly opts into local staging.
+        Scratch is /kaggle/tmp or /tmp.
         """
         global _STAGE_RESERVED_BYTES
         source_path = Path(source_path).expanduser()
@@ -677,17 +679,48 @@ class QwenDirectorRuntimeMixin:
             flush=True,
         )
 
+    @staticmethod
+    def _recovery_category(recovery_type: str) -> str:
+        name = str(recovery_type or "").strip().casefold()
+        if any(marker in name for marker in (
+            "warning", "failed", "rejected", "incomplete", "degraded", "error",
+        )):
+            return "recovery_warnings"
+        if any(marker in name for marker in (
+            "repair", "recovered_by_qwen", "qwen_recovery", "qwen_repair",
+        )):
+            return "qwen_repair_events"
+        return "deterministic_fallbacks"
+
     def _record_recovery(
         self,
         recovery_type: str,
         detail: str = "",
     ) -> None:
-        self._qwen_telemetry["deterministic_recoveries"] += 1
+        category = self._recovery_category(recovery_type)
+        telemetry = self._qwen_telemetry
+        for key in ("deterministic_fallbacks", "qwen_repair_events", "recovery_warnings"):
+            telemetry.setdefault(key, 0)
+        telemetry[category] = int(telemetry.get(category, 0) or 0) + 1
+        # Legacy aggregate keeps its old key name but counts only deterministic fallbacks.
+        telemetry["deterministic_recoveries"] = int(telemetry.get("deterministic_fallbacks", 0) or 0)
+        events = telemetry.setdefault("recovery_events", [])
+        if not isinstance(events, list):
+            events = []
+            telemetry["recovery_events"] = events
+        events.append({
+            "category": category,
+            "type": str(recovery_type or "unknown")[:120],
+            "detail": str(detail or "")[:300],
+        })
+        if len(events) > 50:
+            del events[:-50]
         print(
             "[QWEN]",
             "recovery",
+            f"category={category}",
             f"type={recovery_type}",
-            (f"detail={detail}" if detail else ""),
+            (f"detail={str(detail)[:300]}" if detail else ""),
             flush=True,
         )
 
@@ -705,8 +738,14 @@ class QwenDirectorRuntimeMixin:
         )
         retries = int(self._qwen_telemetry.get("retries", 0) or 0)
         cache_hits = int(self._qwen_telemetry.get("cache_hits", 0) or 0)
-        recoveries = int(
-            self._qwen_telemetry.get("deterministic_recoveries", 0) or 0
+        deterministic_fallbacks = int(
+            self._qwen_telemetry.get("deterministic_fallbacks", 0) or 0
+        )
+        qwen_repair_events = int(
+            self._qwen_telemetry.get("qwen_repair_events", 0) or 0
+        )
+        recovery_warnings = int(
+            self._qwen_telemetry.get("recovery_warnings", 0) or 0
         )
 
         if label == "FINAL":
@@ -724,7 +763,9 @@ class QwenDirectorRuntimeMixin:
         print("[QWEN] total_elapsed=" + f"{total_elapsed:.2f}s", flush=True)
         print("[QWEN] retries=" + str(retries), flush=True)
         print("[QWEN] cache_hits=" + str(cache_hits), flush=True)
-        print("[QWEN] deterministic_recoveries=" + str(recoveries), flush=True)
+        print("[QWEN] deterministic_fallbacks=" + str(deterministic_fallbacks), flush=True)
+        print("[QWEN] qwen_repair_events=" + str(qwen_repair_events), flush=True)
+        print("[QWEN] recovery_warnings=" + str(recovery_warnings), flush=True)
         if calls:
             names = ", ".join(str(item.get("call_name", "unknown")) for item in calls)
             print("[QWEN] call_sequence=" + names, flush=True)

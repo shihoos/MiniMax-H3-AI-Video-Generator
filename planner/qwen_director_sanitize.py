@@ -1291,7 +1291,7 @@ class QwenDirectorSanitizeMixin:
 
         # A minimum length is a hard lower acceptance boundary, not an exact target.
         # It must not cause trimming or padding; a short draft fails this attempt and may receive
-        # the one configured conditional Author revision from the outer wrapper.
+        # the configured Author prose-revision policy (disabled: author_revision_retries=0).
         total_word_count = word_count(result)
         minimum_words = int(getattr(self, "_story_min_words", STORY_ACCEPT_MIN_WORDS))
         if total_word_count < minimum_words:

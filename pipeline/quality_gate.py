@@ -60,6 +60,34 @@ class ProductionQualityGate:
         return "semantic", "low", str(finding or "")
 
     @classmethod
+    def failure_result(cls, reason: str, *, technical_ok: bool = False) -> dict[str, Any]:
+        """Explicit fail-safe QA decision when QA evidence or the gate itself fails.
+
+        An unexpected QA exception must never leave a shot without a quality-gate record.
+        """
+        message = str(reason or "QA evaluation failed.")
+        score = 70.0 if technical_ok else 0.0
+        finding = {"category": "technical", "severity": "high", "description": message}
+        return {
+            "evidence_level": "technical_only",
+            "status": "review",
+            "overall_score": round(score, 2),
+            "technical_score": round(score, 2),
+            "identity_score": None,
+            "continuity_score": None,
+            "prompt_compliance_score": None,
+            "semantic_score": None,
+            "findings": [finding],
+            "finding_classes": ["technical"],
+            "finding_severities": ["high"],
+            "recommended_action": "review",
+            "decision_reason": "qa_evidence_unavailable",
+            "retake_class": "technical",
+            "retake_severity": "high",
+            "error": message,
+        }
+
+    @classmethod
     def _most_severe_status(cls, *statuses: str) -> str:
         valid = [value for value in statuses if value in cls.STATUS_RANK]
         return max(valid, key=lambda value: cls.STATUS_RANK[value]) if valid else "accept"
@@ -70,6 +98,22 @@ class ProductionQualityGate:
         observed = feedback.get("observed_state") if isinstance(feedback.get("observed_state"), dict) else {}
         semantic_available = bool(vlm)
         technical_score = 100.0 if technical_ok and not observed.get("observer_warning") else 70.0
+
+        if observed.get("observation_failed") or feedback.get("observation_failed"):
+            result = self.failure_result(
+                "Visual QA could not obtain required deterministic evidence: "
+                + str(feedback.get("warning") or observed.get("observer_warning") or "observer unavailable"),
+                technical_ok=False,
+            )
+            return result
+        if feedback.get("vlm_request_failed"):
+            result = self.failure_result(
+                "VLM QA request failed; semantic evidence is unavailable: "
+                + str(feedback.get("vision_warning") or "VLM request exception"),
+                technical_ok=True,
+            )
+            result["decision_reason"] = "vlm_request_failed"
+            return result
 
         findings = list(vlm.get("findings", []) or []) if isinstance(vlm.get("findings"), list) else []
         requested_action = str(vlm.get("recommended_action", "") or "").strip().lower()
@@ -175,6 +219,8 @@ class ProductionQualityGate:
                 if requested_action != "accept" and decision_reason == "score_threshold":
                     decision_reason = f"vlm_requested_{requested_action}"
 
+        if not semantic_available and feedback.get("vision_warning") and not self.semantic_required and decision_reason == "score_threshold":
+            decision_reason = "technical_only_vlm_unavailable_optional_policy"
         return {
             "evidence_level": "semantic_vlm" if semantic_available else "technical_only",
             "status": status,

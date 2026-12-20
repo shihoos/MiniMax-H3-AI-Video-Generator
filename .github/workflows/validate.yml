@@ -68,6 +68,10 @@ jobs:
               "PIL",
               "websocket",
               "jsonschema",
+              "pydantic",
+              "pydantic_settings",
+              "jinja2",
+              "dotenv",
           ]
 
           for module in required_modules:
@@ -89,7 +93,7 @@ jobs:
             ui
 
       - name: Ruff Pyflakes static analysis
-        run: ruff check planner pipeline execution scripts kaggle schemas ui
+        run: ruff check planner pipeline execution scheduler scripts kaggle schemas ui
 
       - name: Pyright typed contract modules
         run: pyright

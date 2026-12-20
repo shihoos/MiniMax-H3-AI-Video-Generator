@@ -235,8 +235,8 @@ def verify_director_runtime_source() -> None:
     for marker in required:
         if marker not in source:
             fail(f"Director runtime source is missing required contract: {marker}")
-    if 'os.getenv("H3_DIRECTOR_STAGE_LOCAL", "auto")' not in source:
-        fail("Model staging must default to auto (H3_DIRECTOR_STAGE_LOCAL=0 forces direct loading)")
+    if 'os.getenv("H3_DIRECTOR_STAGE_LOCAL", "0")' not in source:
+        fail("Director direct checkpoint loading must be the default (H3_DIRECTOR_STAGE_LOCAL=0); staging is explicit opt-in")
     print("[PASS] Director runtime source")
 
 

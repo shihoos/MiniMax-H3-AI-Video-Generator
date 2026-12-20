@@ -51,7 +51,11 @@ class QwenDirectorDiagnosticsMixin:
             "infrastructure_retries": max(0, int(telemetry.get("retries", 0) or 0)),
             "runtime_retry_calls": max(0, int(telemetry.get("retries", 0) or 0)),
             "cache_hits": max(0, int(telemetry.get("cache_hits", 0) or 0)),
-            "deterministic_recoveries": max(0, int(telemetry.get("deterministic_recoveries", 0) or 0)),
+            "deterministic_fallbacks": max(0, int(telemetry.get("deterministic_fallbacks", telemetry.get("deterministic_recoveries", 0)) or 0)),
+            "qwen_repair_events": max(0, int(telemetry.get("qwen_repair_events", 0) or 0)),
+            "recovery_warnings": max(0, int(telemetry.get("recovery_warnings", 0) or 0)),
+            # Backward-compatible alias now counts deterministic fallbacks only.
+            "deterministic_recoveries": max(0, int(telemetry.get("deterministic_fallbacks", telemetry.get("deterministic_recoveries", 0)) or 0)),
             "architect_call_sequence": architect_sequence,
             "architect_patch_sequence": patch_sequence,
             "author_call_sequence": author_sequence,
@@ -330,6 +334,9 @@ class QwenDirectorDiagnosticsMixin:
                     "completion_tokens": int(telemetry.get("completion_tokens", 0) or 0),
                     "infrastructure_retries": accounting["infrastructure_retries"],
                     "cache_hits": accounting["cache_hits"],
+                    "deterministic_fallbacks": accounting["deterministic_fallbacks"],
+                    "qwen_repair_events": accounting["qwen_repair_events"],
+                    "recovery_warnings": accounting["recovery_warnings"],
                     "deterministic_recoveries": accounting["deterministic_recoveries"],
                 },
                 "stage_timings": stage_timings,
@@ -375,6 +382,12 @@ class QwenDirectorDiagnosticsMixin:
                 "quality_errors": list(getattr(self, "_last_story_quality_errors", []) or []),
                 "semantic_audit": deepcopy(getattr(self, "_last_story_semantic_audit", {}) or {}),
                 "cleanup_events": list(getattr(self, "_last_story_cleanup_events", []) or []),
+                "recovery_summary": {
+                    "deterministic_fallbacks": accounting["deterministic_fallbacks"],
+                    "qwen_repair_events": accounting["qwen_repair_events"],
+                    "recovery_warnings": accounting["recovery_warnings"],
+                    "events": list((telemetry.get("recovery_events", []) or [])[-50:]),
+                },
                 "call_trace": calls,
                 "failed_draft_file": (
                     "story_author_last_failed.txt" if status != "passed" and "author" in str(stage).casefold() and author_failure_path.is_file() else None
@@ -403,7 +416,10 @@ class QwenDirectorDiagnosticsMixin:
                 f"Tokens: {report['qwen_usage']['total_tokens']} total / {report['qwen_usage']['prompt_tokens']} prompt / {report['qwen_usage']['completion_tokens']} completion",
                 f"Architect: {accounting['architect_calls']} requests · {accounting['architect_revision_cycles']} revision cycles · {accounting['architect_patch_calls']} patch requests",
                 f"Author: {accounting['author_calls']} requests · {accounting['author_revision_cycles']} revision cycles",
-                f"Retries: {accounting['infrastructure_retries']} · Cache hits: {accounting['cache_hits']} · Deterministic recoveries: {accounting['deterministic_recoveries']}",
+                f"Retries: {accounting['infrastructure_retries']} · Cache hits: {accounting['cache_hits']} · "
+                f"Deterministic fallbacks: {accounting['deterministic_fallbacks']} · "
+                f"Qwen repair events: {accounting['qwen_repair_events']} · "
+                f"Recovery warnings: {accounting['recovery_warnings']}",
                 "Stage timings: " + json.dumps(stage_timings, sort_keys=True),
                 "Entity reference diagnostics: " + json.dumps(
                     report["entity_reference_diagnostics"], ensure_ascii=False, sort_keys=True

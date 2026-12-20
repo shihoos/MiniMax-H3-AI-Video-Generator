@@ -133,6 +133,10 @@ class QwenDirector(
             "retries": 0,
             "cache_hits": 0,
             "deterministic_recoveries": 0,
+            "deterministic_fallbacks": 0,
+            "qwen_repair_events": 0,
+            "recovery_warnings": 0,
+            "recovery_events": [],
             "architect_revision_cycles": 0,
             "author_revision_cycles": 0,
         }
@@ -380,6 +384,10 @@ class QwenDirector(
             "retries": 0,
             "cache_hits": 0,
             "deterministic_recoveries": 0,
+            "deterministic_fallbacks": 0,
+            "qwen_repair_events": 0,
+            "recovery_warnings": 0,
+            "recovery_events": [],
             "architect_revision_cycles": 0,
             "author_revision_cycles": 0,
         }
@@ -410,9 +418,10 @@ class QwenDirector(
                 ]
 
         # Two distinct, bounded stages: Architect (thinking ON), then Author (thinking OFF).
-        # Each has one primary request and at most one conditional revision after a returned
-        # artifact is rejected by a hard gate. Infrastructure retries, repairs, best-of-N,
-        # and rescue calls remain disabled.
+        # Architect gets one primary plan and at most one bounded structured correction after
+        # a returned plan fails a hard gate. Author gets one non-thinking completion with no
+        # prose retry or revision. The semantic audit is a separate verification stage.
+        # Infrastructure retries, best-of-N, and rescue calls remain disabled.
         temperature, top_p = self._sampling_for_mode(mode)
 
         # ----------------------------------------------------

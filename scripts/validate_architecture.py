@@ -469,6 +469,162 @@ def test_scene_event_id_reference_is_validated_when_authored():
             f"multiple transitions in one scene may share its authoritative scene event ID: {multi_findings!r}")
 
 
+def test_dotenv_project_file_loads_for_vlm_and_director_settings():
+    from planner.settings import get_director_env_settings, get_vlm_settings
+    env_path = ROOT / ".env"
+    original_bytes = env_path.read_bytes() if env_path.is_file() else None
+    keys = (
+        "H3_VLM_ENABLED", "H3_VLM_ENDPOINT", "H3_VLM_MODEL", "H3_VLM_API_KEY",
+        "H3_DIRECTOR_MODEL_PATH",
+    )
+    saved_env = {key: os.environ.pop(key, None) for key in keys}
+    try:
+        env_path.write_text(
+            "\n".join((
+                "H3_VLM_ENABLED=1",
+                "H3_VLM_ENDPOINT=http://127.0.0.1:8001/v1",
+                "H3_VLM_MODEL=dotenv-test-model",
+                "H3_VLM_API_KEY=test-dotenv-secret-value",
+                "H3_DIRECTOR_MODEL_PATH=/tmp/dotenv-director-model",
+            )) + "\n",
+            encoding="utf-8",
+        )
+        vlm = get_vlm_settings()
+        director = get_director_env_settings()
+        _assert(vlm.h3_vlm_endpoint == "http://127.0.0.1:8001/v1"
+                and vlm.h3_vlm_model == "dotenv-test-model"
+                and director.h3_director_model_path == "/tmp/dotenv-director-model",
+                "project-root .env values must load into VLM and Director settings")
+        public = vlm.public_dict()
+        _assert(public["api_key_configured"] is True
+                and "test-dotenv-secret-value" not in json.dumps(public),
+                "VLM public settings must not expose the .env API key")
+    finally:
+        for key, value in saved_env.items():
+            if value is None:
+                os.environ.pop(key, None)
+            else:
+                os.environ[key] = value
+        if original_bytes is None:
+            env_path.unlink(missing_ok=True)
+        else:
+            env_path.write_bytes(original_bytes)
+
+
+def test_qa_exceptions_always_produce_explicit_quality_gate_decisions():
+    from pipeline.quality_gate import ProductionQualityGate
+    from pipeline.visual_feedback import VisualFeedbackEngine
+    from execution.production_runner import ProductionRunner
+    class GoodObserver:
+        def observe_video_tail(self, video_path, frame_path):
+            return {"sha256": "x"}
+    class BadObserver:
+        def observe_video_tail(self, video_path, frame_path):
+            raise RuntimeError("observer exploded")
+    class GoodVLM:
+        available = False
+        configuration_warning = "VLM endpoint not configured"
+        def score_frames(self, *args, **kwargs):
+            raise AssertionError("not called")
+    class FailingVLM:
+        available = True
+        configuration_warning = ""
+        def score_frames(self, *args, **kwargs):
+            raise RuntimeError("VLM request exploded")
+    class FailingGate:
+        def evaluate(self, *args, **kwargs):
+            raise RuntimeError("gate exploded")
+    observer_failed = VisualFeedbackEngine(BadObserver(), GoodVLM(), ProductionQualityGate()).analyze("v.mp4", "f.png")
+    _assert(observer_failed["quality_gate"]["status"] == "review"
+            and observer_failed["quality_gate"]["recommended_action"] == "review"
+            and observer_failed["quality_gate"]["decision_reason"] == "qa_evidence_unavailable",
+            f"observer exception must produce explicit review quality gate: {observer_failed!r}")
+    vlm_failed = VisualFeedbackEngine(GoodObserver(), FailingVLM(), ProductionQualityGate()).analyze("v.mp4", "f.png")
+    _assert(vlm_failed.get("vlm_request_failed") is True
+            and vlm_failed["quality_gate"]["status"] == "review"
+            and vlm_failed["quality_gate"]["decision_reason"] == "vlm_request_failed",
+            f"VLM request exception must produce explicit review quality gate: {vlm_failed!r}")
+    gate_failed = VisualFeedbackEngine(GoodObserver(), GoodVLM(), FailingGate()).analyze("v.mp4", "f.png")
+    _assert(gate_failed["quality_gate"]["status"] == "review"
+            and gate_failed["quality_gate"]["recommended_action"] == "review"
+            and "Quality gate exception" in gate_failed["quality_gate"]["error"],
+            f"quality-gate exception must produce explicit review decision: {gate_failed!r}")
+    optional = ProductionQualityGate(semantic_required=False).evaluate(
+        {"observed_state": {"sha256": "x"}, "vision_warning": "VLM endpoint not configured"},
+        technical_ok=True,
+    )
+    _assert(optional["status"] == "accept" and optional["evidence_level"] == "technical_only"
+            and optional["decision_reason"] == "technical_only_vlm_unavailable_optional_policy",
+            f"optional unavailable VLM policy must be explicit technical-only: {optional!r}")
+    required = ProductionQualityGate(semantic_required=True).evaluate(
+        {"observed_state": {"sha256": "x"}, "vision_warning": "VLM endpoint not configured"},
+        technical_ok=True,
+    )
+    _assert(required["status"] == "review" and required["decision_reason"] == "vlm_unavailable",
+            f"required unavailable VLM must fail to review: {required!r}")
+    runner = ProductionRunner.__new__(ProductionRunner)
+    runner.vlm_qa_required = True
+    class UnavailableVLM:
+        available = False
+    runner.vlm_analyzer = UnavailableVLM()
+    try:
+        runner._validate_vlm_qa_policy_preflight()
+    except RuntimeError as exc:
+        _assert("VLM visual QA is required" in str(exc), f"required VLM preflight must fail clearly: {exc}")
+    else:
+        raise AssertionError("required missing VLM must fail preflight")
+    runner.vlm_qa_required = False
+    runner._validate_vlm_qa_policy_preflight()
+
+
+def test_direct_checkpoint_loading_default_and_recovery_telemetry_categories():
+    import planner.qwen_director_runtime as runtime_module
+    from planner.qwen_director import QwenDirector
+    previous_stage = os.environ.pop("H3_DIRECTOR_STAGE_LOCAL", None)
+    try:
+        _assert(runtime_module._stage_mode() == "off",
+                "direct checkpoint loading must be the default (H3_DIRECTOR_STAGE_LOCAL unset)")
+        os.environ["H3_DIRECTOR_STAGE_LOCAL"] = "1"
+        _assert(runtime_module._stage_mode() == "on", "explicit staging opt-in must be supported")
+    finally:
+        if previous_stage is None:
+            os.environ.pop("H3_DIRECTOR_STAGE_LOCAL", None)
+        else:
+            os.environ["H3_DIRECTOR_STAGE_LOCAL"] = previous_stage
+    director = QwenDirector.__new__(QwenDirector)
+    director._qwen_telemetry = {
+        "calls": [], "total_elapsed_seconds": 0.0, "prompt_tokens": 0,
+        "completion_tokens": 0, "retries": 0, "cache_hits": 0,
+        "deterministic_recoveries": 0,
+    }
+    director._record_recovery("dialogue_assignment_repair_requested", "scene=s1")
+    director._record_recovery("shot_batch_context_budget_fallback", "deterministic")
+    director._record_recovery("cinematic_coverage_warning", "warning")
+    for index in range(60):
+        director._record_recovery("shot_field_sanitization_incomplete", f"item-{index}")
+    telemetry = director._qwen_telemetry
+    _assert(telemetry["deterministic_fallbacks"] == 1
+            and telemetry["qwen_repair_events"] == 1
+            and telemetry["recovery_warnings"] == 61
+            and telemetry["deterministic_recoveries"] == 1,
+            f"recovery telemetry must separate deterministic, Qwen repair and warning events: {telemetry!r}")
+    _assert(len(telemetry["recovery_events"]) == 50
+            and len(telemetry["recovery_events"][-1]["detail"]) <= 300,
+            "recovery event details must remain bounded")
+
+
+def test_no_per_scene_qwen_missing_shot_recovery_and_readme_documented():
+    source = (ROOT / "planner" / "qwen_director_shots.py").read_text(encoding="utf-8")
+    _assert("def _recover_missing_scene_shots" not in source
+            and "missing_shot_recovery" not in source
+            and "per_scene_qwen_recovery_enabled" in source,
+            "one-batch shot architecture must not contain per-scene Qwen missing-shot recovery")
+    readme = (ROOT / "README.md").read_text(encoding="utf-8")
+    _assert(len(readme) > 1200 and "validate_director.py" in readme and ".env" in readme
+            and "H3_DIRECTOR_STAGE_LOCAL" in readme and "vlm_qa_required" in readme,
+            "README must document architecture, .env, staging policy, VLM policy and validation")
+
+
 def main():
     tests = [
         obj for name, obj in sorted(globals().items())

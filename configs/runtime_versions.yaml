@@ -43,7 +43,7 @@ director:
   vllm_wheel_build_cuda: cu132
   vllm_install_mode: stable_abi_no_deps
   # Single source of truth for the Director weight loader (bootstrap, preflight, planner and validators
-  # all read this key). lazy = mmap from the staged local checkpoint copy; eager copies whole shards
+  # all read this key). lazy = mmap directly from the configured checkpoint path; local staging is explicit opt-in; eager copies whole shards
   # into RAM per TP worker and ran the 33 GB Kaggle host out of memory.
   safetensors_load_strategy: lazy
   # Startup vs generation speed. enforce_eager=true: no torch.compile, CUDA graphs or JIT warmup (shortest
@@ -112,10 +112,10 @@ director:
     writer_words_per_scene: 190
     accept_min_words: 1400
     cast_size_policy: plot_driven
-    # One non-thinking Author completion plus at most one conditional revision for the existing
-    # qualifying quality/continuity findings. Under-minimum word count alone is NOT revision-eligible.
+    # One non-thinking Author completion; Author prose revisions are disabled by contract.
+    # The Architect gets one primary plan plus at most one bounded structured correction.
+    # Under-minimum word count, transport failures and token truncation never trigger a prose retry.
     # Sufficient first-pass length is the responsibility of the Author prompt and normal completion budget.
-    # Transport failures and token truncation never trigger a content revision.
     author_revision_retries: 0
   prompt_limits:
     story_context_chars: 12000
@@ -160,6 +160,9 @@ features:
   max_auto_retakes_per_shot: 1
   vlm_reference_analysis: true
   vlm_visual_qa: true
+  # Explicit policy: false = VLM unavailable degrades to technical-only/manual-review;
+  # true = production preflight rejects a run unless VLM endpoint/model are configured.
+  vlm_qa_required: false
   preview_execution_mode: true
   diagnostic_execution_mode: true
   retake_execution_mode: true

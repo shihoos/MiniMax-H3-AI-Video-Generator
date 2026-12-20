@@ -396,145 +396,6 @@ class QwenDirectorShotMixin:
             repaired.append(revised)
         return repaired
 
-    def _recover_missing_scene_shots(
-        self,
-        *,
-        mode: str,
-        scene: dict,
-        existing_shots: list[dict],
-        missing_count: int,
-        story: str,
-        characters: list[dict],
-        visual_language: dict,
-    ) -> list[dict]:
-        """One bounded Qwen request to recover exactly the missing shot slots.
-
-        Completed checkpointed shots are preserved exactly once and are never
-        copied to satisfy the scene shot count. Recovery asks Qwen for the
-        missing creative shots only and fails closed when valid replacements
-        are not returned.
-        """
-        scene_id = str(scene.get("scene_id", "") or "").strip()
-        missing = int(missing_count)
-        if not scene_id or missing <= 0:
-            raise RuntimeError("Missing-shot recovery requires a scene_id and positive missing_count.")
-        existing = [deepcopy(item) for item in (existing_shots or []) if isinstance(item, dict)]
-        existing_ids = {str(item.get("shot_id", "") or "").strip() for item in existing}
-        base_user = self._shot_director_batch_user(story, characters, [scene], visual_language)
-        try:
-            payload = json.loads(base_user)
-        except (TypeError, json.JSONDecodeError):
-            payload = {"scenes": [{"scene_id": scene_id, "description": str(scene.get("description", "") or "")}]}
-        payload["missing_shot_recovery"] = {
-            "missing_shot_count": missing,
-            "existing_completed_shots": [
-                {
-                    "shot_id": str(item.get("shot_id", "") or "").strip(),
-                    "action": str(item.get("action", "") or "")[:220],
-                    "visual_prompt": str(item.get("visual_prompt", "") or "")[:220],
-                    "character_ids": list(item.get("character_ids", []) or []),
-                    "action_character_ids": list(item.get("action_character_ids", []) or []),
-                    "camera_shot": str(item.get("camera_shot", "") or "").strip(),
-                }
-                for item in existing
-            ],
-        }
-        batch_schema = self._shot_batch_json_schema_base(
-            scene_count=1,
-            dialogue_ids_by_scene={scene_id: []},
-        )
-        scene_variant = batch_schema["properties"]["scene_shots"]["items"]
-        if isinstance(scene_variant, dict) and "oneOf" in scene_variant:
-            shot_schema = deepcopy(scene_variant["oneOf"][0]["properties"]["shots"]["items"])
-        else:
-            shot_schema = deepcopy(scene_variant["properties"]["shots"]["items"])
-        recovery_schema = {
-            "type": "object",
-            "properties": {
-                "shots": {
-                    "type": "array",
-                    "minItems": missing,
-                    "maxItems": missing,
-                    "items": shot_schema,
-                },
-            },
-            "required": ["shots"],
-            "additionalProperties": False,
-        }
-        system_prompt = (
-            "You are recovering missing creative shots for one MiniMax H3 scene. "
-            f"Exactly {missing} shot(s) are missing from a {self.SHOTS_PER_SCENE}-shot scene. "
-            "Do not duplicate or rewrite any existing completed shot. Preserve their shot IDs and action coverage. "
-            "Return exactly the missing shots in the supplied JSON schema. Use only stable character_ids from the scene presence, "
-            "set action_character_ids equal to character_ids, and use [] only for strictly character-free environment/object actions. "
-            "Keep actions and visual_prompt subjects identical; never depict a character absent from character_ids. "
-            "Return compact JSON only."
-        )
-        result = self._chat_json(
-            system_prompt,
-            json.dumps(payload, ensure_ascii=False, separators=(",", ":")),
-            minimum_completion=320,
-            temperature=0.10,
-            top_p=0.70,
-            call_name=f"shot_batch:{scene_id}",
-            max_completion=max(900, 360 + 260 * missing),
-            json_mode=True,
-            disable_thinking=True,
-            response_schema=recovery_schema,
-            seed=self._stage_seed(mode, "shot_missing_recovery"),
-        )
-        raw_shots = None
-        if isinstance(result, dict):
-            if isinstance(result.get("shots"), list):
-                raw_shots = list(result["shots"])
-            elif isinstance(result.get("scene_shots"), list):
-                for entry in result["scene_shots"]:
-                    if isinstance(entry, dict) and str(entry.get("scene_id", "") or "").strip() == scene_id:
-                        if isinstance(entry.get("shots"), list):
-                            raw_shots = list(entry["shots"])
-                        break
-        if not isinstance(raw_shots, list) or not raw_shots:
-            raise RuntimeError(f"Missing-shot recovery returned no shots for scene {scene_id}.")
-
-        def _signature(shot: dict) -> tuple:
-            return (
-                str(shot.get("action", "") or "").strip().casefold(),
-                str(shot.get("visual_prompt", "") or "").strip().casefold(),
-                tuple(str(v) for v in (shot.get("character_ids", []) or [])),
-            )
-        existing_signatures = {_signature(item) for item in existing}
-        recovered: list[dict] = []
-        used_ids = set(existing_ids)
-        for raw in raw_shots:
-            if not isinstance(raw, dict):
-                continue
-            if len(recovered) >= missing:
-                break
-            candidate = deepcopy(raw)
-            signature = _signature(candidate)
-            action_text = str(candidate.get("action", "") or "").strip()
-            visual_text = str(candidate.get("visual_prompt", "") or "").strip()
-            if action_text and visual_text and signature in existing_signatures:
-                # Exact duplicate of a completed shot is never used to fill a slot.
-                continue
-            candidate["scene_id"] = scene_id
-            candidate_id = str(candidate.get("shot_id", "") or "").strip()
-            if not candidate_id or candidate_id in used_ids:
-                next_index = len(existing) + len(recovered) + 1
-                while f"{scene_id}_shot_{next_index:03d}" in used_ids:
-                    next_index += 1
-                candidate_id = f"{scene_id}_shot_{next_index:03d}"
-            candidate["shot_id"] = candidate_id
-            used_ids.add(candidate_id)
-            candidate.setdefault("dialogue_events", [])
-            recovered.append(candidate)
-        if len(recovered) != missing:
-            raise RuntimeError(
-                f"Missing-shot recovery for scene {scene_id} needed {missing} unique shots; "
-                f"got {len(recovered)} valid replacement(s)."
-            )
-        return recovered
-
     def _run_shot_pipeline(
         self,
         *,
@@ -987,7 +848,7 @@ class QwenDirectorShotMixin:
 
                     # Completed checkpointed shots are already present exactly once
                     # in generated_by_scene. Never duplicate one to satisfy the count;
-                    # missing slots are requested from Qwen in the recovery pass below.
+                    # a shortfall is marked degraded below (no per-scene Qwen call).
                     scene_shots = scene_shots[
                         : self.SHOTS_PER_SCENE
                     ]
@@ -1067,10 +928,10 @@ class QwenDirectorShotMixin:
 
             raise
 
-        # Bounded Qwen recovery for any scene that still has fewer than the
-        # required creative shots (including partial checkpoint resumes).
-        # Completed checkpointed shots are preserved exactly once; Python never
-        # duplicates or invents creative camera coverage here.
+        # Verify creative coverage after the one-batch pass. Short scenes
+        # (including partial checkpoint resumes) are marked degraded and may only
+        # use deterministic environment-only fallback slots; no per-scene Qwen
+        # request is issued. Completed shots are preserved exactly once.
         shots_by_scene: dict[str, list[dict]] = {}
 
         for shot in all_shots:
@@ -1100,33 +961,16 @@ class QwenDirectorShotMixin:
 
             if len(current) < self.SHOTS_PER_SCENE:
                 missing_count = self.SHOTS_PER_SCENE - len(current)
-                try:
-                    recovered = self._recover_missing_scene_shots(
-                        mode=mode,
-                        scene=scene,
-                        existing_shots=current,
-                        missing_count=missing_count,
-                        story=story,
-                        characters=characters,
-                        visual_language=visual_language,
-                    )
-                    current.extend(recovered)
-                    self._record_recovery(
-                        "scene_missing_shots_recovered_by_qwen",
-                        f"scene={sid} missing={missing_count} recovered={len(recovered)}",
-                    )
-                except Exception as recovery_error:
-                    if sid in resumed_scene_ids:
-                        raise RuntimeError(
-                            f"Partial-shot checkpoint recovery failed closed for scene {sid}: {recovery_error}"
-                        ) from recovery_error
-                    degraded_missing_scene_errors[sid] = (
-                        f"{type(recovery_error).__name__}: {recovery_error}"
-                    )
-                    self._record_recovery(
-                        "scene_missing_shot_recovery_failed",
-                        f"scene={sid} missing={missing_count} error={recovery_error}",
-                    )
+                # One-batch architecture: never launch a per-scene Qwen request to
+                # fill missing creative slots. The plan is explicitly degraded and
+                # production fails closed unless complete creative coverage exists.
+                degraded_missing_scene_errors[sid] = (
+                    f"missing {missing_count} creative shot(s); per-scene Qwen recovery is disabled"
+                )
+                self._record_recovery(
+                    "scene_missing_shots_degraded",
+                    f"scene={sid} missing={missing_count} per_scene_qwen_recovery=disabled",
+                )
 
             # Final safety gate: deterministic fallback shots must traverse
             # the same sanitizer as Qwen-generated shots before compilation.
@@ -1169,9 +1013,9 @@ class QwenDirectorShotMixin:
                     ) from second_error
 
             if len(current) < self.SHOTS_PER_SCENE:
-                # Emergency environment-only fallback when bounded Qwen recovery
-                # was unavailable. This is explicitly degraded coverage, never
-                # reported as fully Qwen-authored production.
+                # Deterministic environment-only fallback keeps the degraded plan
+                # structurally parseable; production gate rejects it as incomplete
+                # creative coverage. Python never invents character action/identity.
                 while len(current) < self.SHOTS_PER_SCENE:
                     fallback_index = len(current)
                     candidate = self._build_grounded_fallback_shot(
@@ -1422,6 +1266,9 @@ class QwenDirectorShotMixin:
             "qwen_generated_shots": max(0, len(all_shots) - fallback_shot_count),
             "fallback_environment_shots": fallback_shot_count,
             "missing_recovery_failed_scenes": sorted(degraded_missing_scene_errors),
+            "degraded_scenes": sorted(degraded_missing_scene_errors),
+            "missing_scene_errors": dict(sorted(degraded_missing_scene_errors.items())),
+            "per_scene_qwen_recovery_enabled": False,
             "complete": not degraded,
             "degraded": degraded,
             "status": "degraded" if degraded else "complete",

@@ -505,9 +505,9 @@ def _validate_director_runtime_source() -> None:
     ):
         if marker not in source:
             raise RuntimeError(f"Director runtime source is missing required vLLM Director contract: {marker}")
-    # Staging is the fast path: /kaggle/input is GCSFUSE and direct loading took 6+ minutes per shard.
-    if 'os.getenv("H3_DIRECTOR_STAGE_LOCAL", "auto")' not in source:
-        raise RuntimeError("Model staging must default to auto (H3_DIRECTOR_STAGE_LOCAL=0 forces direct loading).")
+    # Direct checkpoint loading is the default; local staging is explicit opt-in only.
+    if 'os.getenv("H3_DIRECTOR_STAGE_LOCAL", "0")' not in source:
+        raise RuntimeError("Director direct checkpoint loading must be the default (H3_DIRECTOR_STAGE_LOCAL=0); staging is explicit opt-in.")
 
 
 def _validate_single_pass_story_writer(runtime: dict) -> None:

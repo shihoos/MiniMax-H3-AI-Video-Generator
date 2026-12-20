@@ -122,6 +122,7 @@ class RuntimeDiagnostics:
                 "live_preview": bool(features.get("live_preview", True)),
                 "qa_enabled": bool(features.get("qa_enabled", True)),
                 "vlm_enabled": bool(features.get("vlm_enabled", True)),
+                "vlm_qa_required": bool(features.get("vlm_qa_required", False)),
                 "vlm_reference_analysis": bool(features.get("vlm_reference_analysis", True)),
                 "vlm_visual_qa": bool(features.get("vlm_visual_qa", True)),
                 "director_critic": director_critic_enabled(),
@@ -138,6 +139,21 @@ class RuntimeDiagnostics:
                 **vlm_settings_public,
                 "reference_analysis_enabled": bool(features.get("vlm_reference_analysis", True)),
                 "visual_qa_enabled": bool(features.get("vlm_visual_qa", True)),
+                "qa_required": bool(features.get("vlm_qa_required", False)),
+                "qa_policy": (
+                    "required" if bool(features.get("vlm_qa_required", False))
+                    else "optional_technical_only_manual_review"
+                ),
+                "semantic_implementation_required": bool(
+                    features.get("vlm_qa_required", False)
+                    and features.get("qa_enabled", True)
+                    and features.get("vlm_visual_qa", True)
+                ),
+                "effective_mode": (
+                    "full_semantic_vlm" if vlm_settings_public.get("available")
+                    else ("unavailable_required_fails_preflight" if features.get("vlm_qa_required", False)
+                          else "technical_only_manual_review")
+                ),
             },
             "vram_profile": {
                 "name": profile.name,

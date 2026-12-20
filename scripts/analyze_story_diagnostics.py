@@ -7,7 +7,7 @@ import json
 from collections import Counter
 from pathlib import Path
 
-from planner.findings import Finding, FindingSeverity, build_finding_histogram
+from planner.findings import Finding, FindingCode, FindingSeverity, build_finding_histogram, coerce_finding_code
 
 
 def collect_records(root: Path) -> list[dict]:
@@ -45,15 +45,17 @@ def main() -> int:
     parser.add_argument("root", nargs="?", default="diagnostics")
     args = parser.parse_args()
     records = collect_records(Path(args.root))
-    findings = [
-        Finding(
-            code=str(row.get("code", "unclassified")),
+    findings = []
+    for row in records:
+        resolved_code = coerce_finding_code(str(row.get("code", "unclassified")))
+        if not isinstance(resolved_code, FindingCode):
+            resolved_code = FindingCode.UNCLASSIFIED
+        findings.append(Finding(
+            code=resolved_code,
             message=str(row.get("message", "") or "finding"),
             severity=FindingSeverity(str(row.get("severity", "error"))) if str(row.get("severity", "error")) in {"error", "warning", "info"} else FindingSeverity.ERROR,
             stage=str(row.get("stage", "unknown")),
-        )
-        for row in records
-    ]
+        ))
     histogram = build_finding_histogram(findings, mode="all", stage="saved_diagnostics")
     print(json.dumps({
         "unique_finding_count": histogram["unique_finding_count"],

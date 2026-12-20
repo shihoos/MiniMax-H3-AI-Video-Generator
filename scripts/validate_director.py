@@ -6825,19 +6825,9 @@ def _run_partial_shot_pipeline_case(prior_count, recovery_mode="success"):
         if call_name.startswith("shot_camera_composition_repair:"):
             return {"shots": [{"shot_id": item["shot_id"], "camera_shot": ("wide", "medium", "close-up")[idx % 3]}
                               for idx, item in enumerate(payload.get("shots", []))]}
-        missing = payload.get("missing_shot_recovery")
-        if missing:
-            if recovery_mode == "fail":
-                raise RuntimeError("simulated recovery unavailable")
-            count = int(missing["missing_shot_count"])
-            return {"shots": [{
-                "action": f"Ines recovers missing shot {offset + 1}.",
-                "action_character_ids": ["char_001"], "character_ids": ["char_001"],
-                "visual_prompt": f"Ines recovers detail {offset + 1} in the archive.",
-                "camera_shot": ("wide", "medium", "close-up")[offset % 3],
-                "camera_movement": "static", "lens_and_depth_of_field": "normal lens",
-                "composition_notes": "clear frame", "mood": "tense",
-            } for offset in range(count)]}
+        if payload.get("missing_shot_recovery"):
+            calls.append("UNEXPECTED_PER_SCENE_MISSING_RECOVERY")
+            raise AssertionError("one-batch architecture must not issue per-scene missing-shot Qwen requests")
         scene_shots = []
         for scene in payload.get("scenes", []):
             sid = scene["scene_id"]
@@ -6869,7 +6859,7 @@ def _run_partial_shot_pipeline_case(prior_count, recovery_mode="success"):
     return shots, calls, director_plan, prior
 
 
-def test_partial_shot_checkpoint_recovery_preserves_completed_shots_once_and_recovers_missing():
+def test_partial_shot_checkpoint_recovery_preserves_completed_shots_once_and_marks_degraded_without_qwen_calls():
     for prior_count, expected_missing in ((1, 2), (2, 1)):
         shots, calls, plan_meta, prior = _run_partial_shot_pipeline_case(prior_count)
         scene_one = [shot for shot in shots if shot["scene_id"] == "scene_001"]
@@ -6879,22 +6869,19 @@ def test_partial_shot_checkpoint_recovery_preserves_completed_shots_once_and_rec
         for existing in prior:
             _assert(actions.count(existing["action"]) == 1,
                     f"completed checkpointed shot must be preserved exactly once: {actions!r}")
-        _assert(len(set(actions)) == 3,
-                f"partial resume must not duplicate existing shots or actions: {actions!r}")
-        _assert(sum(1 for action in actions if "recovers missing" in action) == expected_missing,
-                f"Qwen missing-shot recovery must provide exactly {expected_missing} replacements: {actions!r}")
-        _assert(any(call.startswith("shot_batch:scene_001") for call in calls),
-                f"partial resume must request Qwen recovery for missing slots: {calls!r}")
-        _assert(plan_meta.get("_production_degraded") is False
-                and plan_meta.get("_creative_shot_coverage", {}).get("complete") is True,
-                f"successful Qwen recovery must not be marked degraded: {plan_meta!r}")
-    try:
-        _run_partial_shot_pipeline_case(1, recovery_mode="fail")
-    except RuntimeError as exc:
-        _assert("Partial-shot checkpoint recovery failed closed" in str(exc),
-                f"unavailable partial recovery must fail explicitly: {exc}")
-    else:
-        raise AssertionError("partial-shot recovery failure must fail closed rather than duplicate/fallback silently")
+        _assert("UNEXPECTED_PER_SCENE_MISSING_RECOVERY" not in calls
+                and not any(call.startswith("shot_batch:scene_001") for call in calls),
+                f"partial resume must not issue per-scene Qwen recovery calls: {calls!r}")
+        fallback_actions = [action for action in actions if "Unoccupied environment detail" in action]
+        _assert(len(fallback_actions) == expected_missing,
+                f"missing creative slots must use deterministic environment-only fallback: {actions!r}")
+        coverage = plan_meta.get("_creative_shot_coverage", {})
+        _assert(plan_meta.get("_production_degraded") is True
+                and coverage.get("complete") is False and coverage.get("status") == "degraded"
+                and coverage.get("per_scene_qwen_recovery_enabled") is False
+                and coverage.get("fallback_environment_shots") == expected_missing
+                and "scene_001" in coverage.get("degraded_scenes", []),
+                f"incomplete resumed coverage must be explicitly degraded: {plan_meta!r}")
 
 
 def test_missing_fresh_shot_recovery_failure_is_marked_degraded_not_qwen_complete():
@@ -6943,7 +6930,7 @@ def test_missing_fresh_shot_recovery_failure_is_marked_degraded_not_qwen_complet
             return {"shots": [{"shot_id": item["shot_id"], "camera_shot": ("wide", "medium", "close-up")[idx % 3]}
                               for idx, item in enumerate(payload.get("shots", []))]}
         if payload.get("missing_shot_recovery"):
-            raise RuntimeError("recovery unavailable")
+            raise AssertionError("one-batch architecture must not issue per-scene missing-shot Qwen requests")
         scene_shots = []
         for scene in payload.get("scenes", []):
             sid = scene["scene_id"]

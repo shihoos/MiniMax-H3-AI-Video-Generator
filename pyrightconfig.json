@@ -5,7 +5,10 @@
     "planner/contract_rules.py",
     "planner/settings.py",
     "planner/prompt_templates.py",
-    "execution/media_process.py"
+    "planner/story_schema_constants.py",
+    "execution/media_process.py",
+    "ui/storyboard_services.py",
+    "scripts/analyze_story_diagnostics.py"
   ],
   "exclude": [
     "diagnostics",

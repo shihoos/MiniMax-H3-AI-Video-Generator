@@ -672,6 +672,7 @@ H3_QA_ENABLED = feature_enabled("qa_enabled", True)
 H3_DIRECTOR_CRITIC = director_critic_enabled()
 H3_VLM_REFERENCE_ANALYSIS = feature_enabled("vlm_reference_analysis", True)
 H3_VLM_VISUAL_QA = feature_enabled("vlm_visual_qa", True)
+H3_VLM_QA_REQUIRED = feature_enabled("vlm_qa_required", False)
 
 
 # ============================================================

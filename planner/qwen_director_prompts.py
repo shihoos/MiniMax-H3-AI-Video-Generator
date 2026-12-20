@@ -191,7 +191,7 @@ class QwenDirectorPromptMixin:
         self,
         mode: str,
     ) -> str:
-        """Configured scene-length prose contract; one primary Author call and at most one hard-gate revision."""
+        """Configured scene-length prose contract; one primary Author call with no prose revision."""
         _txt = self._fill_story_length(self._story_text_system_raw(mode))
         return self._expand_longer(_txt)
 

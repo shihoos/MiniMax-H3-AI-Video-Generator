@@ -123,7 +123,7 @@ class QwenDirectorStoryMixin:
             )
 
     # ------------------------------------------------------------------
-    # Story generation: bounded Architect + Author, with hard-gate-only revisions
+    # Story generation: bounded Architect correction + single Author completion, no Author prose revision
     # ------------------------------------------------------------------
     def _trim_to_last_sentence(self, text: str) -> str:
         """Cut a draft back to its last complete sentence; return empty if none exists."""
@@ -789,12 +789,12 @@ class QwenDirectorStoryMixin:
             )
         except StoryTruncated as exc:
             # A token-capped response is an infrastructure/output-completeness failure, not a returned
-            # story-quality draft. Preserve it for diagnosis but never salvage it into a draft or spend
-            # the one conditional quality revision on it.
+            # story-quality draft. Preserve it for diagnosis but never salvage it into a draft or issue
+            # an Author prose revision (Author revisions are disabled: author_revision_retries=0).
             original = str(exc.partial or "")
             self._last_story_raw_output = original
             self._last_story_draft = ""
-            reason = f"{failure_prefix}Author completion hit its {budget}-token ceiling before a complete story was returned. The conditional quality revision is reserved for genuine cast-continuity, repeated substantial dialogue, or unshown decisive-payoff failures; truncation is not eligible."
+            reason = f"{failure_prefix}Author completion hit its {budget}-token ceiling before a complete story was returned. Author prose revisions are disabled (author_revision_retries={STORY_AUTHOR_REVISION_RETRIES}); truncation is not eligible for any Author retry."
             self._last_story_quality_errors = [reason]
             try:
                 self._save_failed_story_draft(
@@ -1244,9 +1244,10 @@ class QwenDirectorStoryMixin:
     ) -> tuple[str, bool]:
         """Write one complete story completion in non-thinking mode from the causal blueprint.
 
-        The outer wrapper may issue one conditional revision only after this returned draft
-        fails a hard contract. Each invocation of this method is exactly one completion; it
-        never retries internally. Paragraph topology is normalized deterministically.
+        Each invocation is the single Author completion request; no prose retry or revision
+        is issued. Hard-contract or semantic-audit failure rejects the draft (and may route
+        an Architect-plan correction before prose). Paragraph topology is normalized
+        deterministically.
         """
         call_name = (
             "ai_story_text_pass"
@@ -1423,7 +1424,7 @@ class QwenDirectorStoryMixin:
             reason = (
                 f"Final story has {word_count} words, below the configured minimum of "
                 f"{self._story_min_words}. Under-minimum word count alone is not Author-revision-eligible; "
-                "the existing conditional revision remains reserved for its configured quality/continuity findings."
+                "Author prose revisions are disabled by contract (author_revision_retries=0)."
             )
             self._last_story_quality_errors = [reason]
             structural_errors.append(reason)

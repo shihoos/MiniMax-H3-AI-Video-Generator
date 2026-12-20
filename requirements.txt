@@ -16,3 +16,4 @@ tokenizers==0.23.3
 pydantic==2.13.4
 pydantic-settings==2.14.2
 Jinja2==3.1.6
+python-dotenv==1.2.1

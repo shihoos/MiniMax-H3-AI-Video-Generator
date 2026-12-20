@@ -43,6 +43,7 @@ from planner.config import (
     H3_MAX_REFERENCE_IMAGES,
     H3_QA_ENABLED,
     H3_VLM_ENABLED,
+    H3_VLM_QA_REQUIRED,
     H3_VLM_VISUAL_QA,
     PROFILE_BASE,
     PROFILE_TURBO,
@@ -90,10 +91,14 @@ class ProductionRunner:
         self._manifest_lock = threading.RLock()
         self.visual_observer = VisualStateObserver(self.project_root)
         self.vlm_analyzer = VLMAnalyzer()
+        self.vlm_qa_required = bool(H3_QA_ENABLED and H3_VLM_VISUAL_QA and H3_VLM_QA_REQUIRED)
+        self.vlm_qa_policy = (
+            "required" if self.vlm_qa_required else "optional_technical_only_manual_review"
+        )
         self.quality_gate = ProductionQualityGate(
             accept_score=float(os.getenv("H3_QA_ACCEPT_SCORE", "90")),
             review_score=float(os.getenv("H3_QA_REVIEW_SCORE", "75")),
-            semantic_required=bool(H3_QA_ENABLED and H3_VLM_ENABLED and H3_VLM_VISUAL_QA),
+            semantic_required=self.vlm_qa_required,
         )
         self.visual_feedback = VisualFeedbackEngine(
             self.visual_observer,
@@ -1149,19 +1154,33 @@ class ProductionRunner:
                 }
                 policy = executor.execution_policy
                 if policy.visual_qa_enabled():
-                    shot["visual_feedback"] = self.visual_feedback.analyze(
-                        result,
-                        anchor_frame,
-                        expected_state,
-                        review_frames=review_frames,
-                    )
-                    shot["quality_gate"] = self.quality_gate.evaluate(
-                        shot["visual_feedback"],
-                        technical_ok=True,
-                    )
+                    try:
+                        shot["visual_feedback"] = self.visual_feedback.analyze(
+                            result,
+                            anchor_frame,
+                            expected_state,
+                            review_frames=review_frames,
+                        )
+                    except Exception as analysis_error:
+                        shot["visual_feedback"] = {
+                            "deterministic_observation": False,
+                            "qa_policy": self.vlm_qa_policy,
+                            "warning": f"Visual QA exception: {analysis_error}",
+                            "observation_failed": True,
+                        }
+                    try:
+                        shot["quality_gate"] = self.quality_gate.evaluate(
+                            shot["visual_feedback"],
+                            technical_ok=True,
+                        )
+                    except Exception as gate_error:
+                        shot["quality_gate"] = self.quality_gate.failure_result(
+                            f"Quality gate exception: {gate_error}", technical_ok=False,
+                        )
+                        shot["visual_feedback"]["quality_gate_exception"] = str(gate_error)
                     shot["retake_recommended"] = shot["quality_gate"].get("recommended_action") == "retake"
                     shot["observed_visual_state"] = dict(
-                        shot["visual_feedback"].get("observed_state", {})
+                        shot["visual_feedback"].get("observed_state", {}) or {}
                     )
                 else:
                     shot["visual_feedback"] = {
@@ -1179,8 +1198,15 @@ class ProductionRunner:
             except Exception as feedback_error:
                 shot["visual_feedback"] = {
                     "deterministic_observation": False,
-                    "warning": str(feedback_error),
+                    "qa_policy": self.vlm_qa_policy,
+                    "warning": f"Visual QA pipeline exception: {feedback_error}",
+                    "observation_failed": True,
                 }
+                shot["quality_gate"] = self.quality_gate.failure_result(
+                    f"Visual QA pipeline exception: {feedback_error}", technical_ok=False,
+                )
+                shot["retake_recommended"] = False
+                shot["observed_visual_state"] = {}
 
             auto_retake_count = 0
             max_auto_retries = max(0, int(executor.execution_policy.max_auto_retries))
@@ -1273,16 +1299,29 @@ class ProductionRunner:
                                     count=3,
                                 )
 
-                            shot["visual_feedback_after_retake"] = self.visual_feedback.analyze(
-                                result,
-                                retake_anchor,
-                                expected_state,
-                                review_frames=review_frames,
-                            )
-                            shot["quality_gate_after_retake"] = self.quality_gate.evaluate(
-                                shot["visual_feedback_after_retake"],
-                                technical_ok=True,
-                            )
+                            try:
+                                shot["visual_feedback_after_retake"] = self.visual_feedback.analyze(
+                                    result,
+                                    retake_anchor,
+                                    expected_state,
+                                    review_frames=review_frames,
+                                )
+                            except Exception as analysis_error:
+                                shot["visual_feedback_after_retake"] = {
+                                    "deterministic_observation": False,
+                                    "qa_policy": self.vlm_qa_policy,
+                                    "warning": f"Visual QA exception after retake: {analysis_error}",
+                                    "observation_failed": True,
+                                }
+                            try:
+                                shot["quality_gate_after_retake"] = self.quality_gate.evaluate(
+                                    shot["visual_feedback_after_retake"],
+                                    technical_ok=True,
+                                )
+                            except Exception as gate_error:
+                                shot["quality_gate_after_retake"] = self.quality_gate.failure_result(
+                                    f"Quality gate exception after retake: {gate_error}", technical_ok=False,
+                                )
                             shot["quality_gate"] = shot["quality_gate_after_retake"]
                         else:
                             shot["visual_feedback_after_retake"] = {
@@ -1397,12 +1436,26 @@ class ProductionRunner:
                 pass
             handle.close()
 
+    def _validate_vlm_qa_policy_preflight(self) -> None:
+        """Explicit VLM QA policy: required fails preflight; optional degrades explicitly."""
+        if not self.vlm_qa_required:
+            return
+        if not self.vlm_analyzer.available:
+            raise RuntimeError(
+                "VLM visual QA is required by features.vlm_qa_required but H3_VLM_ENDPOINT/"
+                "H3_VLM_MODEL are not configured or VLM is disabled. Configure the VLM "
+                "endpoint/model (including via project .env) or explicitly set "
+                "features.vlm_qa_required: false / H3_VLM_QA_REQUIRED=0 for "
+                "optional technical-only/manual-review policy."
+            )
+
     def run(
         self,
         production_plan: dict[str, Any],
     ):
         if not isinstance(production_plan, dict):
             raise TypeError("production_plan must be a mapping.")
+        self._validate_vlm_qa_policy_preflight()
         production_id = self._resolve_production_id(production_plan)
         production_plan["production_id"] = production_id
         with self._production_lock(production_id):
@@ -1412,6 +1465,7 @@ class ProductionRunner:
         self,
         production_plan: dict[str, Any],
     ):
+        self._validate_vlm_qa_policy_preflight()
 
         shots = list(
             production_plan.get(

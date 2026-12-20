@@ -11,6 +11,7 @@ from pydantic_settings import BaseSettings, SettingsConfigDict
 
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
 RUNTIME_CONFIG_PATH = PROJECT_ROOT / "configs" / "runtime_versions.yaml"
+ENV_FILE = PROJECT_ROOT / ".env"
 
 
 class RuntimeSectionModel(BaseModel):
@@ -66,9 +67,19 @@ def load_runtime_config(path: str | Path | None = None) -> RuntimeVersionsModel:
     return validate_runtime_config(raw)
 
 
-class AppEnvSettings(BaseSettings):
-    model_config = SettingsConfigDict(extra="ignore", case_sensitive=False, env_prefix="")
+class BaseEnvSettings(BaseSettings):
+    """Base environment settings loading optional project-root .env values."""
 
+    model_config = SettingsConfigDict(
+        extra="ignore",
+        case_sensitive=False,
+        env_prefix="",
+        env_file=str(ENV_FILE),
+        env_file_encoding="utf-8",
+    )
+
+
+class AppEnvSettings(BaseEnvSettings):
     h3_director_enabled: bool = True
     h3_gradio_share: bool = False
     h3_profile: str = ""
@@ -77,9 +88,7 @@ class AppEnvSettings(BaseSettings):
         return self.model_dump(mode="json")
 
 
-class DirectorEnvSettings(BaseSettings):
-    model_config = SettingsConfigDict(extra="ignore", case_sensitive=False, env_prefix="")
-
+class DirectorEnvSettings(BaseEnvSettings):
     h3_director_model_path: str = ""
     h3_director_vllm_host: str = ""
     h3_director_vllm_port: int | None = None
@@ -90,9 +99,7 @@ class DirectorEnvSettings(BaseSettings):
     h3_director_prewarm: bool | None = None
 
 
-class VLMSettings(BaseSettings):
-    model_config = SettingsConfigDict(extra="ignore", case_sensitive=False, env_prefix="")
-
+class VLMSettings(BaseEnvSettings):
     h3_vlm_enabled: bool = True
     h3_vlm_endpoint: str = ""
     h3_vlm_model: str = ""
@@ -128,9 +135,7 @@ class VLMSettings(BaseSettings):
         }
 
 
-class ComfyUISettings(BaseSettings):
-    model_config = SettingsConfigDict(extra="ignore", case_sensitive=False, env_prefix="")
-
+class ComfyUISettings(BaseEnvSettings):
     h3_comfyui_url: str = "http://127.0.0.1:8188"
     h3_comfyui_startup_timeout_seconds: float = Field(default=300.0, gt=0)
     h3_comfyui_request_timeout_seconds: float = Field(default=60.0, gt=0)
