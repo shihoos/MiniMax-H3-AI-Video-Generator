@@ -149,119 +149,52 @@ DIRECTOR_TOP_P = float(RUNTIME["director"]["top_p"])
 # Story generation configuration is owned by configs/runtime_versions.yaml.
 # Do not read story sampler/budget/topology overrides from environment variables:
 # runtime_versions.yaml is the single authoritative production source of truth.
-_story_sampling = RUNTIME["director"]["story_sampling"]
-_story_thinking_sampling = _story_sampling["thinking"]
-_story_shot_sampling = _story_sampling["shots"]
-_story_writing_sampling = _story_sampling["writing"]
-_story_architecture = RUNTIME["director"]["story_architecture"]
-_story_contract = RUNTIME["director"]["story_contract"]
+_production = dict(RUNTIME.get("production", {}) or {})
+_groq_config = dict(RUNTIME.get("groq", {}) or {})
+_groq_story = dict(_groq_config.get("story_generation", {}) or {})
+_conversion = dict(RUNTIME.get("director", {}).get("conversion", {}) or {})
 
+# Fixed production topology and the Groq-only story-length contract. User-supplied
+# stories and imported JSON are never rejected by the Groq word floor.
+DIRECTOR_STORY_SCENES = int(_production.get("scene_count", 12))
+DIRECTOR_SHOTS_PER_SCENE = int(_production.get("shots_per_scene", 3))
+STORY_TARGET_WORDS = int(_groq_story.get("target_words", 1920))
+STORY_MIN_WORDS = int(_groq_story.get("minimum_words", 1400))
+STORY_WORDS_PER_SCENE = max(1, STORY_TARGET_WORDS // max(1, DIRECTOR_STORY_SCENES))
+STORY_WRITER_WORDS_PER_SCENE = STORY_WORDS_PER_SCENE
+STORY_ACCEPT_MIN_WORDS = STORY_MIN_WORDS
+STORY_SCENE_HARD_FLOOR_WORDS = 0
+DIRECTOR_STORY_CAST_SIZE_POLICY = "plot_driven"
+
+# Local Qwen conversion budgets/sampling. These are inference settings, not a
+# second story-writing workflow.
 DIRECTOR_STORY_MAX_TOKENS = int(RUNTIME["director"]["story_max_tokens"])
-DIRECTOR_STORY_PLAN_MAX_TOKENS = int(_story_architecture["max_tokens"])
-DIRECTOR_STORY_PLAN_THINKING_BUDGET = int(_story_architecture["thinking_token_budget"])
-# Architect output is always JSON enforced by a vLLM schema (see planner/story_blueprint_schema.py).
-# At most this many revision attempts, used only after a hard-gate rejection (0 disables).
-STORY_ARCHITECT_REVISION_RETRIES = int(_story_architecture["revision_retries"])
-STORY_AUTHOR_REVISION_RETRIES = int(_story_contract["author_revision_retries"])
-STORY_PLAN_BEAT_MIN_WORDS = int(_story_architecture["beat_words_min"])
-STORY_PLAN_BEAT_MAX_WORDS = int(_story_architecture["beat_words_max"])
-DIRECTOR_STORY_WRITER_MAX_TOKENS = int(_story_writing_sampling["max_tokens"])
-DIRECTOR_STORY_WRITER_MIN_OUTPUT_TOKENS = int(
-    _story_writing_sampling["minimum_output_tokens"]
-)
-DIRECTOR_SHOT_TEMPERATURE = float(_story_shot_sampling["temperature"])
-DIRECTOR_SHOT_TOP_P = float(_story_shot_sampling["top_p"])
-DIRECTOR_STORY_THINKING_TEMPERATURE = float(_story_thinking_sampling["temperature"])
-DIRECTOR_STORY_THINKING_TOP_P = float(_story_thinking_sampling["top_p"])
-DIRECTOR_STORY_THINKING_TOP_K = int(_story_thinking_sampling["top_k"])
-DIRECTOR_STORY_THINKING_MIN_P = float(_story_thinking_sampling["min_p"])
-DIRECTOR_STORY_WRITER_TEMPERATURE = float(_story_writing_sampling["temperature"])
-DIRECTOR_STORY_WRITER_TOP_P = float(_story_writing_sampling["top_p"])
-DIRECTOR_STORY_WRITER_TOP_K = int(_story_writing_sampling["top_k"])
-DIRECTOR_STORY_WRITER_MIN_P = float(_story_writing_sampling["min_p"])
-DIRECTOR_STORY_PRESENCE_PENALTY = float(_story_writing_sampling["presence_penalty"])
-
-# Runtime values describe the story target, the minimum accepted length, and fixed scene topology.
-# STORY_MIN_WORDS is a lower acceptance boundary; STORY_TARGET_WORDS remains guidance.
-DIRECTOR_STORY_SCENES = int(_story_contract["scene_count"])
-DIRECTOR_SHOTS_PER_SCENE = int(_story_contract["shots_per_scene"])
-STORY_WORDS_PER_SCENE = int(_story_contract["words_per_scene"])
-STORY_TARGET_WORDS = int(_story_contract["target_words"])
-STORY_MIN_WORDS = int(_story_contract["minimum_words"])
-# Firm per-scene drafting ceiling; words_per_scene remains the average target used to
-# allocate the overall story target. This value is NOT multiplied by scene_count as a total-word quota.
-STORY_WRITER_WORDS_PER_SCENE = int(
-    _story_contract.get("writer_words_per_scene", STORY_WORDS_PER_SCENE)
-)
-
-# The acceptance floor is explicit and must match minimum_words.
-STORY_ACCEPT_MIN_WORDS = int(_story_contract.get("accept_min_words", STORY_MIN_WORDS))
-# A scene below this many words is starved (too thin to film) however long the whole story is. Per-scene
-# lengths above it are guidance only: a model that writes 95 words instead of 100 has not written a bad scene,
-# and the total-length floor above already bounds the story. Per-scene counts are kept in the diagnostics.
-STORY_SCENE_HARD_FLOOR_WORDS = int(_story_contract.get("scene_hard_floor_words", 70))
-# Cast count is a narrative decision, not a numeric runtime contract.
-DIRECTOR_STORY_CAST_SIZE_POLICY = str(_story_contract.get("cast_size_policy", "")).strip().lower()
+DIRECTOR_STORY_PLAN_MAX_TOKENS = int(_conversion.get("max_completion", 5400))
+DIRECTOR_STORY_PLAN_THINKING_BUDGET = int(_conversion.get("thinking_token_budget", 1280))
+DIRECTOR_STORY_WRITER_MAX_TOKENS = DIRECTOR_STORY_PLAN_MAX_TOKENS
+DIRECTOR_STORY_WRITER_MIN_OUTPUT_TOKENS = 0
+DIRECTOR_SHOT_TEMPERATURE = float(_conversion.get("temperature", 0.2))
+DIRECTOR_SHOT_TOP_P = float(_conversion.get("top_p", 0.85))
+DIRECTOR_STORY_THINKING_TEMPERATURE = 0.6
+DIRECTOR_STORY_THINKING_TOP_P = 0.95
+DIRECTOR_STORY_THINKING_TOP_K = 20
+DIRECTOR_STORY_THINKING_MIN_P = 0.0
+DIRECTOR_STORY_WRITER_TEMPERATURE = 0.2
+DIRECTOR_STORY_WRITER_TOP_P = 0.85
+DIRECTOR_STORY_WRITER_TOP_K = 20
+DIRECTOR_STORY_WRITER_MIN_P = 0.0
+DIRECTOR_STORY_PRESENCE_PENALTY = 0.0
+STORY_ARCHITECT_REVISION_RETRIES = 0
+STORY_AUTHOR_REVISION_RETRIES = 0
+STORY_PLAN_BEAT_MIN_WORDS = 0
+STORY_PLAN_BEAT_MAX_WORDS = 0
 
 if DIRECTOR_STORY_MAX_TOKENS < 1:
     raise RuntimeError("runtime_versions.yaml director.story_max_tokens must be positive.")
-if DIRECTOR_STORY_PLAN_MAX_TOKENS < 1:
-    raise RuntimeError("runtime_versions.yaml story planning completion ceiling must be positive.")
-if DIRECTOR_STORY_PLAN_THINKING_BUDGET >= DIRECTOR_STORY_PLAN_MAX_TOKENS:
-    raise RuntimeError("runtime_versions.yaml story thinking budget must be below the planning completion ceiling.")
-if not 1 <= STORY_PLAN_BEAT_MIN_WORDS <= STORY_PLAN_BEAT_MAX_WORDS <= 120:
-    raise RuntimeError("runtime_versions.yaml story architecture beat word bounds are invalid.")
-if DIRECTOR_STORY_WRITER_MAX_TOKENS < 1:
-    raise RuntimeError("runtime_versions.yaml story writing ceiling must be positive.")
-if not 0 <= DIRECTOR_STORY_WRITER_MIN_OUTPUT_TOKENS <= min(
-    DIRECTOR_STORY_MAX_TOKENS, DIRECTOR_STORY_WRITER_MAX_TOKENS
-):
-    raise RuntimeError(
-        "runtime_versions.yaml story_sampling.writing.minimum_output_tokens must be "
-        "between 0 and the effective writer completion ceiling."
-    )
-if not 0.0 <= DIRECTOR_SHOT_TEMPERATURE <= 2.0:
-    raise RuntimeError("Shot temperature must be in [0, 2].")
-if not 0.0 < DIRECTOR_SHOT_TOP_P <= 1.0:
-    raise RuntimeError("Shot top_p must be in (0, 1].")
-if STORY_WRITER_WORDS_PER_SCENE < STORY_WORDS_PER_SCENE or STORY_ACCEPT_MIN_WORDS != STORY_MIN_WORDS:
-    raise RuntimeError(
-        "runtime_versions.yaml story_contract must set the writer target at or above "
-        "the per-scene minimum and accept_min_words exactly to minimum_words."
-    )
-if DIRECTOR_STORY_SCENES < 4 or DIRECTOR_SHOTS_PER_SCENE < 1 or STORY_WORDS_PER_SCENE < 1:
-    raise RuntimeError("runtime_versions.yaml story_contract topology values are invalid.")
-if STORY_TARGET_WORDS != DIRECTOR_STORY_SCENES * STORY_WORDS_PER_SCENE:
-    raise RuntimeError("runtime_versions.yaml story_contract target_words must equal scene_count * words_per_scene.")
-if STORY_WORDS_PER_SCENE * DIRECTOR_STORY_SCENES < STORY_MIN_WORDS:
-    raise RuntimeError("runtime_versions.yaml per-scene target does not support the hard minimum story length.")
-if STORY_MIN_WORDS < 1400 or STORY_ACCEPT_MIN_WORDS < 1400:
-    raise RuntimeError("AI/Expand story_contract minimum_words and accept_min_words must both be at least 1,400.")
-if not 1400 <= STORY_MIN_WORDS <= STORY_TARGET_WORDS:
-    raise RuntimeError("runtime_versions.yaml story_contract minimum_words must be between 1,400 and target_words.")
-if DIRECTOR_STORY_CAST_SIZE_POLICY != "plot_driven":
-    raise RuntimeError(
-        "runtime_versions.yaml story_contract cast_size_policy must be 'plot_driven'; "
-        "fixed numeric character-count quotas are not supported."
-    )
-if not 0.0 <= DIRECTOR_STORY_THINKING_TEMPERATURE <= 2.0:
-    raise RuntimeError("Story thinking temperature must be in [0, 2].")
-if not 0.0 < DIRECTOR_STORY_THINKING_TOP_P <= 1.0:
-    raise RuntimeError("Story thinking top_p must be in (0, 1].")
-if DIRECTOR_STORY_THINKING_TOP_K < 1:
-    raise RuntimeError("Story thinking top_k must be >= 1.")
-if not 0.0 <= DIRECTOR_STORY_THINKING_MIN_P <= 1.0:
-    raise RuntimeError("Story thinking min_p must be in [0, 1].")
-if not 0.0 <= DIRECTOR_STORY_WRITER_TEMPERATURE <= 2.0:
-    raise RuntimeError("Story writer temperature must be in [0, 2].")
-if not 0.0 < DIRECTOR_STORY_WRITER_TOP_P <= 1.0:
-    raise RuntimeError("Story writer top_p must be in (0, 1].")
-if DIRECTOR_STORY_WRITER_TOP_K < 1:
-    raise RuntimeError("Story writer top_k must be >= 1.")
-if not 0.0 <= DIRECTOR_STORY_WRITER_MIN_P <= 1.0:
-    raise RuntimeError("Story writer min_p must be in [0, 1].")
-if not -2.0 <= DIRECTOR_STORY_PRESENCE_PENALTY <= 2.0:
-    raise RuntimeError("Story presence_penalty must be in [-2, 2].")
+if DIRECTOR_STORY_SCENES != 12 or DIRECTOR_SHOTS_PER_SCENE != 3:
+    raise RuntimeError("Production topology must remain exactly 12 scenes x 3 shots.")
+if STORY_MIN_WORDS != 1400 or STORY_TARGET_WORDS < STORY_MIN_WORDS:
+    raise RuntimeError("Groq story generation must keep the 1,400-word floor and 1,920-word target.")
 
 
 def story_scene_word_allocations(scene_count: int | None = None, target_words: int | None = None) -> list[int]:
@@ -383,25 +316,21 @@ DIRECTOR_VLLM_MAX_NUM_SEQS = int(
     )
 )
 
+# EAGLE-3 speculative decoding is optional. The default is standard Qwen decoding;
+# set these values only after benchmarking on the target hardware.
 _director_speculative_method = str(RUNTIME["director"].get("speculative_method", "") or "").strip().lower()
-if not _director_speculative_method:
-    raise RuntimeError("runtime_versions.yaml director.speculative_method is required.")
+if _director_speculative_method not in {"", "eagle3"}:
+    raise RuntimeError("director.speculative_method must be empty or eagle3.")
 DIRECTOR_VLLM_SPECULATIVE_METHOD = str(
     os.getenv("H3_DIRECTOR_VLLM_SPECULATIVE_METHOD", _director_speculative_method)
 ).strip().lower()
-
-DIRECTOR_VLLM_SPECULATIVE_MODEL_PATH = Path(
-    os.getenv(
-        "H3_DIRECTOR_VLLM_SPECULATIVE_MODEL_PATH",
-        str(RUNTIME["director"].get("speculative_model_path", "")),
-    )
-).expanduser()
-
-_director_speculative_tokens = RUNTIME["director"].get("speculative_tokens")
-if _director_speculative_tokens is None:
-    raise RuntimeError("runtime_versions.yaml director.speculative_tokens is required.")
+_speculator_value = os.getenv(
+    "H3_DIRECTOR_VLLM_SPECULATIVE_MODEL_PATH",
+    str(RUNTIME["director"].get("speculative_model_path", "") or ""),
+).strip()
+DIRECTOR_VLLM_SPECULATIVE_MODEL_PATH = Path(_speculator_value).expanduser() if _speculator_value else Path("")
 DIRECTOR_VLLM_SPECULATIVE_TOKENS = int(
-    os.getenv("H3_DIRECTOR_VLLM_SPECULATIVE_TOKENS", str(_director_speculative_tokens))
+    os.getenv("H3_DIRECTOR_VLLM_SPECULATIVE_TOKENS", str(RUNTIME["director"].get("speculative_tokens", 0) or 0))
 )
 
 _director_generation_config = str(RUNTIME["director"].get("generation_config", "") or "").strip()
@@ -525,7 +454,6 @@ DIRECTOR_SHOT_SCENE_OBJECTIVE_CHARS = int(_prompt_limits["shot_scene_objective_c
 DIRECTOR_SHOT_SCENE_CONTINUITY_CHARS = int(_prompt_limits["shot_scene_continuity_chars"])
 DIRECTOR_SHOT_SCENE_ATMOSPHERE_CHARS = int(_prompt_limits["shot_scene_atmosphere_chars"])
 DIRECTOR_STORY_CONTEXT_CHARS = int(_prompt_limits["story_context_chars"])
-DIRECTOR_CRITIC_STORY_CONTEXT_CHARS = int(_prompt_limits["critic_story_context_chars"])
 
 
 _configured_input_root = os.getenv("H3_INPUT_ROOT", "").strip()
@@ -697,7 +625,6 @@ def validate_runtime_values() -> None:
         ("DIRECTOR_MAX_TOKENS", DIRECTOR_MAX_TOKENS),
         ("DIRECTOR_SHOTS_PER_SCENE", DIRECTOR_SHOTS_PER_SCENE),
         ("DIRECTOR_STORY_CONTEXT_CHARS", DIRECTOR_STORY_CONTEXT_CHARS),
-        ("DIRECTOR_CRITIC_STORY_CONTEXT_CHARS", DIRECTOR_CRITIC_STORY_CONTEXT_CHARS),
         ("DIRECTOR_SHOT_STORY_CONTEXT_CHARS", DIRECTOR_SHOT_STORY_CONTEXT_CHARS),
         ("DIRECTOR_SHOT_SCENE_DESCRIPTION_CHARS", DIRECTOR_SHOT_SCENE_DESCRIPTION_CHARS),
         ("DIRECTOR_SHOT_SCENE_OBJECTIVE_CHARS", DIRECTOR_SHOT_SCENE_OBJECTIVE_CHARS),

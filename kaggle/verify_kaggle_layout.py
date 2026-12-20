@@ -209,12 +209,14 @@ def verify_runtime_config() -> None:
         fail("H3 qkv_streaming_mode must be Auto")
     if config.get("generation", {}).get("frames_per_shot") != 141:
         fail("The existing 141-frame production topology must be preserved")
-    story = director.get("story_contract", {}) or {}
-    writing = director.get("story_sampling", {}).get("writing", {}) or {}
-    if story.get("minimum_words", 0) < 1400 or story.get("accept_min_words") != story.get("minimum_words"):
-        fail("The 1,400+ usable-word story acceptance contract must be preserved")
-    if writing.get("max_tokens") != 3000:
-        fail("Director Writer max_tokens must remain 3000")
+    production = config.get("production", {}) or {}
+    groq_story = dict(config.get("groq", {}) or {}).get("story_generation", {}) or {}
+    if production.get("scene_count") != 12 or production.get("shots_per_scene") != 3:
+        fail("Production topology must remain 12 scenes x 3 shots")
+    if int(groq_story.get("minimum_words", 0) or 0) < 1400:
+        fail("Groq story generation must keep the 1,400-word minimum")
+    if "story_contract" in director or "story_architecture" in director or "story_sampling" in director:
+        fail("Legacy Architect/Author story-writing configuration must not remain under director")
     print("[PASS] Runtime configuration")
 
 def verify_director_runtime_source() -> None:

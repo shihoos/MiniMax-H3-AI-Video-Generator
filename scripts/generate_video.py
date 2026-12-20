@@ -506,8 +506,8 @@ def main():
     preview = {
         "preview": True,
 
-        "story_mode": plan.get(
-            "story_mode"
+        "input_mode": plan.get(
+            "input_mode"
         ),
 
         "profile": plan.get(

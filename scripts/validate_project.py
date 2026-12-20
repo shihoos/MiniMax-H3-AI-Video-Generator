@@ -1289,16 +1289,8 @@ def validate_director_runtime_manifest() -> None:
         "Director gpu_memory_utilization must be positive.",
     )
     require(
-        str(director.get("speculative_method", "")).strip().lower() == "eagle3",
-        "Director speculative_method must be eagle3.",
-    )
-    require(
-        str(director.get("speculative_model_path", "")).strip() == "/kaggle/input/eagle-3",
-        "Director speculative_model_path must be /kaggle/input/eagle-3.",
-    )
-    require(
-        int(director.get("speculative_tokens", 0) or 0) > 0,
-        "Director speculative_tokens must be positive.",
+        str(director.get("speculative_method", "")).strip().lower() in {"", "eagle3"},
+        "Director speculative_method must be empty or eagle3.",
     )
 
     inventory = yaml.safe_load(
@@ -1306,7 +1298,6 @@ def validate_director_runtime_manifest() -> None:
     )
     policy = inventory.get("policy", {}) or {}
     director_inventory = inventory.get("director_model", {}) or {}
-    director_speculative = director_inventory.get("speculative", {}) or {}
 
     require(
         policy.get("allow_director_qwen") is True,
@@ -1324,18 +1315,6 @@ def validate_director_runtime_manifest() -> None:
         str(director_inventory.get("path", "")).strip() == str(director.get("model_path", "")).strip(),
         "model_inventory Director path must match runtime_versions.yaml.",
     )
-    require(
-        str(director_speculative.get("method", "")).strip().lower() == str(director.get("speculative_method", "")).strip().lower(),
-        "model_inventory Eagle3 method must match runtime_versions.yaml.",
-    )
-    require(
-        str(director_speculative.get("path", "")).strip() == str(director.get("speculative_model_path", "")).strip(),
-        "model_inventory Eagle3 path must match runtime_versions.yaml.",
-    )
-    require(
-        int(director_speculative.get("tokens", 0) or 0) == int(director.get("speculative_tokens", 0) or 0),
-        "model_inventory Eagle3 token count must match runtime_versions.yaml.",
-    )
 
     model_env = os.getenv("H3_DIRECTOR_MODEL_PATH", "").strip()
     model_path = (
@@ -1343,48 +1322,6 @@ def validate_director_runtime_manifest() -> None:
         if model_env
         else Path(str(director.get("model_path", "")))
     )
-
-    spec_env = os.getenv("H3_DIRECTOR_VLLM_SPECULATIVE_MODEL_PATH", "").strip()
-    spec_path = (
-        Path(spec_env).expanduser().resolve()
-        if spec_env
-        else Path(str(director.get("speculative_model_path", "")))
-    )
-    if spec_path.is_dir():
-        config_path = spec_path / "config.json"
-        require(config_path.is_file(), "Eagle-3 speculator checkpoint is missing config.json.")
-        try:
-            spec_config = json.loads(config_path.read_text(encoding="utf-8"))
-        except Exception as exc:
-            fail(f"Eagle-3 speculator config is invalid: {config_path} ({exc})")
-        spec_meta = spec_config.get("speculators_config", {}) or {}
-        verifier = spec_meta.get("verifier", {}) or {}
-        require(
-            str(spec_meta.get("algorithm", "")).strip().lower() == "eagle3",
-            "Eagle-3 speculator config must declare algorithm=eagle3.",
-        )
-        require(
-            str(verifier.get("name_or_path", "")).strip() == "Qwen/Qwen3-14B",
-            "Eagle-3 speculator must declare verifier Qwen/Qwen3-14B.",
-        )
-        index_files = tuple(spec_path.glob("*.index.json"))
-        checked_weights = False
-        for index_path in index_files:
-            try:
-                index = json.loads(index_path.read_text(encoding="utf-8"))
-            except Exception:
-                continue
-            weight_map = index.get("weight_map") if isinstance(index, dict) else None
-            if isinstance(weight_map, dict) and weight_map:
-                missing = sorted({str(name) for name in weight_map.values() if not (spec_path / str(name)).is_file()})
-                require(not missing, "Eagle-3 checkpoint is incomplete: " + ", ".join(missing))
-                checked_weights = True
-                break
-        if not checked_weights:
-            require(
-                any(any(spec_path.glob(pattern)) for pattern in ("*.safetensors", "*.bin", "*.pt", "*.pth")),
-                "Eagle-3 checkpoint has config.json but no model weight files.",
-            )
 
     if model_path.is_dir():
         required = (
@@ -1641,9 +1578,9 @@ def validate_examples() -> None:
     except json.JSONDecodeError as exc:
         fail(f"Invalid production example: {exc}")
     require(isinstance(data, dict), "Production example must be a JSON object.")
-    for key in ("story_mode", "workflow_mode", "profile", "upscale_enabled", "story"):
+    for key in ("input_mode", "workflow_mode", "profile", "upscale_enabled", "story"):
         require(key in data, f"Production example is missing {key}.")
-    require(data["story_mode"] in {"local_qwen", "groq", "imported_json"}, "Example story_mode is invalid.")
+    require(data["input_mode"] in {"local_qwen", "groq", "imported_json"}, "Example input_mode is invalid.")
     require(data["workflow_mode"] in {"auto", "ref2va", "turbo_ref2va", "upscale"}, "Example workflow_mode is invalid.")
     require(data["profile"] in {"base", "turbo", "upscale"}, "Example profile is invalid.")
     require(isinstance(data["upscale_enabled"], bool), "Example upscale_enabled must be boolean.")

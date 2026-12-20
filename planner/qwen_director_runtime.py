@@ -1053,13 +1053,10 @@ class QwenDirectorRuntimeMixin:
             except OSError:
                 pass
 
-        if DIRECTOR_VLLM_SPECULATIVE_METHOD != "eagle3":
-            raise RuntimeError(
-                "runtime_versions.yaml director.speculative_method must be eagle3 "
-                "for the locked EAGLE-3 Director runtime."
-            )
+        if DIRECTOR_VLLM_SPECULATIVE_METHOD != "eagle3" or DIRECTOR_VLLM_SPECULATIVE_TOKENS <= 0:
+            raise RuntimeError("EAGLE-3 speculative decoding is disabled; standard Qwen decoding is active.")
 
-        if not DIRECTOR_VLLM_ALLOW_SPECULATIVE_MODEL_OVERRIDE and str(DIRECTOR_VLLM_SPECULATIVE_MODEL_PATH) != "/kaggle/input/eagle-3":
+        if not DIRECTOR_VLLM_ALLOW_SPECULATIVE_MODEL_OVERRIDE and str(DIRECTOR_VLLM_SPECULATIVE_MODEL_PATH) not in {"", "/kaggle/input/eagle-3"}:
             raise RuntimeError(
                 "runtime_versions.yaml director.speculative_model_path must be /kaggle/input/eagle-3 "
                 "for the locked Eagle-3 Kaggle dataset."
@@ -1209,7 +1206,7 @@ class QwenDirectorRuntimeMixin:
         return max(0, available)
 
     @classmethod
-    def _resolve_safetensors_strategy(cls, qwen_path: Path, eagle_path: Path) -> str:
+    def _resolve_safetensors_strategy(cls, qwen_path: Path, eagle_path: Path | None = None) -> str:
         """Pick the safetensors loader.
 
         - Local disk (the staged copy): always lazy (mmap). Eager makes each tensor-parallel worker pull its whole shard into
@@ -1220,13 +1217,14 @@ class QwenDirectorRuntimeMixin:
         configured = DIRECTOR_VLLM_SAFETENSORS_LOAD_STRATEGY
         if configured != "eager" or os.getenv("H3_DIRECTOR_VLLM_SAFETENSORS_LOAD_STRATEGY", "").strip():
             return configured
-        if not any(str(p).startswith("/kaggle/input/") for p in (qwen_path, eagle_path)):
+        paths = [qwen_path] + ([eagle_path] if eagle_path is not None else [])
+        if not any(str(p).startswith("/kaggle/input/") for p in paths):
             print("[QWEN] safetensors_load_strategy=lazy (checkpoints are on local disk; eager would only add RAM pressure)", flush=True)
             return "lazy"
         try:
             shard = max(
                 cls._checkpoint_shard_summary(qwen_path)["largest_shard_bytes"],
-                cls._checkpoint_shard_summary(eagle_path)["largest_shard_bytes"],
+                cls._checkpoint_shard_summary(eagle_path)["largest_shard_bytes"] if eagle_path is not None else 0,
             )
             director = __import__("planner.config", fromlist=["RUNTIME"]).RUNTIME["director"]
             factor = float(director.get("eager_ram_safety_factor", 1.25))
@@ -1509,47 +1507,47 @@ class QwenDirectorRuntimeMixin:
                 )
 
             try:
-                # Stage both checkpoints concurrently (parallel ranged reads); falls back to the dataset path.
-                _speculator_source = self._find_speculator_model()
+                # Stage the Qwen checkpoint. EAGLE-3 is optional and disabled by default.
                 with ThreadPoolExecutor(max_workers=2, thread_name_prefix="h3-stage") as _stage_pool:
                     _qwen_future = _stage_pool.submit(
                         self._stage_to_local_scratch, self._model_path, "Qwen3-14B-AWQ"
                     )
-                    _spec_future = _stage_pool.submit(
-                        self._stage_to_local_scratch, _speculator_source, "Qwen3-14B EAGLE-3 speculator"
-                    )
+                    speculator_model = None
+                    _spec_future = None
+                    if DIRECTOR_VLLM_SPECULATIVE_METHOD == "eagle3" and DIRECTOR_VLLM_SPECULATIVE_TOKENS > 0:
+                        _speculator_source = self._find_speculator_model()
+                        _spec_future = _stage_pool.submit(
+                            self._stage_to_local_scratch, _speculator_source, "Qwen3-14B EAGLE-3 speculator"
+                        )
                     self._model_path = _qwen_future.result()
-                    speculator_model = _spec_future.result()
+                    if _spec_future is not None:
+                        speculator_model = _spec_future.result()
             except Exception:
                 session.close()
                 raise
-            if DIRECTOR_VLLM_SPECULATIVE_TOKENS <= 0:
-                session.close()
-                raise RuntimeError(
-                    "Director speculative_tokens must be positive in runtime configuration."
-                )
 
-            eagle_enforce_eager_value = os.getenv(
-                "H3_DIRECTOR_VLLM_EAGLE_ENFORCE_EAGER",
-                "1",
-            ).strip().lower()
-            if eagle_enforce_eager_value not in {
-                "0", "1", "false", "true", "no", "yes", "off", "on"
-            }:
-                session.close()
-                raise RuntimeError(
-                    "H3_DIRECTOR_VLLM_EAGLE_ENFORCE_EAGER must be a boolean environment value."
-                )
-            eagle_enforce_eager = eagle_enforce_eager_value in {
-                "1", "true", "yes", "on"
-            }
-
-            speculative_config = json.dumps({
-                "model": str(speculator_model),
-                "method": DIRECTOR_VLLM_SPECULATIVE_METHOD,
-                "num_speculative_tokens": DIRECTOR_VLLM_SPECULATIVE_TOKENS,
-                "enforce_eager": eagle_enforce_eager,
-            }, separators=(",", ":"))
+            speculative_config = None
+            if DIRECTOR_VLLM_SPECULATIVE_METHOD == "eagle3" and DIRECTOR_VLLM_SPECULATIVE_TOKENS > 0:
+                eagle_enforce_eager_value = os.getenv(
+                    "H3_DIRECTOR_VLLM_EAGLE_ENFORCE_EAGER",
+                    "1",
+                ).strip().lower()
+                if eagle_enforce_eager_value not in {
+                    "0", "1", "false", "true", "no", "yes", "off", "on"
+                }:
+                    session.close()
+                    raise RuntimeError(
+                        "H3_DIRECTOR_VLLM_EAGLE_ENFORCE_EAGER must be a boolean environment value."
+                    )
+                eagle_enforce_eager = eagle_enforce_eager_value in {
+                    "1", "true", "yes", "on"
+                }
+                speculative_config = json.dumps({
+                    "model": str(speculator_model),
+                    "method": DIRECTOR_VLLM_SPECULATIVE_METHOD,
+                    "num_speculative_tokens": DIRECTOR_VLLM_SPECULATIVE_TOKENS,
+                    "enforce_eager": eagle_enforce_eager,
+                }, separators=(",", ":"))
 
             max_batched_tokens = os.getenv("H3_DIRECTOR_VLLM_MAX_NUM_BATCHED_TOKENS", "10240").strip()
 
@@ -1589,8 +1587,6 @@ class QwenDirectorRuntimeMixin:
                         "the solution based on the thinking directly now.</think>"
                     ),
                 }, ensure_ascii=False, separators=(",", ":")),
-                "--speculative-config",
-                speculative_config,
                 "--trust-remote-code",
                 "--disable-custom-all-reduce",
                 # vLLM 0.34+ defaults: block size 64 (set explicitly so it never changes silently) and an
@@ -1599,6 +1595,8 @@ class QwenDirectorRuntimeMixin:
                 "64",
                 "--no-enable-extensible-kv-cache",
             ]
+            if speculative_config is not None:
+                command += ["--speculative-config", speculative_config]
             if DIRECTOR_VLLM_ENABLE_PREFIX_CACHING:
                 command.append("--enable-prefix-caching")
 
@@ -2880,14 +2878,11 @@ def prestage_director_checkpoints() -> None:
     try:
         mixin = QwenDirectorRuntimeMixin
         qwen_path = mixin._find_model(None)
-        speculator_path = mixin._find_speculator_model(None)
-        with ThreadPoolExecutor(max_workers=2, thread_name_prefix="h3-prestage") as pool:
-            futures = [
-                pool.submit(mixin._stage_to_local_scratch, qwen_path, "Qwen3-14B-AWQ"),
-                pool.submit(mixin._stage_to_local_scratch, speculator_path, "Qwen3-14B EAGLE-3 speculator"),
-            ]
-            for future in futures:
-                future.result()
+        with ThreadPoolExecutor(max_workers=1, thread_name_prefix="h3-prestage") as pool:
+            pool.submit(mixin._stage_to_local_scratch, qwen_path, "Qwen3-14B-AWQ").result()
+            if DIRECTOR_VLLM_SPECULATIVE_METHOD == "eagle3" and DIRECTOR_VLLM_SPECULATIVE_TOKENS > 0:
+                speculator_path = mixin._find_speculator_model(None)
+                pool.submit(mixin._stage_to_local_scratch, speculator_path, "Qwen3-14B EAGLE-3 speculator").result()
         # Flush the freshly written pages now so the Director's weight loading never competes with writeback.
         os.sync()
     except Exception as exc:

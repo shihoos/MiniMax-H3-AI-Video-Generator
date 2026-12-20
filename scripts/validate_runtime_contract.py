@@ -472,18 +472,17 @@ def _validate_runtime_configuration_contract(runtime: dict) -> None:
         raise RuntimeError("Kaggle runtime Python must be 3.12.")
     if director.get("tensor_parallel_size") != 2 or director.get("gpu_memory_utilization") != 0.82 or director.get("max_num_seqs") != 1:
         raise RuntimeError("Director TP=2, GPU memory=0.82 (torch 2.15/cu132 start-up overhead), max_num_seqs=1 must be preserved.")
-    if director.get("speculative_method") != "eagle3" or director.get("speculative_tokens") != 2:
-        raise RuntimeError("Director EAGLE-3 speculative settings must be preserved.")
+    speculative_method = str(director.get("speculative_method", "") or "").strip().lower()
+    if speculative_method not in {"", "eagle3"}:
+        raise RuntimeError("Director speculative_method must be empty or eagle3.")
     if director.get("context") != 10240 or director.get("story_max_tokens") != 6500:
         raise RuntimeError("Director context/story global ceilings must be preserved.")
-    story = dict(director.get("story_contract", {}) or {})
-    writing = dict(director.get("story_sampling", {}).get("writing", {}) or {})
-    if story.get("minimum_words", 0) < 1400 or story.get("accept_min_words") != story.get("minimum_words"):
-        raise RuntimeError("The 1,400+ word single-pass story contract must be preserved.")
-    if writing.get("max_tokens") != 3000:
-        raise RuntimeError("Director story Writer token ceiling must remain 3,000.")
-    if story.get("scene_count") != 12 or story.get("shots_per_scene") != 3:
-        raise RuntimeError("12 scenes x 3 shots story topology must be preserved.")
+    production = dict(runtime.get("production", {}) or {})
+    groq_story = dict(runtime.get("groq", {}) or {}).get("story_generation", {}) or {}
+    if production.get("scene_count") != 12 or production.get("shots_per_scene") != 3:
+        raise RuntimeError("12 scenes x 3 shots production topology must be preserved.")
+    if int(groq_story.get("minimum_words", 0) or 0) < 1400:
+        raise RuntimeError("Groq story generation must keep the 1,400-word minimum.")
     if runtime.get("generation", {}).get("frames_per_shot") != 141:
         raise RuntimeError("Current 141-frame shot topology must be preserved; do not revert to 124.")
 
@@ -517,22 +516,16 @@ def _validate_single_pass_story_writer(runtime: dict) -> None:
     request; local Qwen may only interpret an existing story into production JSON.
     """
     director = dict(runtime.get("director", {}) or {})
-    contract = dict(director.get("story_contract", {}) or {})
-    sampling = dict(director.get("story_sampling", {}) or {})
-    writing = dict(sampling.get("writing", {}) or {})
-    architecture = dict(director.get("story_architecture", {}) or {})
+    production = dict(runtime.get("production", {}) or {})
+    groq_story = dict(runtime.get("groq", {}) or {}).get("story_generation", {}) or {}
     if int(director.get("story_max_tokens", 0) or 0) != 6500:
-        raise RuntimeError("Global story ceiling must remain 6,500 tokens.")
-    if int(architecture.get("max_tokens", 0) or 0) != 5400:
-        raise RuntimeError("Story architecture ceiling must remain 5,400 tokens.")
-    if int(writing.get("max_tokens", 0) or 0) != 3000:
-        raise RuntimeError("Single-pass story budget must remain 3,000 tokens.")
-    if int(contract.get("minimum_words", 0) or 0) < 1400:
-        raise RuntimeError("Story acceptance must enforce the 1,400-word minimum.")
-    if int(contract.get("scene_count", 0) or 0) != 12 or int(contract.get("shots_per_scene", 0) or 0) != 3:
-        raise RuntimeError("Story topology must remain exactly 12 scenes x 3 shots.")
-    if int(contract.get("author_revision_retries", 0) or 0) != 0:
-        raise RuntimeError("Story revision retries must remain 0 (single story-writing call).")
+        raise RuntimeError("Local Qwen conversion ceiling must remain 6,500 tokens.")
+    if int(groq_story.get("minimum_words", 0) or 0) < 1400:
+        raise RuntimeError("Groq story generation must enforce the 1,400-word minimum.")
+    if int(production.get("scene_count", 0) or 0) != 12 or int(production.get("shots_per_scene", 0) or 0) != 3:
+        raise RuntimeError("Production topology must remain exactly 12 scenes x 3 shots.")
+    if any(key in director for key in ("story_contract", "story_sampling", "story_architecture")):
+        raise RuntimeError("Legacy Architect/Author story configuration must not remain under director.")
     schema_path = ROOT / "planner/production_schema.py"
     director_path = ROOT / "planner/story_director.py"
     groq_path = ROOT / "planner/groq_provider.py"
@@ -673,13 +666,14 @@ def main() -> int:
     if not str(director.get("vllm_env_dir", "") or "").strip():
         raise RuntimeError("Director vllm_env_dir is required in runtime_versions.yaml.")
     speculative_method = str(director.get("speculative_method", "") or "").strip().lower()
-    if speculative_method != "eagle3":
-        raise RuntimeError("Director speculative_method must be eagle3 in runtime_versions.yaml.")
-    speculative_model_path = str(director.get("speculative_model_path", "") or "").strip()
-    if speculative_model_path != "/kaggle/input/eagle-3":
-        raise RuntimeError("Director speculative_model_path must be /kaggle/input/eagle-3 in runtime_versions.yaml.")
-    if int(director.get("speculative_tokens", 0) or 0) <= 0:
-        raise RuntimeError("Director speculative_tokens must be positive in runtime_versions.yaml.")
+    if speculative_method not in {"", "eagle3"}:
+        raise RuntimeError("Director speculative_method must be empty or eagle3 in runtime_versions.yaml.")
+    if speculative_method == "eagle3":
+        speculative_model_path = str(director.get("speculative_model_path", "") or "").strip()
+        if not speculative_model_path:
+            raise RuntimeError("EAGLE-3 requires director.speculative_model_path when enabled.")
+        if int(director.get("speculative_tokens", 0) or 0) <= 0:
+            raise RuntimeError("EAGLE-3 requires positive director.speculative_tokens.")
     if not str(director.get("generation_config", "") or "").strip():
         raise RuntimeError("Director generation_config is required in runtime_versions.yaml.")
     comfy = runtime.get("comfyui", {})

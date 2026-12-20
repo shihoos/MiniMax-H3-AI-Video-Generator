@@ -1916,33 +1916,40 @@ def install_director_runtime(
         ("config.json", "model.safetensors.index.json", "model-00001-of-00002.safetensors", "model-00002-of-00002.safetensors", "tokenizer.json"),
         "Qwen3-14B-AWQ",
     )
-    spec_path = resolve_checkpoint(
-        os.getenv("H3_DIRECTOR_VLLM_SPECULATIVE_MODEL_PATH", str(director.get("speculative_model_path", "")).strip()),
-        ("config.json",),
-        "Qwen3-14B EAGLE-3 speculator",
-        require_weights=True,
-    )
-    configured_speculator = str(director.get("speculative_model_path", "")).strip()
-    if configured_speculator != "/kaggle/input/eagle-3":
-        raise RuntimeError(
-            "runtime_versions.yaml director.speculative_model_path must be /kaggle/input/eagle-3 for the locked Eagle-3 Kaggle dataset."
-        )
-    try:
-        spec_config = yaml.safe_load((spec_path / "config.json").read_text(encoding="utf-8")) or {}
-    except Exception as exc:
-        raise RuntimeError(f"Unable to read EAGLE-3 speculator config: {spec_path / 'config.json'}") from exc
-    spec_meta = spec_config.get("speculators_config", {}) or {}
-    verifier = spec_meta.get("verifier", {}) or {}
     speculative_method = str(director.get("speculative_method", "") or "").strip().lower()
-    if speculative_method != "eagle3":
-        raise RuntimeError("runtime_versions.yaml director.speculative_method must be eagle3.")
-    if str(spec_meta.get("algorithm", "")).strip().lower() != speculative_method:
-        raise RuntimeError(
-            "Configured speculator algorithm does not match runtime_versions.yaml "
-            f"director.speculative_method={speculative_method!r}."
+    speculative_tokens = int(director.get("speculative_tokens", 0) or 0)
+    spec_path = None
+    if speculative_method == "eagle3" and speculative_tokens > 0:
+        spec_path = resolve_checkpoint(
+            os.getenv("H3_DIRECTOR_VLLM_SPECULATIVE_MODEL_PATH", str(director.get("speculative_model_path", "")).strip()),
+            ("config.json",),
+            "Qwen3-14B EAGLE-3 speculator",
+            require_weights=True,
         )
-    if str(verifier.get("name_or_path", "")).strip() != "Qwen/Qwen3-14B":
-        raise RuntimeError("Configured EAGLE-3 speculator is not paired with Qwen/Qwen3-14B.")
+        configured_speculator = str(director.get("speculative_model_path", "")).strip()
+        if configured_speculator != "/kaggle/input/eagle-3":
+            raise RuntimeError(
+                "runtime_versions.yaml director.speculative_model_path must be /kaggle/input/eagle-3 "
+                "when EAGLE-3 is enabled."
+            )
+        try:
+            spec_config = yaml.safe_load((spec_path / "config.json").read_text(encoding="utf-8")) or {}
+        except Exception as exc:
+            raise RuntimeError(f"Unable to read EAGLE-3 speculator config: {spec_path / 'config.json'}") from exc
+        spec_meta = spec_config.get("speculators_config", {}) or {}
+        verifier = spec_meta.get("verifier", {}) or {}
+        if str(spec_meta.get("algorithm", "")).strip().lower() != speculative_method:
+            raise RuntimeError(
+                "Configured speculator algorithm does not match runtime_versions.yaml "
+                f"director.speculative_method={speculative_method!r}."
+            )
+        if str(verifier.get("name_or_path", "")).strip() != "Qwen/Qwen3-14B":
+            raise RuntimeError("Configured EAGLE-3 speculator is not paired with Qwen/Qwen3-14B.")
+    elif speculative_method not in {"", "eagle3"}:
+        raise RuntimeError("runtime_versions.yaml director.speculative_method must be empty or eagle3.")
+    elif speculative_method == "eagle3" and speculative_tokens <= 0:
+        raise RuntimeError("director.speculative_tokens must be positive when EAGLE-3 is enabled.")
+
     vllm_version = str(director.get("vllm_version", "") or "").strip()
     wrapt_version = str(runtime["python"]["wrapt_version"]).strip()
     director_python = tuple(int(value) for value in str(runtime.get("python", {}).get("kaggle", "3.12")).split(".")[:2])
@@ -1982,7 +1989,7 @@ def install_director_runtime(
     print("INSTALLING QWEN DIRECTOR RUNTIME")
     print("=" * 80)
     print("[DIRECTOR]", f"model={model_path}")
-    print("[DIRECTOR]", f"speculator={spec_path}")
+    print("[DIRECTOR]", f"speculator={spec_path or 'disabled'}")
     print("[DIRECTOR]", f"backend=vllm version={vllm_version}")
     print("[DIRECTOR]", f"isolated_env={env_dir}")
     uv = shutil.which("uv")
@@ -2173,7 +2180,7 @@ def install_director_runtime(
         raise RuntimeError("Director runtime did not import the pinned Transformers Qwen3 config.")
     if "vLLM Stable ABI compiled CUDA op: PASS" not in verification.stdout:
         raise RuntimeError("Director runtime did not run a vLLM Stable ABI CUDA kernel on the project torch.")
-    if f"EAGLE-3 supported: True" not in verification.stdout:
+    if speculative_method == "eagle3" and speculative_tokens > 0 and "EAGLE-3 supported: True" not in verification.stdout:
         raise RuntimeError(
             f"Director runtime verification did not confirm speculative method {speculative_method!r}."
         )
@@ -2190,7 +2197,10 @@ def install_director_runtime(
             "Qwen Director GPU topology mismatch: "
             f"observed={observed_gpu_count}, configured tensor_parallel_size={tensor_parallel_size}."
         )
-    print("[DIRECTOR] EAGLE-3 speculator ready:", spec_path)
+    if spec_path is not None:
+        print("[DIRECTOR] EAGLE-3 speculator ready:", spec_path)
+    else:
+        print("[DIRECTOR] EAGLE-3 disabled; standard Qwen decoding is active.")
 def install_storyboard_runtime(
     runtime: dict,
 ) -> None:
@@ -4003,13 +4013,12 @@ def main():
         director_config = dict(runtime.get("director", {}) or {})
         configured_model_path = str(director_config.get("model_path", "") or "").strip()
         director_model_path = os.getenv("H3_DIRECTOR_MODEL_PATH", "").strip() or configured_model_path
-        if not director_model_path:
-            raise RuntimeError(
-                "runtime_versions.yaml director.model_path is required unless "
-                "H3_DIRECTOR_MODEL_PATH is set."
-            )
-        director_model = Path(director_model_path).expanduser().resolve()
-        print("[DIRECTOR MODEL]", director_model)
+        director_model = Path(director_model_path).expanduser().resolve() if director_model_path else None
+        qwen_available = bool(director_model and director_model.is_dir())
+        if qwen_available:
+            print("[DIRECTOR MODEL]", director_model)
+        else:
+            print("[DIRECTOR MODEL] unavailable; Groq and imported-JSON modes remain active.")
 
         director_env = Path(
             os.getenv(
@@ -4021,15 +4030,17 @@ def main():
         toolkit_executor = _ToolkitExecutor(max_workers=1, thread_name_prefix="h3-cuda-toolkit")
         toolkit_future = toolkit_executor.submit(_timed_call, "install_locked_cuda_toolkit", install_locked_cuda_toolkit, runtime)
         director_future = None
-        director_ready = _probe_director_venv(runtime, director_env)
-        if director_ready:
+        director_ready = bool(qwen_available and _probe_director_venv(runtime, director_env))
+        if not qwen_available:
+            print("[DIRECTOR] local Qwen conversion is unavailable; skipping vLLM install/staging.")
+        elif director_ready:
             _BOOTSTRAP_PHASES.append({
                 "phase": "reuse_director_vllm_environment",
                 "seconds": 0.0,
                 "status": "reused",
             })
             print(f"[BOOTSTRAP WARM] reusing Director vLLM environment={director_env}")
-        elif shutil.which("uv") is not None:
+        elif director_model and director_model.is_dir() and shutil.which("uv") is not None:
             from concurrent.futures import ThreadPoolExecutor
             director_executor = ThreadPoolExecutor(
                 max_workers=1, thread_name_prefix="h3-qwen-bootstrap"
@@ -4044,12 +4055,13 @@ def main():
         sage_dir = CUSTOM / str(runtime.get("sage_attention", {}).get("directory", "") or "")
 
         stage_future = None
-        try:
-            from concurrent.futures import ThreadPoolExecutor
-            stage_executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="h3-stage-bootstrap")
-            stage_future = stage_executor.submit(_prestage_director_checkpoints)
-        except Exception as exc:
-            print(f"[DIRECTOR] checkpoint pre-staging not started: {exc}")
+        if qwen_available:
+            try:
+                from concurrent.futures import ThreadPoolExecutor
+                stage_executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="h3-stage-bootstrap")
+                stage_future = stage_executor.submit(_prestage_director_checkpoints)
+            except Exception as exc:
+                print(f"[DIRECTOR] checkpoint pre-staging not started: {exc}")
 
         _timed_call("install_comfyui", install_comfyui, runtime)
         _timed_call("install_custom_nodes", install_nodes)
@@ -4088,7 +4100,7 @@ def main():
         _timed_call("apply_embedded_h3_runtime_overlay", apply_embedded_h3_runtime_overlay)
         _timed_call("patch_h3_embedding_memory_compatibility", patch_h3_embedding_memory_compatibility, runtime)
 
-        if director_future is not None or director_ready:
+        if qwen_available and (director_future is not None or director_ready):
             # The Director venv and the staged checkpoints are both needed before its server can start. This wait comes
             # AFTER the Sage build has been submitted: a slow Director install must never delay the Sage compile.
             if _director_prewarm_enabled(runtime):
@@ -4121,7 +4133,7 @@ def main():
                 "Bootstrap failed in "
                 + "; ".join(f"{label}: {exc}" for label, exc in background_failures)
             ) from background_failures[0][1]
-        if director_future is None and not director_ready:
+        if qwen_available and director_future is None and not director_ready:
             _timed_call("install_director_runtime", install_director_runtime, runtime)
 
         if stage_future is not None:

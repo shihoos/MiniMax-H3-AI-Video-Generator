@@ -154,7 +154,7 @@ class ProductionController:
 
         mode = str(
             plan.get(
-                "story_mode",
+                "input_mode",
                 "",
             )
             or ""
@@ -394,7 +394,7 @@ class ProductionController:
 
         mode = str(
             plan.get(
-                "story_mode",
+                "input_mode",
                 "",
             )
             or ""
@@ -1146,7 +1146,7 @@ class ProductionController:
 
             if (
                 plan.get(
-                    "story_mode"
+                    "input_mode"
                 )
                 == mode
             ):

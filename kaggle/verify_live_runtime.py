@@ -207,7 +207,7 @@ def check_director_vllm() -> None:
     if model_name not in model_ids:
         raise RuntimeError(f"Director vLLM model {model_name!r} is missing; observed={sorted(model_ids)}")
 
-    # One generated token exercises the real chat endpoint and EAGLE-3 path,
+    # One generated token exercises the real chat endpoint (standard Qwen decoding by default).
     # rather than accepting a health-only success as proof of readiness.
     completion = _director_request_json(
         root + "/v1/chat/completions",
@@ -225,7 +225,7 @@ def check_director_vllm() -> None:
     choices = completion.get("choices")
     if not isinstance(choices, list) or not choices:
         raise RuntimeError("Director vLLM chat completion returned no choices")
-    print(f"PASS Director vLLM version={observed_version} model={model_name} EAGLE-3 chat endpoint")
+    print(f"PASS Director vLLM version={observed_version} model={model_name} chat endpoint")
 
 
 def check_basic_endpoints(

@@ -41,13 +41,7 @@ director_model:
   runtime: "vllm"
   format: "safetensors-awq"
   purpose: >
-    Local story writer, character planner,
-    scene planner, shot planner and cinematic director.
-
-  speculative:
-    method: "eagle3"
-    path: "/kaggle/input/eagle-3"
-    tokens: 2
+    Local story-to-production-JSON converter and cinematic direction model.
 
   loaded_during:
     - planning
@@ -74,8 +68,8 @@ policy:
   allow_director_qwen: true
 
   # Director runtime metadata lives in the top-level director_model block.
-  # The Director and its Eagle3 speculative decoder are runtime assets, not
-  # additional ComfyUI production models.
+  # The local story-conversion model is an optional runtime asset, not an
+  # additional ComfyUI production model. EAGLE-3 is not required.
 
   # No additional Qwen model is required.
   # The existing H3 Qwen3-VL checkpoint remains the

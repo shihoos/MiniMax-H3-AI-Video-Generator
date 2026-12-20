@@ -28,35 +28,32 @@ class RuntimeSectionModel(BaseModel):
     model_config = ConfigDict(extra="allow")
 
 
-class StoryContractModel(RuntimeSectionModel):
-    scene_count: int = Field(ge=1)
-    shots_per_scene: int = Field(ge=1)
-    words_per_scene: int = Field(ge=1)
-    target_words: int = Field(ge=1)
-    minimum_words: int = Field(ge=1)
-    writer_words_per_scene: int = Field(ge=1)
-    accept_min_words: int = Field(ge=1)
-    cast_size_policy: str = "plot_driven"
-    author_revision_retries: int = Field(default=0, ge=0)
+class ProductionTopologyModel(RuntimeSectionModel):
+    scene_count: int = Field(default=12, ge=1)
+    shots_per_scene: int = Field(default=3, ge=1)
 
-    @field_validator("cast_size_policy")
-    @classmethod
-    def plot_driven_cast(cls, value: str) -> str:
-        if str(value).strip().lower() != "plot_driven":
-            raise ValueError("story_contract.cast_size_policy must be plot_driven")
-        return str(value).strip().lower()
+
+class GroqStoryModel(RuntimeSectionModel):
+    target_words: int = Field(default=1920, ge=1)
+    minimum_words: int = Field(default=1400, ge=1)
+    max_tokens: int = Field(default=5000, ge=1)
+
+
+class GroqConfigModel(RuntimeSectionModel):
+    story_generation: GroqStoryModel = Field(default_factory=GroqStoryModel)
 
 
 class DirectorConfigModel(RuntimeSectionModel):
     context: int = Field(gt=0)
     story_max_tokens: int = Field(gt=0)
     tensor_parallel_size: int = Field(gt=0)
-    story_contract: StoryContractModel
-    story_architecture: dict[str, Any] = Field(default_factory=dict)
+    conversion: dict[str, Any] = Field(default_factory=dict)
 
 
 class RuntimeVersionsModel(RuntimeSectionModel):
     director: DirectorConfigModel
+    production: ProductionTopologyModel = Field(default_factory=ProductionTopologyModel)
+    groq: GroqConfigModel = Field(default_factory=GroqConfigModel)
     generation: dict[str, Any] = Field(default_factory=dict)
     pytorch: dict[str, Any] = Field(default_factory=dict)
     sage_attention: dict[str, Any] = Field(default_factory=dict)
@@ -163,7 +160,6 @@ class VLMSettings(BaseEnvSettings):
             "api_key_configured": bool(self.h3_vlm_api_key and self.h3_vlm_api_key.get_secret_value()),
             "available": self.available,
             "timeout_seconds": self.timeout_seconds,
-            "story_semantic_audit_independent": True,
         }
 
 

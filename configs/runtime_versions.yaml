@@ -28,6 +28,14 @@ delivery:
   width: 1280
   height: 720
   fps: 24
+production:
+  scene_count: 12
+  shots_per_scene: 3
+groq:
+  story_generation:
+    target_words: 1920
+    minimum_words: 1400
+    max_tokens: 5000
 director:
   model_path: /kaggle/input/qwen3-14b-awq
   format: safetensors-awq
@@ -36,7 +44,7 @@ director:
   # One torch for the whole project: the Director venv runs the same torch/CUDA build as ComfyUI (pytorch.* below),
   # installed once and never replaced. The vLLM 0.35.0 wheel is a LibTorch Stable-ABI build (built for torch 2.14, same pattern as 0.33.0), so it is installed with
   # --no-deps on top of the project torch and its other requirements are installed with torch held by constraints.
-  # Verified on Kaggle 2xT4 with torch 2.15.0+cu132: vLLM kernels, Qwen3-14B-AWQ + EAGLE-3 TP=2 at the same speed.
+  # Verified on Kaggle 2xT4 with torch 2.15.0+cu132: standard Qwen3-14B-AWQ TP=2 decoding.
   vllm_torch_version: 2.15.0
   vllm_cuda: cu132
   # CUDA toolkit the published vLLM wheel was built against (informational; no torch of that build is installed).
@@ -54,7 +62,7 @@ director:
   # Start the Director server in the background at the end of the bootstrap install chain, so its ~4 minute
   # start overlaps the SageAttention compile (CPU only) instead of running after the bootstrap. The server
   # is the same one the planner starts (same command), kept alive and reused; H3_DIRECTOR_PREWARM overrides.
-  prewarm_during_bootstrap: true
+  prewarm_during_bootstrap: false
   eager_ram_safety_factor: 1.25
   eager_ram_warning_reserve_gib: 4.0
   allow_transformers_vllm_constraint_override: false
@@ -74,54 +82,16 @@ director:
   # Reuse KV blocks for repeated Director system prompts across sequential calls.
   # vLLM 0.35.0 supports this flag; it changes prefill cost, not generated content.
   enable_prefix_caching: true
-  speculative_method: eagle3
-  speculative_model_path: /kaggle/input/eagle-3
-  speculative_tokens: 2
   generation_config: vllm
-  story_architecture:
-    max_tokens: 5400
+  conversion:
+    temperature: 0.2
+    top_p: 0.85
+    max_completion: 5400
     thinking_token_budget: 1280
-    beat_words_min: 55
-    beat_words_max: 120
-    revision_retries: 1
-  story_sampling:
-    thinking:
-      temperature: 0.6
-      top_p: 0.95
-      top_k: 20
-      min_p: 0.0
-    shots:
-      temperature: 0.6
-      top_p: 0.9
-    writing:
-      temperature: 0.7
-      top_p: 0.8
-      top_k: 20
-      min_p: 0.0
-      presence_penalty: 0.8
-      max_tokens: 3000
-      minimum_output_tokens: 0
-  story_contract:
-    scene_count: 12
-    shots_per_scene: 3
-    # Qwen3-14B-AWQ (non-thinking) lands about 20-25% below the words it is asked for (a 1,560 target produced 1,201),
-    # so the drafting target is set well above the 1,400 floor. The 190 per-scene ceiling is unchanged.
-    words_per_scene: 160
-    target_words: 1920
-    minimum_words: 1400
-    writer_words_per_scene: 190
-    accept_min_words: 1400
-    cast_size_policy: plot_driven
-    # One non-thinking Author completion; Author prose revisions are disabled by contract.
-    # The Architect gets one primary plan plus at most one bounded structured correction.
-    # Under-minimum word count, transport failures and token truncation never trigger a prose retry.
-    # Sufficient first-pass length is the responsibility of the Author prompt and normal completion budget.
-    author_revision_retries: 0
   prompt_limits:
     story_context_chars: 12000
     # Critic evidence must preserve the complete generated story (usually ~12k chars).
     # Shot metadata is compacted instead of deleting the middle of the story.
-    critic_story_context_chars: 12000
     shot_story_context_chars: 3000
     shot_scene_description_chars: 1500
     shot_scene_objective_chars: 220

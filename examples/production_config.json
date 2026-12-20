@@ -1,5 +1,5 @@
 {
-  "story_mode": "local_qwen",
+  "input_mode": "local_qwen",
   "workflow_mode": "auto",
   "profile": "turbo",
   "upscale_enabled": true,
@@ -45,7 +45,6 @@
     "qa_enabled": true,
     "context_ir_version": 2,
     "timeline_version": 1,
-    "selective_retake": true,
-    "director_critic": true
+    "selective_retake": true
   }
 }

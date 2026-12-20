@@ -321,9 +321,11 @@ def _exact_requirement_pin(package_name: str) -> str:
 
 def check_director() -> None:
     model = find_director_model()
-    speculator = find_director_speculator()
+    method = str((load_yaml(RUNTIME_MANIFEST).get("director", {}) or {}).get("speculative_method", "") or "").strip().lower()
+    tokens = int((load_yaml(RUNTIME_MANIFEST).get("director", {}) or {}).get("speculative_tokens", 0) or 0)
+    speculator = find_director_speculator() if method == "eagle3" and tokens > 0 else None
     print("DIRECTOR MODEL:", model)
-    print("DIRECTOR SPECULATOR:", speculator)
+    print("DIRECTOR SPECULATOR:", speculator or "disabled (standard Qwen decoding)")
     runtime = load_yaml(RUNTIME_MANIFEST)
     director = runtime.get("director", {}) or {}
     version = str(director.get("vllm_version", "") or "").strip()
@@ -345,10 +347,10 @@ def check_director() -> None:
         raise RuntimeError("runtime_versions.yaml director.vllm_version is required.")
     if not env_dir_value:
         raise RuntimeError("runtime_versions.yaml director.vllm_env_dir is required.")
-    if method != "eagle3":
-        raise RuntimeError("runtime_versions.yaml director.speculative_method must be eagle3.")
-    if tokens <= 0:
-        raise RuntimeError("runtime_versions.yaml director.speculative_tokens must be positive.")
+    if method not in {"", "eagle3"}:
+        raise RuntimeError("runtime_versions.yaml director.speculative_method must be empty or eagle3.")
+    if method == "eagle3" and tokens <= 0:
+        raise RuntimeError("runtime_versions.yaml director.speculative_tokens must be positive when EAGLE-3 is enabled.")
     env_dir = Path(env_dir_value).expanduser()
     venv_python = env_dir / "bin" / "python"
     pyvenv_cfg = env_dir / "pyvenv.cfg"
@@ -866,7 +868,21 @@ def main():
 
     check_main_pytorch()
 
-    check_director()
+    # Local Qwen is optional: Groq and imported JSON must preflight without it.
+    local_qwen_preflight = os.getenv("H3_PREFLIGHT_LOCAL_QWEN", "auto").strip().lower()
+    if local_qwen_preflight not in {"auto", "0", "1", "false", "true", "no", "yes", "off", "on"}:
+        raise RuntimeError("H3_PREFLIGHT_LOCAL_QWEN must be auto/0/1.")
+    if local_qwen_preflight in {"1", "true", "yes", "on"}:
+        check_director()
+    elif local_qwen_preflight == "auto":
+        try:
+            find_director_model()
+        except Exception:
+            print("LOCAL QWEN: unavailable; Groq and imported JSON modes remain available.")
+        else:
+            check_director()
+    else:
+        print("LOCAL QWEN: preflight skipped by H3_PREFLIGHT_LOCAL_QWEN=0.")
 
     check_comfyui()
 

@@ -1,5 +1,5 @@
 {
-  "story_mode": "local_qwen",
+  "input_mode": "local_qwen",
   "story": "PASTE YOUR STORY HERE",
   "instruction": "Preserve the story exactly. Do not modify the plot, events, ending, character relationships, or intended meaning. Convert it into production scenes and shots only."
 }
