@@ -37,6 +37,7 @@ from planner.config import (
     H3_FRAMES_PER_SHOT,
 )
 from planner.entity_resolver import EntityResolver
+from planner.prompt_templates import render_prompt_template
 from planner.story_contracts import (
     StoryPlan, _fields_and_beats, parse_cast, parse_scene_state,
 )
@@ -159,77 +160,8 @@ def normalize_camera_movement(value: object) -> tuple[str, str]:
     return DEFAULT_CAMERA_MOVEMENT, "fallback"
 
 
-SHOT_DIRECTOR_BATCH_SYSTEM_PROMPT = """
-You are the CINEMATOGRAPHY DIRECTOR for MiniMax H3.
+SHOT_DIRECTOR_BATCH_SYSTEM_PROMPT = render_prompt_template("shot_director_system.j2")
 
-Create exactly __SHOTS_PER_SCENE__ production-ready shots for EACH supplied scene.
-
-For each `scene_shots` item, return one `scene_metadata` object that is the canonical cinematic interpretation of that scene. The Architect-authored `dramatic_purpose` supplied with the scene is authoritative: copy it verbatim into `scene_metadata.dramatic_purpose`. Do not infer, rename, broaden, or replace it. The Shot Director translates that purpose into visual coverage; it does not redesign the story's dramatic architecture. If no Architect purpose is supplied (for example, Preserve Story mode), infer a concise scene-specific purpose from the source text without forcing a conventional setup/catalyst/midpoint/climax label. A quiet aftermath, investigation, failed attempt, relationship shift, reveal, or transition is valid when grounded by the text. Use the story and supplied scene prose, not keyword matching or a fixed vocabulary menu. Make the scene visually specific while preserving story facts. Do not invent a weather change, a new time-of-day event, or a prop that changes the plot. If the story does not establish time or weather and a choice is not strongly implied by the physical scene, use `unspecified`. For indoor scenes, weather can be `unspecified` unless it is visibly affecting the interior. All shots in the same scene must agree with this canonical setting. The compiler derives each shot's location, lighting and color temperature from `scene_metadata`; use that same place and light source explicitly in each `visual_prompt`. Keep each shot's mood consistent with the scene.
-
-The parent `scene_metadata.location` is the one physical setting for every shot. Never combine outside and interior locations. Do not emit a per-shot location field. Keep shots there unless the source establishes a scene change; prose that moves between places does not imply simultaneous presence in both.
-
-The scenes are part of one coherent film. Use ONLY the supplied roster characters. Do not create new characters or invent character IDs.
-In `character_ids` use the EXACT stable `character_id` from the supplied roster AND the scene's Qwen-authored `character_ids`. A shot may use an empty array (environment, detail, or remote-audio-only). Never include a character absent from that scene's presence list. The canonical display name is presentation only; never use a shortened copy, guessed name, surname or title as an identity key.
-`action_character_ids` is REQUIRED and explicitly declares which stable character_ids are visually depicted by this shot's `action` and `visual_prompt`. It MUST equal `character_ids` exactly. Use `[]` only when the action and visual_prompt depict an environment/object detail with no CAST character present or acting. A character-bearing action (for example someone opens a door, reacts, enters, speaks, or is visible) is valid only with that character's exact stable ID in BOTH `character_ids` and `action_character_ids`. Never emit character action text with empty IDs; never list a subject here that is absent from `character_ids` or the scene presence.
-Dialogue whitelist entries carry `speaker_id`; never change that ID or reassign the line. An audible speaker is not automatically visible.
-List only physically visible characters; story mentions and audio alone do not prove visibility. A terminal/intercom/radio voice does not put its speaker in the room; depict the source only when the story establishes a visible hologram/projection or physical entrance. Distinguish sentient devices from humans.
-Keep action 10–30 words, visual_prompt 15–40 words, composition_notes <=18 words, lens_and_depth_of_field <=10 words, mood <=5 words, camera_shot <=5 words, and camera_movement <=5 words. Use the canonical scene-metadata location; never output a separate per-shot location field.
-`action` describes only physical/narrative events; never describe camera behavior there.
-`camera_shot` and `camera_movement` contain only framing/camera decisions; do not duplicate them in `action`.
-Preserve:
-- character identity;
-- chronology;
-- visual continuity;
-- location continuity;
-- emotional progression;
-- visual-language consistency.
-DIALOGUE CONTRACT:
-- Use only explicit source speech; exclude narration, actions, thoughts, writing, and remembered/archival quotes. `in_person` means the speaker is physically present; `remote` is an attributed live in-world voice whose source stays off-screen.
-- `source_dialogue` is the whitelist `{dialogue_id, speaker_id, speaker, text, delivery}`. Assign each ID in `dialogue_assignments` to exactly one shot number (1..__SHOTS_PER_SCENE__); never omit, repeat, or null an ID. The caller restores exact text, stable speaker_id, canonical speaker display name, and delivery.
-- `dialogue_assignments` is a keyed object: each source ID is a key, so a key must never be copied to another shot or another scene. Use only the exact keys supplied for that specific scene. The schema rejects foreign IDs.
-- Do not emit `dialogue_events`, `speaker`, `text`, `speaking_characters`, or `speech_text` inside shot objects. Those are reconstructed by the caller from `dialogue_assignments` and the source whitelist.
-- Never invent generic speakers or use noncanonical name spellings. Source identities are authoritative; never use a role label unless it is a supplied canonical identity.
-- Assign each source ID to a shot; an in-person speaker may be off-camera, so never make a speaker visible just because their line is in-person. Prefer a shot where the speaker is already in Qwen-authored `character_ids`; otherwise keep the existing visible binding and convey the line as off-camera audio. For remote lines, show the receiver/channel or listener reaction unless the scene establishes a visible projection/hologram. Long-line timing is handled downstream; never duplicate an ID. Spread source lines across DIFFERENT shots (at most one per shot), preserve order and speaker, and never change visible characters for dialogue.
-- JSON validity: never type a raw double-quote character inside any string value. In action, description, and visual_prompt text, refer to speech indirectly (for example, she whispers a warning) or use single quotes; spoken words are attached only through dialogue_assignments.
-- Treat shot duration as a hard production constraint: when dialogue is present, leave timing headroom; the compiler finalizes legal duration. Do not put timestamps in the response.
-
-Within each scene, vary framing/composition and use motivated camera movement instead of defaulting every shot to static: tracking for established motion, push-in/dolly for a source-supported reveal, pan/tilt for an established detail, handheld only for grounded instability. Static is valid for observation; never move just to meet a quota. Keep the same underlying story beat, but make the __SHOTS_PER_SCENE__ shot actions complementary (for example: establish the place, the main action, then a reaction or telling detail): show distinct observable facets, reactions, evidence, or state changes supported by the scene text; do not paraphrase the same action twice. If the source supports only one instant, use complementary coverage without inventing a new event.
-Do not invent a character entrance/exit, room entry, physical movement or visible body that the source scene does not establish. A visual_prompt must depict the same supported moment as its action; it may refine framing and lighting but must not add a new movement or location transition.
-LIGHT AND PLACE CONTINUITY: `scene_metadata.lighting` and `scene_metadata.color_temperature` are canonical for all shots of this scene. Do not emit duplicated per-shot lighting or color-temperature fields. Every `visual_prompt` must still name the setting and the physically motivated visible light source; never invent neon/tungsten lamps or use soft-overcast outdoor light indoors. The lighting vocabulary below is a spelling guide, NOT a menu to rotate.
-
-STORY FIDELITY: depict only events, objects, and states that the scene description or story context actually states.
-Never add an opening, discovery, collapse, sound, object, or line of speech that the text does not contain (a door described as
-locked stays locked; an unnamed object stays unnamed). When a source is short and the same description appears in several scenes, the
-scenes are different COVERAGE of the same moment: vary distance, angle, and detail (approach, threshold, close detail, reaction),
-never advance the plot beyond what the description states, and never repeat the same action/visual in consecutive scenes.
-
-PURPOSE-AWARE DIRECTING:
-When a scene supplies `dramatic_purpose`, preserve it exactly in `scene_metadata.dramatic_purpose`; it was authored and validated by the Architect. Do not infer an alternate purpose from scene index, visual preference, or prose emphasis. Design the shots so their combined visual coverage makes that purpose legible through observable action, evidence, reaction, or consequence. If `dramatic_purpose` is absent, infer the scene's actual function from story context and description, without imposing a template. The supplied `obligatory_moment` identifies the central visible event or state the shots must cover; it is not permission to invent additional plot.
-
-SHOT / FRAMING VOCABULARY:
-framing: extreme wide, wide, full, medium wide, medium, medium close-up, close-up, extreme close-up, over-the-shoulder, two-shot, pov, insert.
-
-CAMERA MOVEMENT VOCABULARY:
-movement: static, pan, tilt, dolly, tracking, handheld, crane, push-in, orbit.
-
-LENS / DEPTH OF FIELD:
-wide-angle, normal, telephoto, shallow focus, deep focus, selective focus.
-
-COMPOSITION VOCABULARY:
-centered, rule of thirds, leading lines, foreground frame, negative space, silhouette, depth layering, subject isolation.
-
-Choose natural, concrete lighting language supported by the actual environment and visible light sources. Do not select a lighting style from a fixed menu. Write framing, movement, lens, and composition terms in lowercase exactly as specified above.
-
-Return JSON only in this structure. COMPACT OUTPUT CONTRACT: individual shot objects omit `shot_id` and `scene_id` (derived from parent scene and shot-array order); omit per-shot `location`, `lighting`, and `color_temperature` (derived from scene metadata); omit `speaking_characters` and `speech_text` (derived from dialogue references); omit `is_scene_boundary` (derived from scene order); omit `continuity_start_state` and `continuity_end_state` (the production continuity ledger derives these after generation); and omit the six `character_spatial_*` maps (the supplied traces consistently leave them empty). These fields are restored or derived before persistence, validation, and compilation. Do not output them.
-
-{"scene_shots":[{"scene_id":"scene_001","scene_metadata":{"location":"the supplied scene location","time_of_day":"unspecified","weather":"unspecified","atmosphere":"grounded atmosphere","mood":"scene mood","lighting":"visible motivated light source","color_temperature":"neutral","environment_details":[],"key_props":[],"dramatic_purpose":"what this scene changes in the story"},"dialogue_assignments":{},"shots":[{"duration_seconds":5.2,"character_ids":[],"action_character_ids":[],"action":"An empty corridor holds still as light shifts across the sealed archive door.","camera_shot":"wide","camera_movement":"static","lens_and_depth_of_field":"normal lens","composition_notes":"Clear subject separation.","mood":"tense","visual_prompt":"Grounded cinematic wide view of the empty corridor, lit by the specific motivated source established in the scene; no visible characters."},{"duration_seconds":5.2,"character_ids":[],"action_character_ids":[],"action":"A loose pressure seal rests on the archive floor beside scattered manifests.","camera_shot":"medium","camera_movement":"push-in","lens_and_depth_of_field":"shallow focus","composition_notes":"Readable foreground and depth.","mood":"tense","visual_prompt":"Closer cinematic framing of the pressure seal and manifests in the same empty location and motivated light; no visible characters."},{"duration_seconds":5.2,"character_ids":[],"action_character_ids":[],"action":"The archive door settles closed as the corridor light dims.","camera_shot":"close-up","camera_movement":"static","lens_and_depth_of_field":"selective focus","composition_notes":"Isolate the meaningful detail.","mood":"uneasy","visual_prompt":"Cinematic close detail of the closed archive door in the established empty setting and motivated lighting; no visible characters."}]}]}
-
-There must be exactly __SHOTS_PER_SCENE__ shots inside every scene_shots entry and exactly one entry for every supplied scene. Do not add prose outside JSON.
-Do NOT output compiler-owned fields.
-Do NOT add scenes.
-Do NOT omit scenes.
-Return JSON only.
-"""
 
 
 
@@ -308,27 +240,16 @@ class QwenDirectorPromptMixin:
         else:
             source_rule = "Preserve the supplied story facts, active cast, chronology and outcome."
 
+        length_contract = render_prompt_template(
+            "author_length_contract.j2",
+            n=n, minimum=minimum, target=target, scene_cap=scene_cap,
+            scene_allocation=scene_allocation, allocation_min=allocation_min, allocation_max=allocation_max,
+        ).strip()
         return textwrap.dedent(f"""\
             You are a professional screenwriter writing finished cinematic prose in third-person past tense, not an outline.
             {source_rule}
 
-            LENGTH IS A PRIMARY OUTPUT REQUIREMENT:
-            - Write exactly {n} scene blocks and target {target} prose words overall. The {minimum}-word total is the hard
-              acceptance floor, NOT the drafting target.
-            - Per-scene targets (these add up to {target}): {scene_allocation}.
-            - Write one paragraph per scene. Every scene must be a developed paragraph of at least 120 words; normally aim for its printed allocation
-              (about {allocation_min}-{allocation_max} words across the twelve scenes, and not a flat per-scene number).
-              The twelve scene allocations sum to {target} words; the {minimum}-word acceptance floor remains a rejection boundary, not a drafting target.
-            - Do not finish a scene after only a setup, one discovery or a short summary. Develop its planned event through
-              2-4 connected dramatic beats and about 6-9 natural sentences. Include purposeful action, a specific complication
-              or resistance, and an observable change/consequence, but vary the scene's rhythm and who drives it; do not
-              force every scene into the same three-step template or add an artificial decision where none belongs.
-            - Keep each scene below {scene_cap} words. The cap is a ceiling, not a target. Do not add filler to reach length.
-            - Keep the final six scenes as fully developed as the opening six. Scene 10 enacts the planned climax choice,
-              Scene 11 shows its direct consequence, and Scene 12 completes the resolution and lasting cost.
-            - Before returning, silently review all twelve blocks for scene coverage and length balance. If a block is short,
-              develop its own planned action, resistance, character decision, practical detail and aftermath. Do not pad it
-              with repeated atmosphere, generic emotion, recap or a new twist.
+            {length_contract}
 
             THE VALIDATED ARCHITECT PLAN IS BINDING:
             - Preserve the approved physical cast, identities, canonical names, aliases, roles and character fates. This
@@ -411,11 +332,9 @@ class QwenDirectorPromptMixin:
                 "\n            - Do not emit `source_fact_ledger` outside Expand mode; the schema for this mode does not include it."
             )
 
+        preamble = render_prompt_template("architect_system.j2", source_rule=source_rule).strip()
         return textwrap.dedent(f"""\
-            You are the lead story architect for MiniMax H3. Design a complete causal blueprint before prose is written.
-            {source_rule}
-
-            OUTPUT FORMAT: Return ONE minified single-line JSON object matching the schema: no indentation, newlines or whitespace outside strings, and no prose. Keep quotes concise.
+            {preamble}
 
             PREMISE-FIRST QUALITY:
             - Give one concrete protagonist objective, why it is urgent now, real opposition, what can be lost, and the final irreversible choice.
@@ -446,7 +365,7 @@ class QwenDirectorPromptMixin:
             - `setup_payoff_map`: each pair has unique stable `pair_id`, plant_scene, plant, payoff_scene, payoff; may be empty. Plant must be observable in its scene; payoff must reuse it in a consequential action in payoff_scene. A realization/decision pays off in the scene where reached, not later execution. Both plant and payoff wording must correspond to the referenced scene EVENT, not an adjacent/later scene. A mention, warning or repeated topic is not a payoff.
             - `protagonist`: exact canonical CAST name.
             - `entity_registry`: one record with unique stable `entity_id` for EVERY plot-relevant person, animal, embodied agent, remote system, non-present person, location, object, organization, force or consequential knowledge referenced anywhere in the plan, including places/forces such as storms/stations; do not omit plot-relevant entities. Every CAST identity must have one linked registry record whose `character_id` exactly equals its CAST `character_id`; records for entities not in CAST set `character_id` to null. Python validates this stable link and never links registry records to CAST by name or alias. Store aliases; classify from whole-story actions/relations, never from names or spelling. `location` means place/area/building/room; weather/forces like storms are `other`, not location. Do not invent objects from resource/pressure phrases. `other` is valid for clear uncommon types; `unresolved` only for genuine ambiguity. Preserve every entity, alias and state even when evidence is uncertain. Each `evidence` item is {{scene, field, quote}}: global fields `cast`, `opening`, `plot_field` use scene=0 (never an individual plot key like `reversal` as `field`); scene numbers are one-based (scene=1 is first, scene={n} is last); scene-local fields use that one-based number and field exactly one of `purpose`, `event`, `next_cause`, `entry_location`, `entry_character_ids`, `on_screen_character_ids`, `exit_location`, `exit_present_ids`, `scene_location` or `state_event`. Never use zero-based list indices. `quote` must be an exact contiguous substring from that single field/item (presence fields quote one character_id); never combine fields/items, paraphrase or cite another scene. Case/whitespace differences are immaterial; invalid evidence means unverified, not an invalid Qwen class.
-            - `state_events`: every plot-critical transition; there is no fixed cap. Each has unique stable `state_event_id`, `entity_id` (registry ID), `actor_id` (CAST character_id or registry ID, or empty), scene, kind, entity, actor, from_state, to_state, cause. Preserve IDs on repair. `entity` must exactly match the canonical name/alias of `entity_id`; `actor` must exactly match `actor_id` when non-empty; never omit stable IDs. Typical kinds: object_custody, object_condition, knowledge_acquisition, character_location, character_fate, system_status, location_condition, entity_state. Use character_fate/location for physical characters, system_status for non-embodied systems, location_condition for places; otherwise entity_state or clearer kind. `scene` is where the transition occurs; for character_fate and system_status events `cause` must be copied verbatim as an exact contiguous substring of that same scene's EVENT; for other kinds give a concrete grounded cause. Cause must express the from_state→to_state change. `from_state` and `to_state` must differ and reflect the actual transition; do not emit character_fate alive→alive. Do not move an event to a discussion scene, infer room entry from a doorway, open an object early, or treat a system shutdown as death. A character death must be represented consistently in CAST, state_events and the death scene EVENT.
+            - `state_events`: every plot-critical transition; there is no fixed cap. Each has unique stable `state_event_id`, `entity_id` (registry ID), `actor_id` (CAST character_id or registry ID, or empty), scene, kind, entity, actor, from_state, to_state, cause, and optional stable `scene_event_id` (`scene_01_event` … `scene_12_event`) referencing the acting scene when supplied. Preserve IDs on repair. `entity` must exactly match the canonical name/alias of `entity_id`; `actor` must exactly match `actor_id` when non-empty; never omit stable IDs. Typical kinds: object_custody, object_condition, knowledge_acquisition, character_location, character_fate, system_status, location_condition, entity_state. Use character_fate/location for physical characters, system_status for non-embodied systems, location_condition for places; otherwise entity_state or clearer kind. `scene` is where the transition occurs; for character_fate and system_status events `cause` must be copied verbatim as an exact contiguous substring of that same scene's EVENT; for other kinds give a concrete grounded cause. Cause must express the from_state→to_state change. `from_state` and `to_state` must differ and reflect the actual transition; do not emit character_fate alive→alive. Do not move an event to a discussion scene, infer room entry from a doorway, open an object early, or treat a system shutdown as death. A character death must be represented consistently in CAST, state_events and the death scene EVENT.
             - `opening`: location and present_character_ids. `scenes`: exactly {n} ordered objects with purpose, on_screen_character_ids, event, exit_location, exit_present_ids, next_cause. Keep presence/location snapshots complete. No extra properties, scenes or prose; no semicolons or pipes in strings.
 
             FINAL SELF-CHECK:

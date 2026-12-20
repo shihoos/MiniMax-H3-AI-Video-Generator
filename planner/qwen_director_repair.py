@@ -207,17 +207,27 @@ class QwenDirectorRepairMixin:
         target_entity_ids: list[str] | None = None,
         new_entity_ids: list[str] | None = None,
         include_source_fact_ledger: bool = False,
+        allowed_character_ids: list[str] | None = None,
+        allowed_actor_ids: list[str] | None = None,
+        allowed_entity_ids: list[str] | None = None,
     ) -> dict:
         text = {"type": "string", "minLength": 1}
         ids = {"type": "array", "items": text}
+        allowed_character_ids = sorted({str(v).strip() for v in (allowed_character_ids or []) if str(v).strip()})
+        allowed_actor_ids = sorted({str(v).strip() for v in (allowed_actor_ids or []) if str(v).strip()})
+        allowed_entity_ids = sorted({str(v).strip() for v in (allowed_entity_ids or []) if str(v).strip()})
+        character_ids_schema = (
+            {"type": "array", "items": {"type": "string", "enum": allowed_character_ids}}
+            if allowed_character_ids else ids
+        )
         scene_numbers = [int(v) for v in (scene_numbers or []) if int(v) > 0]
         scene_properties = {
             "scene": {"type": "integer", "minimum": 1, "maximum": int(DIRECTOR_STORY_SCENES)},
             "purpose": text,
             "event": text,
             "exit_location": text,
-            "on_screen_character_ids": ids,
-            "exit_present_ids": ids,
+            "on_screen_character_ids": character_ids_schema,
+            "exit_present_ids": character_ids_schema,
             "next_cause": text,
         }
         scene_required = [
@@ -276,10 +286,13 @@ class QwenDirectorRepairMixin:
                 "required": ["scene", "context"],
                 "additionalProperties": False,
             }
+            cast_character_id = {"type": "string", "minLength": 1}
+            if allowed_character_ids:
+                cast_character_id = {"type": "string", "enum": allowed_character_ids}
             cast_item = {
                 "type": "object",
                 "properties": {
-                    "character_id": text,
+                    "character_id": cast_character_id,
                     "name": text,
                     "kind": text,
                     "embodiment": {"type": "string", "enum": sorted(CAST_EMBODIMENTS)},
@@ -307,6 +320,12 @@ class QwenDirectorRepairMixin:
                 ],
                 "additionalProperties": False,
             }
+            entity_id_schema = {"type": "string", "minLength": 1}
+            if allowed_entity_ids:
+                entity_id_schema = {"type": "string", "enum": allowed_entity_ids}
+            actor_id_schema = {"type": "string"}
+            if allowed_actor_ids:
+                actor_id_schema = {"type": "string", "enum": sorted(set(allowed_actor_ids) | {""})}
             state_event_item = {
                 "type": "object",
                 "properties": {
@@ -314,13 +333,14 @@ class QwenDirectorRepairMixin:
                     "scene": {"type": "integer", "minimum": 1, "maximum": int(DIRECTOR_STORY_SCENES)},
                     "kind": text,
                     "entity": text,
-                    "entity_id": text,
+                    "entity_id": entity_id_schema,
                     "actor": {"type": "string"},
-                    "actor_id": {"type": "string"},
+                    "actor_id": actor_id_schema,
                     "from_state": {"type": "string"},
                     "to_state": text,
                     "cause": text,
                     "declared_kind": {"type": "string"},
+                    "scene_event_id": {"type": "string"},
                 },
                 "required": [
                     "state_event_id", "scene", "kind", "entity", "entity_id", "actor", "actor_id",
@@ -460,7 +480,7 @@ class QwenDirectorRepairMixin:
         allowed_event_fields: dict[str, set[str]] = {}
         mutable_event_fields = {
             "scene", "kind", "entity", "entity_id", "actor", "actor_id",
-            "from_state", "to_state", "cause",
+            "from_state", "to_state", "cause", "scene_event_id",
         }
         for finding in problem_list:
             explicit_event_fields = {
@@ -526,6 +546,16 @@ class QwenDirectorRepairMixin:
         include_source_fact_ledger = "source_fact_ledger" in codes
         registry_count = len(target_entity_ids) + len(new_entity_ids) if include_registry else 1
 
+        known_character_ids = [
+            str(member.get("character_id", "") or "").strip()
+            for member in (working.get("cast") or [])
+            if isinstance(member, dict) and str(member.get("character_id", "") or "").strip()
+        ]
+        known_entity_ids = [
+            str(item.get("entity_id", "") or "").strip()
+            for item in (working.get("entity_registry") or [])
+            if isinstance(item, dict) and str(item.get("entity_id", "") or "").strip()
+        ]
         response_format = self._patch_response_format(
             affected,
             plot_fields,
@@ -538,6 +568,9 @@ class QwenDirectorRepairMixin:
             target_entity_ids=target_entity_ids,
             new_entity_ids=new_entity_ids,
             include_source_fact_ledger=include_source_fact_ledger,
+            allowed_character_ids=known_character_ids,
+            allowed_actor_ids=known_character_ids + known_entity_ids,
+            allowed_entity_ids=known_entity_ids + list(new_entity_ids),
         )
         typed_request = {
             "issues": [str(item) for item in problem_list],
@@ -598,7 +631,18 @@ class QwenDirectorRepairMixin:
             thinking_token_budget=DIRECTOR_STORY_PLAN_THINKING_BUDGET,
         )
         if not isinstance(patch, dict):
-            raise RuntimeError("Story Architect repair did not return a JSON object.")
+            from planner.qwen_director_runtime import OutputSchemaInvalidError
+            raise OutputSchemaInvalidError("Story Architect repair did not return a JSON object.")
+        try:
+            from planner.story_models import RepairPatchModel
+            from pydantic import ValidationError
+            RepairPatchModel.model_validate(patch)
+        except ValidationError as exc:
+            from planner.qwen_director_runtime import OutputSchemaInvalidError
+            raise OutputSchemaInvalidError(
+                "Story Architect repair response did not match PatchModel schema: "
+                + "; ".join(str(error.get("msg", "invalid")) for error in exc.errors()[:6])
+            ) from exc
 
         # --- Apply bounded scene fields -------------------------------------------------
         returned_scenes = patch.get("scenes") or []
@@ -778,6 +822,7 @@ class QwenDirectorRepairMixin:
                     "from_state": str(event.get("from_state", "") or "").strip(),
                     "to_state": str(event.get("to_state", "") or "").strip(),
                     "cause": str(event.get("cause", "") or "").strip(),
+                    "scene_event_id": str(event.get("scene_event_id", "") or "").strip(),
                 }
             returned_by_id = {}
             for event in returned_events:

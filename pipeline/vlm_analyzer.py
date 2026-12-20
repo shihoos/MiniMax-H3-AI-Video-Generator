@@ -14,6 +14,7 @@ from urllib.error import HTTPError, URLError
 from urllib.request import Request, urlopen
 
 from planner.config import H3_VLM_ENABLED
+from planner.settings import get_vlm_settings
 
 
 LOGGER = logging.getLogger(__name__)
@@ -28,13 +29,15 @@ class VLMAnalyzer:
     """
 
     def __init__(self):
+        settings = get_vlm_settings()
         self.enabled = self._bool(os.getenv("H3_VLM_ENABLED", "1" if H3_VLM_ENABLED else "0"))
-        self.endpoint = os.getenv("H3_VLM_ENDPOINT", "").strip().rstrip("/")
-        self.model = os.getenv("H3_VLM_MODEL", "").strip()
-        self.api_key = os.getenv("H3_VLM_API_KEY", "").strip()
-        self.timeout = max(5.0, float(os.getenv("H3_VLM_TIMEOUT", "90")))
-        self.max_image_bytes = max(1_000_000, int(os.getenv("H3_VLM_MAX_IMAGE_BYTES", str(12 * 1024 * 1024))))
-        cache_value = os.getenv("H3_VLM_CACHE_DIR", "").strip()
+        self.endpoint = settings.h3_vlm_endpoint.strip().rstrip("/")
+        self.model = settings.h3_vlm_model.strip()
+        api_key = settings.h3_vlm_api_key
+        self.api_key = api_key.get_secret_value() if hasattr(api_key, "get_secret_value") else str(api_key or "")
+        self.timeout = settings.effective_timeout
+        self.max_image_bytes = max(1_000_000, int(settings.h3_vlm_max_image_bytes))
+        cache_value = settings.h3_vlm_cache_dir.strip()
         self.cache_dir = Path(cache_value).expanduser().resolve() if cache_value else None
         if self.cache_dir is not None:
             self.cache_dir.mkdir(parents=True, exist_ok=True)

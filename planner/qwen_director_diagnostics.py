@@ -8,6 +8,7 @@ from pathlib import Path
 import time
 
 from planner.story_contracts import CONTRACTS_REVISION
+from planner.findings import Finding, FindingSeverity, build_finding_histogram, finding_from_legacy
 from planner.config import DIRECTOR_STORY_MAX_TOKENS, DIRECTOR_STORY_PLAN_MAX_TOKENS, DIRECTOR_STORY_SCENES, DIRECTOR_STORY_WRITER_MAX_TOKENS, DIRECTOR_STORY_WRITER_MIN_OUTPUT_TOKENS, STORY_ACCEPT_MIN_WORDS, STORY_ARCHITECT_REVISION_RETRIES, STORY_AUTHOR_REVISION_RETRIES, STORY_MIN_WORDS, STORY_SCENE_HARD_FLOOR_WORDS, STORY_TARGET_WORDS, story_scene_word_allocations
 
 
@@ -143,6 +144,14 @@ class QwenDirectorDiagnosticsMixin:
             # A diagnostic write must never replace the real story-contract exception.
             pass
 
+    @staticmethod
+    def _rust_contract_core_available() -> bool:
+        try:
+            from planner.rust_contract_core import rust_contract_core_available
+            return bool(rust_contract_core_available())
+        except Exception:
+            return False
+
     def _save_story_run_diagnostics(
         self, *, status: str, stage: str, reason: str = "", word_count: int | None = None,
     ) -> None:
@@ -208,6 +217,46 @@ class QwenDirectorDiagnosticsMixin:
                 or (telemetry.get("prompt_tokens", 0) if not author_calls else 0)
                 or 0
             )
+            histogram_records: list[object] = []
+            for item in (getattr(self, "_last_story_quality_errors", []) or []):
+                histogram_records.append(finding_from_legacy(item, stage="author_validation"))
+            for item in (getattr(self, "_last_story_quality_warnings", []) or []):
+                record = finding_from_legacy(item, stage="author_validation")
+                histogram_records.append(Finding(
+                    code=record.code, message=record.message, severity=FindingSeverity.WARNING,
+                    stage=record.stage, characters=record.characters, entities=record.entities,
+                    events=record.events, pairs=record.pairs, scenes=record.scenes,
+                    fields=record.fields, repairable=record.repairable, repair_scope=record.repair_scope,
+                ))
+            for item in (getattr(self, "_entity_reference_diagnostic_stages", []) or []):
+                stage_name = str(item.get("stage", "architect") or "architect")
+                for message in (item.get("items", []) or []):
+                    text = str(message)
+                    prefix = text.split(":", 1)[0].strip() if ":" in text else "entity_reference"
+                    code = prefix if prefix.replace("_", "").isalnum() else "entity_reference"
+                    histogram_records.append(Finding(
+                        code=code, message=text, severity=FindingSeverity.WARNING,
+                        stage=f"entity_reference:{stage_name}", repairable=True,
+                    ))
+            semantic_snapshot = getattr(self, "_last_story_semantic_audit", {}) or {}
+            for finding in (semantic_snapshot.get("findings", []) or []):
+                if isinstance(finding, dict):
+                    histogram_records.append(Finding(
+                        code=str(finding.get("code", "semantic_audit") or "semantic_audit"),
+                        message=str(finding.get("explanation", finding.get("message", finding.get("code", "semantic finding"))) or "semantic finding"),
+                        severity=FindingSeverity.ERROR,
+                        stage="semantic_audit",
+                        scenes=(int(finding.get("scene_number", 0) or 0),) if finding.get("scene_number") else (),
+                        repairable=True,
+                    ))
+            for item in (semantic_snapshot.get("rejected_findings", []) or []):
+                histogram_records.append(Finding(
+                    code="semantic_audit_unverified", message=str(item),
+                    severity=FindingSeverity.ERROR, stage="semantic_audit", repairable=False,
+                ))
+            finding_histogram = build_finding_histogram(
+                histogram_records, mode=mode, stage=str(stage or "unknown"),
+            )
             story_generation_telemetry = {
                 "target_words": int(STORY_TARGET_WORDS),
                 "minimum_words": int(STORY_MIN_WORDS),
@@ -270,6 +319,13 @@ class QwenDirectorDiagnosticsMixin:
                 "revision_count": int(accounting["total_story_revisions"]),
                 "audit_coverage": story_generation_telemetry["audit_coverage"],
                 "story_generation_telemetry": story_generation_telemetry,
+                "finding_histogram": finding_histogram,
+                "contract_core": {
+                    "rust_available": self._rust_contract_core_available(),
+                    "python_rule_registry": "planner.contract_rules",
+                    "rust_crate": "rust/story_contract_core",
+                    "last_validation": dict(getattr(self, "_last_rust_contract_core", {}) or {}),
+                },
                 "scenes_at_least_120_words": sum(
                     1 for value in (getattr(self, "_last_story_scene_word_counts", {}) or {}).values()
                     if int(value) >= 120

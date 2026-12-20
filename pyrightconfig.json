@@ -1,0 +1,20 @@
+{
+  "include": [
+    "planner/story_models.py",
+    "planner/findings.py",
+    "planner/contract_rules.py",
+    "planner/settings.py",
+    "planner/rust_contract_core.py",
+    "planner/prompt_templates.py",
+    "execution/media_process.py"
+  ],
+  "exclude": [
+    "diagnostics",
+    "ComfyUI",
+    "output",
+    "data"
+  ],
+  "typeCheckingMode": "basic",
+  "pythonVersion": "3.11",
+  "reportMissingImports": "error"
+}

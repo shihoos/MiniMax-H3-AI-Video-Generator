@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-import subprocess
+from execution.media_process import run_media_command
 from pathlib import Path
 
 from pipeline.identity_anchor_store import (
@@ -147,16 +147,12 @@ class H3SceneContinuity:
                 str(destination),
             ]
 
+        from execution.media_process import MediaProcessTimeoutError
         try:
-            result = subprocess.run(
-                command,
-                stdout=subprocess.PIPE,
-                stderr=subprocess.PIPE,
-                text=True,
-                check=False,
-                timeout=60.0,
+            result = run_media_command(
+                command[0], command[1:], timeout=60.0, check=False, log_label="ffmpeg",
             )
-        except subprocess.TimeoutExpired as exc:
+        except MediaProcessTimeoutError as exc:
             raise RuntimeError(
                 f"Timed out while extracting the last frame from {video_path}."
             ) from exc
@@ -204,9 +200,10 @@ class H3SceneContinuity:
             "ffmpeg", "-y", "-i", str(video_path), "-ss", f"{seconds:.6f}",
             "-frames:v", "1", "-update", "1", str(destination),
         ]
+        from execution.media_process import MediaProcessTimeoutError
         try:
-            result = subprocess.run(command, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, check=False, timeout=30.0)
-        except subprocess.TimeoutExpired as exc:
+            result = run_media_command(command[0], command[1:], timeout=30.0, check=False, log_label="ffmpeg")
+        except MediaProcessTimeoutError as exc:
             raise RuntimeError(f"Timed out while extracting frame at {seconds:.3f}s from {video_path}.") from exc
         if result.returncode != 0 or not destination.is_file() or destination.stat().st_size <= 0:
             raise RuntimeError("Unable to extract requested frame:\n" + result.stderr[-5000:])

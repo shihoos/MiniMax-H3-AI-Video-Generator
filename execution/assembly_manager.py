@@ -19,6 +19,7 @@ from planner.config import (
     H3_ASSEMBLY_VIDEO_CODEC,
     STORAGE_KEEP_CONCAT_FILE,
 )
+from execution.media_process import ffprobe_json, run_media_command
 
 
 class AssemblyManager:
@@ -32,14 +33,7 @@ class AssemblyManager:
     def _binary_version(binary: str) -> str:
         if shutil.which(binary) is None:
             raise RuntimeError(f"{binary} is not installed or not on PATH.")
-        result = subprocess.run(
-            [binary, "-version"],
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
-            text=True,
-            check=False,
-            timeout=30.0,
-        )
+        result = run_media_command(binary, ["-version"], timeout=30.0, check=False, log_label=binary)
         if result.returncode != 0:
             raise RuntimeError(
                 f"{binary} failed version check: {result.stderr[-2000:]}"
@@ -67,26 +61,7 @@ class AssemblyManager:
 
     @staticmethod
     def _probe(path: Path) -> dict:
-        result = subprocess.run(
-            [
-                "ffprobe", "-v", "error",
-                "-show_streams", "-show_format",
-                "-of", "json", str(path),
-            ],
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
-            text=True,
-            check=False,
-            timeout=60.0,
-        )
-        if result.returncode != 0:
-            raise RuntimeError(
-                f"ffprobe failed for {path}: {result.stderr[-2000:]}"
-            )
-        try:
-            return json.loads(result.stdout)
-        except Exception as exc:
-            raise RuntimeError(f"Invalid ffprobe output for {path}.") from exc
+        return ffprobe_json(path, timeout=60.0)
 
     @staticmethod
     def _stream_signature(probe: dict) -> tuple | None:

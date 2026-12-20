@@ -15,46 +15,23 @@ from collections import defaultdict
 from typing import Any, Mapping
 from planner.text_ops import collapse_ws, strip_code_fence, truncate_words, truncate_words_period, word_token_spans
 
-STORY_PLAN_SCHEMA_VERSION = "4.2"
+from planner.story_schema_constants import (
+    APPEARANCE_CONTEXTS,
+    AUTHORED_SCENE_FIELDS,
+    CAST_EMBODIMENTS,
+    EVIDENCE_FIELDS,
+    FATE_STATUSES,
+    OPENING_FIELDS,
+    PLOT_TEXT_FIELDS,
+    SCENE_ORDER,
+    SOURCE_FACT_CATEGORIES,
+    SOURCE_FACT_CERTAINTIES,
+    STORY_PLAN_SCHEMA_VERSION,
+    SCENE_STATE_SOURCES as _SCENE_STATE_SOURCES,
+)
 _EVIDENCE_FIELD_SEPARATOR = "\u241e"
 
-PLOT_TEXT_FIELDS = (
-    "logline", "protagonist_goal", "opposition", "pressure", "story_engine", "reversal",
-    "climax_choice", "resolution", "relationships", "named_entities", "key_objects",
-)
-FATE_STATUSES = frozenset({"alive", "dead", "unknown", "terminated", "destroyed"})
-APPEARANCE_CONTEXTS = frozenset({
-    "physical", "flashback", "recording", "hologram", "memory", "remote_voice",
-})
-CAST_EMBODIMENTS = frozenset({"embodied", "non_embodied", "uncertain"})
-SOURCE_FACT_CATEGORIES = frozenset({
-    "character", "relationship", "setting_or_entity", "chronology",
-    "decision_or_consequence", "reveal_or_twist", "character_outcome",
-    "must_not_contradict",
-})
-SOURCE_FACT_CERTAINTIES = frozenset({"fixed", "optional", "ambiguous"})
-EVIDENCE_FIELDS = frozenset({
-    "event", "purpose", "next_cause", "entry_location", "entry_character_ids",
-    "on_screen_character_ids", "exit_location", "exit_present_ids", "scene_location",
-    "opening", "state_event", "plot_field", "cast",
-})
-SCENE_ORDER = (
-    "purpose", "entry_location", "entry_present", "on_screen_present",
-    "event", "exit_location", "exit_present", "next_cause",
-)
-# Qwen authors character IDs in every presence field. Entry state is inherited mechanically
-# from the previous scene's Qwen-authored exit_present_ids; Python never infers identity or
-# presence from names, name parts, or prose.
-AUTHORED_SCENE_FIELDS = (
-    "purpose", "on_screen_character_ids", "event", "exit_location", "exit_present_ids", "next_cause",
-)
-OPENING_FIELDS = ("location", "present_character_ids")
-_SCENE_STATE_SOURCES = {
-    "purpose": "purpose", "entry_location": "entry_location",
-    "entry_present": "entry_character_ids", "on_screen_present": "on_screen_character_ids",
-    "event": "event", "exit_location": "exit_location",
-    "exit_present": "exit_present_ids", "next_cause": "next_cause",
-}
+
 def entity_registry_schema(scene_count: int) -> dict:
     """Strict Qwen-authored entity registry schema shared by Architect and patch calls.
 
@@ -99,148 +76,22 @@ def entity_registry_schema(scene_count: int) -> dict:
     return {"type": "array", "items": entity_record}
 
 def source_fact_ledger_schema() -> dict:
-    """Strict schema for the Expand-mode Qwen-authored source-fact ledger.
-
-    Each fact records the source category, whether it is fixed/optional/ambiguous, an exact
-    source quote as evidence, and any stable CAST/entity IDs it references. Python validates
-    this ledger structurally and against the original source; it never authors or invents facts.
-    """
-    fact = {
-        "type": "object",
-        "properties": {
-            "fact_id": {"type": "string", "minLength": 1},
-            "category": {"type": "string", "enum": sorted(SOURCE_FACT_CATEGORIES)},
-            "certainty": {"type": "string", "enum": sorted(SOURCE_FACT_CERTAINTIES)},
-            "statement": {"type": "string", "minLength": 1},
-            "evidence_quote": {"type": "string", "minLength": 1},
-            "character_ids": {"type": "array", "items": {"type": "string", "minLength": 1}},
-            "entity_ids": {"type": "array", "items": {"type": "string", "minLength": 1}},
-        },
-        "required": [
-            "fact_id", "category", "certainty", "statement", "evidence_quote",
-            "character_ids", "entity_ids",
-        ],
-        "additionalProperties": False,
-    }
-    return {"type": "array", "minItems": 1, "items": fact}
+    """Pydantic-generated Expand-mode source-fact ledger array schema."""
+    from planner.story_models import SourceFactModel, _normalize_blueprint_schema  # local import avoids cycle
+    schema = SourceFactModel.model_json_schema()
+    defs = dict(schema.get("$defs", {}) or {})
+    from planner.story_models import _deref_schema, _strip_schema_noise
+    item = _strip_schema_noise(_deref_schema({k: v for k, v in schema.items() if k != "$defs"}, defs))
+    for name in ("category", "certainty"):
+        if name in item.get("properties", {}) and isinstance(item["properties"][name].get("enum"), list):
+            item["properties"][name]["enum"] = sorted(item["properties"][name]["enum"])
+    return {"type": "array", "minItems": 1, "items": item}
 
 
 def blueprint_json_schema(scene_count: int, *, include_source_fact_ledger: bool = False) -> dict:
-    def text() -> dict:
-        # Qwen owns field length/detail; the schema checks only presence and type.
-        return {"type": "string", "minLength": 1}
-
-    names = {"type": "array", "items": text()}
-    ids = {"type": "array", "items": text()}
-    appearance_item = {
-        "type": "object",
-        "properties": {
-            "scene": {"type": "integer", "minimum": 1, "maximum": int(scene_count)},
-            "context": {"type": "string", "enum": sorted(APPEARANCE_CONTEXTS)},
-        },
-        "required": ["scene", "context"],
-        "additionalProperties": False,
-    }
-    cast_item = {
-        "type": "object",
-        "properties": {
-            "character_id": text(),
-            "name": text(),
-            "kind": text(),
-            "embodiment": {"type": "string", "enum": sorted(CAST_EMBODIMENTS)},
-            "role": text(),
-            "wants": text(),
-            "pressure": text(),
-            "voice": text(),
-            "aliases": names,
-            "fate_status": {"type": "string", "enum": sorted(FATE_STATUSES)},
-            "death_scene": {
-                "anyOf": [
-                    {"type": "integer", "minimum": 1, "maximum": int(scene_count)},
-                    {"type": "null"},
-                ]
-            },
-            "on_screen_scenes": {
-                "type": "array",
-                "items": {"type": "integer", "minimum": 1, "maximum": int(scene_count)},
-            },
-            "appearances": {"type": "array", "items": appearance_item},
-        },
-        "required": [
-            "character_id", "name", "kind", "embodiment", "role", "wants", "pressure",
-            "voice", "aliases", "fate_status", "death_scene", "on_screen_scenes", "appearances",
-        ],
-        "additionalProperties": False,
-    }
-    scene_props = {
-        "purpose": text(),
-        "on_screen_character_ids": ids,
-        "event": text(),
-        "exit_location": text(),
-        "exit_present_ids": ids,
-        "next_cause": text(),
-    }
-    scene_item = {
-        "type": "object",
-        "properties": scene_props,
-        "required": list(AUTHORED_SCENE_FIELDS),
-        "additionalProperties": False,
-    }
-    opening = {
-        "type": "object",
-        "properties": {"location": text(), "present_character_ids": ids},
-        "required": list(OPENING_FIELDS),
-        "additionalProperties": False,
-    }
-    payoff_item = {
-        "type": "object",
-        "properties": {
-            "pair_id": text(),
-            "plant_scene": {"type": "integer", "minimum": 1, "maximum": int(scene_count)},
-            "plant": text(),
-            "payoff_scene": {"type": "integer", "minimum": 1, "maximum": int(scene_count)},
-            "payoff": text(),
-        },
-        "required": ["pair_id", "plant_scene", "plant", "payoff_scene", "payoff"],
-        "additionalProperties": False,
-    }
-    properties = {"cast": {"type": "array", "items": cast_item}, "protagonist": text()}
-    for key in PLOT_TEXT_FIELDS:
-        properties[key] = text()
-    properties["setup_payoff_map"] = {"type": "array", "items": payoff_item}
-    properties["entity_registry"] = entity_registry_schema(scene_count)
-    state_event = {
-        "type": "object",
-        "properties": {
-            "state_event_id": text(),
-            "scene": {"type": "integer", "minimum": 1, "maximum": int(scene_count)},
-            "kind": {"type": "string", "minLength": 1},
-            "entity": text(),
-            "entity_id": text(),
-            "actor": {"type": "string"},
-            "actor_id": {"type": "string"},
-            "from_state": {"type": "string"},
-            "to_state": text(),
-            "cause": text(),
-            "declared_kind": {"type": "string"},
-        },
-        "required": [
-            "state_event_id", "scene", "kind", "entity", "entity_id", "actor", "actor_id",
-            "from_state", "to_state", "cause",
-        ],
-        "additionalProperties": False,
-    }
-    properties["state_events"] = {"type": "array", "items": state_event}
-    properties["opening"] = opening
-    properties["scenes"] = {"type": "array", "minItems": int(scene_count), "maxItems": int(scene_count), "items": scene_item}
-    if include_source_fact_ledger:
-        properties["source_fact_ledger"] = source_fact_ledger_schema()
-    return {
-        "type": "object",
-        "properties": properties,
-        "required": list(properties),
-        "additionalProperties": False,
-    }
+    """Generate the vLLM Architect JSON Schema from the Pydantic v2 models."""
+    from planner.story_models import architect_blueprint_json_schema
+    return architect_blueprint_json_schema(int(scene_count), include_source_fact_ledger=include_source_fact_ledger)
 
 
 def blueprint_response_format(scene_count: int, *, include_source_fact_ledger: bool = False) -> dict:
@@ -264,7 +115,23 @@ def parse_blueprint_json(raw: str) -> dict | None:
     except ValueError as exc:
         from planner.qwen_director_runtime import InvalidModelJsonError
         raise InvalidModelJsonError(f"Story Architect returned malformed JSON ({exc}).") from exc
-    return data if isinstance(data, dict) else None
+    if not isinstance(data, dict):
+        return None
+    from planner.story_models import ArchitectBlueprintModel
+    from planner.qwen_director_runtime import OutputSchemaInvalidError
+    from pydantic import ValidationError
+    validation_payload = {key: value for key, value in data.items() if key != "continuity_ledger"}
+    try:
+        ArchitectBlueprintModel.model_validate(validation_payload)
+    except ValidationError as exc:
+        raise OutputSchemaInvalidError(
+            "Story Architect JSON did not match the Pydantic blueprint schema: "
+            + "; ".join(
+                f"{'.'.join(str(part) for part in error.get('loc', ()))}: {error.get('msg', '')}"
+                for error in exc.errors()[:8]
+            )
+        ) from exc
+    return data
 
 
 def _clean(value: object) -> str:

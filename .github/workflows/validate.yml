@@ -51,6 +51,7 @@ jobs:
         run: |
           python -m pip install --upgrade pip
           python -m pip install -r requirements.txt
+          python -m pip install ruff pyright
 
       - name: Verify installed dependency consistency
         run: |
@@ -87,9 +88,18 @@ jobs:
             kaggle \
             ui
 
+      - name: Ruff Pyflakes static analysis
+        run: ruff check planner pipeline execution scripts kaggle schemas ui
+
+      - name: Pyright typed contract modules
+        run: pyright
+
       - name: Reference path wiring
         run: |
           python scripts/validate_reference_wiring.py
+
+      - name: Typed architecture contracts
+        run: python scripts/validate_architecture.py
 
       - name: Media / retake contracts
         run: python scripts/validate_media_contracts.py

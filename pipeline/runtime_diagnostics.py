@@ -107,9 +107,15 @@ class RuntimeDiagnostics:
             gpu_id = None
         profile = resolve_vram_profile(runtime_vram, gpu_id=gpu_id)
         features = dict(RUNTIME.get("features", {}) or {})
-        vlm_endpoint = os.getenv("H3_VLM_ENDPOINT", "").strip()
-        vlm_model = os.getenv("H3_VLM_MODEL", "").strip()
-        vlm_env_enabled = os.getenv("H3_VLM_ENABLED", "1" if features.get("vlm_enabled", True) else "0").strip().lower() in {"1", "true", "yes", "on"}
+        from planner.settings import get_vlm_settings
+        vlm_settings_public = get_vlm_settings().public_dict()
+        if "H3_VLM_ENABLED" not in os.environ:
+            vlm_settings_public["enabled"] = bool(features.get("vlm_enabled", True))
+            vlm_settings_public["available"] = bool(
+                vlm_settings_public["enabled"]
+                and vlm_settings_public.get("endpoint_configured")
+                and vlm_settings_public.get("model_configured")
+            )
         report: dict[str, Any] = {
             "python": platform.python_version(),
             "features": {
@@ -129,13 +135,14 @@ class RuntimeDiagnostics:
                 "context_ir_required": bool(features.get("context_ir_required", True)),
             },
             "vlm_configuration": {
-                "enabled": bool(vlm_env_enabled),
-                "endpoint_configured": bool(vlm_endpoint),
-                "model_configured": bool(vlm_model),
-                "available": bool(vlm_env_enabled and vlm_endpoint and vlm_model),
+                **vlm_settings_public,
                 "reference_analysis_enabled": bool(features.get("vlm_reference_analysis", True)),
                 "visual_qa_enabled": bool(features.get("vlm_visual_qa", True)),
-                "story_semantic_audit_independent": True,
+            },
+            "contract_core": {
+                "rust_available": bool(__import__("planner.rust_contract_core", fromlist=["rust_contract_core_available"]).rust_contract_core_available()),
+                "rust_required": os.getenv("H3_RUST_CONTRACT_REQUIRED", "0").strip().lower() in {"1", "true", "yes", "on"},
+                "python_rule_registry": "planner.contract_rules",
             },
             "vram_profile": {
                 "name": profile.name,

@@ -1790,13 +1790,9 @@ def build_app(
 
             def runtime_card_ui():
                 try:
+                    from ui.storyboard_services import runtime_status_cards
                     report = RuntimeDiagnostics(ROOT).collect()
-                    gpus = report.get("gpus", []) or []
-                    gpu_text = ", ".join(map(str, gpus)) if gpus else "unavailable"
-                    return f"**Runtime:** 🟢 {report.get('python', '')} · GPUs: {gpu_text}", (
-                        "**VLM:** 🟢 enabled/configured" if os.getenv("H3_VLM_ENDPOINT", "").strip() and os.getenv("H3_VLM_MODEL", "").strip() else
-                        "**VLM:** 🟡 enabled but endpoint/model not configured"
-                    )
+                    return runtime_status_cards(report)
                 except Exception as exc:
                     return "**Runtime:** 🔴 diagnostics failed", f"**VLM:** status unavailable — {exc}"
 

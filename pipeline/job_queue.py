@@ -23,6 +23,12 @@ class ProductionJobQueue:
                 status TEXT NOT NULL, payload_json TEXT NOT NULL, result_json TEXT, error TEXT,
                 created_at REAL NOT NULL, updated_at REAL NOT NULL,
                 worker_token TEXT, lease_expires_at REAL, heartbeat_at REAL)""")
+            conn.execute("""CREATE TABLE IF NOT EXISTS job_events (
+                event_id INTEGER PRIMARY KEY AUTOINCREMENT,
+                job_id TEXT NOT NULL, event TEXT NOT NULL, status TEXT NOT NULL,
+                created_at REAL NOT NULL, worker_token TEXT, details_json TEXT
+            )""")
+            conn.execute("CREATE INDEX IF NOT EXISTS idx_job_events_job_id ON job_events(job_id)")
             columns = {row[1] for row in conn.execute("PRAGMA table_info(jobs)").fetchall()}
             for name, ddl in ((
                 "worker_token", "ALTER TABLE jobs ADD COLUMN worker_token TEXT"),
@@ -39,11 +45,32 @@ class ProductionJobQueue:
         conn.execute("PRAGMA busy_timeout=30000")
         return conn
 
+    @staticmethod
+    def _record_event(conn, job_id: str, event: str, status: str, *, worker_token: str | None = None, details: dict[str, Any] | None = None) -> None:
+        conn.execute(
+            "INSERT INTO job_events (job_id, event, status, created_at, worker_token, details_json) VALUES (?, ?, ?, ?, ?, ?)",
+            (str(job_id), str(event), str(status), time.time(), worker_token, json.dumps(details or {}, ensure_ascii=False)),
+        )
+
+    def list_events(self, job_id: str) -> list[dict[str, Any]]:
+        with self._connect() as conn:
+            rows = conn.execute(
+                "SELECT event_id, job_id, event, status, created_at, worker_token, details_json FROM job_events WHERE job_id=? ORDER BY event_id",
+                (str(job_id),),
+            ).fetchall()
+        return [dict(row) for row in rows]
+
+    def list_jobs(self) -> list[dict[str, Any]]:
+        with self._connect() as conn:
+            rows = conn.execute("SELECT * FROM jobs ORDER BY created_at").fetchall()
+        return [dict(row) for row in rows]
+
     def submit(self, production_id: str, plan_path: Path, payload: dict[str, Any] | None = None) -> str:
         job_id = str(uuid.uuid4())
         now = time.time()
         with self._lock, self._connect() as conn:
             conn.execute("INSERT INTO jobs (job_id, production_id, plan_path, status, payload_json, result_json, error, created_at, updated_at, worker_token, lease_expires_at, heartbeat_at) VALUES (?, ?, ?, 'queued', ?, NULL, NULL, ?, ?, NULL, NULL, NULL)", (job_id, str(production_id), str(Path(plan_path).resolve()), json.dumps(payload or {}, ensure_ascii=False), now, now))
+            self._record_event(conn, job_id, "submitted", "queued", details={"production_id": str(production_id)})
         return job_id
 
     def get(self, job_id: str) -> dict[str, Any] | None:
@@ -71,6 +98,7 @@ class ProductionJobQueue:
                     conn.execute("ROLLBACK")
                     return None
                 claimed = conn.execute("SELECT * FROM jobs WHERE job_id=?", (row['job_id'],)).fetchone()
+                self._record_event(conn, row['job_id'], "claimed", "running", worker_token=worker_token)
                 conn.execute("COMMIT")
                 return dict(claimed) if claimed else None
             except Exception:
@@ -102,6 +130,7 @@ class ProductionJobQueue:
                 )
             if cur.rowcount != 1:
                 raise RuntimeError(f"Could not complete job {job_id}; lease ownership was lost.")
+            self._record_event(conn, job_id, "completed", "completed", worker_token=worker_token)
 
     def fail(self, job_id: str, error: str, worker_token: str | None = None) -> None:
         with self._connect() as conn:
@@ -117,6 +146,7 @@ class ProductionJobQueue:
                 )
             if cur.rowcount != 1:
                 raise RuntimeError(f"Could not fail job {job_id}; lease ownership was lost.")
+            self._record_event(conn, job_id, "failed", "failed", worker_token=worker_token, details={"error": str(error)[:500]})
 
     def recover_stale(self, max_age_seconds: float = 21600.0) -> int:
         now = time.time()
@@ -127,6 +157,12 @@ class ProductionJobQueue:
                 "WHERE status='running' AND ((lease_expires_at IS NULL AND updated_at < ?) OR (lease_expires_at IS NOT NULL AND lease_expires_at < ?))",
                 (now, cutoff, now),
             )
+            if int(cur.rowcount):
+                conn.execute(
+                    "INSERT INTO job_events (job_id, event, status, created_at, worker_token, details_json) "
+                    "SELECT job_id, 'recovered_stale', 'queued', ?, NULL, '{}' FROM jobs WHERE status='queued' AND updated_at=?",
+                    (now, now),
+                )
             return int(cur.rowcount)
     def reconcile_plan_states(self, plan_store) -> int:
         """Materialize authoritative SQLite job state into plan JSON atomically.

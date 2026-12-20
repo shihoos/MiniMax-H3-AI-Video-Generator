@@ -37,7 +37,8 @@ def _load_runtime_config() -> dict:
         raise RuntimeError(
             "runtime_versions.yaml must contain a mapping."
         )
-
+    from planner.settings import validate_runtime_config
+    validate_runtime_config(data)
     return data
 
 

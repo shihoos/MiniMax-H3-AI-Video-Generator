@@ -14,6 +14,16 @@ from planner.config import H3_FPS, H3_FRAMES_PER_SHOT
 from planner.entity_resolver import EntityResolver
 
 
+class DialogueFeasibilityError(ValueError):
+    """Raised before scheduling when dialogue cannot fit the maximum legal H3 shot runtime."""
+
+    def __init__(self, message: str, *, shot_id: str = "", required_seconds: float = 0.0, maximum_seconds: float = 0.0):
+        super().__init__(message)
+        self.shot_id = shot_id
+        self.required_seconds = float(required_seconds)
+        self.maximum_seconds = float(maximum_seconds)
+
+
 class DialogueTimeline:
     """Deterministically canonicalize and schedule shot dialogue.
 
@@ -246,12 +256,72 @@ class DialogueTimeline:
             )
         return estimate
 
+    def shot_minimum_required_duration(self, shot: dict) -> float:
+        """Compute the conservative minimum legal runtime required by a shot's dialogue.
+
+        This preflight does not mutate the shot or truncate dialogue. It mirrors the
+        scheduler's reserve/margin arithmetic so infeasibility is reported before any
+        duration or timing fields are assigned.
+        """
+        raw_events = self._raw_events(shot)
+        if not raw_events:
+            return 0.0
+        count = len(raw_events)
+        cursor = 0.0
+        required_max = 0.0
+        for index, raw in enumerate(raw_events, start=1):
+            text = str(raw.get("text", ""))
+            if not text.strip():
+                raise ValueError(f"{shot.get('shot_id', '')}: empty dialogue text.")
+            continues_prev = bool(raw.get("continues_from_previous_shot", False))
+            pre = self.DEFAULT_PRE_ROLL if index == 1 and not continues_prev else 0.0
+            post = self.DEFAULT_POST_ROLL if index == count else 0.0
+            estimate = self._estimate_duration(text, raw)
+            speech = float(estimate.seconds)
+            reserve = (count - index) * self.MIN_EVENT_DURATION
+            required_max = max(required_max, cursor + pre + speech + post + reserve)
+            cursor += pre + speech + post
+        return max(required_max, cursor)
+
+    def check_shot_dialogue_feasibility(self, shot: dict) -> dict[str, float | str]:
+        """Fail closed before scheduling if dialogue exceeds the maximum legal H3 runtime."""
+        shot_id = str(shot.get("shot_id", "") or "unknown_shot")
+        required = self.shot_minimum_required_duration(shot)
+        maximum = float(self.MAX_FRAMES) / float(self.FPS)
+        if required > maximum + 1e-6:
+            message = (
+                f"{shot_id}: dialogue scheduling infeasible before mutation; "
+                f"minimum_required_seconds={required:.3f}s exceeds maximum_h3_seconds={maximum:.3f}s "
+                f"({self.MAX_FRAMES} frames at {self.FPS:g} FPS). "
+                "Shorten/split dialogue upstream or change Qwen-authored composition; "
+                "the scheduler will not truncate speech or alter visible characters."
+            )
+            raise DialogueFeasibilityError(
+                message, shot_id=shot_id, required_seconds=required, maximum_seconds=maximum,
+            )
+        return {
+            "shot_id": shot_id,
+            "required_seconds": required,
+            "maximum_seconds": maximum,
+            "headroom_seconds": maximum - required,
+        }
+
+    def preflight_plan_feasibility(self, plan: dict) -> list[dict[str, float | str]]:
+        """Validate all shots before apply_to_plan mutates duration/timing fields."""
+        reports = []
+        for shot in (plan.get("shots", []) or []):
+            if not isinstance(shot, dict):
+                continue
+            reports.append(self.check_shot_dialogue_feasibility(shot))
+        return reports
+
     def schedule_shot(
         self,
         shot: dict,
         *,
         previous_dialogue: DialogueEvent | None = None,
     ) -> list[dict]:
+        self.check_shot_dialogue_feasibility(shot)
         requested_duration = float(shot.get("duration_seconds", 5.2) or 5.2)
         effective_frames = self.h3_legal_frames(requested_duration)
         duration = effective_frames / self.FPS
@@ -557,6 +627,7 @@ class DialogueTimeline:
 
     def apply_to_plan(self, plan: dict) -> None:
         self._register_remote_only_speakers(plan)
+        self.preflight_plan_feasibility(plan)
         previous_by_scene: dict[str, DialogueEvent | None] = {}
         continuation_by_scene: dict[str, bool] = {}
         previous_shot_by_scene: dict[str, dict | None] = {}

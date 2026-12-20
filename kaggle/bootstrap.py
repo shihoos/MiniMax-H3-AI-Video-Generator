@@ -250,6 +250,287 @@ def _ensure_git_revision(path: Path, revision: str) -> None:
         )
 
 
+SAGE_PREBUILT_SCHEMA = 1
+SAGE_PREBUILT_PATCH_RECIPE = "h3-t4-sm75-v4"
+TORCH_WHEELHOUSE_SCHEMA = 1
+
+
+def _sha256_file(path: Path) -> str:
+    digest = hashlib.sha256()
+    with Path(path).open("rb") as handle:
+        for chunk in iter(lambda: handle.read(1024 * 1024), b""):
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
+def _torch_wheelhouse_dir(runtime: dict) -> Path | None:
+    configured = os.getenv("H3_TORCH_WHEELHOUSE", "").strip()
+    if not configured:
+        configured = str((runtime.get("pytorch", {}) or {}).get("wheelhouse_dir", "") or "").strip()
+    if not configured:
+        configured = "/kaggle/input/h3-torch-wheelhouse"
+    path = Path(configured).expanduser()
+    return path if path.is_dir() else None
+
+
+def _torch_wheelhouse_manifest_issues(runtime: dict, directory: Path) -> list[str]:
+    issues: list[str] = []
+    manifest_path = directory / "torch_wheelhouse_manifest.json"
+    if not manifest_path.is_file():
+        return [f"missing {manifest_path.name}"]
+    try:
+        manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+    except Exception as exc:
+        return [f"invalid manifest JSON: {exc}"]
+    if not isinstance(manifest, dict) or manifest.get("schema") != TORCH_WHEELHOUSE_SCHEMA:
+        return ["manifest schema must be 1"]
+    pytorch = dict(runtime.get("pytorch", {}) or {})
+    expected_version = str(pytorch.get("version", "") or "").strip()
+    expected_cuda = str(pytorch.get("cuda", "") or "").strip().lower()
+    if str(manifest.get("torch_version", "") or "").strip() != expected_version:
+        issues.append(f"torch_version mismatch: expected {expected_version!r}, got {manifest.get('torch_version')!r}")
+    if str(manifest.get("torch_cuda", "") or "").strip().lower() != expected_cuda:
+        issues.append(f"torch_cuda mismatch: expected {expected_cuda!r}, got {manifest.get('torch_cuda')!r}")
+    files = manifest.get("files")
+    if not isinstance(files, dict) or not files:
+        issues.append("manifest files must map wheel filenames to SHA-256 hashes")
+        return issues
+    for filename, expected_hash in files.items():
+        wheel = directory / str(filename)
+        if not wheel.is_file():
+            issues.append(f"missing wheel {filename}")
+            continue
+        if not str(filename).endswith(".whl"):
+            issues.append(f"manifest entry is not a wheel: {filename}")
+            continue
+        actual = _sha256_file(wheel)
+        if actual != str(expected_hash or "").strip().lower():
+            issues.append(f"sha256 mismatch for {filename}")
+    return issues
+
+
+def _torch_wheelhouse_args(runtime: dict, packages: tuple[str, ...] = ("torch", "torchvision", "torchaudio")) -> list[str]:
+    """Return offline pip/uv arguments when a complete verified local wheelhouse exists."""
+    directory = _torch_wheelhouse_dir(runtime)
+    if directory is None:
+        return []
+    issues = _torch_wheelhouse_manifest_issues(runtime, directory)
+    if issues:
+        print("[WHEELHOUSE] ignored invalid local Torch wheelhouse: " + "; ".join(issues[:6]), flush=True)
+        return []
+    names = {item.name.lower() for item in directory.glob("*.whl")}
+    missing = []
+    for package in packages:
+        normalized = package.lower().replace("-", "_")
+        if not any(name.startswith(normalized + "_") or name.startswith(normalized + "-") for name in names):
+            missing.append(package)
+    if missing:
+        print(f"[WHEELHOUSE] incomplete local Torch wheelhouse, missing: {', '.join(missing)}", flush=True)
+        return []
+    print(f"[WHEELHOUSE] using verified local Torch wheelhouse: {directory}", flush=True)
+    return ["--no-index", "--find-links", str(directory)]
+
+
+def _sage_prebuilt_candidate_dirs(runtime: dict) -> list[Path]:
+    cfg = dict(runtime.get("sage_attention", {}) or {})
+    configured = os.getenv("H3_SAGEATTENTION_WHEEL_DIR", "").strip()
+    if not configured:
+        configured = str(cfg.get("prebuilt_wheel_dir", "") or "").strip()
+    candidates: list[Path] = []
+    if configured:
+        candidates.append(Path(configured).expanduser())
+    candidates.append(Path("/kaggle/input/sageattention-sm75-wheel"))
+    if Path("/kaggle/input").is_dir():
+        try:
+            candidates.extend(p for p in Path("/kaggle/input").rglob("sageattention_sm75_wheel.json") if p.is_file())
+        except OSError:
+            pass
+    seen = set()
+    result = []
+    for candidate in candidates:
+        path = candidate.parent if candidate.is_file() else candidate
+        try:
+            path = path.resolve()
+        except OSError:
+            continue
+        if str(path) in seen:
+            continue
+        seen.add(str(path))
+        result.append(path)
+    return result
+
+
+def _validate_sage_prebuilt_manifest(
+    runtime: dict,
+    manifest: dict,
+    wheel_path: Path,
+    install_dir: Path | None = None,
+) -> list[str]:
+    issues: list[str] = []
+    sage = dict(runtime.get("sage_attention", {}) or {})
+    pytorch = dict(runtime.get("pytorch", {}) or {})
+    if not isinstance(manifest, dict):
+        return ["manifest must be a JSON object"]
+    if manifest.get("schema") != SAGE_PREBUILT_SCHEMA:
+        issues.append(f"schema must be {SAGE_PREBUILT_SCHEMA}")
+    if str(manifest.get("sage_revision", "") or "").strip() != str(sage.get("revision", "") or "").strip():
+        issues.append("sage_revision mismatch")
+    if str(manifest.get("sage_version", "") or "").strip() != str(sage.get("version", "") or "").strip():
+        issues.append("sage_version mismatch")
+    expected_torch = str(pytorch.get("version", "") or "").strip()
+    expected_cuda = str(pytorch.get("cuda", "") or "").strip().lower()
+    manifest_torch = str(manifest.get("torch_version", "") or "").strip()
+    manifest_cuda = str(manifest.get("torch_cuda", "") or "").strip().lower()
+    if manifest_torch not in {expected_torch, f"{expected_torch}+{expected_cuda}"}:
+        issues.append(f"torch_version mismatch: expected {expected_torch!r}, got {manifest_torch!r}")
+    if manifest_cuda != expected_cuda:
+        issues.append(f"torch_cuda mismatch: expected {expected_cuda!r}, got {manifest_cuda!r}")
+    expected_python = f"cp{sys.version_info.major}{sys.version_info.minor}"
+    manifest_python = str(manifest.get("python_tag", "") or manifest.get("python", "") or "").strip()
+    if manifest_python not in {expected_python, f"{sys.version_info.major}.{sys.version_info.minor}"}:
+        issues.append(f"python mismatch: expected {expected_python}, got {manifest_python!r}")
+    if str(manifest.get("gpu_arch", "") or "").strip().lower() not in {"sm75", "7.5"}:
+        issues.append("gpu_arch must be sm75/7.5")
+    if str(manifest.get("platform", "") or "").strip().lower() not in {"linux_x86_64", "linux", "x86_64"}:
+        issues.append("platform must be linux_x86_64")
+    if str(manifest.get("patch_recipe", "") or "").strip() != SAGE_PREBUILT_PATCH_RECIPE:
+        issues.append(f"patch_recipe must be {SAGE_PREBUILT_PATCH_RECIPE!r}")
+    wheel_path = Path(wheel_path)
+    if not wheel_path.is_file() or wheel_path.suffix != ".whl":
+        issues.append(f"wheel missing or not a .whl: {wheel_path}")
+    else:
+        expected_hash = str(manifest.get("wheel_sha256", "") or "").strip().lower()
+        actual_hash = _sha256_file(wheel_path)
+        if not expected_hash or expected_hash != actual_hash:
+            issues.append("wheel_sha256 mismatch")
+        filename = wheel_path.name
+        if str(sage.get("version", "") or "") not in filename:
+            issues.append("wheel filename does not contain configured sage_attention.version")
+        if expected_python not in filename:
+            issues.append(f"wheel filename does not contain {expected_python}")
+    for key, relative in (
+        ("patched_kernel_sha256", "csrc/qattn/attn_cuda_sm75.h"),
+        ("patched_setup_sha256", "setup.py"),
+    ):
+        expected_hash = str(manifest.get(key, "") or "").strip().lower()
+        if len(expected_hash) != 64:
+            issues.append(f"{key} must be a 64-character SHA-256")
+        if install_dir is not None:
+            source_path = Path(install_dir) / relative
+            if source_path.is_file() and expected_hash and _sha256_file(source_path) != expected_hash:
+                issues.append(f"{key} does not match the patched pinned source")
+    return issues
+
+
+def _find_prebuilt_sage_wheel(runtime: dict) -> tuple[Path, dict, Path] | None:
+    cfg = dict(runtime.get("sage_attention", {}) or {})
+    manifest_name = str(cfg.get("prebuilt_wheel_manifest", "sageattention_sm75_wheel.json") or "sageattention_sm75_wheel.json")
+    for directory in _sage_prebuilt_candidate_dirs(runtime):
+        manifest_path = directory / manifest_name
+        if not manifest_path.is_file():
+            continue
+        try:
+            manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+        except Exception as exc:
+            print(f"[SAGE WHEEL] ignoring invalid manifest {manifest_path}: {exc}", flush=True)
+            continue
+        wheel_name = str(manifest.get("wheel_filename", "") or "").strip() if isinstance(manifest, dict) else ""
+        wheel_path = directory / wheel_name if wheel_name else next(iter(sorted(directory.glob("sageattention-*.whl"))), None)
+        if wheel_path is None or not Path(wheel_path).is_file():
+            print(f"[SAGE WHEEL] ignoring manifest without wheel: {manifest_path}", flush=True)
+            continue
+        issues = _validate_sage_prebuilt_manifest(runtime, manifest, Path(wheel_path))
+        if issues:
+            print("[SAGE WHEEL] prebuilt wheel rejected: " + "; ".join(issues[:6]), flush=True)
+            continue
+        return Path(wheel_path), manifest, manifest_path
+    return None
+
+
+def _install_prebuilt_sage_wheel(install_dir: Path, wheel_path: Path, manifest: dict, manifest_path: Path, runtime: dict) -> None:
+    install_dir.mkdir(parents=True, exist_ok=True)
+    env = dict(os.environ)
+    _run_logged_build(
+        [
+            sys.executable, "-m", "pip", "install", "-q",
+            "--disable-pip-version-check", "--no-deps", "--force-reinstall",
+            "--target", str(install_dir), str(wheel_path),
+        ],
+        env=env,
+        label="SAGEATTENTION PREBUILT WHEEL",
+    )
+    package_dir = install_dir / "sageattention"
+    if not (package_dir / "__init__.py").is_file() or not any(package_dir.rglob("*.so")):
+        raise RuntimeError("Prebuilt SageAttention wheel did not install package files and compiled extensions.")
+    record = {
+        "schema": SAGE_PREBUILT_SCHEMA,
+        "wheel_path": str(Path(wheel_path).resolve()),
+        "wheel_sha256": _sha256_file(Path(wheel_path)),
+        "manifest_sha256": _sha256_file(Path(manifest_path)),
+        "manifest": manifest,
+        "runtime": {
+            "sage_revision": str((runtime.get("sage_attention", {}) or {}).get("revision", "")),
+            "sage_version": str((runtime.get("sage_attention", {}) or {}).get("version", "")),
+            "torch_version": str((runtime.get("pytorch", {}) or {}).get("version", "")),
+            "torch_cuda": str((runtime.get("pytorch", {}) or {}).get("cuda", "")),
+            "python": f"{sys.version_info.major}.{sys.version_info.minor}",
+            "gpu_arch": "sm75",
+        },
+    }
+    (install_dir / ".h3_t4_prebuilt_wheel.json").write_text(json.dumps(record, indent=2, sort_keys=True), encoding="utf-8")
+    _register_sage_checkout(install_dir)
+
+
+def _remote_tag_revision(repository: str, tag: str) -> str:
+    result = subprocess.run(
+        ["git", "ls-remote", "--tags", repository, f"refs/tags/{tag}"],
+        capture_output=True, text=True, check=False, timeout=60,
+    )
+    if result.returncode != 0:
+        return ""
+    revisions = []
+    for line in (result.stdout or "").splitlines():
+        parts = line.split()
+        if len(parts) == 2 and parts[1] in {f"refs/tags/{tag}", f"refs/tags/{tag}^{{}}"}:
+            revisions.append(parts[0].strip())
+    return revisions[-1] if revisions else ""
+
+
+def _clone_comfyui_locked(repository: str, revision: str, expected_version: str) -> None:
+    """Prefer a shallow fetch of the exact locked tag/commit, with full clone fallback."""
+    tag = expected_version if expected_version.startswith("v") else f"v{expected_version}"
+    tag_matches = bool(expected_version) and _remote_tag_revision(repository, tag) == revision
+    attempts = []
+    if tag_matches:
+        attempts.append(["git", "clone", "--depth", "1", "--branch", tag, repository, str(COMFY)])
+    attempts.append([
+        "git", "clone", "--filter=blob:none", "--no-checkout", repository, str(COMFY),
+    ])
+    for command in attempts:
+        if COMFY.exists():
+            shutil.rmtree(COMFY, ignore_errors=True)
+        result = subprocess.run(command, capture_output=True, text=True, check=False)
+        if result.returncode != 0:
+            continue
+        if command[2:4] == ["--depth", "1"]:
+            if _git_has_revision(COMFY, revision) and _git_head(COMFY) == revision:
+                print(f"[GIT] shallow cloned locked ComfyUI tag {tag}", flush=True)
+                return
+            continue
+        fetch = subprocess.run(
+            ["git", "-C", str(COMFY), "fetch", "--depth", "1", "origin", revision],
+            capture_output=True, text=True, check=False,
+        )
+        if fetch.returncode == 0 and _git_has_revision(COMFY, revision):
+            run("git", "-C", COMFY, "checkout", "--detach", revision)
+            print(f"[GIT] shallow fetched locked ComfyUI commit {revision}", flush=True)
+            return
+    if COMFY.exists():
+        shutil.rmtree(COMFY, ignore_errors=True)
+    print("[GIT] shallow locked fetch unavailable; falling back to full ComfyUI clone", flush=True)
+    run("git", "clone", repository, COMFY)
+
+
 def _git_exact_tag(path: Path) -> str:
     result = subprocess.run(
         ["git", "-C", str(path), "describe", "--tags", "--exact-match", "HEAD"],
@@ -453,8 +734,21 @@ def _sage_build_stamp(runtime: dict, install_dir: Path | None = None) -> dict:
     kernel_sha256 = None
     if kernel is not None and kernel.is_file():
         kernel_sha256 = hashlib.sha256(kernel.read_bytes()).hexdigest()
+    prebuilt_record = (install_dir / ".h3_t4_prebuilt_wheel.json") if install_dir else None
+    prebuilt_wheel_sha256 = None
+    prebuilt_manifest_sha256 = None
+    if prebuilt_record is not None and prebuilt_record.is_file():
+        try:
+            record = json.loads(prebuilt_record.read_text(encoding="utf-8"))
+            prebuilt_wheel_sha256 = str(record.get("wheel_sha256", "") or "") or None
+            prebuilt_manifest_sha256 = str(record.get("manifest_sha256", "") or "") or None
+        except Exception:
+            pass
     return {
         "schema": 2,
+        "build_mode": "prebuilt_wheel" if prebuilt_wheel_sha256 else "source",
+        "prebuilt_wheel_sha256": prebuilt_wheel_sha256,
+        "prebuilt_manifest_sha256": prebuilt_manifest_sha256,
         "sage_revision": str(sage.get("revision", "") or "").strip(),
         "sage_version": str(sage.get("version", "") or "").strip(),
         "torch_version": str(pytorch.get("version", "") or "").strip(),
@@ -855,7 +1149,7 @@ def install_comfyui(runtime: dict) -> None:
     if COMFY.exists() and not (COMFY / ".git").is_dir():
         raise RuntimeError(f"ComfyUI path exists but is not a git checkout: {COMFY}")
     if not COMFY.exists():
-        run("git", "clone", repository, COMFY)
+        _clone_comfyui_locked(repository, revision, expected_version)
 
     if _comfyui_checkout_is_locked(revision, expected_version):
         print("[BOOTSTRAP WARM] reusing locked ComfyUI checkout")
@@ -1202,9 +1496,14 @@ def install_pytorch_runtime(runtime: dict) -> None:
     print("=" * 80)
     print("INSTALLING LOCKED PYTORCH RUNTIME")
     print("=" * 80)
+    wheelhouse_args = _torch_wheelhouse_args(runtime)
+    if wheelhouse_args:
+        source_args = wheelhouse_args
+    else:
+        source_args = ["--index-url", index]
     args = [
         sys.executable, "-m", "pip", "install", "-q",
-        "--disable-pip-version-check", "--upgrade", "--index-url", index,
+        "--disable-pip-version-check", "--upgrade", *source_args,
         f"torch=={base_version}",
         f"torchvision=={torchvision_version}",
         f"torchaudio=={torchaudio_version}",
@@ -1431,7 +1730,15 @@ def _director_isolated_environment() -> dict[str, str]:
     isolated = os.environ.copy()
     for key in ("PYTHONPATH", "PYTHONHOME", "VIRTUAL_ENV", "CONDA_PREFIX", "UV_SYSTEM_PYTHON", "UV_TORCH_BACKEND"):
         isolated.pop(key, None)
-    isolated["UV_LINK_MODE"] = "copy"
+    isolated["UV_LINK_MODE"] = os.getenv("H3_DIRECTOR_UV_LINK_MODE", "copy").strip() or "copy"
+    # Share one uv cache across bootstrap processes when a writable local directory is available.
+    if not isolated.get("UV_CACHE_DIR"):
+        shared_cache = Path(os.getenv("H3_UV_CACHE_DIR", "/tmp/h3_uv_cache")).expanduser()
+        try:
+            shared_cache.mkdir(parents=True, exist_ok=True)
+            isolated["UV_CACHE_DIR"] = str(shared_cache)
+        except OSError:
+            pass
     return isolated
 
 
@@ -1651,6 +1958,9 @@ def install_director_runtime(
         "--index-url", pytorch_index, "--extra-index-url", "https://pypi.org/simple",
         "--index-strategy", "unsafe-best-match",
     )
+    director_wheelhouse_args = _torch_wheelhouse_args(runtime)
+    director_torch_source_args = director_wheelhouse_args or list(index_args)
+    uv_link_mode = str(env.get("UV_LINK_MODE", "copy") or "copy")
     _stage_started = time.perf_counter()
     for requirement, extra in (
         (f"torch=={torch_version}+{cuda_tag}", ()),
@@ -1658,7 +1968,7 @@ def install_director_runtime(
         (f"torchaudio=={torchaudio_pin}", ("--no-deps",)),
     ):
         step = subprocess.run(
-            [uv, "pip", "install", "-q", "--python", str(venv_python), "--link-mode", "copy", *index_args, *extra, requirement],
+            [uv, "pip", "install", "-q", "--python", str(venv_python), "--link-mode", uv_link_mode, *director_torch_source_args, *extra, requirement],
             env=env, check=False, text=True,
         )
         if step.returncode != 0:
@@ -3149,9 +3459,11 @@ def install_sageattention_sm75(runtime: dict) -> None:
     if not expected_version:
         raise RuntimeError("runtime_versions.yaml sage_attention.version is required.")
 
+    prebuilt_sage = _find_prebuilt_sage_wheel(runtime)
     CUSTOM.mkdir(parents=True, exist_ok=True)
     if install_dir.exists() and not (install_dir / ".git").is_dir():
-        raise RuntimeError(f"SageAttention path exists but is not a git checkout: {install_dir}")
+        if prebuilt_sage is None:
+            raise RuntimeError(f"SageAttention path exists but is not a git checkout: {install_dir}")
     if not install_dir.exists():
         run("git", "clone", repository, install_dir)
 
@@ -3199,6 +3511,14 @@ def install_sageattention_sm75(runtime: dict) -> None:
         raise RuntimeError("SageAttention SM75 patch application left a legacy WARP_K_SM75=16 declaration.")
     print("[SAGE SM75 PATCH] embedded bootstrap patch applied: PASS")
     _patch_sage_cxx_standard(install_dir)
+    if prebuilt_sage is not None:
+        prebuilt_wheel, prebuilt_manifest, prebuilt_manifest_path = prebuilt_sage
+        issues = _validate_sage_prebuilt_manifest(runtime, prebuilt_manifest, prebuilt_wheel, install_dir)
+        if issues:
+            print("[SAGE WHEEL] prebuilt wheel does not match patched source; falling back to source build: " + "; ".join(issues[:6]), flush=True)
+            prebuilt_sage = None
+        else:
+            print(f"[SAGE WHEEL] using verified prebuilt SM75 wheel: {prebuilt_wheel.name}", flush=True)
 
     for relative in ("build", "dist", "sageattention.egg-info"):
         path = install_dir / relative
@@ -3212,6 +3532,10 @@ def install_sageattention_sm75(runtime: dict) -> None:
             artifact.unlink()
 
     def _build_sage() -> None:
+        if prebuilt_sage is not None:
+            prebuilt_wheel, prebuilt_manifest, prebuilt_manifest_path = prebuilt_sage
+            _install_prebuilt_sage_wheel(install_dir, prebuilt_wheel, prebuilt_manifest, prebuilt_manifest_path, runtime)
+            return
         build_env = dict(os.environ)
         build_env["TORCH_CUDA_ARCH_LIST"] = "7.5"
         build_env["MAX_JOBS"] = "1"

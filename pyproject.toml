@@ -1,0 +1,10 @@
+[tool.ruff]
+line-length = 140
+target-version = "py311"
+
+[tool.ruff.lint]
+# Pyflakes correctness rules. F401/F841/F811/F541 are ignored for legacy modules
+# during the incremental typed-contract migration; undefined names and import
+# errors remain fatal.
+select = ["F"]
+ignore = ["F401", "F841", "F811", "F541"]

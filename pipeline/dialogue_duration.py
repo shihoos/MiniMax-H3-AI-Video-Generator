@@ -4,7 +4,7 @@ import json
 import math
 import re
 import shutil
-import subprocess
+from execution.media_process import MediaProcessTimeoutError, run_media_command
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Protocol
@@ -94,7 +94,6 @@ class FFProbeMediaDurationProvider:
             )
 
         command = [
-            self.ffprobe_path,
             "-v", "error",
             "-select_streams", selector,
             "-show_entries", "stream=duration,start_time",
@@ -102,14 +101,10 @@ class FFProbeMediaDurationProvider:
             str(path),
         ]
         try:
-            result = subprocess.run(
-                command,
-                capture_output=True,
-                text=True,
-                check=False,
-                timeout=15.0,
+            result = run_media_command(
+                self.ffprobe_path, command, timeout=15.0, check=False, log_label="ffprobe",
             )
-        except subprocess.TimeoutExpired as exc:
+        except MediaProcessTimeoutError as exc:
             raise RuntimeError(
                 f"ffprobe timed out while analyzing {path}. The media file may be corrupted."
             ) from exc
@@ -138,7 +133,6 @@ class FFProbeMediaDurationProvider:
         # Fallback to packet timestamps so a missing stream.duration does not
         # silently degrade to container duration.
         packet_command = [
-            self.ffprobe_path,
             "-v", "error",
             "-select_streams", selector,
             "-show_entries", "packet=pts_time,dts_time,duration_time",
@@ -146,14 +140,10 @@ class FFProbeMediaDurationProvider:
             str(path),
         ]
         try:
-            packet_result = subprocess.run(
-                packet_command,
-                capture_output=True,
-                text=True,
-                check=False,
-                timeout=15.0,
+            packet_result = run_media_command(
+                self.ffprobe_path, packet_command, timeout=15.0, check=False, log_label="ffprobe",
             )
-        except subprocess.TimeoutExpired as exc:
+        except MediaProcessTimeoutError as exc:
             raise RuntimeError(
                 f"ffprobe timed out while analyzing {path}. The media file may be corrupted."
             ) from exc
@@ -219,7 +209,6 @@ class FFProbeMediaDurationProvider:
             return False
         path = Path(media_path).resolve()
         command = [
-            self.ffprobe_path,
             "-v", "error",
             "-select_streams", stream_type,
             "-show_entries", "stream=index",
@@ -227,14 +216,10 @@ class FFProbeMediaDurationProvider:
             str(path),
         ]
         try:
-            result = subprocess.run(
-                command,
-                capture_output=True,
-                text=True,
-                check=False,
-                timeout=15.0,
+            result = run_media_command(
+                self.ffprobe_path, command, timeout=15.0, check=False, log_label="ffprobe",
             )
-        except subprocess.TimeoutExpired:
+        except MediaProcessTimeoutError:
             return False
         return result.returncode == 0 and bool(result.stdout.strip())
 

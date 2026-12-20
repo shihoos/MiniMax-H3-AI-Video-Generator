@@ -34,6 +34,11 @@ from planner.story_blueprint_schema import (
     normalize_entity_registry, effective_entity_class, normalize_surface,
     SOURCE_FACT_CATEGORIES, SOURCE_FACT_CERTAINTIES,
 )
+from planner.story_models import (
+    CanonicalStoryPlanModel, CharacterId, EntityId, SetupPayoffId, StateEventId,
+    canonical_plan_from_story_plan,
+)
+from planner.findings import FindingCode, FindingSeverity, coerce_finding_code
 
 
 
@@ -85,7 +90,11 @@ class ContractFinding(str):
     ):
         obj = super().__new__(cls, str(message))
         obj.hard = bool(hard)
-        obj.code = str(code or "")
+        obj.code = coerce_finding_code(str(code or ""))
+        obj.severity = FindingSeverity.ERROR if obj.hard else FindingSeverity.WARNING
+        obj.stage = "story_contract"
+        obj.repairable = bool(obj.hard)
+        obj.repair_scope = ()
         cleaned_scenes: list[int] = []
         for value in scenes or ():
             try:
@@ -105,6 +114,9 @@ class ContractFinding(str):
         obj.event_ids = tuple(str(item).strip() for item in (event_ids or ()) if str(item or "").strip())
         obj.pair_ids = tuple(str(item).strip() for item in (pair_ids or ()) if str(item or "").strip())
         obj.entity_ids = tuple(str(item).strip() for item in (entity_ids or ()) if str(item or "").strip())
+        obj.repair_scope = tuple(obj.fields)
+        if not hasattr(obj, "severity"):
+            obj.severity = FindingSeverity.ERROR if obj.hard else FindingSeverity.WARNING
         return obj
 
 
@@ -171,6 +183,48 @@ class SceneRecord:
     def text(self) -> str:
         """The one-line rendering of this scene (word counts and the audit's plan vocabulary read it)."""
         return "; ".join(f"{key.upper()}={self.state[key.upper()]}" for key in SCENE_ORDER if key.upper() in self.state)
+
+    def _typed_ids(self, key: str) -> tuple[CharacterId, ...]:
+        raw = str(self.state.get(key, "") or "").strip()
+        if not raw or raw.casefold() == "none":
+            return ()
+        return tuple(
+            CharacterId(part.strip())
+            for part in raw.split(",")
+            if part.strip() and part.strip().casefold() != "none"
+        )
+
+    @property
+    def purpose(self) -> str:
+        return str(self.state.get("PURPOSE", "") or "")
+
+    @property
+    def event(self) -> str:
+        return str(self.state.get("EVENT", "") or "")
+
+    @property
+    def entry_location(self) -> str:
+        return str(self.state.get("ENTRY_LOCATION", "") or "")
+
+    @property
+    def exit_location(self) -> str:
+        return str(self.state.get("EXIT_LOCATION", "") or "")
+
+    @property
+    def next_cause(self) -> str:
+        return str(self.state.get("NEXT_CAUSE", "") or "")
+
+    @property
+    def entry_present_ids(self) -> tuple[CharacterId, ...]:
+        return self._typed_ids("ENTRY_PRESENT")
+
+    @property
+    def on_screen_character_ids(self) -> tuple[CharacterId, ...]:
+        return self._typed_ids("ON_SCREEN_PRESENT")
+
+    @property
+    def exit_present_ids(self) -> tuple[CharacterId, ...]:
+        return self._typed_ids("EXIT_PRESENT")
 
 
 def _thaw(value: Any) -> Any:
@@ -286,6 +340,26 @@ class StoryPlan:
         )
 
 
+    def derived_on_screen_scenes(self) -> dict[str, list[int]]:
+        """Mechanical reverse index of Qwen-authored scene presence.
+
+        Derived from canonical scene ``on_screen_character_ids``; no identity or
+        presence decision is inferred here.
+        """
+        result: dict[str, list[int]] = {
+            str(entry.get("character_id", "") or ""): []
+            for entry in self.cast
+            if str(entry.get("character_id", "") or "").strip()
+        }
+        for number in sorted(self.scenes):
+            for cid in dict.fromkeys(self.scenes[number].on_screen_character_ids):
+                result.setdefault(str(cid), []).append(int(number))
+        return result
+
+    def canonical_model(self) -> CanonicalStoryPlanModel:
+        return canonical_plan_from_story_plan(self)
+
+
 def _require_plan(plan: Any) -> StoryPlan:
     if not isinstance(plan, StoryPlan):
         raise TypeError(f"a canonical StoryPlan is required, not {type(plan).__name__}")
@@ -306,6 +380,24 @@ def parse_scene_state(record: SceneRecord) -> dict[str, str]:
     if not isinstance(record, SceneRecord):
         raise TypeError(f"a canonical SceneRecord is required, not {type(record).__name__}")
     return dict(record.state)
+
+
+def parse_scene_state_typed(record: SceneRecord) -> dict[str, Any]:
+    """Typed compatibility view with tuple character IDs and no ``none`` sentinels."""
+    if not isinstance(record, SceneRecord):
+        raise TypeError(f"a canonical SceneRecord is required, not {type(record).__name__}")
+    state = parse_scene_state(record)
+    return {
+        **state,
+        "PURPOSE": record.purpose,
+        "EVENT": record.event,
+        "ENTRY_LOCATION": record.entry_location,
+        "EXIT_LOCATION": record.exit_location,
+        "NEXT_CAUSE": record.next_cause,
+        "ENTRY_PRESENT_IDS": record.entry_present_ids,
+        "ON_SCREEN_CHARACTER_IDS": record.on_screen_character_ids,
+        "EXIT_PRESENT_IDS": record.exit_present_ids,
+    }
 
 
 def parse_cast(plan: StoryPlan) -> list[dict[str, Any]]:
@@ -478,6 +570,9 @@ def build_plan(
             plan_entity_diagnostics.append(diagnostic)
             if event_diagnostics is not None:
                 event_diagnostics.append(diagnostic)
+        scene_event_ref = _clean(item.get("scene_event_id"))
+        if scene_event_ref:
+            event["scene_event_id"] = scene_event_ref
         if declared_kind:
             event["declared_kind"] = declared_kind
         if not event["kind"]:
@@ -945,6 +1040,14 @@ def validate_blueprint_state_contract(blueprint: StoryPlan, expected_scenes: int
         entity_ref = str(event.get("entity_id", "") or "").strip()
         actor_ref = str(event.get("actor_id", "") or "").strip()
         event_refs = (event_id,) if event_id else ()
+        scene_event_ref = str(event.get("scene_event_id", "") or "").strip()
+        if scene_event_ref:
+            expected_scene_event_id = f"scene_{int(scene_number):02d}_event"
+            if scene_event_ref != expected_scene_event_id:
+                add(
+                    f"STATE_EVENT_INVALID: state_events[{event_index}] scene_event_id {scene_event_ref!r} must reference {expected_scene_event_id!r} for scene {scene_number:02d}",
+                    "state_event", scenes=(scene_number,), event_ids=event_refs, fields_=("scene_event_id",),
+                )
         if not entity_ref:
             add(
                 f"STATE_EVENT_INVALID: state_events[{event_index}] is missing its stable entity_id",

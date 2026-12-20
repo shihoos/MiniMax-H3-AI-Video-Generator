@@ -107,15 +107,43 @@ class ComfyPreviewStreamer:
                         payload = json.loads(message)
                     except json.JSONDecodeError:
                         continue
-                    if payload.get("type") not in {"progress", "executing", "execution_start", "executed"}:
+                    message_type = str(payload.get("type", "") or "")
+                    if message_type not in {
+                        "progress", "executing", "execution_start", "executed",
+                        "execution_success", "execution_error", "execution_cached",
+                    }:
                         continue
                     data = payload.get("data") if isinstance(payload.get("data"), dict) else {}
-                    if payload.get("type") == "progress":
+                    if message_type == "progress":
                         value = float(data.get("value", 0) or 0)
                         maximum = float(data.get("max", 1) or 1)
                         self._emit({"status": "sampling", "prompt_id": prompt_id, "progress": max(0.0, min(1.0, value / maximum)), "node": data.get("node")})
-                    elif payload.get("type") == "executing":
-                        self._emit({"status": "executing", "prompt_id": prompt_id, "node": data.get("node")})
+                    elif message_type == "executing":
+                        node = data.get("node")
+                        if node is None:
+                            self._emit({"status": "executing_complete", "prompt_id": prompt_id})
+                        else:
+                            self._emit({"status": "executing", "prompt_id": prompt_id, "node": node})
+                    elif message_type == "executed":
+                        self._emit({
+                            "status": "node_executed", "prompt_id": prompt_id,
+                            "node": data.get("node"), "output": data.get("output", {}),
+                        })
+                    elif message_type == "execution_cached":
+                        self._emit({"status": "cached", "prompt_id": prompt_id, "nodes": data.get("nodes", [])})
+                    elif message_type == "execution_success":
+                        self._emit({
+                            "status": "completed", "prompt_id": prompt_id,
+                            "progress": 1.0, "history_authoritative": True,
+                        })
+                        break
+                    elif message_type == "execution_error":
+                        self._emit({
+                            "status": "failed", "prompt_id": prompt_id,
+                            "reason": str(data.get("exception_message", data.get("exception_type", "ComfyUI execution error"))),
+                            "node": data.get("node"),
+                        })
+                        break
                     continue
                 if isinstance(message, (bytes, bytearray)):
                     image = self._extract_image(bytes(message))

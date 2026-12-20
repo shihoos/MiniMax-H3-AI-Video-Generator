@@ -175,6 +175,9 @@ storage:
   keep_worker_logs: true
   keep_concat_file: false
 pytorch:
+  # Optional locked local wheelhouse with torch_wheelhouse_manifest.json; an
+  # invalid/incomplete wheelhouse falls back to the configured PyTorch index.
+  wheelhouse_dir: /kaggle/input/h3-torch-wheelhouse
   # PyTorch 2.15 is the latest stable release. It publishes CUDA 13.2 (not cu130)
   # wheels and retains Turing/SM75 support. Require the CUDA 13 minimum driver.
   version: 2.15.0
@@ -190,6 +193,12 @@ sage_attention:
   version: 2.1.1-sm75.4
   directory: SageAttention-T4
   required: true
+  # Optional prebuilt wheel artifact built outside Kaggle from the exact pinned
+  # patched source. Startup verifies the manifest/hash/source revision and falls
+  # back to the conditional source build when absent or incompatible.
+  prebuilt_wheel_dir: /kaggle/input/sageattention-sm75-wheel
+  prebuilt_wheel_manifest: sageattention_sm75_wheel.json
+  prebuilt_wheel_optional: true
   smooth_k: true
   qk_quant_gran: per_warp
 h3_optimization:
