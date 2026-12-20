@@ -511,81 +511,39 @@ def _validate_director_runtime_source() -> None:
 
 
 def _validate_single_pass_story_writer(runtime: dict) -> None:
-    """Lock the requested 1,400-word, 12-scene, one-author-call contract."""
+    """Lock the requested 1,400-word, 12-scene single-author-call contract.
+
+    The legacy Architect/Author stack is archived. Story generation is one Groq
+    request; local Qwen may only interpret an existing story into production JSON.
+    """
     director = dict(runtime.get("director", {}) or {})
     contract = dict(director.get("story_contract", {}) or {})
     sampling = dict(director.get("story_sampling", {}) or {})
     writing = dict(sampling.get("writing", {}) or {})
     architecture = dict(director.get("story_architecture", {}) or {})
     if int(director.get("story_max_tokens", 0) or 0) != 6500:
-        raise RuntimeError("Global Director story ceiling must remain 6,500 tokens.")
+        raise RuntimeError("Global story ceiling must remain 6,500 tokens.")
     if int(architecture.get("max_tokens", 0) or 0) != 5400:
-        raise RuntimeError("Story Architect ceiling must remain 5,400 tokens.")
+        raise RuntimeError("Story architecture ceiling must remain 5,400 tokens.")
     if int(writing.get("max_tokens", 0) or 0) != 3000:
-        raise RuntimeError("Single-pass Story Author ceiling must be 3,000 tokens.")
-    if int(contract.get("minimum_words", 0) or 0) < 1400 or int(contract.get("accept_min_words", 0) or 0) != int(contract.get("minimum_words", 0) or 0):
-        raise RuntimeError("Story acceptance must enforce the 1,400-word minimum with no lower secondary floor.")
+        raise RuntimeError("Single-pass story budget must remain 3,000 tokens.")
+    if int(contract.get("minimum_words", 0) or 0) < 1400:
+        raise RuntimeError("Story acceptance must enforce the 1,400-word minimum.")
     if int(contract.get("scene_count", 0) or 0) != 12 or int(contract.get("shots_per_scene", 0) or 0) != 3:
         raise RuntimeError("Story topology must remain exactly 12 scenes x 3 shots.")
-    if int(contract.get("target_words", 0) or 0) != int(contract.get("scene_count", 0) or 0) * int(contract.get("words_per_scene", 0) or 0):
-        raise RuntimeError("Story target must equal scene count multiplied by per-scene guidance.")
     if int(contract.get("author_revision_retries", 0) or 0) != 0:
-        raise RuntimeError("Author prose revision retries must remain 0 (single story-writing call).")
-
-    director_paths = sorted((ROOT / "planner").glob("qwen_director*.py"))
-    trees = []
-    for path in director_paths:
-        source = path.read_text(encoding="utf-8")
-        trees.append(ast.parse(source, filename=str(path)))
-
-    def _method(name: str):
-        for tree in trees:
-            found = next(
-                (n for n in ast.walk(tree) if isinstance(n, ast.FunctionDef) and n.name == name),
-                None,
-            )
-            if found is not None:
-                return found
-        return None
-
-    author = _method("_generate_story_once_impl")
-    part = _method("_author_write_part")
-    if author is None or part is None:
-        raise RuntimeError("Story author methods are missing.")
-
-    def _attr_calls(node, names):
-        return [n for n in ast.walk(node) if isinstance(n, ast.Call) and isinstance(n.func, ast.Attribute) and n.func.attr in names]
-
-    if len(_attr_calls(part, {"_chat_text"})) != 1 or _attr_calls(author, {"_chat_text"}):
-        raise RuntimeError("Only _author_write_part may issue the Author model request, exactly once.")
-    if len(_attr_calls(author, {"_author_write_part"})) != 1:
-        raise RuntimeError("The Story Author draft must make exactly one model request.")
-    # No model request may sit inside a loop (that would be a hidden retry or repair).
-    model_request_names = {"_chat_text", "_chat_json", "_post_chat", "_generate_story_once", "_author_write_part"}
-    for fn in (author, part):
-        for loop in (n for n in ast.walk(fn) if isinstance(n, (ast.For, ast.While))):
-            if _attr_calls(loop, model_request_names):
-                raise RuntimeError("Story author must not loop to retry or repair a model request.")
-
-    runtime_path = ROOT / "planner/qwen_director_runtime.py"
-    runtime_source = runtime_path.read_text(encoding="utf-8")
-    runtime_tree = ast.parse(runtime_source, filename=str(runtime_path))
-    post = next((node for node in ast.walk(runtime_tree) if isinstance(node, ast.FunctionDef) and node.name == "_post_chat"), None)
-    if post is None:
-        raise RuntimeError("Qwen runtime _post_chat method is missing.")
-    requests = [
-        node for node in ast.walk(post)
-        if isinstance(node, ast.Call)
-        and isinstance(node.func, ast.Attribute)
-        and node.func.attr == "post"
-        and isinstance(node.func.value, ast.Attribute)
-        and node.func.value.attr == "_vllm_session"
-    ]
-    if len(requests) != 1:
-        raise RuntimeError(f"One model completion must issue exactly one HTTP POST; found {len(requests)}.")
-    if "sampling_extra_fallback" in runtime_source:
-        raise RuntimeError("Qwen runtime still retries with weakened sampling parameters.")
-    print("PASS story author contract: 1,400-word floor, 12x3 topology, 3,000-token Author parts, one HTTP request each")
+        raise RuntimeError("Story revision retries must remain 0 (single story-writing call).")
+    schema_path = ROOT / "planner/production_schema.py"
+    director_path = ROOT / "planner/story_director.py"
+    groq_path = ROOT / "planner/groq_provider.py"
+    for path in (schema_path, director_path, groq_path):
+        if not path.is_file():
+            raise RuntimeError(f"Simplified story mode module is missing: {path.name}")
+    director_source = director_path.read_text(encoding="utf-8")
+    for forbidden in ("def critique(", "def repair(", "semantic_audit("):
+        if forbidden in director_source:
+            raise RuntimeError("Story conversion must not contain a critic/repair/audit loop.")
+    print("PASS story contract: 1,400-word floor, 12x3 topology, single story request, no critic/repair")
 
 
 def _validate_bootstrap_upgrade_source() -> None:

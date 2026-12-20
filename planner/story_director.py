@@ -50,7 +50,7 @@ class StoryDirector:
 
     def _backend(self):
         if self.backend is None:
-            from planner.qwen_director import QwenDirector
+            from planner.legacy.qwen_director import QwenDirector
 
             self.backend = QwenDirector(Path(__file__).resolve().parents[1])
         return self.backend

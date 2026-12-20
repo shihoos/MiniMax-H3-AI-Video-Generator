@@ -20,7 +20,7 @@ from planner.config import (
     STORY_ACCEPT_MIN_WORDS,
     STORY_SCENE_HARD_FLOOR_WORDS,
 )
-from planner.qwen_director_prompts import (
+from planner.legacy.qwen_director_prompts import (
     DEFAULT_CAMERA_MOVEMENT,
     DEFAULT_CAMERA_SHOT,
     normalize_camera_movement,

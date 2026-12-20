@@ -1,7 +1,7 @@
 from __future__ import annotations
 from planner.entity_resolver import EntityResolver
 from planner.config import DIRECTOR_SHOTS_PER_SCENE
-from planner.qwen_director_prompts import (
+from planner.legacy.qwen_director_prompts import (
     normalize_camera_movement,
     normalize_camera_shot,
 )

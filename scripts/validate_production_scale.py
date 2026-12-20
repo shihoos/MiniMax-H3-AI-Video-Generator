@@ -53,12 +53,12 @@ def main() -> None:
         check(ProductionCheckpoint.plan_digest(checkpoint_plan) == digest_plan,
               "plan_digest must ignore per-shot runtime telemetry and compiled artifacts.")
         for required_fingerprint in (
-            "planner/qwen_director_dialogue.py",
-            "planner/qwen_director_critic.py",
-            "planner/qwen_director_shots.py",
-            "planner/qwen_director_repair.py",
-            "planner/qwen_director_diagnostics.py",
-            "planner/qwen_director_story.py",
+            "planner/legacy/qwen_director_dialogue.py",
+            "planner/legacy/qwen_director_critic.py",
+            "planner/legacy/qwen_director_shots.py",
+            "planner/legacy/qwen_director_repair.py",
+            "planner/legacy/qwen_director_diagnostics.py",
+            "planner/legacy/qwen_director_story.py",
             "schemas/shot.py",
             "pipeline/continuity_ledger.py",
         ):
@@ -89,7 +89,7 @@ def main() -> None:
         check(key_a == cache_probe._cache_key(seed=11, **cache_args), "Qwen cache key must be deterministic.")
 
         import yaml as _yaml
-        from planner.qwen_director import QwenDirector
+        from planner.legacy.qwen_director import QwenDirector
         director = QwenDirector.__new__(QwenDirector)
         provenance = {
             "_director_run_seed": 424242,

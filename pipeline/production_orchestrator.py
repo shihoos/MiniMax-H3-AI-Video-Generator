@@ -42,10 +42,10 @@ from planner.config import (
 )
 from planner.entity_resolver import EntityResolver
 
-from planner.production_planner import (
+from planner.legacy.production_planner import (
     ProductionPlanner,
 )
-from planner.qwen_director import (
+from planner.legacy.qwen_director import (
     QwenDirector,
 )
 from pipeline.dialogue_timeline import DialogueTimeline
@@ -362,7 +362,7 @@ class ProductionOrchestrator:
     @staticmethod
     def _framing_errors(plan: dict) -> list[str]:
         """Framing-diversity errors per scene, using the Director's own contract."""
-        from planner.story_contracts import validate_cinematic_coverage
+        from planner.legacy.story_contracts import validate_cinematic_coverage
         scenes: dict[str, list[dict]] = {}
         for shot in plan.get("shots", []) or []:
             if isinstance(shot, dict):
@@ -1724,7 +1724,7 @@ class ProductionOrchestrator:
             raise RuntimeError("Director critique returned no result.")
         if not isinstance(critique.get("critique_coverage"), dict) or not critique["critique_coverage"].get("coverage_verified"):
             raise RuntimeError("Director critique is missing its verified coverage manifest.")
-        from planner.qwen_director_critic import CRITIC_QUALITY_DIMENSIONS
+        from planner.legacy.qwen_director_critic import CRITIC_QUALITY_DIMENSIONS
         covered_dimensions = set(critique["critique_coverage"].get("quality_dimensions", []) or [])
         missing_dimensions = sorted(set(CRITIC_QUALITY_DIMENSIONS) - covered_dimensions)
         if missing_dimensions:
@@ -1967,7 +1967,7 @@ class ProductionOrchestrator:
                 # shot-field patch. A findings-only/empty critique must not rebuild an
                 # identical plan or mutate compiler-derived fields needlessly.
                 if plan.get("director_critique_applied"):
-                    from planner.cinematic_compiler import CinematicCompiler
+                    from planner.legacy.cinematic_compiler import CinematicCompiler
                     try:
                         plan["shots"] = CinematicCompiler(
                             character_names={

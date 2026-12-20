@@ -9,7 +9,7 @@ ROOT = Path(__file__).resolve().parents[1]
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
-from planner.cinematic_compiler import CinematicCompiler
+from planner.legacy.cinematic_compiler import CinematicCompiler
 from planner.config import H3_FRAMES_PER_SHOT
 from pipeline.continuity_ledger import ContinuityLedger
 from pipeline.dialogue_timeline import DialogueTimeline

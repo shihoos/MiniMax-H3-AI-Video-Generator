@@ -150,7 +150,7 @@ class QwenDirectorCriticMixin:
 
         # Validate patches against typed findings; patches are allowed only for shot-specific
         # findings and known patchable fields. No prose-based false-positive overrides.
-        from planner.qwen_director_prompts import (
+        from planner.legacy.qwen_director_prompts import (
             CAMERA_MOVEMENT_OPTIONS, CAMERA_SHOT_OPTIONS,
             normalize_camera_movement, normalize_camera_shot,
         )
@@ -568,7 +568,7 @@ class QwenDirectorCriticMixin:
             return story_text
 
         def _critic_schema(expected_scene_ids: list[str], expected_shot_ids: list[str]) -> dict:
-            from planner.qwen_director_prompts import CAMERA_MOVEMENT_OPTIONS, CAMERA_SHOT_OPTIONS
+            from planner.legacy.qwen_director_prompts import CAMERA_MOVEMENT_OPTIONS, CAMERA_SHOT_OPTIONS
             def id_item(values: list[str]) -> dict:
                 item = {"type": "string"}
                 if values:

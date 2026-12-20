@@ -7,8 +7,8 @@ import re
 from pathlib import Path
 import time
 
-from planner.story_contracts import CONTRACTS_REVISION
-from planner.findings import Finding, FindingCode, FindingSeverity, build_finding_histogram, coerce_finding_code, finding_from_legacy
+from planner.legacy.story_contracts import CONTRACTS_REVISION
+from planner.legacy.findings import Finding, FindingCode, FindingSeverity, build_finding_histogram, coerce_finding_code, finding_from_legacy
 from planner.config import DIRECTOR_STORY_MAX_TOKENS, DIRECTOR_STORY_PLAN_MAX_TOKENS, DIRECTOR_STORY_SCENES, DIRECTOR_STORY_WRITER_MAX_TOKENS, DIRECTOR_STORY_WRITER_MIN_OUTPUT_TOKENS, STORY_ACCEPT_MIN_WORDS, STORY_ARCHITECT_REVISION_RETRIES, STORY_AUTHOR_REVISION_RETRIES, STORY_MIN_WORDS, STORY_SCENE_HARD_FLOOR_WORDS, STORY_TARGET_WORDS, story_scene_word_allocations
 
 

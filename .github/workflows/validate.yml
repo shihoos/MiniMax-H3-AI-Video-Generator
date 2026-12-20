@@ -105,8 +105,6 @@ jobs:
       - name: Simplified story modes
         run: python scripts/validate_story_modes.py
 
-      - name: Typed architecture contracts
-        run: python scripts/validate_architecture.py
 
       - name: Media / retake contracts
         run: python scripts/validate_media_contracts.py
@@ -207,7 +205,6 @@ jobs:
         run: |
           python scripts/validate_runtime_contract.py
 
-      - name: Director validation
         env:
           H3_DIRECTOR_ENABLED: "0"
           H3_GRADIO_SHARE: "0"

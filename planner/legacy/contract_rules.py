@@ -7,7 +7,7 @@ from __future__ import annotations
 
 from typing import Any, Iterable, Mapping
 
-from planner.findings import Finding, FindingCode, FindingRegistry, FindingSeverity
+from planner.legacy.findings import Finding, FindingCode, FindingRegistry, FindingSeverity
 
 
 def _facts(plan: Any) -> dict[str, Any]:

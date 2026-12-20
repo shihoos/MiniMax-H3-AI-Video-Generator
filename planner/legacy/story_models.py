@@ -11,7 +11,7 @@ from typing import Annotated, Any, NewType
 
 from pydantic import BaseModel, ConfigDict, Field, StringConstraints, field_validator, model_validator
 
-from planner.story_schema_constants import (
+from planner.legacy.story_schema_constants import (
     APPEARANCE_CONTEXTS,
     CAST_EMBODIMENTS,
     EVIDENCE_FIELDS,

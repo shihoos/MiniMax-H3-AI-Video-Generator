@@ -14,25 +14,25 @@ from datetime import datetime, timezone
 import time
 import uuid
 
-from planner.cinematic_compiler import CinematicCompiler
+from planner.legacy.cinematic_compiler import CinematicCompiler
 from planner.entity_resolver import EntityResolver
-from planner.story_contracts import parse_cast, parse_scene_state, SceneRecord, StoryPlan
+from planner.legacy.story_contracts import parse_cast, parse_scene_state, SceneRecord, StoryPlan
 from pipeline.production_checkpoint import ProductionCheckpoint
 
 from planner.config import AI_STORY_MODE, DIRECTOR_MAX_TOKENS, DIRECTOR_SHOTS_PER_SCENE, DIRECTOR_STORY_SCENES, STORY_ACCEPT_MIN_WORDS, EXPAND_USER_STORY_MODE, PRESERVE_USER_STORY_MODE, director_enabled
 
-from planner.story_blueprint_schema import STORY_PLAN_SCHEMA_VERSION
+from planner.legacy.story_blueprint_schema import STORY_PLAN_SCHEMA_VERSION
 
 from planner.qwen_director_runtime import QwenDirectorRuntimeMixin
-from planner.qwen_director_prompts import QwenDirectorPromptMixin
-from planner.qwen_director_scene import QwenDirectorSceneMixin
-from planner.qwen_director_sanitize import QwenDirectorSanitizeMixin
-from planner.qwen_director_dialogue import QwenDirectorDialogueMixin
-from planner.qwen_director_critic import QwenDirectorCriticMixin
-from planner.qwen_director_shots import QwenDirectorShotMixin
-from planner.qwen_director_repair import QwenDirectorRepairMixin
-from planner.qwen_director_diagnostics import QwenDirectorDiagnosticsMixin
-from planner.qwen_director_story import QwenDirectorStoryMixin, _story_audit_required  # re-exported for validators
+from planner.legacy.qwen_director_prompts import QwenDirectorPromptMixin
+from planner.legacy.qwen_director_scene import QwenDirectorSceneMixin
+from planner.legacy.qwen_director_sanitize import QwenDirectorSanitizeMixin
+from planner.legacy.qwen_director_dialogue import QwenDirectorDialogueMixin
+from planner.legacy.qwen_director_critic import QwenDirectorCriticMixin
+from planner.legacy.qwen_director_shots import QwenDirectorShotMixin
+from planner.legacy.qwen_director_repair import QwenDirectorRepairMixin
+from planner.legacy.qwen_director_diagnostics import QwenDirectorDiagnosticsMixin
+from planner.legacy.qwen_director_story import QwenDirectorStoryMixin, _story_audit_required  # re-exported for validators
 
 
 

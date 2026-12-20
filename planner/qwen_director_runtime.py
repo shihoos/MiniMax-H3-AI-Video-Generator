@@ -2904,7 +2904,7 @@ def prewarm_director_server(project_root: str) -> None:
     planner starts the server itself as before.
     """
     try:
-        from planner.qwen_director import QwenDirector
+        from planner.legacy.qwen_director import QwenDirector
 
         director = QwenDirector(Path(project_root))
         if not director.available:

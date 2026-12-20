@@ -9,7 +9,7 @@ from planner.text_ops import collapse_ws, word_tokens
 
 from typing import Any
 
-from planner.story_blueprint_schema import ENTITY_CLASSES, EMBODIMENTS, normalize_surface
+from planner.legacy.story_blueprint_schema import ENTITY_CLASSES, EMBODIMENTS, normalize_surface
 
 
 AUDIT_CODES = {
@@ -277,7 +277,7 @@ def validate_entity_assessments(
     raw_items = result.get("entity_assessments", []) if isinstance(result, dict) else []
     if not isinstance(raw_items, list):
         return [], ["entity_assessments has an invalid shape; no entity was removed"]
-    from planner.story_contracts import story_scene_blocks
+    from planner.legacy.story_contracts import story_scene_blocks
     paragraphs, _boundary_errors = story_scene_blocks(str(story or ""), scene_count)
     registry = plan_data.get("entity_registry", []) if isinstance(plan_data, dict) else []
     registry_by_id = {
@@ -575,7 +575,7 @@ def validate_story_audit_result(
     story_text = str(story or "")
     if str(result.get("verdict", "review")).casefold() == "pass" and result.get("findings"):
         rejected.append("verdict=pass conflicts with a non-empty findings array")
-    from planner.story_contracts import story_scene_blocks
+    from planner.legacy.story_contracts import story_scene_blocks
     paragraphs, _boundary_errors = story_scene_blocks(story_text, scene_count)
     registry_ids = {
         str(item.get("entity_id", "") or "").strip()

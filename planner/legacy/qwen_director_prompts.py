@@ -37,8 +37,8 @@ from planner.config import (
     H3_FRAMES_PER_SHOT,
 )
 from planner.entity_resolver import EntityResolver
-from planner.prompt_templates import render_prompt_template
-from planner.story_contracts import (
+from planner.legacy.prompt_templates import render_prompt_template
+from planner.legacy.story_contracts import (
     StoryPlan, _fields_and_beats, parse_cast, parse_scene_state,
 )
 

@@ -48,8 +48,8 @@ REQUIRED_FILES = [
     "planner/story_director.py",
     "planner/groq_provider.py",
     "planner/production_compiler.py",
-    "planner/production_planner.py",
-    "planner/qwen_director.py",
+    "planner/legacy/production_planner.py",
+    "planner/legacy/qwen_director.py",
     "planner/qwen_director_runtime.py",
 
     # --------------------------------------------------------
@@ -111,7 +111,6 @@ REQUIRED_FILES = [
     "scripts/generate_video.py",
     "scripts/validate_reference_wiring.py",
     "scripts/validate_production_scale.py",
-    "scripts/validate_director.py",
     "scripts/validate_production_continuity.py",
 
     # --------------------------------------------------------
@@ -128,9 +127,9 @@ REQUIRED_FILES = [
 
 RUNTIME_IMPORTS = [
     # Planner
-    "planner.production_planner",
-    "planner.qwen_director",
-    "planner.cinematic_compiler",
+    "planner.legacy.production_planner",
+    "planner.legacy.qwen_director",
+    "planner.legacy.cinematic_compiler",
 
     # Pipeline
     "pipeline.production_orchestrator",
@@ -711,7 +710,7 @@ def validate_h3_builder_behavior() -> None:
 
 def validate_short_story_planner_contract() -> None:
     """Exercise the deterministic planner's minimum four-unit behavior without loading Qwen."""
-    from planner.production_planner import ProductionPlanner
+    from planner.legacy.production_planner import ProductionPlanner
     planner = ProductionPlanner(ROOT)
     for text in ("John enters the room.", "John enters the room and sees a light."):
         units = planner._split_story(text)

@@ -7,15 +7,9 @@
     "ui/storyboard_modes.py",
     "scripts/validate_story_modes.py",
     "kaggle/env.py",
-    "planner/story_models.py",
-    "planner/findings.py",
-    "planner/contract_rules.py",
     "planner/settings.py",
-    "planner/prompt_templates.py",
-    "planner/story_schema_constants.py",
     "execution/media_process.py",
-    "ui/storyboard_services.py",
-    "scripts/analyze_story_diagnostics.py"
+    "ui/storyboard_services.py"
   ],
   "exclude": [
     "diagnostics",

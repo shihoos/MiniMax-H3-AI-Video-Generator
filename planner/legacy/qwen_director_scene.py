@@ -37,6 +37,6 @@ class QwenDirectorSceneMixin:
 
     def _planner(self):
         if self._fallback_planner is None:
-            from planner.production_planner import ProductionPlanner
+            from planner.legacy.production_planner import ProductionPlanner
             self._fallback_planner = ProductionPlanner(self.project_root)
         return self._fallback_planner

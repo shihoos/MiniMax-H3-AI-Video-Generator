@@ -11,7 +11,7 @@ from planner.config import (
     DIRECTOR_STORY_THINKING_TEMPERATURE,
     DIRECTOR_STORY_THINKING_TOP_P,
 )
-from planner.story_blueprint_schema import (
+from planner.legacy.story_blueprint_schema import (
     APPEARANCE_CONTEXTS,
     CAST_EMBODIMENTS,
     FATE_STATUSES,
@@ -687,7 +687,7 @@ class QwenDirectorRepairMixin:
             from planner.qwen_director_runtime import OutputSchemaInvalidError
             raise OutputSchemaInvalidError("Story Architect repair did not return a JSON object.")
         try:
-            from planner.story_models import RepairPatchModel
+            from planner.legacy.story_models import RepairPatchModel
             from pydantic import ValidationError
             RepairPatchModel.model_validate(patch)
         except ValidationError as exc:

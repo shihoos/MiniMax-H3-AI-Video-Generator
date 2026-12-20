@@ -2,7 +2,7 @@ from __future__ import annotations
 from copy import deepcopy
 import json
 
-from planner.cinematic_compiler import CinematicCompiler
+from planner.legacy.cinematic_compiler import CinematicCompiler
 from planner.config import (
     AI_STORY_MODE,
     DIRECTOR_N_CTX,
@@ -12,9 +12,9 @@ from planner.config import (
     H3_FRAMES_PER_SHOT,
     PRESERVE_USER_STORY_MODE,
 )
-from planner.story_contracts import ensure_cinematic_coverage, validate_cinematic_coverage
-from planner.qwen_director_sanitize import ShotCharacterBindingError
-from planner.qwen_director_dialogue import ShotDialogueAssignmentError
+from planner.legacy.story_contracts import ensure_cinematic_coverage, validate_cinematic_coverage
+from planner.legacy.qwen_director_sanitize import ShotCharacterBindingError
+from planner.legacy.qwen_director_dialogue import ShotDialogueAssignmentError
 from planner.entity_resolver import EntityResolver
 
 
@@ -297,7 +297,7 @@ class QwenDirectorShotMixin:
         shot_ids = [str(item.get("shot_id", "") or "").strip() for item in payload_shots]
         if not payload_shots or any(not shot_id for shot_id in shot_ids) or len(shot_ids) != len(set(shot_ids)):
             raise RuntimeError(f"Camera composition repair requires canonical unique shot IDs for scene {scene_id}.")
-        from planner.qwen_director_prompts import CAMERA_MOVEMENT_OPTIONS, CAMERA_SHOT_OPTIONS
+        from planner.legacy.qwen_director_prompts import CAMERA_MOVEMENT_OPTIONS, CAMERA_SHOT_OPTIONS
         camera_shots = list(CAMERA_SHOT_OPTIONS)
         camera_movements = list(CAMERA_MOVEMENT_OPTIONS)
         payload = {

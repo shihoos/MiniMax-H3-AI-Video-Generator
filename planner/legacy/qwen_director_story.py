@@ -18,9 +18,9 @@ from planner.config import (
     STORY_TARGET_WORDS, STORY_WORDS_PER_SCENE, STORY_WRITER_WORDS_PER_SCENE,
 )
 from planner.entity_resolver import EntityResolver
-from planner.story_blueprint_schema import PLOT_FIELD_LABELS, blueprint_response_format, parse_blueprint_json
-from planner.story_contracts import CONTRACTS_REVISION, StoryPlan, _fields_and_beats, audit_story_against_blueprint, build_plan, parse_cast, parse_scene_state, split_contract_findings, structural_finding, advisory_finding, validate_blueprint_state_contract, validate_source_fact_ledger, story_scene_blocks
-from planner.story_semantic_audit import format_story_audit_feedback, story_audit_schema, story_audit_system_prompt, validate_entity_assessments, validate_story_audit_result, validate_story_audit_coverage
+from planner.legacy.story_blueprint_schema import PLOT_FIELD_LABELS, blueprint_response_format, parse_blueprint_json
+from planner.legacy.story_contracts import CONTRACTS_REVISION, StoryPlan, _fields_and_beats, audit_story_against_blueprint, build_plan, parse_cast, parse_scene_state, split_contract_findings, structural_finding, advisory_finding, validate_blueprint_state_contract, validate_source_fact_ledger, story_scene_blocks
+from planner.legacy.story_semantic_audit import format_story_audit_feedback, story_audit_schema, story_audit_system_prompt, validate_entity_assessments, validate_story_audit_result, validate_story_audit_coverage
 from planner.qwen_director_runtime import (
     InvalidModelJsonError, OutputSchemaInvalidError, OutputTruncatedError, QwenJsonTruncated,
     RequestSchemaInvalidError, RequestTimeoutError, SemanticAuditIncompleteError,
@@ -1121,7 +1121,7 @@ class QwenDirectorStoryMixin:
             for note in part["entity_review_notes"]:
                 if note not in notes:
                     notes.append(note)
-        from planner.story_semantic_audit import resolve_material_discoveries
+        from planner.legacy.story_semantic_audit import resolve_material_discoveries
         material_resolution = resolve_material_discoveries(assessments)
         if material_resolution["status"] == "rejected":
             material_note = (

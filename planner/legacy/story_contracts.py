@@ -13,7 +13,7 @@ from types import MappingProxyType
 from typing import Any, Mapping
 
 from planner.text_ops import collapse_ws, find_scene_markers, is_none_like, normalize_word_space, split_char_runs, split_paragraphs
-from planner.story_blueprint_schema import (
+from planner.legacy.story_blueprint_schema import (
     APPEARANCE_CONTEXTS,
     CAST_EMBODIMENTS,
     FATE_STATUSES,
@@ -30,15 +30,15 @@ from planner.story_blueprint_schema import (
     STORY_PLAN_SCHEMA_VERSION,
     _clean,
 )
-from planner.story_blueprint_schema import (
+from planner.legacy.story_blueprint_schema import (
     normalize_entity_registry, effective_entity_class, normalize_surface,
     SOURCE_FACT_CATEGORIES, SOURCE_FACT_CERTAINTIES,
 )
-from planner.story_models import (
+from planner.legacy.story_models import (
     CanonicalStoryPlanModel, CharacterId, EntityId, SetupPayoffId, StateEventId,
     canonical_plan_from_story_plan,
 )
-from planner.findings import FindingCode, FindingSeverity, coerce_finding_code
+from planner.legacy.findings import FindingCode, FindingSeverity, coerce_finding_code
 
 
 
@@ -1435,7 +1435,7 @@ def validate_blueprint_state_contract(blueprint: StoryPlan, expected_scenes: int
     # Single production rule registry integration: deterministic Python rules are
     # enforced in this same validation path. Findings already covered by a legacy
     # check with the same repair code and overlapping target are not duplicated.
-    from planner.contract_rules import run_story_contract_rules
+    from planner.legacy.contract_rules import run_story_contract_rules
     legacy_code = {
         "DUPLICATE_CHARACTER_ID": "cast_duplicate",
         "UNKNOWN_CHARACTER_REFERENCE": "cast_presence",
@@ -1551,7 +1551,7 @@ def ensure_cinematic_coverage(shots: list[dict], scene_id: str = "") -> tuple[li
         return [], [f"{scene_id}: shots must be a list"]
     result = [dict(s) if isinstance(s, dict) else s for s in shots]
     try:
-        from planner.qwen_director_prompts import CAMERA_SHOT_OPTIONS, CAMERA_MOVEMENT_OPTIONS, DEFAULT_CAMERA_SHOT
+        from planner.legacy.qwen_director_prompts import CAMERA_SHOT_OPTIONS, CAMERA_MOVEMENT_OPTIONS, DEFAULT_CAMERA_SHOT
         valid_frames = list(CAMERA_SHOT_OPTIONS)
         valid_moves = set(CAMERA_MOVEMENT_OPTIONS)
         _ = DEFAULT_CAMERA_SHOT

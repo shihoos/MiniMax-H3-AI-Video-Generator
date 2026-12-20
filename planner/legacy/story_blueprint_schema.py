@@ -1,7 +1,7 @@
 """Schema-constrained Architect output.
 
 The Architect returns JSON that vLLM enforces with a JSON schema. That JSON is the only source of the plan:
-``planner.story_contracts.build_plan`` turns it into an immutable ``StoryPlan`` and every validator, the repair, the
+``planner.legacy.story_contracts.build_plan`` turns it into an immutable ``StoryPlan`` and every validator, the repair, the
 audit and the Author prompt read that structure directly. :func:`format_blueprint` is a one-way output adapter that
 renders a plan as text for the Author prompt and diagnostics; no code reads that text back.
 
@@ -15,7 +15,7 @@ from collections import defaultdict
 from typing import Any, Mapping
 from planner.text_ops import collapse_ws, strip_code_fence, truncate_words, truncate_words_period, word_token_spans
 
-from planner.story_schema_constants import (
+from planner.legacy.story_schema_constants import (
     APPEARANCE_CONTEXTS,
     AUTHORED_SCENE_FIELDS,
     CAST_EMBODIMENTS,
@@ -77,10 +77,10 @@ def entity_registry_schema(scene_count: int) -> dict:
 
 def source_fact_ledger_schema() -> dict:
     """Pydantic-generated Expand-mode source-fact ledger array schema."""
-    from planner.story_models import SourceFactModel, _normalize_blueprint_schema  # local import avoids cycle
+    from planner.legacy.story_models import SourceFactModel, _normalize_blueprint_schema  # local import avoids cycle
     schema = SourceFactModel.model_json_schema()
     defs = dict(schema.get("$defs", {}) or {})
-    from planner.story_models import _deref_schema, _strip_schema_noise
+    from planner.legacy.story_models import _deref_schema, _strip_schema_noise
     item = _strip_schema_noise(_deref_schema({k: v for k, v in schema.items() if k != "$defs"}, defs))
     for name in ("category", "certainty"):
         if name in item.get("properties", {}) and isinstance(item["properties"][name].get("enum"), list):
@@ -90,7 +90,7 @@ def source_fact_ledger_schema() -> dict:
 
 def blueprint_json_schema(scene_count: int, *, include_source_fact_ledger: bool = False) -> dict:
     """Generate the vLLM Architect JSON Schema from the Pydantic v2 models."""
-    from planner.story_models import architect_blueprint_json_schema
+    from planner.legacy.story_models import architect_blueprint_json_schema
     return architect_blueprint_json_schema(int(scene_count), include_source_fact_ledger=include_source_fact_ledger)
 
 
@@ -117,7 +117,7 @@ def parse_blueprint_json(raw: str) -> dict | None:
         raise InvalidModelJsonError(f"Story Architect returned malformed JSON ({exc}).") from exc
     if not isinstance(data, dict):
         return None
-    from planner.story_models import ArchitectBlueprintModel
+    from planner.legacy.story_models import ArchitectBlueprintModel
     from planner.qwen_director_runtime import OutputSchemaInvalidError
     from pydantic import ValidationError
     validation_payload = {key: value for key, value in data.items() if key != "continuity_ledger"}

@@ -520,7 +520,7 @@ def verify_planner() -> None:
     authority for character identity and membership. This verifier must check
     the current boundary instead of requiring the retired detector.
     """
-    path = ROOT / "planner/production_planner.py"
+    path = ROOT / "planner/legacy/production_planner.py"
     require_file(path)
 
     source = path.read_text(encoding="utf-8")
@@ -541,7 +541,7 @@ def verify_planner() -> None:
                 f"character inference helper: {forbidden}"
             )
 
-    from planner.production_planner import ProductionPlanner
+    from planner.legacy.production_planner import ProductionPlanner
 
     planner = ProductionPlanner(ROOT)
     story = (
