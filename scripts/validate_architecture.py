@@ -613,16 +613,14 @@ def test_direct_checkpoint_loading_default_and_recovery_telemetry_categories():
             "recovery event details must remain bounded")
 
 
-def test_no_per_scene_qwen_missing_shot_recovery_and_readme_documented():
+def test_no_per_scene_qwen_missing_shot_recovery():
     source = (ROOT / "planner" / "qwen_director_shots.py").read_text(encoding="utf-8")
     _assert("def _recover_missing_scene_shots" not in source
             and "missing_shot_recovery" not in source
             and "per_scene_qwen_recovery_enabled" in source,
             "one-batch shot architecture must not contain per-scene Qwen missing-shot recovery")
-    readme = (ROOT / "README.md").read_text(encoding="utf-8")
-    _assert(len(readme) > 1200 and "validate_director.py" in readme and ".env" in readme
-            and "H3_DIRECTOR_STAGE_LOCAL" in readme and "vlm_qa_required" in readme,
-            "README must document architecture, .env, staging policy, VLM policy and validation")
+    _assert((ROOT / "README.md").read_text(encoding="utf-8").strip() == "# MiniMax H3 Ref2VA",
+            "README.md must remain the original stub")
 
 
 def main():
