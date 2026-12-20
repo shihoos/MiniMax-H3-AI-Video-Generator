@@ -331,22 +331,34 @@ def test_bootstrap_prebuilt_wheel_and_torch_wheelhouse_validation():
         files = {}
         for name in ("torch-2.15.0+cu132-cp312-cp312-linux_x86_64.whl",
                      "torchvision-0.29.2+cu132-cp312-cp312-linux_x86_64.whl",
-                     "torchaudio-2.11.1+cu132-cp312-cp312-linux_x86_64.whl"):
+                     "torchaudio-2.11.1+cu132-cp312-cp312-linux_x86_64.whl",
+                     "filelock-3.20.0-py3-none-any.whl"):
             p = wheelhouse / name
             p.write_bytes(name.encode())
             files[name] = hashlib.sha256(p.read_bytes()).hexdigest()
+        requires = ["torch", "torchvision", "torchaudio", "filelock"]
         (wheelhouse / "torch_wheelhouse_manifest.json").write_text(json.dumps({
-            "schema": 1, "torch_version": "2.15.0", "torch_cuda": "cu132", "files": files,
+            "schema": 1, "torch_version": "2.15.0", "torch_cuda": "cu132",
+            "requires": requires, "files": files,
         }), encoding="utf-8")
         runtime["pytorch"]["wheelhouse_dir"] = str(wheelhouse)
         _assert(bootstrap._torch_wheelhouse_manifest_issues(runtime, wheelhouse) == [],
                 "valid wheelhouse manifest must pass")
         args = bootstrap._torch_wheelhouse_args(runtime)
         _assert(args[:2] == ["--no-index", "--find-links"] and str(wheelhouse) in args,
-                f"complete wheelhouse must yield offline args: {args!r}")
+                f"complete wheelhouse closure must yield offline args: {args!r}")
+        incomplete = dict(files)
+        incomplete.pop("filelock-3.20.0-py3-none-any.whl")
+        (wheelhouse / "torch_wheelhouse_manifest.json").write_text(json.dumps({
+            "schema": 1, "torch_version": "2.15.0", "torch_cuda": "cu132",
+            "requires": requires, "files": incomplete,
+        }), encoding="utf-8")
+        _assert(bootstrap._torch_wheelhouse_manifest_issues(runtime, wheelhouse),
+                "incomplete required dependency closure must be rejected")
         files["torch-2.15.0+cu132-cp312-cp312-linux_x86_64.whl"] = "0" * 64
         (wheelhouse / "torch_wheelhouse_manifest.json").write_text(json.dumps({
-            "schema": 1, "torch_version": "2.15.0", "torch_cuda": "cu132", "files": files,
+            "schema": 1, "torch_version": "2.15.0", "torch_cuda": "cu132",
+            "requires": requires, "files": files,
         }), encoding="utf-8")
         _assert(bootstrap._torch_wheelhouse_manifest_issues(runtime, wheelhouse),
                 "tampered wheelhouse hash must be rejected")
@@ -581,6 +593,11 @@ def test_qa_exceptions_always_produce_explicit_quality_gate_decisions():
     )
     _assert(malformed.available is False and malformed.public_dict()["endpoint_valid"] is False,
             "malformed VLM endpoint must not report available")
+    bad_port = VLMSettings(
+        h3_vlm_enabled=True, h3_vlm_endpoint="http://127.0.0.1:not-a-port", h3_vlm_model="test-model",
+    )
+    _assert(bad_port.available is False and bad_port.public_dict()["endpoint_valid"] is False,
+            "invalid VLM endpoint port must not report available")
     import pipeline.vlm_analyzer as vlm_module
     saved_env = {key: os.environ.get(key) for key in ("H3_VLM_ENABLED", "H3_VLM_ENDPOINT", "H3_VLM_MODEL")}
     try:
@@ -628,10 +645,12 @@ def test_direct_checkpoint_loading_default_and_recovery_telemetry_categories():
     from planner.qwen_director import QwenDirector
     previous_stage = os.environ.pop("H3_DIRECTOR_STAGE_LOCAL", None)
     try:
-        _assert(runtime_module._stage_mode() == "off",
-                "direct checkpoint loading must be the default (H3_DIRECTOR_STAGE_LOCAL unset)")
+        _assert(runtime_module._stage_mode() == "auto",
+                "checkpoint staging must default to auto (stage once on network-backed Kaggle input)")
+        os.environ["H3_DIRECTOR_STAGE_LOCAL"] = "0"
+        _assert(runtime_module._stage_mode() == "off", "explicit direct loading must remain supported")
         os.environ["H3_DIRECTOR_STAGE_LOCAL"] = "1"
-        _assert(runtime_module._stage_mode() == "on", "explicit staging opt-in must be supported")
+        _assert(runtime_module._stage_mode() == "on", "forced staging must be supported")
     finally:
         if previous_stage is None:
             os.environ.pop("H3_DIRECTOR_STAGE_LOCAL", None)

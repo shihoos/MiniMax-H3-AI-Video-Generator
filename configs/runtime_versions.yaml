@@ -43,7 +43,7 @@ director:
   vllm_wheel_build_cuda: cu132
   vllm_install_mode: stable_abi_no_deps
   # Single source of truth for the Director weight loader (bootstrap, preflight, planner and validators
-  # all read this key). lazy = mmap directly from the configured checkpoint path; local staging is explicit opt-in; eager copies whole shards
+  # all read this key). lazy = mmap from the configured checkpoint path; local staging defaults to auto (stage once on network-backed Kaggle input); eager copies whole shards
   # into RAM per TP worker and ran the 33 GB Kaggle host out of memory.
   safetensors_load_strategy: lazy
   # Startup vs generation speed. enforce_eager=true: no torch.compile, CUDA graphs or JIT warmup (shortest

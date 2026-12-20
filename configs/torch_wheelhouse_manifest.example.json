@@ -2,6 +2,10 @@
   "schema": 1,
   "torch_version": "2.15.0",
   "torch_cuda": "cu132",
+  "requires": [
+    "torch", "torchvision", "torchaudio", "filelock", "typing-extensions",
+    "sympy", "networkx", "jinja2", "fsspec", "numpy", "pillow", "triton"
+  ],
   "files": {
     "torch-2.15.0+cu132-cp312-cp312-linux_x86_64.whl": "<sha256>",
     "torchvision-0.29.2+cu132-cp312-cp312-linux_x86_64.whl": "<sha256>",

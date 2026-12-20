@@ -506,8 +506,8 @@ def _validate_director_runtime_source() -> None:
         if marker not in source:
             raise RuntimeError(f"Director runtime source is missing required vLLM Director contract: {marker}")
     # Direct checkpoint loading is the default; local staging is explicit opt-in only.
-    if 'os.getenv("H3_DIRECTOR_STAGE_LOCAL", "0")' not in source:
-        raise RuntimeError("Director direct checkpoint loading must be the default (H3_DIRECTOR_STAGE_LOCAL=0); staging is explicit opt-in.")
+    if 'os.getenv("H3_DIRECTOR_STAGE_LOCAL", "auto")' not in source:
+        raise RuntimeError("Checkpoint staging must default to auto (stage once on network-backed Kaggle input; H3_DIRECTOR_STAGE_LOCAL=0 disables it).")
 
 
 def _validate_single_pass_story_writer(runtime: dict) -> None:

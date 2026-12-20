@@ -235,8 +235,8 @@ def verify_director_runtime_source() -> None:
     for marker in required:
         if marker not in source:
             fail(f"Director runtime source is missing required contract: {marker}")
-    if 'os.getenv("H3_DIRECTOR_STAGE_LOCAL", "0")' not in source:
-        fail("Director direct checkpoint loading must be the default (H3_DIRECTOR_STAGE_LOCAL=0); staging is explicit opt-in")
+    if 'os.getenv("H3_DIRECTOR_STAGE_LOCAL", "auto")' not in source:
+        fail("Checkpoint staging must default to auto (stage once on network-backed Kaggle input; H3_DIRECTOR_STAGE_LOCAL=0 disables it)")
     print("[PASS] Director runtime source")
 
 
@@ -670,6 +670,7 @@ def _extract_embedded_runtime_targets(bootstrap_text: str) -> tuple[str, ...]:
 def verify_bootstrap() -> None:
     bootstrap = ROOT / "kaggle/bootstrap.py"
     require_file(bootstrap)
+    require_file(ROOT / "kaggle/env.py")
     text = bootstrap.read_text(encoding="utf-8")
     for name in ("apply_embedded_h3_runtime_overlay", "verify_runtime_files", "patch_h3_fp16_runtime", "patch_h3_vae_decoder_dtype", "patch_h3_embedding_memory_compatibility"):
         if name not in text:

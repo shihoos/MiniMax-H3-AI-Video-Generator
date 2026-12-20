@@ -280,6 +280,25 @@ def _torch_wheelhouse_dir(runtime: dict) -> Path | None:
     return path if path.is_dir() else None
 
 
+def _normalize_dist_name(value: str) -> str:
+    return re.sub(r"[-_.]+", "-", str(value or "").strip().lower())
+
+
+def _wheel_dist_name(filename: str) -> str:
+    return _normalize_dist_name(str(filename).split("-", 1)[0])
+
+
+def _requirement_dist_name(requirement: str) -> str:
+    text = str(requirement or "").strip()
+    if not text:
+        return ""
+    try:
+        from packaging.requirements import Requirement
+        return _normalize_dist_name(Requirement(text).name)
+    except Exception:
+        return _normalize_dist_name(re.split(r"[\s<>=!~;\[]", text, maxsplit=1)[0])
+
+
 def _torch_wheelhouse_manifest_issues(runtime: dict, directory: Path) -> list[str]:
     issues: list[str] = []
     manifest_path = directory / "torch_wheelhouse_manifest.json"
@@ -313,6 +332,19 @@ def _torch_wheelhouse_manifest_issues(runtime: dict, directory: Path) -> list[st
         actual = _sha256_file(wheel)
         if actual != str(expected_hash or "").strip().lower():
             issues.append(f"sha256 mismatch for {filename}")
+    # Offline --no-index use is only safe when the manifest declares and contains
+    # the complete dependency closure, not merely the three primary Torch wheels.
+    requires = manifest.get("requires")
+    if not isinstance(requires, list) or not requires:
+        issues.append("manifest requires the complete dependency closure as a non-empty 'requires' list")
+        return issues
+    provided = {_wheel_dist_name(str(name)) for name in files}
+    for requirement in requires:
+        dist = _requirement_dist_name(str(requirement))
+        if not dist:
+            issues.append(f"invalid wheelhouse requirement: {requirement!r}")
+        elif dist not in provided:
+            issues.append(f"wheelhouse closure missing dependency wheel: {dist}")
     return issues
 
 

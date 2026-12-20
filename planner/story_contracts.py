@@ -556,6 +556,24 @@ def build_plan(
         canonical_scenes = sorted(derived_on_screen.get(cid, []))
         record["on_screen_scenes"] = canonical_scenes
         record["scenes"] = canonical_scenes
+        # Physical appearance contexts are another representation of scene-level
+        # presence; derive them from the canonical scenes too. Non-physical
+        # contexts (flashback/recording/hologram/memory/remote_voice) remain
+        # Qwen-authored and are preserved.
+        existing_appearances = [
+            dict(entry) for entry in (record.get("appearances", ()) or ())
+            if isinstance(entry, Mapping)
+        ]
+        non_physical = [
+            entry for entry in existing_appearances
+            if str(entry.get("context", "") or "").strip().casefold() != "physical"
+        ]
+        physical = [
+            {"scene": number, "context": "physical"} for number in canonical_scenes
+        ]
+        record["appearances"] = physical + sorted(
+            non_physical, key=lambda entry: (int(entry.get("scene", 0) or 0), str(entry.get("context", "")))
+        )
         record["metadata"] = cast_metadata(record)
     declared_raw = _clean(data.get("protagonist"))
     declared_member = resolve_cast_member(data, declared_raw) if declared_raw else None
@@ -1013,11 +1031,7 @@ def validate_blueprint_state_contract(blueprint: StoryPlan, expected_scenes: int
         elif isinstance(death_scene, int):
             add(f"CAST character {name!r} fate_status={fate_status!r} must have death_scene=null", "character_fate", characters=(cid,), fields_=("death_scene",))
 
-        on_screen_scenes = list(
-            item.get("authored_on_screen_scenes", item.get("on_screen_scenes", ()))
-            or item.get("scenes", ())
-            or ()
-        )
+        on_screen_scenes = list(item.get("on_screen_scenes", ()) or item.get("scenes", ()) or ())
         if not on_screen_scenes:
             add(f"CAST character {name!r} has no planned on-screen scenes", "cast_no_scenes", characters=(cid,), hard=False)
         if any(not isinstance(v, int) or isinstance(v, bool) or not 1 <= v <= expected_scenes for v in on_screen_scenes):
@@ -1400,7 +1414,7 @@ def validate_blueprint_state_contract(blueprint: StoryPlan, expected_scenes: int
         cid = str(item.get("character_id", "") or "").strip()
         name = str(item.get("name", "") or "").strip()
         planned = {
-            int(v) for v in (item.get("authored_on_screen_scenes", item.get("on_screen_scenes", ())) or ())
+            int(v) for v in (item.get("on_screen_scenes", ()) or ())
             if isinstance(v, int) and not isinstance(v, bool)
         }
         for number in range(1, expected_scenes + 1):

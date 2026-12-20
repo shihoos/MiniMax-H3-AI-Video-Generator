@@ -1874,8 +1874,12 @@ def test_scene_boundaries_are_derived_and_wording_differences_are_not_findings()
             "resolve_scenes must preserve the authored on-screen presence list")
     forgetful_plan = build_plan(forgetful, N, STORY_PLAN_BEAT_MIN_WORDS)
     findings = validate_blueprint_state_contract(forgetful_plan, N)
-    _assert(any("absent from ON_SCREEN_PRESENT" in str(item) for item in findings),
-            f"the cast on-screen lease and scene presence must agree bidirectionally by ID: {findings!r}")
+    _assert(not any("CAST appearance for" in str(item) and "absent from ON_SCREEN_PRESENT" in str(item)
+                    for item in findings),
+            f"scene-level presence is authoritative; CAST index must be derived, not independently required: {findings!r}")
+    canonical_cast = {item["character_id"]: item for item in forgetful_plan.cast}
+    _assert(4 not in canonical_cast["char_001"]["on_screen_scenes"],
+            "canonical CAST on_screen_scenes must exclude a scene with empty scene-level presence")
 
 
 
@@ -3475,8 +3479,8 @@ def test_story_contract_regressions_found_by_audit():
     issues = validate_blueprint_state_contract(
         build_plan(no_presence, DIRECTOR_STORY_SCENES, STORY_PLAN_BEAT_MIN_WORDS), DIRECTOR_STORY_SCENES
     )
-    _assert(any("CAST appearance for 'Lieutenant Ines Vale' (char_001) is absent from ON_SCREEN_PRESENT" in str(i) for i in issues),
-            f"a cast on-screen scene missing from scene presence must fail structurally: {issues!r}")
+    _assert(not any("CAST appearance for 'Lieutenant Ines Vale' (char_001) is absent from ON_SCREEN_PRESENT" in str(i) for i in issues),
+            f"canonical CAST presence must be derived from the scene-level truth instead of independently failing: {issues!r}")
 
     two = copy.deepcopy(data)
     two["cast"].append({
@@ -3489,11 +3493,13 @@ def test_story_contract_regressions_found_by_audit():
     two["scenes"][1]["exit_present_ids"].append("char_002")
     two["cast"][1]["on_screen_scenes"] = [3]
     two["cast"][1]["appearances"] = [{"scene": 3, "context": "physical"}]
-    issues = validate_blueprint_state_contract(
-        build_plan(two, DIRECTOR_STORY_SCENES, STORY_PLAN_BEAT_MIN_WORDS), DIRECTOR_STORY_SCENES
-    )
-    _assert(any("on_screen_scenes omits it" in str(i) for i in issues),
-            f"scene presence outside the cast scene list must fail by character_id: {issues!r}")
+    two_plan = build_plan(two, DIRECTOR_STORY_SCENES, STORY_PLAN_BEAT_MIN_WORDS)
+    issues = validate_blueprint_state_contract(two_plan, DIRECTOR_STORY_SCENES)
+    _assert(not any("on_screen_scenes omits it" in str(i) for i in issues),
+            f"derived CAST scene presence must follow scene-level truth instead of the authored duplicate: {issues!r}")
+    two_cast = {item["character_id"]: item for item in two_plan.cast}
+    _assert(list(two_cast["char_002"]["on_screen_scenes"]) == [2],
+            "derived CAST scenes must reflect the authoritative scene-level presence")
 
     paragraphs = _story_contract_fixture_prose().split("\n\n")
     for index in (1, 3):

@@ -89,12 +89,12 @@ def _h3_probe_host(host: str, port: int, timeout: float = 0.25) -> bool:
         return False
 
 
-# Direct checkpoint loading from the configured mount is the default architecture.
-# H3_V6_PARALLEL_STAGING is an explicit startup-speed opt-in (H3_DIRECTOR_STAGE_LOCAL=1 or auto):
-# when enabled on Kaggle's network-backed mount, copy the checkpoint once with parallel ranged reads
-# and load from local disk. It is never enabled implicitly.
+# One-time checkpoint staging is the default startup policy: when Kaggle's input is
+# network-backed, copy each checkpoint once with parallel ranged reads, validate the
+# manifest, and reuse the local copy. H3_DIRECTOR_STAGE_LOCAL=0 explicitly disables
+# staging (direct mount loading); =1 forces staging even on local storage.
 def _stage_mode() -> str:
-    value = os.getenv("H3_DIRECTOR_STAGE_LOCAL", "0").strip().lower()
+    value = os.getenv("H3_DIRECTOR_STAGE_LOCAL", "auto").strip().lower()
     if value in {"1", "true", "yes", "on"}:
         return "on"
     if value in {"0", "false", "no", "off"}:
@@ -453,8 +453,8 @@ class QwenDirectorRuntimeMixin:
         """Return a local copy of a /kaggle/input checkpoint (copied once with parallel ranged reads and reused).
 
         Falls back to the original path when staging is off, not needed, impossible (space), or fails.
-        Direct loading is the default (H3_DIRECTOR_STAGE_LOCAL=0); =1 or auto explicitly opts into local staging.
-        Scratch is /kaggle/tmp or /tmp.
+        Auto is the default (stage once on network-backed Kaggle input, then reuse);
+        H3_DIRECTOR_STAGE_LOCAL=0 disables staging, =1 forces it. Scratch is /kaggle/tmp or /tmp.
         """
         global _STAGE_RESERVED_BYTES
         source_path = Path(source_path).expanduser()

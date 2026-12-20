@@ -95,10 +95,16 @@ class QwenDirectorRepairMixin:
         }
         for problem in problems:
             code = self._finding_code(problem)
-            if code in {"state_event", "object_custody"} and not self._finding_event_ids(problem):
-                # No stable event ID means no safe scene/event repair target.
+            if code in {"state_event", "object_custody"}:
+                # State-event findings are repaired through their stable event/entity
+                # IDs; they do not require a scene-record rewrite. This avoids asking
+                # Qwen for unrelated scene objects when only the event ledger is wrong.
                 continue
             direct = self._finding_scenes(problem, total)
+            # Fate findings with stable event IDs are repaired through the state-event
+            # ledger and CAST records; they do not require rewriting a scene object.
+            if code == "character_fate" and self._finding_event_ids(problem):
+                direct = []
             affected.update(direct)
             if code in {"character_fate", "cast_presence", "appearance_context"}:
                 for character_id in self._finding_characters(problem):
@@ -246,6 +252,7 @@ class QwenDirectorRepairMixin:
                 "type": "array",
                 "minItems": len(scene_numbers),
                 "maxItems": min(int(DIRECTOR_STORY_SCENES), len(scene_numbers) + max(0, int(extra_scenes))),
+                "uniqueItems": True,
                 "items": scene,
             },
         }
@@ -592,6 +599,7 @@ class QwenDirectorRepairMixin:
                 "Change only the listed scenes, plot fields, character IDs, state events and setup/payoff records.",
                 "Never add, remove or replace a character_id; a canonical name change must keep the same character_id and retain the previous name in aliases.",
                 "All scene presence fields contain only Qwen-authored character_id values.",
+                "Return exactly one scene object for every value in affected_scene_numbers; never omit or duplicate one, even when a field would remain unchanged.",
                 "All on_screen_scenes must exactly match scenes whose appearances include a physical context and whose on_screen_character_ids include the character_id.",
                 "death_scene must be null unless fate_status is dead/terminated/destroyed.",
                 "For each listed new_entity_ids entry absent from entity_registry, return a complete Qwen-authored entity_registry record with that exact entity_id, canonical_name/aliases matching the display entity/actor used by its state events, grounded classification and evidence unless the state event is corrected to a valid existing registry reference.",
