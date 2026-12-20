@@ -185,7 +185,6 @@ class StoryboardReferenceBuilder:
         panel_h = (available_h - max(0, rows - 1) * self.GAP) // max(1, rows)
 
         character_payloads = [c for c in characters if isinstance(c, dict)]
-        char_by_name = EntityResolver.character_identity_index(character_payloads)
         panels = []
         for index, shot in enumerate(shots):
             col = index % columns

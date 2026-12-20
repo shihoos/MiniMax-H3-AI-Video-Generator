@@ -1,7 +1,7 @@
-"""Plain-string text helpers. No regex module is used anywhere in this project."""
+"""Plain-string text helpers shared by the production planner and compiler."""
 from __future__ import annotations
 
-from typing import Any, Iterable
+from typing import Any
 
 
 def as_text(value: Any) -> str:
@@ -415,7 +415,6 @@ def find_screenplay_label_spans(
     for line in value.split("\n"):
         line_end = line_start + len(line)
         raw = line
-        stripped = raw.strip()
         leading = len(raw) - len(raw.lstrip(" \t"))
         trailing = len(raw) - len(raw.rstrip(" \t"))
         content_start = line_start + leading

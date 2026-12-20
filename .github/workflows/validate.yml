@@ -38,7 +38,9 @@ jobs:
         with:
           python-version: ${{ matrix.python-version }}
           cache: pip
-          cache-dependency-path: requirements.txt
+          cache-dependency-path: |
+            requirements.txt
+            requirements-dev.txt
 
       - name: Install system validation dependencies
         run: |
@@ -50,12 +52,15 @@ jobs:
       - name: Install validation dependencies
         run: |
           python -m pip install --upgrade pip
-          python -m pip install -r requirements.txt
-          python -m pip install ruff pyright
+          python -m pip install -r requirements-dev.txt
 
       - name: Verify installed dependency consistency
         run: |
           python -m pip check
+
+      - name: Validate workflow YAML
+        run: |
+          python scripts/validate_workflow_yaml.py
 
       - name: Verify required dependencies
         run: |
@@ -202,14 +207,11 @@ jobs:
           PY
 
       - name: Runtime install contract
-        run: |
-          python scripts/validate_runtime_contract.py
-
         env:
           H3_DIRECTOR_ENABLED: "0"
           H3_GRADIO_SHARE: "0"
         run: |
-          python scripts/validate_director.py
+          python scripts/validate_runtime_contract.py
 
       - name: Production continuity validation
         env:

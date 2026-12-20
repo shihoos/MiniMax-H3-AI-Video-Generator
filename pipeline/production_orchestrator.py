@@ -20,7 +20,6 @@ from planner.config import (
     DELIVERY_FPS,
     DELIVERY_HEIGHT,
     DELIVERY_WIDTH,
-    H3_VLM_REFERENCE_ANALYSIS,
     H3_FPS,
     H3_FRAMES_PER_SHOT,
     H3_HEIGHT,

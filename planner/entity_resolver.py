@@ -2,12 +2,12 @@ from __future__ import annotations
 
 
 class EntityResolver:
-    """Exact-only identity resolver over a Qwen-authored character roster.
+    """Exact-only identity resolver over a provider-authored canonical character roster.
 
     Identity binding accepts only:
-      1. an exact Qwen-authored ``character_id``;
+      1. an exact canonical provider-authored ``character_id``;
       2. an exact canonical name;
-      3. an exact explicit Qwen-authored alias.
+      3. an exact explicit provider-authored alias.
 
     One global identity namespace is built for the whole roster. If any surface
     (ID, canonical name or alias) maps to more than one identity, the surface is

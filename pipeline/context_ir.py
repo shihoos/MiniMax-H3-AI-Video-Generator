@@ -8,7 +8,7 @@ import json
 import re
 
 from planner.entity_resolver import EntityResolver
-from schemas.dialogue import is_remote_delivery, normalize_delivery
+from schemas.dialogue import is_remote_delivery
 
 
 class H3ContextIRCompiler:
@@ -130,7 +130,7 @@ class H3ContextIRCompiler:
                 *(item.get("semantic_aliases", []) or []),
                 *(((item.get("identity_profile") or {}).get("semantic_aliases") or [])),
             ):
-                normalized = EntityResolver.normalize(field)
+                normalized = EntityResolver.normalize(str(field or ""))
                 if normalized:
                     keys.add(normalized)
         keys.discard("")

@@ -42,7 +42,6 @@ from planner.config import (
     DELIVERY_WIDTH,
     H3_MAX_REFERENCE_IMAGES,
     H3_QA_ENABLED,
-    H3_VLM_ENABLED,
     H3_VLM_QA_REQUIRED,
     H3_VLM_VISUAL_QA,
     PROFILE_BASE,
@@ -953,9 +952,7 @@ class ProductionRunner:
                     .prepare_next_shot(
                         previous_video,
                         scene_id,
-                        previous_shot[
-                            "shot_id"
-                        ],
+                        str((previous_shot or {}).get("shot_id", "")),
                     )
                 )
 
@@ -1019,7 +1016,7 @@ class ProductionRunner:
                     "role": "previous_shot_last_frame",
                     "label": (
                         f"Exact final frame of previous shot "
-                        f"{previous_shot['shot_id']}; use for temporal and visual continuity."
+                        f"{(previous_shot or {}).get('shot_id', '')}; use for temporal and visual continuity."
                     ),
                     "priority": 100,
                 }

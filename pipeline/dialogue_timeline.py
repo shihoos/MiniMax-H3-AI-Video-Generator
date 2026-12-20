@@ -1,6 +1,5 @@
 from __future__ import annotations
 
-import hashlib
 import math
 import re
 from typing import Any
@@ -51,7 +50,8 @@ class DialogueTimeline:
         self.characters = list(characters or [])
         self.duration_provider = duration_provider or ExplicitOrWPMDurationProvider()
         identity_index = EntityResolver.character_identity_index(self.characters)
-        by_key = identity_index.get("by_key", {})
+        raw_by_key = identity_index.get("by_key")
+        by_key = raw_by_key if isinstance(raw_by_key, dict) else {}
         self._by_name = {
             key: item for key, item in by_key.items() if isinstance(item, dict)
         }
@@ -342,7 +342,6 @@ class DialogueTimeline:
 
         for index, raw in enumerate(raw_events, start=1):
             delivery = normalize_delivery(raw.get("delivery", "in_person"))
-            remote_delivery = is_remote_delivery(delivery)
             speaker_ref = str(raw.get("speaker_id", "") or "").strip()
             if not speaker_ref:
                 raise ValueError(f"{shot.get('shot_id', '')}: dialogue event is missing a stable Qwen speaker_id.")

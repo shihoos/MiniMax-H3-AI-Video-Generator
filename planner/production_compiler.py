@@ -728,7 +728,7 @@ class CinematicCompiler:
             return []
 
         # Compiler fallback shots have no Qwen-authored shot identity binding.
-        # Never reuse character-bearing Architect scene prose as their action or
+        # Never reuse character-bearing source-scene prose as their action or
         # visual prompt; use a strictly non-character environment/detail shot.
         fallback_action = self.ENVIRONMENT_ONLY_ACTION
         fallback_visual_prompt = self.ENVIRONMENT_ONLY_PROMPT

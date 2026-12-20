@@ -768,7 +768,6 @@ def _probe_director_venv(runtime: dict, env_dir: Path) -> bool:
         f"assert tokenizers.__version__ == {tokenizers_version!r}; "
         "assert 'safetensors_load_strategy' in inspect.signature(LoadConfig).parameters; "
         "assert Qwen3Config.__name__ == 'Qwen3Config'; "
-        "assert 'eagle3' in str(inspect.signature(SpeculativeConfig)); "
         "assert torch.cuda.is_available() and torch.cuda.device_count() == " + str(tp_size) + "; "
         "assert all(torch.cuda.get_device_capability(i) == (7, 5) for i in range(torch.cuda.device_count())); "
         "print('Director runtime probe: PASS')"
@@ -1852,7 +1851,7 @@ print("H3_VLLM_REQUIREMENTS=" + json.dumps(out))
 def install_director_runtime(
     runtime: dict,
 ) -> None:
-    """Install isolated vLLM + EAGLE-3 Director runtime without mutating H3 Torch."""
+    """Install the isolated local-Qwen vLLM runtime without mutating H3 Torch."""
     inventory = load_yaml(MODEL_MANIFEST)
     inventory_policy = dict(inventory.get("policy", {}) or {})
     if inventory_policy.get("allow_director_qwen") is not True:
@@ -1916,40 +1915,6 @@ def install_director_runtime(
         ("config.json", "model.safetensors.index.json", "model-00001-of-00002.safetensors", "model-00002-of-00002.safetensors", "tokenizer.json"),
         "Qwen3-14B-AWQ",
     )
-    speculative_method = str(director.get("speculative_method", "") or "").strip().lower()
-    speculative_tokens = int(director.get("speculative_tokens", 0) or 0)
-    spec_path = None
-    if speculative_method == "eagle3" and speculative_tokens > 0:
-        spec_path = resolve_checkpoint(
-            os.getenv("H3_DIRECTOR_VLLM_SPECULATIVE_MODEL_PATH", str(director.get("speculative_model_path", "")).strip()),
-            ("config.json",),
-            "Qwen3-14B EAGLE-3 speculator",
-            require_weights=True,
-        )
-        configured_speculator = str(director.get("speculative_model_path", "")).strip()
-        if configured_speculator != "/kaggle/input/eagle-3":
-            raise RuntimeError(
-                "runtime_versions.yaml director.speculative_model_path must be /kaggle/input/eagle-3 "
-                "when EAGLE-3 is enabled."
-            )
-        try:
-            spec_config = yaml.safe_load((spec_path / "config.json").read_text(encoding="utf-8")) or {}
-        except Exception as exc:
-            raise RuntimeError(f"Unable to read EAGLE-3 speculator config: {spec_path / 'config.json'}") from exc
-        spec_meta = spec_config.get("speculators_config", {}) or {}
-        verifier = spec_meta.get("verifier", {}) or {}
-        if str(spec_meta.get("algorithm", "")).strip().lower() != speculative_method:
-            raise RuntimeError(
-                "Configured speculator algorithm does not match runtime_versions.yaml "
-                f"director.speculative_method={speculative_method!r}."
-            )
-        if str(verifier.get("name_or_path", "")).strip() != "Qwen/Qwen3-14B":
-            raise RuntimeError("Configured EAGLE-3 speculator is not paired with Qwen/Qwen3-14B.")
-    elif speculative_method not in {"", "eagle3"}:
-        raise RuntimeError("runtime_versions.yaml director.speculative_method must be empty or eagle3.")
-    elif speculative_method == "eagle3" and speculative_tokens <= 0:
-        raise RuntimeError("director.speculative_tokens must be positive when EAGLE-3 is enabled.")
-
     vllm_version = str(director.get("vllm_version", "") or "").strip()
     wrapt_version = str(runtime["python"]["wrapt_version"]).strip()
     director_python = tuple(int(value) for value in str(runtime.get("python", {}).get("kaggle", "3.12")).split(".")[:2])
@@ -1989,7 +1954,6 @@ def install_director_runtime(
     print("INSTALLING QWEN DIRECTOR RUNTIME")
     print("=" * 80)
     print("[DIRECTOR]", f"model={model_path}")
-    print("[DIRECTOR]", f"speculator={spec_path or 'disabled'}")
     print("[DIRECTOR]", f"backend=vllm version={vllm_version}")
     print("[DIRECTOR]", f"isolated_env={env_dir}")
     uv = shutil.which("uv")
@@ -2116,7 +2080,6 @@ def install_director_runtime(
                 "print('Transformers version:', transformers.__version__); "
                 "print('tokenizers version:', tokenizers.__version__); "
                 "print('Qwen3 config import: PASS', Qwen3Config.__name__); "
-                "print('EAGLE-3 supported:', 'eagle3' in str(inspect.signature(SpeculativeConfig))); "
                 f"assert torch.__version__ == {expected_director_torch!r}; "
                 f"assert torch.version.cuda == {expected_director_cuda!r}; "
                 "import torchvision; "
@@ -2180,10 +2143,6 @@ def install_director_runtime(
         raise RuntimeError("Director runtime did not import the pinned Transformers Qwen3 config.")
     if "vLLM Stable ABI compiled CUDA op: PASS" not in verification.stdout:
         raise RuntimeError("Director runtime did not run a vLLM Stable ABI CUDA kernel on the project torch.")
-    if speculative_method == "eagle3" and speculative_tokens > 0 and "EAGLE-3 supported: True" not in verification.stdout:
-        raise RuntimeError(
-            f"Director runtime verification did not confirm speculative method {speculative_method!r}."
-        )
     observed_gpu_count = None
     for line in verification.stdout.splitlines():
         if line.startswith("GPU count:"):
@@ -2197,10 +2156,7 @@ def install_director_runtime(
             "Qwen Director GPU topology mismatch: "
             f"observed={observed_gpu_count}, configured tensor_parallel_size={tensor_parallel_size}."
         )
-    if spec_path is not None:
-        print("[DIRECTOR] EAGLE-3 speculator ready:", spec_path)
-    else:
-        print("[DIRECTOR] EAGLE-3 disabled; standard Qwen decoding is active.")
+    print("[DIRECTOR] standard Qwen decoding is active.")
 def install_storyboard_runtime(
     runtime: dict,
 ) -> None:

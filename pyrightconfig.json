@@ -9,7 +9,12 @@
     "kaggle/env.py",
     "planner/settings.py",
     "execution/media_process.py",
-    "ui/storyboard_services.py"
+    "ui/storyboard_services.py",
+    "pipeline/production_orchestrator.py",
+    "pipeline/context_ir.py",
+    "pipeline/dialogue_timeline.py",
+    "execution/production_runner.py",
+    "kaggle/preflight_h3.py"
   ],
   "exclude": [
     "diagnostics",

@@ -316,23 +316,6 @@ DIRECTOR_VLLM_MAX_NUM_SEQS = int(
     )
 )
 
-# EAGLE-3 speculative decoding is optional. The default is standard Qwen decoding;
-# set these values only after benchmarking on the target hardware.
-_director_speculative_method = str(RUNTIME["director"].get("speculative_method", "") or "").strip().lower()
-if _director_speculative_method not in {"", "eagle3"}:
-    raise RuntimeError("director.speculative_method must be empty or eagle3.")
-DIRECTOR_VLLM_SPECULATIVE_METHOD = str(
-    os.getenv("H3_DIRECTOR_VLLM_SPECULATIVE_METHOD", _director_speculative_method)
-).strip().lower()
-_speculator_value = os.getenv(
-    "H3_DIRECTOR_VLLM_SPECULATIVE_MODEL_PATH",
-    str(RUNTIME["director"].get("speculative_model_path", "") or ""),
-).strip()
-DIRECTOR_VLLM_SPECULATIVE_MODEL_PATH = Path(_speculator_value).expanduser() if _speculator_value else Path("")
-DIRECTOR_VLLM_SPECULATIVE_TOKENS = int(
-    os.getenv("H3_DIRECTOR_VLLM_SPECULATIVE_TOKENS", str(RUNTIME["director"].get("speculative_tokens", 0) or 0))
-)
-
 _director_generation_config = str(RUNTIME["director"].get("generation_config", "") or "").strip()
 if not _director_generation_config:
     raise RuntimeError("runtime_versions.yaml director.generation_config is required.")
@@ -434,13 +417,6 @@ STORAGE_KEEP_WORKER_LOGS = _resolve_bool_env(
 STORAGE_KEEP_CONCAT_FILE = _resolve_bool_env(
     "H3_KEEP_CONCAT_FILE",
     _storage_cfg.get("keep_concat_file", False),
-)
-
-# Explicit override is opt-in so a production run cannot silently switch to an
-# unrelated EAGLE-3 checkpoint while the repository is pinned to /kaggle/input/eagle-3.
-DIRECTOR_VLLM_ALLOW_SPECULATIVE_MODEL_OVERRIDE = _resolve_bool_env(
-    "H3_DIRECTOR_VLLM_ALLOW_SPECULATIVE_MODEL_OVERRIDE",
-    False,
 )
 
 # Story topology and length constants are defined above from runtime_versions.yaml.

@@ -1288,10 +1288,6 @@ def validate_director_runtime_manifest() -> None:
         float(director.get("gpu_memory_utilization", 0.0)) > 0.0,
         "Director gpu_memory_utilization must be positive.",
     )
-    require(
-        str(director.get("speculative_method", "")).strip().lower() in {"", "eagle3"},
-        "Director speculative_method must be empty or eagle3.",
-    )
 
     inventory = yaml.safe_load(
         inventory_path.read_text(encoding="utf-8")
@@ -1829,6 +1825,8 @@ def check_parallel_safe_contract() -> None:
 def main() -> None:
 
     validate_files()
+    from scripts.validate_workflow_yaml import main as validate_workflow_yaml
+    validate_workflow_yaml()
     validate_dependency_manifests()
     validate_examples()
     validate_python()

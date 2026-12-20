@@ -69,7 +69,7 @@ policy:
 
   # Director runtime metadata lives in the top-level director_model block.
   # The local story-conversion model is an optional runtime asset, not an
-  # additional ComfyUI production model. EAGLE-3 is not required.
+  # additional ComfyUI production model.
 
   # No additional Qwen model is required.
   # The existing H3 Qwen3-VL checkpoint remains the

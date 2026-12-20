@@ -550,44 +550,6 @@ class ProductionController:
             f"{plan.get('delivery_fps', 24)} FPS"
             f"{visual_language_text}"
         )
-        qwen_metrics = plan.get("_qwen_story_metrics", {}) or {}
-        if qwen_metrics:
-            usage = qwen_metrics.get("qwen_usage", {}) or {}
-            policy = qwen_metrics.get("generation_policy", {}) or {}
-            timings = qwen_metrics.get("stage_timings", {}) or {}
-            if int(policy.get("author_calls", 0) or 0) == 0 and qwen_metrics.get("status") == "failed":
-                author_summary = f"Not started · {policy.get('author_revision_limit', 0)} conditional revision allowed"
-            else:
-                author_summary = (
-                    f"{policy.get('author_calls', 0)} requests · {policy.get('author_draft_calls', 0)} draft calls · "
-                    f"{policy.get('author_revision_cycles', 0)} revision cycles "
-                    f"({policy.get('author_revision_limit', 0)} allowed)"
-                )
-            summary += (
-                "\n\n### QWEN DIRECTOR TELEMETRY\n\n"
-                f"**Run:** `{qwen_metrics.get('run_id', 'unknown')}` · **Status:** `{qwen_metrics.get('status', 'unknown')}`\n\n"
-                f"**Story words:** {qwen_metrics.get('final_word_count') or 'not reported'} · "
-                f"**Model requests:** {usage.get('model_requests', 0)} · "
-                f"**Tokens:** {usage.get('total_tokens', 0):,} "
-                f"({usage.get('prompt_tokens', 0):,} prompt / {usage.get('completion_tokens', 0):,} completion)\n\n"
-                f"**Architect:** {policy.get('architect_calls', 0)} requests · "
-                f"{policy.get('architect_revision_cycles', 0)} revision cycles · "
-                f"{policy.get('architect_patch_calls', 0)} patch calls\n\n"
-                f"**Author:** {author_summary}\n\n"
-                f"**Stage time:** Architect {timings.get('architect_seconds', 0)}s · "
-                f"Author {timings.get('author_seconds', 0)}s · "
-                f"Character extraction {timings.get('character_extraction_seconds', 0)}s · "
-                f"Shot planning {timings.get('shot_planning_seconds', 0)}s · "
-                f"Total {timings.get('total_wall_seconds', qwen_metrics.get('wall_elapsed_seconds', 0))}s\n\n"
-                f"**Retries:** {usage.get('infrastructure_retries', 0)} · "
-                f"**Cache hits:** {usage.get('cache_hits', 0)} · "
-                f"**Deterministic recoveries:** {usage.get('deterministic_recoveries', 0)}"
-            )
-            if qwen_metrics.get("quality_errors"):
-                summary += "\n\n**Remaining quality issues**\n" + "\n".join(
-                    f"- {item}" for item in qwen_metrics.get("quality_errors", [])
-                )
-
         approval = (
             plan.get(
                 "approval",
@@ -666,7 +628,7 @@ class ProductionController:
             )
         if mode == "local_qwen" and not story:
             return (
-                "### ERROR\nPlease write a completed story or premise.",
+                "### ERROR\nPlease paste a completed story; local Qwen converts it and does not expand premises into stories.",
                 "", "", "", "", None, "", self._draft_choices(), {},
             )
 
@@ -810,7 +772,7 @@ class ProductionController:
         except Exception as exc:
 
             traceback.print_exc()
-            qwen_metrics = {}
+            provider_metrics = {}
 
             details = (
                 f"{type(exc).__name__}: {exc}\n\n"
@@ -828,7 +790,7 @@ class ProductionController:
                 None,
                 "",
                 self._draft_choices(),
-                qwen_metrics,
+                provider_metrics,
             )
 
         finally:
@@ -1719,7 +1681,7 @@ def build_app(
                     with gr.Accordion("Shots & Director Plan", open=True):
                         shots = gr.Markdown()
                     with gr.Accordion("Provider Diagnostics", open=False):
-                        qwen_metrics_panel = gr.JSON(label="Run metrics and actionable findings")
+                        provider_metrics_panel = gr.JSON(label="Run metrics and actionable findings")
                     with gr.Row():
                         shot_selector = gr.Dropdown(label="Selected Shot", choices=[], value=None, interactive=True)
                         shot_refresh = gr.Button("Load Shot Details")
@@ -1781,7 +1743,7 @@ def build_app(
 
             session_plan_path = gr.Textbox(value="", visible=False, interactive=False)
 
-            generation_outputs = [status, characters, scenes, shots, result_status, final_video, session_plan_path, saved_draft, qwen_metrics_panel]
+            generation_outputs = [status, characters, scenes, shots, result_status, final_video, session_plan_path, saved_draft, provider_metrics_panel]
 
             generate.click(fn=generate_storyboard_ui, inputs=[story, mode, resume_id, instruction, production_json], outputs=generation_outputs)
             regenerate.click(fn=regenerate_storyboard_ui, inputs=[story, mode, resume_id, instruction, production_json], outputs=generation_outputs)

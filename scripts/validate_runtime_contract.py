@@ -472,9 +472,6 @@ def _validate_runtime_configuration_contract(runtime: dict) -> None:
         raise RuntimeError("Kaggle runtime Python must be 3.12.")
     if director.get("tensor_parallel_size") != 2 or director.get("gpu_memory_utilization") != 0.82 or director.get("max_num_seqs") != 1:
         raise RuntimeError("Director TP=2, GPU memory=0.82 (torch 2.15/cu132 start-up overhead), max_num_seqs=1 must be preserved.")
-    speculative_method = str(director.get("speculative_method", "") or "").strip().lower()
-    if speculative_method not in {"", "eagle3"}:
-        raise RuntimeError("Director speculative_method must be empty or eagle3.")
     if director.get("context") != 10240 or director.get("story_max_tokens") != 6500:
         raise RuntimeError("Director context/story global ceilings must be preserved.")
     production = dict(runtime.get("production", {}) or {})
@@ -665,15 +662,6 @@ def main() -> int:
         raise RuntimeError("Director tensor_parallel_size must be positive in runtime_versions.yaml.")
     if not str(director.get("vllm_env_dir", "") or "").strip():
         raise RuntimeError("Director vllm_env_dir is required in runtime_versions.yaml.")
-    speculative_method = str(director.get("speculative_method", "") or "").strip().lower()
-    if speculative_method not in {"", "eagle3"}:
-        raise RuntimeError("Director speculative_method must be empty or eagle3 in runtime_versions.yaml.")
-    if speculative_method == "eagle3":
-        speculative_model_path = str(director.get("speculative_model_path", "") or "").strip()
-        if not speculative_model_path:
-            raise RuntimeError("EAGLE-3 requires director.speculative_model_path when enabled.")
-        if int(director.get("speculative_tokens", 0) or 0) <= 0:
-            raise RuntimeError("EAGLE-3 requires positive director.speculative_tokens.")
     if not str(director.get("generation_config", "") or "").strip():
         raise RuntimeError("Director generation_config is required in runtime_versions.yaml.")
     comfy = runtime.get("comfyui", {})

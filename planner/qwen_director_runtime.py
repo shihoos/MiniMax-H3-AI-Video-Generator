@@ -42,15 +42,11 @@ from planner.config import (
     DIRECTOR_VLLM_ENV_DIR,
     DIRECTOR_VLLM_MAX_NUM_SEQS,
     DIRECTOR_VLLM_ENABLE_PREFIX_CACHING,
-    DIRECTOR_VLLM_SPECULATIVE_METHOD,
-    DIRECTOR_VLLM_SPECULATIVE_MODEL_PATH,
-    DIRECTOR_VLLM_SPECULATIVE_TOKENS,
     DIRECTOR_VLLM_GENERATION_CONFIG,
     DIRECTOR_VLLM_SAFETENSORS_LOAD_STRATEGY,
     DIRECTOR_VLLM_ENFORCE_EAGER,
     DIRECTOR_VLLM_JIT_WARMUP,
     DIRECTOR_VLLM_VERSION,
-    DIRECTOR_VLLM_ALLOW_SPECULATIVE_MODEL_OVERRIDE,
     director_enabled,
 )
 
@@ -230,17 +226,6 @@ class RequestTimeoutError(QwenDirectorError):
 
     code = "REQUEST_TIMEOUT"
 
-
-class SemanticContractRejectedError(QwenDirectorError):
-    """The returned story/plan violated a hard structural or semantic contract."""
-
-    code = "SEMANTIC_CONTRACT_REJECTED"
-
-
-class SemanticAuditIncompleteError(QwenDirectorError):
-    """The mandatory semantic audit could not establish complete coverage."""
-
-    code = "SEMANTIC_AUDIT_INCOMPLETE"
 
 # Pin the Director sampling stream at the request layer as well as the server layer.
 # This removes run-to-run RNG-state drift while preserving the existing temperature/top-p profile.
@@ -896,9 +881,6 @@ class QwenDirectorRuntimeMixin:
                 "tensor_parallel": int(DIRECTOR_VLLM_TENSOR_PARALLEL_SIZE),
                 "max_model_len": int(DIRECTOR_VLLM_MAX_MODEL_LEN),
                 "seed": int(DIRECTOR_VLLM_SEED if seed is None else seed),
-                "speculative_method": str(DIRECTOR_VLLM_SPECULATIVE_METHOD),
-                "speculative_model_path": str(DIRECTOR_VLLM_SPECULATIVE_MODEL_PATH),
-                "speculative_tokens": int(DIRECTOR_VLLM_SPECULATIVE_TOKENS),
             },
             ensure_ascii=False,
             sort_keys=True,
@@ -1024,189 +1006,8 @@ class QwenDirectorRuntimeMixin:
             f"{DIRECTOR_MODEL_ENV} to its directory."
         )
 
-    def _find_speculator_model(self) -> Path:
-        """Resolve the pinned local Qwen3-14B EAGLE-3 speculator checkpoint."""
-        explicit = os.getenv("H3_DIRECTOR_VLLM_SPECULATIVE_MODEL_PATH", "").strip()
-        if explicit and not DIRECTOR_VLLM_ALLOW_SPECULATIVE_MODEL_OVERRIDE:
-            raise RuntimeError(
-                "H3_DIRECTOR_VLLM_SPECULATIVE_MODEL_PATH is set, but speculative-model "
-                "overrides are disabled. Set H3_DIRECTOR_VLLM_ALLOW_SPECULATIVE_MODEL_OVERRIDE=1 "
-                "only for a deliberate non-production checkpoint override."
-            )
-        configured = (
-            Path(explicit).expanduser()
-            if explicit and DIRECTOR_VLLM_ALLOW_SPECULATIVE_MODEL_OVERRIDE
-            else DIRECTOR_VLLM_SPECULATIVE_MODEL_PATH
-        )
-
-        candidates = [configured]
-
-        if DIRECTOR_KAGGLE_INPUT_ROOT.is_dir():
-            try:
-                candidates.extend(
-                    p
-                    for p in DIRECTOR_KAGGLE_INPUT_ROOT.rglob(
-                        configured.name
-                    )
-                    if p.is_dir()
-                )
-            except OSError:
-                pass
-
-        if DIRECTOR_VLLM_SPECULATIVE_METHOD != "eagle3" or DIRECTOR_VLLM_SPECULATIVE_TOKENS <= 0:
-            raise RuntimeError("EAGLE-3 speculative decoding is disabled; standard Qwen decoding is active.")
-
-        if not DIRECTOR_VLLM_ALLOW_SPECULATIVE_MODEL_OVERRIDE and str(DIRECTOR_VLLM_SPECULATIVE_MODEL_PATH) not in {"", "/kaggle/input/eagle-3"}:
-            raise RuntimeError(
-                "runtime_versions.yaml director.speculative_model_path must be /kaggle/input/eagle-3 "
-                "for the locked Eagle-3 Kaggle dataset."
-            )
-
-        for candidate in candidates:
-            candidate = Path(candidate)
-            config_path = candidate / "config.json"
-            if not (candidate.is_dir() and config_path.is_file()):
-                continue
-            try:
-                config = json.loads(config_path.read_text(encoding="utf-8"))
-            except Exception as exc:
-                raise RuntimeError(f"Invalid Eagle-3 speculator config: {config_path}") from exc
-
-            spec = config.get("speculators_config", {}) or {}
-            verifier = spec.get("verifier", {}) or {}
-            if str(spec.get("algorithm", "")).strip().lower() != DIRECTOR_VLLM_SPECULATIVE_METHOD:
-                continue
-            if str(verifier.get("name_or_path", "")).strip() != "Qwen/Qwen3-14B":
-                continue
-
-            index_files = list(candidate.glob("*.index.json"))
-            if index_files:
-                for index_path in index_files:
-                    try:
-                        index = json.loads(index_path.read_text(encoding="utf-8"))
-                    except Exception as exc:
-                        raise RuntimeError(
-                            f"Invalid EAGLE-3 model index: {index_path}"
-                        ) from exc
-                    weight_map = index.get("weight_map") if isinstance(index, dict) else None
-                    if not isinstance(weight_map, dict) or not weight_map:
-                        raise RuntimeError(
-                            f"EAGLE-3 model index has no usable weight_map: {index_path}"
-                        )
-                    missing = sorted(
-                        {
-                            str(name)
-                            for name in weight_map.values()
-                            if not (candidate / str(name)).is_file()
-                        }
-                    )
-                    if missing:
-                        raise RuntimeError(
-                            "EAGLE-3 checkpoint is incomplete; missing indexed weight files: "
-                            + ", ".join(missing)
-                        )
-                return candidate.resolve()
-
-            if any(any(candidate.glob(pattern)) for pattern in ("*.safetensors", "*.bin", "*.pt", "*.pth")):
-                return candidate.resolve()
-
-            raise RuntimeError(
-                f"EAGLE-3 checkpoint has config.json but no model weight files: {candidate}"
-            )
-
-        raise FileNotFoundError(
-            "Qwen3-14B EAGLE-3 speculator checkpoint was not found. "
-            "Expected Kaggle dataset path: /kaggle/input/eagle-3. "
-            f"Resolved configuration path: {configured}."
-        )
-
-    @property
-    def model_path(
-        self,
-    ) -> Path | None:
-        return self._model_path
-
-    @property
-    def available(
-        self,
-    ) -> bool:
-        return bool(
-            director_enabled()
-            and self._model_path is not None
-            and self._model_path.is_dir()
-            and (self._model_path / "model.safetensors.index.json").is_file()
-        )
-
-    def _vllm_base_url(self) -> str:
-        return os.getenv(
-            "H3_DIRECTOR_VLLM_BASE_URL",
-            f"http://{DIRECTOR_VLLM_HOST}:{DIRECTOR_VLLM_PORT}/v1",
-        ).rstrip("/")
-
-    def _vllm_model_name(self) -> str:
-        return os.getenv(
-            "H3_DIRECTOR_VLLM_MODEL_NAME",
-            self._model_path.name if self._model_path is not None else "Qwen3-14B-AWQ",
-        )
-
-    @staticmethod
-    def _checkpoint_shard_summary(checkpoint: Path) -> dict:
-        """Return shard sizes from the index without opening multi-GB weight files."""
-        checkpoint = Path(checkpoint).expanduser().resolve()
-        files: set[str] = set()
-        for index_path in sorted(checkpoint.glob("*.index.json")):
-            try:
-                index = json.loads(index_path.read_text(encoding="utf-8"))
-                weight_map = index.get("weight_map", {}) if isinstance(index, dict) else {}
-                if isinstance(weight_map, dict):
-                    files.update(str(name) for name in weight_map.values())
-            except Exception as exc:
-                raise RuntimeError(f"Invalid checkpoint shard index: {index_path}: {exc}") from exc
-        if not files:
-            for pattern in ("*.safetensors", "*.bin", "*.pt", "*.pth"):
-                files.update(path.name for path in checkpoint.glob(pattern) if path.is_file())
-        sizes = []
-        for name in sorted(files):
-            path = (checkpoint / name).resolve()
-            if not path.is_relative_to(checkpoint):
-                raise RuntimeError(f"Checkpoint index references a path outside its dataset directory: {name!r}")
-            if not path.is_file():
-                raise FileNotFoundError(f"Checkpoint index references a missing shard: {path}")
-            sizes.append((name, int(path.stat().st_size)))
-        largest_name, largest_bytes = max(sizes, key=lambda item: item[1], default=(None, 0))
-        return {
-            "directory": str(checkpoint),
-            "shard_count": len(sizes),
-            "total_shard_bytes": sum(size for _, size in sizes),
-            "largest_shard_name": largest_name,
-            "largest_shard_bytes": largest_bytes,
-        }
-
-    @staticmethod
-    def _container_available_memory() -> int:
-        """Free RAM as the container sees it: the smaller of psutil's host figure and the cgroup limit minus usage.
-
-        The host-wide figure alone is misleading on Kaggle (seen 5.78 GiB and 29.9 GiB in different sessions) and ignores
-        the notebook kernel's own memory. Page cache counts as used here, which errs on the safe side.
-        """
-        import psutil
-        available = int(psutil.virtual_memory().available)
-        for limit_file, usage_file in (
-            ("/sys/fs/cgroup/memory.max", "/sys/fs/cgroup/memory.current"),
-            ("/sys/fs/cgroup/memory/memory.limit_in_bytes", "/sys/fs/cgroup/memory/memory.usage_in_bytes"),
-        ):
-            try:
-                raw = Path(limit_file).read_text().strip()
-                if raw == "max" or int(raw) >= 1 << 60:
-                    continue
-                available = min(available, int(raw) - int(Path(usage_file).read_text().strip()))
-                break
-            except Exception:
-                continue
-        return max(0, available)
-
     @classmethod
-    def _resolve_safetensors_strategy(cls, qwen_path: Path, eagle_path: Path | None = None) -> str:
+    def _resolve_safetensors_strategy(cls, qwen_path: Path) -> str:
         """Pick the safetensors loader.
 
         - Local disk (the staged copy): always lazy (mmap). Eager makes each tensor-parallel worker pull its whole shard into
@@ -1217,14 +1018,12 @@ class QwenDirectorRuntimeMixin:
         configured = DIRECTOR_VLLM_SAFETENSORS_LOAD_STRATEGY
         if configured != "eager" or os.getenv("H3_DIRECTOR_VLLM_SAFETENSORS_LOAD_STRATEGY", "").strip():
             return configured
-        paths = [qwen_path] + ([eagle_path] if eagle_path is not None else [])
-        if not any(str(p).startswith("/kaggle/input/") for p in paths):
+        if not str(qwen_path).startswith("/kaggle/input/"):
             print("[QWEN] safetensors_load_strategy=lazy (checkpoints are on local disk; eager would only add RAM pressure)", flush=True)
             return "lazy"
         try:
             shard = max(
                 cls._checkpoint_shard_summary(qwen_path)["largest_shard_bytes"],
-                cls._checkpoint_shard_summary(eagle_path)["largest_shard_bytes"] if eagle_path is not None else 0,
             )
             director = __import__("planner.config", fromlist=["RUNTIME"]).RUNTIME["director"]
             factor = float(director.get("eager_ram_safety_factor", 1.25))
@@ -1507,47 +1306,15 @@ class QwenDirectorRuntimeMixin:
                 )
 
             try:
-                # Stage the Qwen checkpoint. EAGLE-3 is optional and disabled by default.
-                with ThreadPoolExecutor(max_workers=2, thread_name_prefix="h3-stage") as _stage_pool:
+                # Stage the local Qwen checkpoint once on network-backed Kaggle input.
+                with ThreadPoolExecutor(max_workers=1, thread_name_prefix="h3-stage") as _stage_pool:
                     _qwen_future = _stage_pool.submit(
                         self._stage_to_local_scratch, self._model_path, "Qwen3-14B-AWQ"
                     )
-                    speculator_model = None
-                    _spec_future = None
-                    if DIRECTOR_VLLM_SPECULATIVE_METHOD == "eagle3" and DIRECTOR_VLLM_SPECULATIVE_TOKENS > 0:
-                        _speculator_source = self._find_speculator_model()
-                        _spec_future = _stage_pool.submit(
-                            self._stage_to_local_scratch, _speculator_source, "Qwen3-14B EAGLE-3 speculator"
-                        )
                     self._model_path = _qwen_future.result()
-                    if _spec_future is not None:
-                        speculator_model = _spec_future.result()
             except Exception:
                 session.close()
                 raise
-
-            speculative_config = None
-            if DIRECTOR_VLLM_SPECULATIVE_METHOD == "eagle3" and DIRECTOR_VLLM_SPECULATIVE_TOKENS > 0:
-                eagle_enforce_eager_value = os.getenv(
-                    "H3_DIRECTOR_VLLM_EAGLE_ENFORCE_EAGER",
-                    "1",
-                ).strip().lower()
-                if eagle_enforce_eager_value not in {
-                    "0", "1", "false", "true", "no", "yes", "off", "on"
-                }:
-                    session.close()
-                    raise RuntimeError(
-                        "H3_DIRECTOR_VLLM_EAGLE_ENFORCE_EAGER must be a boolean environment value."
-                    )
-                eagle_enforce_eager = eagle_enforce_eager_value in {
-                    "1", "true", "yes", "on"
-                }
-                speculative_config = json.dumps({
-                    "model": str(speculator_model),
-                    "method": DIRECTOR_VLLM_SPECULATIVE_METHOD,
-                    "num_speculative_tokens": DIRECTOR_VLLM_SPECULATIVE_TOKENS,
-                    "enforce_eager": eagle_enforce_eager,
-                }, separators=(",", ":"))
 
             max_batched_tokens = os.getenv("H3_DIRECTOR_VLLM_MAX_NUM_BATCHED_TOKENS", "10240").strip()
 
@@ -1595,8 +1362,6 @@ class QwenDirectorRuntimeMixin:
                 "64",
                 "--no-enable-extensible-kv-cache",
             ]
-            if speculative_config is not None:
-                command += ["--speculative-config", speculative_config]
             if DIRECTOR_VLLM_ENABLE_PREFIX_CACHING:
                 command.append("--enable-prefix-caching")
 
@@ -1606,7 +1371,7 @@ class QwenDirectorRuntimeMixin:
             elif not DIRECTOR_VLLM_JIT_WARMUP:
                 command.extend(["--kernel-config", json.dumps({"enable_jit_warmup": False}, separators=(",", ":"))])
 
-            safetensors_strategy = self._resolve_safetensors_strategy(self._model_path, speculator_model)
+            safetensors_strategy = self._resolve_safetensors_strategy(self._model_path)
             self._effective_safetensors_strategy = safetensors_strategy
             command.extend([
                 "--safetensors-load-strategy",
@@ -1730,7 +1495,6 @@ class QwenDirectorRuntimeMixin:
                 f"cache_root={cache_path or 'default(/root/.cache/vllm)'}",
                 f"startup_plan={'1' if startup_plan_value in {'1', 'true', 'yes', 'on'} else '0'}",
                 f"enforce_eager={enforce_eager_base_val in {'1', 'true', 'yes', 'on'}}",
-                f"eagle_enforce_eager={eagle_enforce_eager}",
                 f"max_batched_tokens={max_batched_tokens}",
                 f"cudagraph_capture_sizes={capture_sizes if cudagraph_capture_sizes else 'auto'}",
                 f"kv_cache_memory_bytes={kv_cache_memory_bytes or 'auto'}",
@@ -2260,7 +2024,6 @@ class QwenDirectorRuntimeMixin:
         if creative:
             # Qwen recommends 1.5 for quantized checkpoints but notes a language-mixing
             # tradeoff at higher values. Keep the model-card default configurable and
-            # inspect real output traces before tuning it; architect calls stay unpenalized.
             payload["presence_penalty"] = float(DIRECTOR_STORY_PRESENCE_PENALTY)
         if int(min_tokens or 0) > 0:
             payload["min_tokens"] = int(min_tokens)
@@ -2286,7 +2049,6 @@ class QwenDirectorRuntimeMixin:
             ) from exc
         # Deliberately do not retry a rejected completion with weakened sampling.
         # The pinned vLLM 0.35 API supports top_k, min_p and presence_penalty;
-        # a compatibility retry would silently change the author's sampling
         # contract and make a supposedly single-pass story issue two requests.
         if response.status_code >= 400:
             body = response.text[:4000]
@@ -2880,9 +2642,6 @@ def prestage_director_checkpoints() -> None:
         qwen_path = mixin._find_model(None)
         with ThreadPoolExecutor(max_workers=1, thread_name_prefix="h3-prestage") as pool:
             pool.submit(mixin._stage_to_local_scratch, qwen_path, "Qwen3-14B-AWQ").result()
-            if DIRECTOR_VLLM_SPECULATIVE_METHOD == "eagle3" and DIRECTOR_VLLM_SPECULATIVE_TOKENS > 0:
-                speculator_path = mixin._find_speculator_model(None)
-                pool.submit(mixin._stage_to_local_scratch, speculator_path, "Qwen3-14B EAGLE-3 speculator").result()
         # Flush the freshly written pages now so the Director's weight loading never competes with writeback.
         os.sync()
     except Exception as exc:
@@ -2942,8 +2701,6 @@ class LocalQwenClient(QwenDirectorRuntimeMixin):
             "qwen_repair_events": 0,
             "recovery_warnings": 0,
             "recovery_events": [],
-            "architect_revision_cycles": 0,
-            "author_revision_cycles": 0,
         }
 
     def set_progress_callback(self, callback=None) -> None:
