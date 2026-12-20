@@ -102,6 +102,9 @@ jobs:
         run: |
           python scripts/validate_reference_wiring.py
 
+      - name: Simplified story modes
+        run: python scripts/validate_story_modes.py
+
       - name: Typed architecture contracts
         run: python scripts/validate_architecture.py
 

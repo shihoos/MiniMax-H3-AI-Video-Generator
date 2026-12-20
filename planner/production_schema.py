@@ -1,0 +1,217 @@
+"""Canonical production-plan JSON shared by every input mode.
+
+The schema is the boundary between story providers (Groq/local Qwen/manual JSON)
+and the existing H3 renderer. It intentionally contains no story-generation
+workflow, critic, semantic repair or duplicate blueprint hierarchy.
+"""
+from __future__ import annotations
+
+import json
+from enum import Enum
+from typing import Any
+
+from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
+
+PRODUCTION_SCHEMA_VERSION = "1.0"
+PRODUCTION_SCENE_COUNT = 12
+PRODUCTION_SHOTS_PER_SCENE = 3
+PRODUCTION_SHOT_COUNT = PRODUCTION_SCENE_COUNT * PRODUCTION_SHOTS_PER_SCENE
+
+
+class DeliveryType(str, Enum):
+    IN_PERSON = "in_person"
+    REMOTE = "remote"
+
+
+class ProductionModel(BaseModel):
+    model_config = ConfigDict(extra="forbid", validate_assignment=True)
+
+    @classmethod
+    def json_schema_for_vllm(cls) -> dict[str, Any]:
+        """Return a provider-compatible schema (no vLLM-unsupported keywords)."""
+        schema = cls.model_json_schema()
+
+        def clean(node: Any) -> Any:
+            if isinstance(node, dict):
+                for unsupported in ("uniqueItems",):
+                    node.pop(unsupported, None)
+                for key, value in list(node.items()):
+                    clean(value)
+            elif isinstance(node, list):
+                for item in node:
+                    clean(item)
+            return node
+
+        return clean(schema)
+
+
+class ProductionCharacter(ProductionModel):
+    character_id: str = Field(min_length=1)
+    name: str = Field(min_length=1)
+    aliases: list[str] = Field(default_factory=list)
+    description: str = ""
+    role: str = ""
+    appearance: dict[str, Any] = Field(default_factory=dict)
+    clothing: dict[str, Any] = Field(default_factory=dict)
+    distinctive_features: list[str] = Field(default_factory=list)
+    continuity_rules: list[str] = Field(default_factory=list)
+    reference_paths: list[str] = Field(default_factory=list)
+
+    @field_validator("character_id", "name")
+    @classmethod
+    def strip_identity(cls, value: str) -> str:
+        value = str(value).strip()
+        if not value:
+            raise ValueError("character identity fields must not be empty")
+        return value
+
+
+class ProductionScene(ProductionModel):
+    scene_id: str = Field(min_length=1)
+    scene_number: int = Field(ge=1, le=PRODUCTION_SCENE_COUNT)
+    location: str = ""
+    time_of_day: str = ""
+    description: str = ""
+    character_ids: list[str] = Field(default_factory=list)
+    continuity_notes: str = ""
+    atmosphere: str = ""
+    mood: str = ""
+    environment_details: list[str] = Field(default_factory=list)
+    key_props: list[str] = Field(default_factory=list)
+
+
+class ProductionDialogue(ProductionModel):
+    dialogue_id: str = ""
+    source_dialogue_id: str = ""
+    speaker_id: str = Field(min_length=1)
+    speaker: str = ""
+    text: str = Field(min_length=1)
+    delivery: DeliveryType = DeliveryType.IN_PERSON
+    start_seconds: float | None = None
+    end_seconds: float | None = None
+
+
+class ProductionShot(ProductionModel):
+    shot_id: str = Field(min_length=1)
+    scene_id: str = Field(min_length=1)
+    shot_number: int = Field(ge=1, le=PRODUCTION_SHOTS_PER_SCENE)
+    character_ids: list[str] = Field(default_factory=list)
+    action_character_ids: list[str] = Field(default_factory=list)
+    action: str = ""
+    camera_shot: str = ""
+    camera_angle: str = ""
+    camera_movement: str = ""
+    lens_and_depth_of_field: str = ""
+    composition_notes: str = ""
+    lighting: str = ""
+    color_temperature: str = ""
+    mood: str = ""
+    visual_prompt: str = ""
+    dialogue_events: list[ProductionDialogue] = Field(default_factory=list)
+    continuity_notes: str = ""
+    continuity_start_state: dict[str, Any] = Field(default_factory=dict)
+    continuity_end_state: dict[str, Any] = Field(default_factory=dict)
+    duration_seconds: float = 5.875
+    location: str = ""
+    negative_prompt: str = ""
+    overall_soundscape: str = ""
+    non_diegetic_music: str = ""
+
+    @model_validator(mode="after")
+    def action_subjects_match(self):
+        if list(self.character_ids) != list(self.action_character_ids):
+            raise ValueError(
+                "action_character_ids must equal character_ids; use [] for strictly environment/object shots"
+            )
+        return self
+
+
+class ProductionPlan(ProductionModel):
+    schema_version: str = PRODUCTION_SCHEMA_VERSION
+    title: str = ""
+    story: str = ""
+    characters: list[ProductionCharacter] = Field(default_factory=list)
+    scenes: list[ProductionScene] = Field(default_factory=list)
+    shots: list[ProductionShot] = Field(default_factory=list)
+
+    @model_validator(mode="after")
+    def validate_production_graph(self):
+        character_ids = [item.character_id for item in self.characters]
+        if len(character_ids) != len(set(character_ids)):
+            raise ValueError("character_ids must be unique")
+        known_characters = set(character_ids)
+        scene_ids = [item.scene_id for item in self.scenes]
+        if len(scene_ids) != len(set(scene_ids)):
+            raise ValueError("scene_ids must be unique")
+        shot_ids = [item.shot_id for item in self.shots]
+        if len(shot_ids) != len(set(shot_ids)):
+            raise ValueError("shot_ids must be unique")
+        if len(self.scenes) != PRODUCTION_SCENE_COUNT:
+            raise ValueError(f"production plan must contain exactly {PRODUCTION_SCENE_COUNT} scenes")
+        if len(self.shots) != PRODUCTION_SHOT_COUNT:
+            raise ValueError(f"production plan must contain exactly {PRODUCTION_SHOT_COUNT} shots")
+        scene_order = [item.scene_number for item in self.scenes]
+        if sorted(scene_order) != list(range(1, PRODUCTION_SCENE_COUNT + 1)):
+            raise ValueError("scene_number values must be exactly 1..12")
+        known_scenes = set(scene_ids)
+        for scene in self.scenes:
+            unknown = [cid for cid in scene.character_ids if cid not in known_characters]
+            if unknown:
+                raise ValueError(f"scene {scene.scene_id} references unknown character_ids {unknown}")
+        per_scene: dict[str, set[int]] = {sid: set() for sid in scene_ids}
+        for shot in self.shots:
+            if shot.scene_id not in known_scenes:
+                raise ValueError(f"shot {shot.shot_id} references unknown scene_id {shot.scene_id}")
+            unknown = [cid for cid in shot.character_ids if cid not in known_characters]
+            if unknown:
+                raise ValueError(f"shot {shot.shot_id} references unknown character_ids {unknown}")
+            for event in shot.dialogue_events:
+                if event.speaker_id not in known_characters:
+                    raise ValueError(
+                        f"shot {shot.shot_id} dialogue speaker_id {event.speaker_id!r} is not a known character"
+                    )
+            if shot.shot_number in per_scene[shot.scene_id]:
+                raise ValueError(f"scene {shot.scene_id} repeats shot_number {shot.shot_number}")
+            per_scene[shot.scene_id].add(shot.shot_number)
+        for scene_id, numbers in per_scene.items():
+            if numbers != {1, 2, 3}:
+                raise ValueError(f"scene {scene_id} must have shot_number values 1,2,3")
+        return self
+
+    def to_runtime_plan(self) -> dict[str, Any]:
+        """Convert the canonical production JSON to the existing H3 runtime shape."""
+        payload = self.model_dump(mode="python")
+        payload["characters"] = [
+            {
+                **dict(character),
+                "character_id": character["character_id"],
+                "name": character["name"],
+                "aliases": list(character.get("aliases", []) or []),
+            }
+            for character in payload["characters"]
+        ]
+        for scene in payload["scenes"]:
+            scene.setdefault("characters", [])
+        for shot in payload["shots"]:
+            shot.setdefault("characters", [])
+            shot.setdefault("dialogue_events", [])
+        payload["production_schema_version"] = self.schema_version
+        payload["story"] = self.story
+        return payload
+
+
+def parse_production_json(raw: str | bytes) -> ProductionPlan:
+    """Parse and validate pasted/provided production JSON."""
+    if isinstance(raw, bytes):
+        raw = raw.decode("utf-8")
+    try:
+        data = json.loads(str(raw))
+    except json.JSONDecodeError as exc:
+        raise ValueError(f"Production JSON is not valid JSON: {exc}") from exc
+    if not isinstance(data, dict):
+        raise ValueError("Production JSON root must be an object.")
+    return ProductionPlan.model_validate(data)
+
+
+def production_json_schema() -> dict[str, Any]:
+    return ProductionPlan.json_schema_for_vllm()

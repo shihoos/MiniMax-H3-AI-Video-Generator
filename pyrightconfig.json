@@ -1,5 +1,11 @@
 {
   "include": [
+    "planner/production_schema.py",
+    "planner/story_director.py",
+    "planner/groq_provider.py",
+    "planner/production_compiler.py",
+    "ui/storyboard_modes.py",
+    "scripts/validate_story_modes.py",
     "kaggle/env.py",
     "planner/story_models.py",
     "planner/findings.py",

@@ -1,0 +1,139 @@
+"""Groq provider for story generation and story-to-production conversion."""
+from __future__ import annotations
+
+import json
+import re
+from typing import Any, Callable
+
+import requests
+
+from planner.production_schema import ProductionPlan
+from planner.settings import get_groq_settings
+
+
+class GroqProvider:
+    """OpenAI-compatible Groq client; no separate planning architecture."""
+
+    def __init__(self) -> None:
+        settings = get_groq_settings()
+        self.api_key = (
+            settings.groq_api_key.get_secret_value()
+            if settings.groq_api_key is not None else ""
+        )
+        self.model = str(settings.groq_model or "").strip()
+        self.base_url = str(settings.groq_base_url or "").strip().rstrip("/")
+        self.timeout = float(settings.groq_timeout)
+        self.configuration_warning = ""
+        if not self.api_key:
+            self.configuration_warning = "GROQ_API_KEY is not configured; Groq story generation and conversion are unavailable."
+        elif not self.model:
+            self.configuration_warning = "GROQ_MODEL is not configured; Groq story generation and conversion are unavailable."
+
+    @property
+    def available(self) -> bool:
+        return bool(self.api_key and self.model and self.base_url)
+
+    def _post(self, messages: list[dict[str, str]], *, response_format: dict[str, Any] | None = None,
+              max_tokens: int = 4096, temperature: float = 0.7) -> str:
+        if not self.available:
+            raise RuntimeError(self.configuration_warning or "Groq is not configured.")
+        payload: dict[str, Any] = {
+            "model": self.model,
+            "messages": messages,
+            "temperature": float(temperature),
+            "max_tokens": int(max_tokens),
+        }
+        if response_format is not None:
+            payload["response_format"] = response_format
+        response = requests.post(
+            f"{self.base_url}/chat/completions",
+            headers={
+                "Authorization": f"Bearer {self.api_key}",
+                "Content-Type": "application/json",
+            },
+            json=payload,
+            timeout=self.timeout,
+        )
+        if response.status_code >= 400:
+            raise RuntimeError(f"Groq request failed with HTTP {response.status_code}: {response.text[:2000]}")
+        try:
+            data = response.json()
+            return str(data["choices"][0]["message"]["content"] or "")
+        except (ValueError, KeyError, IndexError, TypeError) as exc:
+            raise RuntimeError("Groq returned an unexpected completion response.") from exc
+
+    def generate_story(
+        self,
+        instruction: str,
+        *,
+        target_words: int = 1920,
+        min_words: int = 1400,
+        progress_callback: Callable[[str, str], None] | None = None,
+    ) -> str:
+        if callable(progress_callback):
+            progress_callback("Groq story", "generating complete story")
+        system = (
+            "You are a professional screenwriter. Write one complete cinematic short story in prose. "
+            f"Target {int(target_words)} words; never return fewer than {int(min_words)} words. "
+            "Return only the finished story, with no outline, notes, title or markdown. Keep a clear causal "
+            "plot, developed scenes and a complete resolution."
+        )
+        text = self._post(
+            [{"role": "system", "content": system}, {"role": "user", "content": str(instruction)}],
+            max_tokens=5000,
+            temperature=0.75,
+        ).strip()
+        if len(re.findall(r"\S+", text)) < int(min_words):
+            raise RuntimeError(
+                f"Groq story is below the {int(min_words)}-word minimum; no story repair loop is used."
+            )
+        return text
+
+    def _chat_json(
+        self,
+        system_prompt: str,
+        user_prompt: str,
+        *,
+        response_schema: dict[str, Any] | None = None,
+        call_name: str = "groq_json",
+        max_completion: int = 5400,
+        **kwargs: Any,
+    ) -> dict[str, Any]:
+        schema_text = ""
+        if response_schema is not None:
+            schema_text = "\nReturn only a JSON object matching this schema:\n" + json.dumps(
+                response_schema, ensure_ascii=False, separators=(",", ":")
+            )
+        content = self._post(
+            [
+                {"role": "system", "content": str(system_prompt) + schema_text},
+                {"role": "user", "content": str(user_prompt)},
+            ],
+            response_format={"type": "json_object"},
+            max_tokens=int(max_completion),
+            temperature=float(kwargs.get("temperature", 0.2)),
+        ).strip()
+        content = re.sub(r"^```(?:json)?\s*", "", content, flags=re.IGNORECASE)
+        content = re.sub(r"\s*```$", "", content).strip()
+        try:
+            parsed = json.loads(content)
+        except json.JSONDecodeError as exc:
+            raise RuntimeError(f"Groq {call_name} returned invalid JSON: {exc}") from exc
+        if not isinstance(parsed, dict):
+            raise RuntimeError(f"Groq {call_name} must return a JSON object.")
+        return parsed
+
+    def convert_story(
+        self,
+        story: str,
+        *,
+        title: str = "",
+        progress_callback: Callable[[str, str], None] | None = None,
+    ) -> ProductionPlan:
+        from planner.story_director import StoryDirector
+
+        if callable(progress_callback):
+            progress_callback("Groq conversion", "building production JSON")
+        return StoryDirector(backend=self).convert_story(
+            story, title=title, progress_callback=progress_callback,
+        )

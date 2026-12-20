@@ -44,6 +44,10 @@ REQUIRED_FILES = [
     # --------------------------------------------------------
 
     "planner/config.py",
+    "planner/production_schema.py",
+    "planner/story_director.py",
+    "planner/groq_provider.py",
+    "planner/production_compiler.py",
     "planner/production_planner.py",
     "planner/qwen_director.py",
     "planner/qwen_director_runtime.py",

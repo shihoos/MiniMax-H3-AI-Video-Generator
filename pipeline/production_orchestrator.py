@@ -1773,6 +1773,24 @@ class ProductionOrchestrator:
             f"Director critique failed closed after {max_attempts} bounded attempt(s): {last_error}"
         ) from last_error
 
+    def create_production_plan_from_json(
+        self,
+        production,
+        *,
+        production_id: str = "",
+        progress_callback=None,
+    ) -> dict:
+        """Accept a prepared production JSON plan without Qwen enrichment or critic."""
+        from planner.production_compiler import compile_production_plan
+        if callable(progress_callback):
+            progress_callback("Preparing production", "compiling canonical JSON")
+        plan = compile_production_plan(production)
+        resolved_id = str(production_id or plan.get("title") or "production_json").strip()
+        plan["production_id"] = self._resolve_production_id({"production_id": resolved_id})
+        plan["approval"] = dict(plan.get("approval", {}) or {})
+        plan["approval"].setdefault("status", "draft")
+        return plan
+
     def create_production_plan(
         self,
         mode: str,

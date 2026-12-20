@@ -167,6 +167,29 @@ class VLMSettings(BaseEnvSettings):
         }
 
 
+class GroqSettings(BaseEnvSettings):
+    groq_api_key: SecretStr | None = None
+    groq_model: str = "llama-3.3-70b-versatile"
+    groq_base_url: str = "https://api.groq.com/openai/v1"
+    groq_timeout: float = Field(default=120.0, ge=5.0)
+
+    @property
+    def available(self) -> bool:
+        return bool(
+            self.groq_api_key is not None
+            and self.groq_api_key.get_secret_value().strip()
+            and self.groq_model.strip()
+            and self.groq_base_url.strip().startswith(("http://", "https://"))
+        )
+
+    def public_dict(self) -> dict[str, Any]:
+        return {
+            "available": self.available,
+            "model_configured": bool(self.groq_model.strip()),
+            "api_key_configured": self.groq_api_key is not None,
+        }
+
+
 class ComfyUISettings(BaseEnvSettings):
     h3_comfyui_url: str = "http://127.0.0.1:8188"
     h3_comfyui_startup_timeout_seconds: float = Field(default=300.0, gt=0)
@@ -182,6 +205,7 @@ class Settings(BaseModel):
     app: AppEnvSettings = Field(default_factory=AppEnvSettings)
     director: DirectorEnvSettings = Field(default_factory=DirectorEnvSettings)
     vlm: VLMSettings = Field(default_factory=VLMSettings)
+    groq: GroqSettings = Field(default_factory=GroqSettings)
     comfyui: ComfyUISettings = Field(default_factory=ComfyUISettings)
 
 
@@ -195,6 +219,10 @@ def get_vlm_settings() -> VLMSettings:
 
 def get_director_env_settings() -> DirectorEnvSettings:
     return get_settings().director
+
+
+def get_groq_settings() -> GroqSettings:
+    return get_settings().groq
 
 
 def get_comfyui_settings() -> ComfyUISettings:
