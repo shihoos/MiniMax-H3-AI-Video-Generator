@@ -500,10 +500,12 @@ def build_plan(
 ) -> StoryPlan:
     """Normalise the Qwen-authored JSON into the canonical plan without semantic inference.
 
-    Presence, on-screen scene lists, fate status, death scene and appearance contexts are
-    copied from Qwen's typed records. Cross-record contradictions are reported by
-    ``validate_blueprint_state_contract`` for bounded repair; this function never derives
-    character identity, scene membership or fate from names or prose.
+    Scene-level physical presence is authoritative. CAST ``on_screen_scenes`` and
+    physical ``appearances`` are mechanically derived from those scene IDs; the original
+    Qwen-authored reverse list is retained only for migration diagnostics. Fate status and
+    non-physical appearance contexts remain Qwen-authored. Cross-record contradictions are
+    reported by ``validate_blueprint_state_contract`` for bounded repair; this function
+    never infers character identity, scene membership or fate from names or prose.
     """
     scenes = resolve_scenes(data)
     if len(scenes) != scene_count:

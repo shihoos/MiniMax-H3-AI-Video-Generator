@@ -328,14 +328,21 @@ def test_bootstrap_prebuilt_wheel_and_torch_wheelhouse_validation():
                 "wrong wheel hash must reject prebuilt wheel")
         wheelhouse = root / "wheelhouse"
         wheelhouse.mkdir()
+        import zipfile
         files = {}
+        def make_wheel(name: str) -> None:
+            p = wheelhouse / name
+            with zipfile.ZipFile(p, "w") as archive:
+                archive.writestr(
+                    f"{name.split('-')[0]}-1.dist-info/METADATA",
+                    "Metadata-Version: 2.1\nName: " + name.split("-")[0] + "\nVersion: 1\n",
+                )
+            files[name] = hashlib.sha256(p.read_bytes()).hexdigest()
         for name in ("torch-2.15.0+cu132-cp312-cp312-linux_x86_64.whl",
                      "torchvision-0.29.2+cu132-cp312-cp312-linux_x86_64.whl",
                      "torchaudio-2.11.1+cu132-cp312-cp312-linux_x86_64.whl",
                      "filelock-3.20.0-py3-none-any.whl"):
-            p = wheelhouse / name
-            p.write_bytes(name.encode())
-            files[name] = hashlib.sha256(p.read_bytes()).hexdigest()
+            make_wheel(name)
         requires = ["torch", "torchvision", "torchaudio", "filelock"]
         (wheelhouse / "torch_wheelhouse_manifest.json").write_text(json.dumps({
             "schema": 1, "torch_version": "2.15.0", "torch_cuda": "cu132",
@@ -598,6 +605,11 @@ def test_qa_exceptions_always_produce_explicit_quality_gate_decisions():
     )
     _assert(bad_port.available is False and bad_port.public_dict()["endpoint_valid"] is False,
             "invalid VLM endpoint port must not report available")
+    bad_host = VLMSettings(
+        h3_vlm_enabled=True, h3_vlm_endpoint="http://not a host", h3_vlm_model="test-model",
+    )
+    _assert(bad_host.available is False and bad_host.public_dict()["endpoint_valid"] is False,
+            "invalid VLM hostname must not report available")
     import pipeline.vlm_analyzer as vlm_module
     saved_env = {key: os.environ.get(key) for key in ("H3_VLM_ENABLED", "H3_VLM_ENDPOINT", "H3_VLM_MODEL")}
     try:
@@ -686,6 +698,117 @@ def test_no_per_scene_qwen_missing_shot_recovery():
             "one-batch shot architecture must not contain per-scene Qwen missing-shot recovery")
     _assert((ROOT / "README.md").read_text(encoding="utf-8").strip() == "# MiniMax H3 Ref2VA",
             "README.md must remain the original stub")
+
+
+def test_bounded_architect_repair_regressions():
+    import validate_director as vd
+    from planner.config import AI_STORY_MODE, DIRECTOR_STORY_SCENES, STORY_PLAN_BEAT_MIN_WORDS
+    from planner.qwen_director import QwenDirector
+    from planner.story_contracts import build_plan, structural_finding, validate_blueprint_state_contract
+    data = vd._blueprint_json_from_fixture()
+    director = QwenDirector.__new__(QwenDirector)
+    director._stage_seed = lambda *args: 1
+    # Stable event ID means CAST/event repair; no scene rewrite from death_scene.
+    director._qwen_telemetry = {"calls": []}
+    fate = structural_finding(
+        "fate event", code="character_fate", scenes=(9,),
+        characters=("char_001",), event_ids=("evt_fate",), fields=("death_scene",),
+    )
+    cast_data = copy.deepcopy(data)
+    cast_data["cast"][0]["death_scene"] = 9
+    cast_data["cast"][0]["fate_status"] = "dead"
+    _assert(director._patch_affected_scenes([fate], cast_data) == [],
+            "stable-event fate findings must not request a death-scene rewrite")
+    # Targeted event response must merge without touching unrelated events.
+    first = copy.deepcopy(data["state_events"][0])
+    target_id = str(first["state_event_id"])
+    original_events = copy.deepcopy(data["state_events"])
+    react = copy.deepcopy(first)
+    react["to_state"] = "reactivated"
+    director._chat_json = lambda system, user, **kwargs: {"scenes": [], "state_events": [react]}
+    updated = director._patch_scenes_once(
+        AI_STORY_MODE, "premise", data,
+        [structural_finding("targeted event", code="state_event", scenes=(int(first.get("scene", 1)),),
+                            event_ids=(target_id,), fields=("to_state",))],
+        scope=[], validate=False,
+    )
+    _assert(len(updated["state_events"]) == len(original_events)
+            and any(event.get("state_event_id") == target_id and event.get("to_state") == "reactivated"
+                    for event in updated["state_events"])
+            and all(event == original for event, original in zip(updated["state_events"], original_events)
+                    if event.get("state_event_id") != target_id),
+            "targeted event repair must preserve every unrelated state event without KeyError")
+    # Missing CAST->registry link repair must be reachable and preserve Qwen-authored linkage.
+    unlinked = copy.deepcopy(data)
+    unlinked["entity_registry"][0]["character_id"] = None
+    unlinked_plan = build_plan(copy.deepcopy(unlinked), DIRECTOR_STORY_SCENES, STORY_PLAN_BEAT_MIN_WORDS)
+    link_findings = [f for f in validate_blueprint_state_contract(unlinked_plan, DIRECTOR_STORY_SCENES)
+                     if "ENTITY_REGISTRY_CAST_LINK_MISSING" in str(f)]
+    _assert(link_findings, "fixture must expose the missing CAST-to-entity link")
+    linked_record = copy.deepcopy(data["entity_registry"][0])
+    linked_record["character_id"] = "char_001"
+    director._chat_json = lambda system, user, **kwargs: {
+        "scenes": [], "entity_registry": [linked_record],
+    }
+    repaired = director._patch_scenes_once(
+        AI_STORY_MODE, "premise", unlinked, link_findings, scope=[], validate=False,
+    )
+    _assert(any(item.get("character_id") == "char_001" for item in repaired["entity_registry"]),
+            "missing CAST/entity links must be repairable through a typed registry update")
+    # Duplicate scene numbers are rejected even before mapping.
+    director._chat_json = lambda system, user, **kwargs: {
+        "scenes": [{"scene": 1}, {"scene": 1}],
+    }
+    try:
+        director._patch_scenes_once(
+            AI_STORY_MODE, "premise", data,
+            [structural_finding("scene 01", code="scene_state_fields", scenes=(1,), fields=("EVENT",))],
+            scope=[1], validate=False,
+        )
+    except RuntimeError as exc:
+        _assert("duplicate scene number" in str(exc), f"duplicate scene number must fail explicitly: {exc}")
+    else:
+        raise AssertionError("duplicate scene numbers must be rejected")
+    # vLLM 0.35.0 rejects uniqueItems in its grammar; verify every repair-mode schema.
+    schema_variants = [
+        {},
+        {"include_character_state": True, "allowed_character_ids": ["char_001"],
+         "allowed_actor_ids": ["char_001", "ent_001"], "allowed_entity_ids": ["ent_001"]},
+        {"include_setup_payoff_map": True},
+        {"include_entity_registry": True, "target_entity_ids": ["ent_001"]},
+        {"include_source_fact_ledger": True},
+        {"include_entity_registry": True, "cast_link_character_ids": ["char_001"]},
+    ]
+    for kwargs in schema_variants:
+        schema = QwenDirector._patch_response_format([1, 2], **kwargs)["json_schema"]["schema"]
+        _assert("uniqueItems" not in json.dumps(schema),
+                f"repair schema for pinned vLLM must not contain uniqueItems: {kwargs!r}")
+    # Unexpected and omitted scene coverage stay fail-closed; exact coverage is accepted.
+    def scene_repair_response(numbers):
+        return {"scenes": [{"scene": number} for number in numbers]}
+    for fake_numbers, expected_error in (
+        ((2,), "unrequested scene"),
+        ((), "omitted requested scene"),
+    ):
+        director._chat_json = lambda system, user, numbers=fake_numbers, **kwargs: scene_repair_response(numbers)
+        try:
+            director._patch_scenes_once(
+                AI_STORY_MODE, "premise", data,
+                [structural_finding("scene 01", code="scene_state_fields", scenes=(1,), fields=("EVENT",))],
+                scope=[1], validate=False,
+            )
+        except RuntimeError as exc:
+            _assert(expected_error in str(exc), f"wrong repair coverage failure: {exc}")
+        else:
+            raise AssertionError(f"repair coverage {fake_numbers!r} must fail closed")
+    director._chat_json = lambda system, user, **kwargs: scene_repair_response((1,))
+    accepted = director._patch_scenes_once(
+        AI_STORY_MODE, "premise", data,
+        [structural_finding("scene 01", code="scene_state_fields", scenes=(1,), fields=("EVENT",))],
+        scope=[1], validate=False,
+    )
+    _assert(accepted["scenes"][0]["event"] == data["scenes"][0]["event"],
+            "exact requested scene coverage must be accepted without changing omitted fields")
 
 
 def main():

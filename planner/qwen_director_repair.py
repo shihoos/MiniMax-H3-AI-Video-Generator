@@ -104,7 +104,9 @@ class QwenDirectorRepairMixin:
             # Fate findings with stable event IDs are repaired through the state-event
             # ledger and CAST records; they do not require rewriting a scene object.
             if code == "character_fate" and self._finding_event_ids(problem):
-                direct = []
+                # Stable event IDs route fate repair through the state-event/CAST
+                # ledger; do not add the death scene to the scene-patch scope.
+                continue
             affected.update(direct)
             if code in {"character_fate", "cast_presence", "appearance_context"}:
                 for character_id in self._finding_characters(problem):
@@ -213,6 +215,7 @@ class QwenDirectorRepairMixin:
         target_entity_ids: list[str] | None = None,
         new_entity_ids: list[str] | None = None,
         include_source_fact_ledger: bool = False,
+        cast_link_character_ids: list[str] | None = None,
         allowed_character_ids: list[str] | None = None,
         allowed_actor_ids: list[str] | None = None,
         allowed_entity_ids: list[str] | None = None,
@@ -252,7 +255,6 @@ class QwenDirectorRepairMixin:
                 "type": "array",
                 "minItems": len(scene_numbers),
                 "maxItems": min(int(DIRECTOR_STORY_SCENES), len(scene_numbers) + max(0, int(extra_scenes))),
-                "uniqueItems": True,
                 "items": scene,
             },
         }
@@ -364,11 +366,25 @@ class QwenDirectorRepairMixin:
             registry_item = entity_registry_schema(int(DIRECTOR_STORY_SCENES))["items"]
             target_ids = sorted(set(target_entity_ids or []))
             new_ids = sorted(set(new_entity_ids or []))
+            link_ids = sorted({str(v).strip() for v in (cast_link_character_ids or []) if str(v).strip()})
             all_ids = sorted(set(target_ids) | set(new_ids))
             count = max(1, int(entity_registry_count))
-            if all_ids:
+            if link_ids:
+                # Typed CAST-to-entity link repair: Qwen chooses an existing registry
+                # record or authors one new complete record for each targeted CAST ID.
+                registry_item["properties"]["character_id"] = {"type": "string", "enum": link_ids}
+                properties["entity_registry"] = {
+                    "type": "array",
+                    "minItems": len(link_ids),
+                    "maxItems": len(link_ids),
+                    "items": registry_item,
+                }
+                required.append("entity_registry")
+            elif all_ids:
                 registry_item["properties"]["entity_id"]["enum"] = all_ids
-            if new_ids:
+            if link_ids:
+                pass
+            elif new_ids:
                 # Existing targets stay required; new Qwen-authored records may be
                 # returned for the explicitly listed missing entity IDs.
                 properties["entity_registry"] = {
@@ -381,7 +397,8 @@ class QwenDirectorRepairMixin:
                 properties["entity_registry"] = {
                     "type": "array", "minItems": count, "maxItems": count, "items": registry_item,
                 }
-            required.append("entity_registry")
+            if not link_ids:
+                required.append("entity_registry")
         if include_source_fact_ledger:
             properties["source_fact_ledger"] = source_fact_ledger_schema()
             required.append("source_fact_ledger")
@@ -455,7 +472,10 @@ class QwenDirectorRepairMixin:
         include_cast = bool(codes & {
             "cast_identity", "cast_duplicate", "cast_presence", "character_fate",
             "appearance_context", "cast_no_scenes", "cast_line",
-        }) or any(self._finding_characters(item) for item in problem_list)
+        }) or any(
+            self._finding_characters(item) for item in problem_list
+            if self._finding_code(item) != "entity_registry"
+        )
         target_characters = sorted({value for item in problem_list for value in self._finding_characters(item)})
         # Field-level CAST scope: only typed findings may change only their named fields.
         allowed_cast_fields: dict[str, set[str]] = {}
@@ -525,8 +545,26 @@ class QwenDirectorRepairMixin:
         target_entity_ids: list[str] = []
         new_entity_ids: list[str] = []
         allowed_entity_fields: dict[str, set[str]] = {}
+        known_cast_ids = {
+            str(member.get("character_id", "") or "").strip()
+            for member in (working.get("cast") or [])
+            if isinstance(member, dict) and str(member.get("character_id", "") or "").strip()
+        }
+        cast_link_character_ids = sorted({
+            str(character_id).strip()
+            for finding in problem_list
+            if self._finding_code(finding) == "entity_registry"
+            and any(str(name).strip().lower() == "character_id" for name in self._finding_fields(finding))
+            and not self._finding_entity_ids(finding)
+            for character_id in self._finding_characters(finding)
+            if str(character_id).strip() in known_cast_ids
+        })
+        if cast_link_character_ids:
+            for entity_id in registry_by_id:
+                allowed_entity_fields.setdefault(entity_id, set()).add("character_id")
         entity_field_map = {
             "description": "description", "semantic_type": "semantic_type",
+            "character_id": "character_id",
             "entity_class": "entity_class", "embodiment": "embodiment",
             "classification_status": "classification_status", "evidence": "evidence",
             "canonical_name": "canonical_name", "aliases": "aliases",
@@ -547,11 +585,14 @@ class QwenDirectorRepairMixin:
                         target_entity_ids.append(entity_id)
                     allowed_entity_fields.setdefault(entity_id, set()).update(explicit_fields)
                 elif code in {"state_event", "character_fate", "entity_registry", "entity_state"}:
-                    if entity_id not in new_entity_ids:
+                    if entity_id not in known_cast_ids and entity_id not in new_entity_ids:
                         new_entity_ids.append(entity_id)
-        include_registry = bool(target_entity_ids or new_entity_ids)
+        include_registry = bool(target_entity_ids or new_entity_ids or cast_link_character_ids)
         include_source_fact_ledger = "source_fact_ledger" in codes
-        registry_count = len(target_entity_ids) + len(new_entity_ids) if include_registry else 1
+        registry_count = max(
+            len(target_entity_ids) + len(new_entity_ids),
+            len(cast_link_character_ids),
+        ) if include_registry else 1
 
         known_character_ids = [
             str(member.get("character_id", "") or "").strip()
@@ -575,6 +616,7 @@ class QwenDirectorRepairMixin:
             target_entity_ids=target_entity_ids,
             new_entity_ids=new_entity_ids,
             include_source_fact_ledger=include_source_fact_ledger,
+            cast_link_character_ids=cast_link_character_ids,
             allowed_character_ids=known_character_ids,
             allowed_actor_ids=known_character_ids + known_entity_ids,
             allowed_entity_ids=known_entity_ids + list(new_entity_ids),
@@ -587,6 +629,8 @@ class QwenDirectorRepairMixin:
             "repair_setup_payoff_map": map_needed,
             "repair_cast_and_state_events": include_cast or include_events,
             "repair_source_fact_ledger": include_source_fact_ledger,
+            "repair_cast_entity_links": bool(cast_link_character_ids),
+            "cast_entity_link_character_ids": cast_link_character_ids,
             "affected_state_event_ids": target_event_ids,
             "affected_setup_payoff_ids": target_pair_ids,
             "affected_entity_ids": target_entity_ids,
@@ -601,6 +645,7 @@ class QwenDirectorRepairMixin:
                 "All scene presence fields contain only Qwen-authored character_id values.",
                 "Return exactly one scene object for every value in affected_scene_numbers; never omit or duplicate one, even when a field would remain unchanged.",
                 "All on_screen_scenes must exactly match scenes whose appearances include a physical context and whose on_screen_character_ids include the character_id.",
+                "For repair_cast_entity_links, return one complete entity_registry record per cast_entity_link_character_ids value, linked by character_id; choose an existing entity_id or author a new complete record without duplicating an existing entity_id.",
                 "death_scene must be null unless fate_status is dead/terminated/destroyed.",
                 "For each listed new_entity_ids entry absent from entity_registry, return a complete Qwen-authored entity_registry record with that exact entity_id, canonical_name/aliases matching the display entity/actor used by its state events, grounded classification and evidence unless the state event is corrected to a valid existing registry reference.",
                 "When repair_source_fact_ledger is true, return the complete corrected source_fact_ledger array preserving fixed/optional/ambiguous certainty and exact source evidence_quote; never invent source facts or certainty.",
@@ -664,6 +709,8 @@ class QwenDirectorRepairMixin:
                 continue
             if number not in affected:
                 raise RuntimeError(f"Repair returned unrequested scene {number}; only {affected} may change.")
+            if number in scene_by_number:
+                raise RuntimeError(f"Repair returned duplicate scene number {number}; exactly one object per requested scene is required.")
             scene_by_number[number] = item
         missing = [n for n in affected if n not in scene_by_number]
         if missing:
@@ -845,34 +892,37 @@ class QwenDirectorRepairMixin:
             missing_event_ids = [event_id for event_id in target_event_ids if event_id not in returned_by_id]
             if missing_event_ids:
                 raise RuntimeError(f"Repair omitted targeted state_event_id(s) {missing_event_ids}.")
-            for event_id, old_event in event_by_id.items():
-                if event_id not in returned_by_id:
+            # Targeted-event response contract: only requested stable event IDs are
+            # merged. A full-ledger-compatible response may include identical
+            # unrelated events, but no absent event may be indexed (KeyError).
+            for event_id, returned_event in returned_by_id.items():
+                old_event = event_by_id[event_id]
+                if event_id not in target_event_ids:
+                    if _event_core(old_event) != _event_core(returned_event):
+                        raise RuntimeError(
+                            f"Repair modified an unrelated state_events entry outside the typed repair scope: {event_id!r}."
+                        )
                     continue
-                if event_id in target_event_ids:
-                    revised = copy.deepcopy(returned_by_id[event_id])
-                    revised["state_event_id"] = event_id
-                    allowed_fields = allowed_event_fields.get(event_id, set())
-                    for field_name in mutable_event_fields:
-                        old_value = old_event.get(field_name)
-                        new_value = revised.get(field_name)
-                        if field_name == "scene":
-                            try:
-                                same = int(old_value or 0) == int(new_value or 0)
-                            except (TypeError, ValueError):
-                                same = old_value == new_value
-                        else:
-                            same = str(old_value or "").strip() == str(new_value or "").strip()
-                        if not same and field_name not in allowed_fields:
-                            raise RuntimeError(
-                                f"Repair changed state-event field {field_name!r} for state_event_id {event_id!r}, "
-                                "outside the typed field scope; stable reference IDs require explicit authorization."
-                            )
-                    old_event.clear()
-                    old_event.update(revised)
-                elif _event_core(old_event) != _event_core(returned_by_id[event_id]):
-                    raise RuntimeError(
-                        f"Repair modified an unrelated state_events entry outside the typed repair scope: {event_id!r}."
-                    )
+                revised = copy.deepcopy(returned_event)
+                revised["state_event_id"] = event_id
+                allowed_fields = allowed_event_fields.get(event_id, set())
+                for field_name in mutable_event_fields:
+                    old_value = old_event.get(field_name)
+                    new_value = revised.get(field_name)
+                    if field_name == "scene":
+                        try:
+                            same = int(old_value or 0) == int(new_value or 0)
+                        except (TypeError, ValueError):
+                            same = old_value == new_value
+                    else:
+                        same = str(old_value or "").strip() == str(new_value or "").strip()
+                    if not same and field_name not in allowed_fields:
+                        raise RuntimeError(
+                            f"Repair changed state-event field {field_name!r} for state_event_id {event_id!r}, "
+                            "outside the typed field scope; stable reference IDs require explicit authorization."
+                        )
+                old_event.clear()
+                old_event.update(revised)
             working["state_events"] = old_events
 
         # --- Entity registry merge by stable entity_id ---------------------------------
@@ -900,14 +950,18 @@ class QwenDirectorRepairMixin:
                 if entity_id in by_id:
                     if target_entity_ids and entity_id not in target_entity_ids:
                         raise RuntimeError(f"Repair modified entity_id {entity_id!r} outside the typed repair scope.")
+                    if cast_link_character_ids:
+                        linked = str(item.get("character_id", "") or "").strip()
+                        if linked not in cast_link_character_ids:
+                            raise RuntimeError(f"Repair cast-link record {entity_id!r} has invalid character_id {linked!r}.")
                     seen_returned.add(entity_id)
                     for index, old_item in enumerate(old_registry):
                         if str(old_item.get("entity_id", "") or "").strip() == entity_id:
                             allowed = allowed_entity_fields.get(entity_id, set())
                             revised = dict(old_item)
                             for field_name in (
-                                "canonical_name", "semantic_type", "aliases", "entity_class",
-                                "embodiment", "classification_status", "description", "evidence",
+                                "character_id", "canonical_name", "semantic_type", "aliases",
+                                "entity_class", "embodiment", "classification_status", "description", "evidence",
                             ):
                                 if field_name not in item:
                                     continue
@@ -929,6 +983,12 @@ class QwenDirectorRepairMixin:
                     canonical_name = str(item.get("canonical_name", "") or "").strip()
                     if not canonical_name:
                         raise RuntimeError(f"Repair new entity record {entity_id!r} is missing canonical_name.")
+                    seen_returned.add(entity_id)
+                    old_registry.append(copy.deepcopy(item))
+                elif cast_link_character_ids and str(item.get("character_id", "") or "").strip() in cast_link_character_ids:
+                    canonical_name = str(item.get("canonical_name", "") or "").strip()
+                    if not canonical_name:
+                        raise RuntimeError(f"Repair cast-link entity record {entity_id!r} is missing canonical_name.")
                     seen_returned.add(entity_id)
                     old_registry.append(copy.deepcopy(item))
                 else:

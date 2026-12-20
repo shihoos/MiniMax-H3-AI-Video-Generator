@@ -470,7 +470,9 @@ class QwenDirectorRuntimeMixin:
         manifest_name = ".h3_stage_manifest.json"
         files = sorted(p for p in resolved.rglob("*") if p.is_file())
         fingerprint = {
-            "schema": 2,
+            "schema": 3,
+            "source_root": str(resolved),
+            "source_device": str(resolved.stat().st_dev),
             "files": {str(p.relative_to(resolved)): int(p.stat().st_size) for p in files},
         }
         total = sum(fingerprint["files"].values())

@@ -140,7 +140,11 @@ class VLMSettings(BaseEnvSettings):
             _port = parsed.port  # raises ValueError for an invalid/out-of-range port
         except ValueError:
             return False
-        return parsed.scheme in {"http", "https"} and bool(hostname)
+        if not hostname or any(char.isspace() for char in hostname):
+            return False
+        if hostname.startswith((".", "-")) or hostname.endswith((".", "-")):
+            return False
+        return parsed.scheme in {"http", "https"}
 
     @property
     def available(self) -> bool:

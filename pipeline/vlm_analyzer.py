@@ -82,7 +82,11 @@ class VLMAnalyzer:
             _port = parsed.port  # validates malformed/out-of-range explicit ports
         except ValueError:
             return False
-        return parsed.scheme in {"http", "https"} and bool(hostname)
+        if not hostname or any(char.isspace() for char in hostname):
+            return False
+        if hostname.startswith((".", "-")) or hostname.endswith((".", "-")):
+            return False
+        return parsed.scheme in {"http", "https"}
 
     @property
     def available(self) -> bool:

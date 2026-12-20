@@ -7364,7 +7364,10 @@ def test_all_project_modules_import_and_local_from_imports_resolve():
     missing_imports = []
     missing_names = []
     for path in sorted(root.rglob("*.py")):
-        if any(part in path.parts for part in (".git", "__pycache__", "diagnostics")):
+        if any(part in path.parts for part in (
+            ".git", "__pycache__", "diagnostics", ".ruff_cache",
+            "ComfyUI", "data", "output", "input", "models",
+        )):
             continue
         relative = path.relative_to(root)
         module_name = ".".join(relative.with_suffix("").parts)

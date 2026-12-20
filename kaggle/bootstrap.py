@@ -11,6 +11,7 @@ import subprocess
 import sys
 import tempfile
 import time
+import zipfile
 from pathlib import Path
 import yaml
 ROOT = (
@@ -299,6 +300,32 @@ def _requirement_dist_name(requirement: str) -> str:
         return _normalize_dist_name(re.split(r"[\s<>=!~;\[]", text, maxsplit=1)[0])
 
 
+def _wheel_metadata_requires(wheel_path: Path) -> tuple[set[str], str]:
+    """Read normalized Requires-Dist names from one wheel's METADATA."""
+    try:
+        with zipfile.ZipFile(wheel_path) as archive:
+            names = [name for name in archive.namelist() if name.endswith("/METADATA") or name == "METADATA"]
+            if not names:
+                return set(), "wheel has no METADATA"
+            metadata = archive.read(names[0]).decode("utf-8", errors="replace")
+    except Exception as exc:
+        return set(), f"unreadable wheel metadata: {exc}"
+    requirements: set[str] = set()
+    for line in metadata.splitlines():
+        if not line.lower().startswith("requires-dist:"):
+            continue
+        value = line.split(":", 1)[1].strip()
+        try:
+            from packaging.requirements import Requirement
+            req = Requirement(value)
+            if req.marker is not None and not req.marker.evaluate({"extra": ""}):
+                continue
+            requirements.add(_normalize_dist_name(req.name))
+        except Exception:
+            continue
+    return requirements, ""
+
+
 def _torch_wheelhouse_manifest_issues(runtime: dict, directory: Path) -> list[str]:
     issues: list[str] = []
     manifest_path = directory / "torch_wheelhouse_manifest.json"
@@ -345,6 +372,17 @@ def _torch_wheelhouse_manifest_issues(runtime: dict, directory: Path) -> list[st
             issues.append(f"invalid wheelhouse requirement: {requirement!r}")
         elif dist not in provided:
             issues.append(f"wheelhouse closure missing dependency wheel: {dist}")
+    # Verify the wheel METADATA dependency graph, not only the hand-written names.
+    for filename in files:
+        wheel = directory / str(filename)
+        if not wheel.is_file() or not str(filename).endswith(".whl"):
+            continue
+        metadata_requires, metadata_error = _wheel_metadata_requires(wheel)
+        if metadata_error:
+            issues.append(f"{filename}: {metadata_error}")
+            continue
+        for dependency in sorted(metadata_requires - provided):
+            issues.append(f"{filename}: METADATA requires wheel missing from closure: {dependency}")
     return issues
 
 
