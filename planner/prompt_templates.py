@@ -10,10 +10,12 @@ from jinja2 import Environment, FileSystemLoader, StrictUndefined, TemplateNotFo
 TEMPLATES_DIR = Path(__file__).resolve().parent / "templates"
 GOLDEN_PROMPT_TEMPLATE_HASHES = {
     "architect_system.j2": "bc41306ccd03800281d2a7c9243a2d36fe563c50a6743d5ed1fde1a33348cc2a",
-    "author_length_contract.j2": "46ae5dc0fe5f8193dae6c53f67546a80ee8d99f8915caa9f81ea63f7efecfb22",
+    "author_length_contract.j2": "ecd189c2f4cba4650f74d93f793942f8383fb35d1bc8c98d26963423f97fe0c7",
     "author_system.j2": "2dddf9fc0ed4f6d17a9cd74ad2fab8554d3a447a55407897e4c273df056299fd",
     "shot_director_system.j2": "be2eb8679fdca641625d9f46683c5cc64ebf6c1670ecdfdb795c6e7016eaf5c6",
 }
+# Stable fixture independent of runtime story configuration.
+AUTHOR_LENGTH_TEMPLATE_FIXTURE = {'n': 3, 'minimum': 90, 'target': 300, 'scene_cap': 120, 'scene_allocation': 'SCENE 01: 100 words; SCENE 02: 100 words; SCENE 03: 100 words', 'allocation_min': 100, 'allocation_max': 100}
 
 
 @lru_cache(maxsize=1)

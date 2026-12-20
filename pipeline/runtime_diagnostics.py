@@ -142,7 +142,7 @@ class RuntimeDiagnostics:
                 "qa_required": bool(features.get("vlm_qa_required", False)),
                 "qa_policy": (
                     "required" if bool(features.get("vlm_qa_required", False))
-                    else "optional_technical_only_manual_review"
+                    else "optional_technical_only"
                 ),
                 "semantic_implementation_required": bool(
                     features.get("vlm_qa_required", False)
@@ -152,7 +152,7 @@ class RuntimeDiagnostics:
                 "effective_mode": (
                     "full_semantic_vlm" if vlm_settings_public.get("available")
                     else ("unavailable_required_fails_preflight" if features.get("vlm_qa_required", False)
-                          else "technical_only_manual_review")
+                          else "technical_only_optional_policy")
                 ),
             },
             "vram_profile": {

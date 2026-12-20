@@ -19,6 +19,14 @@ ROOT = (
 
 COMFY = ROOT / "ComfyUI"
 
+try:
+    from kaggle.env import load_project_env
+except Exception:
+    if str(ROOT) not in sys.path:
+        sys.path.insert(0, str(ROOT))
+    from kaggle.env import load_project_env
+load_project_env(ROOT)
+
 _configured_input_root = os.getenv("H3_INPUT_ROOT", "").strip()
 if _configured_input_root:
     KAGGLE_INPUT = Path(_configured_input_root).expanduser().resolve()

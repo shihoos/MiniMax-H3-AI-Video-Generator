@@ -4,6 +4,7 @@ from __future__ import annotations
 from functools import lru_cache
 from pathlib import Path
 from typing import Any
+from urllib.parse import urlsplit
 
 import yaml
 from pydantic import BaseModel, ConfigDict, Field, SecretStr, field_validator
@@ -12,6 +13,15 @@ from pydantic_settings import BaseSettings, SettingsConfigDict
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
 RUNTIME_CONFIG_PATH = PROJECT_ROOT / "configs" / "runtime_versions.yaml"
 ENV_FILE = PROJECT_ROOT / ".env"
+
+try:
+    from kaggle.env import load_project_env
+except Exception:  # pragma: no cover
+    import sys as _sys
+    if str(PROJECT_ROOT) not in _sys.path:
+        _sys.path.insert(0, str(PROJECT_ROOT))
+    from kaggle.env import load_project_env
+load_project_env(PROJECT_ROOT)
 
 
 class RuntimeSectionModel(BaseModel):
@@ -119,14 +129,30 @@ class VLMSettings(BaseEnvSettings):
     def effective_timeout(self) -> float:
         return max(5.0, float(self.timeout_seconds))
 
+    @staticmethod
+    def endpoint_is_valid_http(value: str) -> bool:
+        endpoint = str(value or "").strip()
+        if not endpoint:
+            return False
+        try:
+            parsed = urlsplit(endpoint)
+        except ValueError:
+            return False
+        return parsed.scheme in {"http", "https"} and bool(parsed.netloc)
+
     @property
     def available(self) -> bool:
-        return bool(self.h3_vlm_enabled and self.h3_vlm_endpoint.strip() and self.h3_vlm_model.strip())
+        return bool(
+            self.h3_vlm_enabled
+            and self.endpoint_is_valid_http(self.h3_vlm_endpoint)
+            and self.h3_vlm_model.strip()
+        )
 
     def public_dict(self) -> dict[str, Any]:
         return {
             "enabled": bool(self.h3_vlm_enabled),
             "endpoint_configured": bool(self.h3_vlm_endpoint.strip()),
+            "endpoint_valid": self.endpoint_is_valid_http(self.h3_vlm_endpoint),
             "model_configured": bool(self.h3_vlm_model.strip()),
             "api_key_configured": bool(self.h3_vlm_api_key and self.h3_vlm_api_key.get_secret_value()),
             "available": self.available,

@@ -17,8 +17,8 @@
     "reference_image_size": "match"
   },
   "upscale": {
-    "width": 1920,
-    "height": 1088,
+    "width": 2016,
+    "height": 1152,
     "final_delivery_width": 1280,
     "final_delivery_height": 720,
     "final_delivery_fps": 24

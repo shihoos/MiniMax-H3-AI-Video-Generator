@@ -91,6 +91,7 @@ REQUIRED_FILES = [
     # KAGGLE
     # --------------------------------------------------------
 
+    "kaggle/env.py",
     "kaggle/bootstrap.py",
     "kaggle/preflight_h3.py",
     "kaggle/verify_live_runtime.py",

@@ -11,6 +11,7 @@ from typing import Any
 
 from jsonschema import ValidationError, validate as validate_jsonschema
 from urllib.error import HTTPError, URLError
+from urllib.parse import urlsplit
 from urllib.request import Request, urlopen
 
 from planner.config import H3_VLM_ENABLED
@@ -57,8 +58,8 @@ class VLMAnalyzer:
             )
         elif self.enabled and not self._looks_like_http_endpoint(self.endpoint):
             self.configuration_warning = (
-                "VLM is enabled but H3_VLM_ENDPOINT does not look like an HTTP(S) URL; "
-                "reference analysis and semantic QA may fail until the endpoint is corrected."
+                "VLM is enabled but H3_VLM_ENDPOINT is not a valid HTTP(S) URL; "
+                "reference analysis and semantic QA remain unavailable until the endpoint is corrected."
             )
             LOGGER.warning(
                 "[VLM] %s endpoint=%r",
@@ -72,12 +73,22 @@ class VLMAnalyzer:
 
     @staticmethod
     def _looks_like_http_endpoint(value: str) -> bool:
-        endpoint = str(value or "").strip().lower()
-        return endpoint.startswith("http://") or endpoint.startswith("https://")
+        endpoint = str(value or "").strip()
+        if not endpoint:
+            return False
+        try:
+            parsed = urlsplit(endpoint)
+        except ValueError:
+            return False
+        return parsed.scheme in {"http", "https"} and bool(parsed.netloc)
 
     @property
     def available(self) -> bool:
-        return bool(self.enabled and self.endpoint and self.model)
+        return bool(
+            self.enabled
+            and self._looks_like_http_endpoint(self.endpoint)
+            and self.model
+        )
 
     @staticmethod
     def _mime(path: Path) -> str:

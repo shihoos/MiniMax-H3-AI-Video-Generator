@@ -160,7 +160,7 @@ features:
   max_auto_retakes_per_shot: 1
   vlm_reference_analysis: true
   vlm_visual_qa: true
-  # Explicit policy: false = VLM unavailable degrades to technical-only/manual-review;
+  # Explicit policy: false = VLM unavailable degrades to technical-only (no mandatory manual review);
   # true = production preflight rejects a run unless VLM endpoint/model are configured.
   vlm_qa_required: false
   preview_execution_mode: true

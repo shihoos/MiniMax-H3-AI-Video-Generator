@@ -28,7 +28,7 @@ class VisualFeedbackEngine:
         review_frames: list[Any] | None = None,
     ) -> dict[str, Any]:
         policy_required = bool(H3_QA_ENABLED and H3_VLM_VISUAL_QA and H3_VLM_QA_REQUIRED)
-        qa_policy = "required" if policy_required else "optional_technical_only_manual_review"
+        qa_policy = "required" if policy_required else "optional_technical_only"
         observed: dict[str, Any] = {}
         try:
             observed = self.observer.observe_video_tail(video_path, frame_path)

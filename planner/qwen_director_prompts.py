@@ -245,11 +245,13 @@ class QwenDirectorPromptMixin:
             n=n, minimum=minimum, target=target, scene_cap=scene_cap,
             scene_allocation=scene_allocation, allocation_min=allocation_min, allocation_max=allocation_max,
         ).strip()
+        author_preamble = render_prompt_template(
+            "author_system.j2",
+            source_rule=source_rule,
+            length_contract=length_contract,
+        ).strip()
         return textwrap.dedent(f"""\
-            You are a professional screenwriter writing finished cinematic prose in third-person past tense, not an outline.
-            {source_rule}
-
-            {length_contract}
+            {author_preamble}
 
             THE VALIDATED ARCHITECT PLAN IS BINDING:
             - Preserve the approved physical cast, identities, canonical names, aliases, roles and character fates. This

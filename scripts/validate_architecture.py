@@ -167,11 +167,11 @@ def test_prompt_templates_use_jinja_strict_undefined_and_hashes():
         _assert(expected in names, f"missing prompt template: {expected}")
     _assert("__SHOTS_PER_SCENE__" in SHOT_DIRECTOR_BATCH_SYSTEM_PROMPT,
             "shot template default must preserve legacy placeholder until batch rendering")
+    from planner.prompt_templates import AUTHOR_LENGTH_TEMPLATE_FIXTURE
     rendered = render_prompt_template(
-        "author_length_contract.j2", n=12, minimum=1400, target=1920, scene_cap=190,
-        scene_allocation="SCENE 01: 148 words", allocation_min=148, allocation_max=166,
+        "author_length_contract.j2", **AUTHOR_LENGTH_TEMPLATE_FIXTURE,
     )
-    _assert("SCENE 01: 148 words" in rendered and "148-166" in rendered,
+    _assert("SCENE 01: 100 words" in rendered and "100-100" in rendered,
             "author length template must render dynamic allocation variables")
     try:
         render_prompt_template("author_length_contract.j2", n=12)
@@ -184,8 +184,7 @@ def test_prompt_templates_use_jinja_strict_undefined_and_hashes():
     _assert(first == second and len(first) == 64, "prompt template hash must be deterministic SHA-256")
     from planner.prompt_templates import GOLDEN_PROMPT_TEMPLATE_HASHES
     _assert(prompt_template_hash(
-        "author_length_contract.j2", n=12, minimum=1400, target=1920, scene_cap=190,
-        scene_allocation="alloc", allocation_min=148, allocation_max=166,
+        "author_length_contract.j2", **AUTHOR_LENGTH_TEMPLATE_FIXTURE,
     ) == GOLDEN_PROMPT_TEMPLATE_HASHES["author_length_contract.j2"],
         "golden prompt hash changed; update intentionally with prompt review")
     _assert(prompt_template_hash("shot_director_system.j2") == GOLDEN_PROMPT_TEMPLATE_HASHES["shot_director_system.j2"],
@@ -499,6 +498,33 @@ def test_dotenv_project_file_loads_for_vlm_and_director_settings():
         _assert(public["api_key_configured"] is True
                 and "test-dotenv-secret-value" not in json.dumps(public),
                 "VLM public settings must not expose the .env API key")
+        child_env = dict(os.environ)
+        for key in keys:
+            child_env.pop(key, None)
+        probe = subprocess.run(
+            [
+                sys.executable, "-c",
+                "import os; from planner.config import DIRECTOR_MODEL_PATH; "
+                "from planner.settings import get_vlm_settings; "
+                "v = get_vlm_settings(); "
+                "print(os.getenv('H3_VLM_ENDPOINT', ''), '|', v.h3_vlm_endpoint, '|', "
+                "os.getenv('H3_VLM_MODEL', ''), '|', v.h3_vlm_model, '|', "
+                "os.getenv('H3_DIRECTOR_MODEL_PATH', ''), '|', str(DIRECTOR_MODEL_PATH))",
+            ],
+            cwd=str(ROOT), env=child_env, capture_output=True, text=True, check=False,
+        )
+        fields = [item.strip() for item in (probe.stdout or "").strip().split("|")]
+        _assert(probe.returncode == 0 and len(fields) == 6
+                and fields[0] == fields[1] == "http://127.0.0.1:8001/v1"
+                and fields[2] == fields[3] == "dotenv-test-model"
+                and fields[4] == fields[5] == "/tmp/dotenv-director-model",
+                f"subprocess os.getenv and Pydantic Settings must agree on .env values: rc={probe.returncode} "
+                f"stdout={probe.stdout!r} stderr={probe.stderr!r}")
+        from kaggle.env import parse_env_file
+        fallback_values = parse_env_file(env_path)
+        _assert(fallback_values.get("H3_VLM_MODEL") == "dotenv-test-model"
+                and fallback_values.get("H3_DIRECTOR_MODEL_PATH") == "/tmp/dotenv-director-model",
+                "dependency-tolerant .env parser must load the same values")
     finally:
         for key, value in saved_env.items():
             if value is None:
@@ -549,6 +575,26 @@ def test_qa_exceptions_always_produce_explicit_quality_gate_decisions():
             and gate_failed["quality_gate"]["recommended_action"] == "review"
             and "Quality gate exception" in gate_failed["quality_gate"]["error"],
             f"quality-gate exception must produce explicit review decision: {gate_failed!r}")
+    from planner.settings import VLMSettings
+    malformed = VLMSettings(
+        h3_vlm_enabled=True, h3_vlm_endpoint="not-a-valid-url", h3_vlm_model="test-model",
+    )
+    _assert(malformed.available is False and malformed.public_dict()["endpoint_valid"] is False,
+            "malformed VLM endpoint must not report available")
+    import pipeline.vlm_analyzer as vlm_module
+    saved_env = {key: os.environ.get(key) for key in ("H3_VLM_ENABLED", "H3_VLM_ENDPOINT", "H3_VLM_MODEL")}
+    try:
+        os.environ["H3_VLM_ENABLED"] = "1"
+        os.environ["H3_VLM_ENDPOINT"] = "not-a-valid-url"
+        os.environ["H3_VLM_MODEL"] = "test-model"
+        _assert(vlm_module.VLMAnalyzer().available is False,
+                "VLMAnalyzer must require a valid HTTP(S) endpoint")
+    finally:
+        for key, value in saved_env.items():
+            if value is None:
+                os.environ.pop(key, None)
+            else:
+                os.environ[key] = value
     optional = ProductionQualityGate(semantic_required=False).evaluate(
         {"observed_state": {"sha256": "x"}, "vision_warning": "VLM endpoint not configured"},
         technical_ok=True,

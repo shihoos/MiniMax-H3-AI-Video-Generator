@@ -19,6 +19,18 @@ RUNTIME_CONFIG_PATH = (
     CONFIG_ROOT / "runtime_versions.yaml"
 )
 
+try:
+    from kaggle.env import load_project_env
+except Exception:  # pragma: no cover - direct script/module loading fallback
+    import sys as _sys
+    if str(PROJECT_ROOT) not in _sys.path:
+        _sys.path.insert(0, str(PROJECT_ROOT))
+    from kaggle.env import load_project_env
+
+# Load project-root .env into os.environ so every os.getenv() runtime reader and
+# Pydantic Settings see the same values. Existing process env always wins.
+load_project_env(PROJECT_ROOT)
+
 
 def _load_runtime_config() -> dict:
     if not RUNTIME_CONFIG_PATH.is_file():

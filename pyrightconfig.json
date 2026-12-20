@@ -1,5 +1,6 @@
 {
   "include": [
+    "kaggle/env.py",
     "planner/story_models.py",
     "planner/findings.py",
     "planner/contract_rules.py",

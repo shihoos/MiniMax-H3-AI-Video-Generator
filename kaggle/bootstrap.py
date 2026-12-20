@@ -18,6 +18,13 @@ ROOT = (
     .resolve()
     .parents[1]
 )
+try:
+    from kaggle.env import load_project_env
+except Exception:
+    if str(ROOT) not in sys.path:
+        sys.path.insert(0, str(ROOT))
+    from kaggle.env import load_project_env
+load_project_env(ROOT)
 COMFY = ROOT / "ComfyUI"
 CUSTOM = COMFY / "custom_nodes"
 MODELS = COMFY / "models"

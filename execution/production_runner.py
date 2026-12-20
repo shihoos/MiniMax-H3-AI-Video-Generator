@@ -93,7 +93,7 @@ class ProductionRunner:
         self.vlm_analyzer = VLMAnalyzer()
         self.vlm_qa_required = bool(H3_QA_ENABLED and H3_VLM_VISUAL_QA and H3_VLM_QA_REQUIRED)
         self.vlm_qa_policy = (
-            "required" if self.vlm_qa_required else "optional_technical_only_manual_review"
+            "required" if self.vlm_qa_required else "optional_technical_only"
         )
         self.quality_gate = ProductionQualityGate(
             accept_score=float(os.getenv("H3_QA_ACCEPT_SCORE", "90")),
@@ -1446,7 +1446,7 @@ class ProductionRunner:
                 "H3_VLM_MODEL are not configured or VLM is disabled. Configure the VLM "
                 "endpoint/model (including via project .env) or explicitly set "
                 "features.vlm_qa_required: false / H3_VLM_QA_REQUIRED=0 for "
-                "optional technical-only/manual-review policy."
+                "optional technical-only policy."
             )
 
     def run(
