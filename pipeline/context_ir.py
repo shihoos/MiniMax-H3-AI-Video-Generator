@@ -943,16 +943,25 @@ class H3ContextIRCompiler:
             raise ValueError("H3 Context-IR references must be a list.")
         declared={}; counts={"picture":0,"video":0,"audio":0}
         for item in refs:
-            if not isinstance(item,dict): raise ValueError("H3 Context-IR reference entries must be objects.")
-            label=cls._clean(item.get("label")); match=cls.REF_PATTERN.fullmatch(label)
-            if not match: raise ValueError(f"Invalid canonical reference label: {label!r}")
-            if label in declared: raise ValueError(f"Duplicate Context-IR reference label: {label}")
-            kind=match.group(1).lower(); counts[kind]+=1
-            if cls._clean(item.get("media_type")) not in {"",kind}: raise ValueError(f"Context-IR reference type mismatch for {label}.")
-            rel=cls._clean(item.get("relationship")).lower(); allowed=cls.AUDIO_RELATIONSHIPS if kind=="audio" else cls.VISUAL_RELATIONSHIPS
-            if rel not in allowed: raise ValueError(f"Invalid {kind} relationship for {label}: {rel!r}")
-            declared[label]=item
-        if counts["picture"]>9 or counts["video"]>3 or counts["audio"]>3: raise ValueError("Context-IR exceeds Ref2VA per-media reference limits.")
+            if not isinstance(item, dict):
+                raise ValueError("H3 Context-IR reference entries must be objects.")
+            label = cls._clean(item.get("label"))
+            match = cls.REF_PATTERN.fullmatch(label)
+            if not match:
+                raise ValueError(f"Invalid canonical reference label: {label!r}")
+            if label in declared:
+                raise ValueError(f"Duplicate Context-IR reference label: {label}")
+            kind = match.group(1).lower()
+            counts[kind] += 1
+            if cls._clean(item.get("media_type")) not in {"", kind}:
+                raise ValueError(f"Context-IR reference type mismatch for {label}.")
+            rel = cls._clean(item.get("relationship")).lower()
+            allowed = cls.AUDIO_RELATIONSHIPS if kind == "audio" else cls.VISUAL_RELATIONSHIPS
+            if rel not in allowed:
+                raise ValueError(f"Invalid {kind} relationship for {label}: {rel!r}")
+            declared[label] = item
+        if counts["picture"] > 9 or counts["video"] > 3 or counts["audio"] > 3:
+            raise ValueError("Context-IR exceeds Ref2VA per-media reference limits.")
         if sum(counts.values())>12: raise ValueError("Context-IR exceeds the Ref2VA mixed reference limit of 12 files.")
         if counts["audio"] and not (counts["picture"] or counts["video"]): raise ValueError("Ref2VA audio references cannot be the only reference modality.")
         used=set(cls.REF_TOKEN_PATTERN.findall(prompt))
