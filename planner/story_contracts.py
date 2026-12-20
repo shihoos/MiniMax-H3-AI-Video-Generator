@@ -169,62 +169,120 @@ def split_contract_findings(findings: list[str], *_args, **_kwargs) -> tuple[lis
 
 
 
-@dataclass(frozen=True, slots=True, eq=False)
+@dataclass(frozen=True, slots=True, eq=False, init=False)
 class SceneRecord:
-    """One scene's canonical state: the boundary state, full-scene presence, the event and the causal hand-off.
+    """One scene's canonical typed state.
 
-    ``state`` is read-only and keyed by the uppercase scene-state names (PURPOSE, ENTRY_LOCATION, ...). Presence
-    lists are comma-joined strings, exactly as the validators have always read them.
+    Presence fields are stored as typed ``CharacterId`` tuples. ``state`` is a
+    read-only compatibility adapter that renders the legacy comma-joined wire
+    form for old checkpoints, prompts and serialization.
     """
     number: int
-    state: Mapping[str, str]
+    purpose: str
+    entry_location: str
+    entry_present_ids: tuple[CharacterId, ...]
+    on_screen_character_ids: tuple[CharacterId, ...]
+    event: str
+    exit_location: str
+    exit_present_ids: tuple[CharacterId, ...]
+    next_cause: str
+    _extra_state: Mapping[str, str]
+
+    @staticmethod
+    def _coerce_ids(value: Any) -> tuple[CharacterId, ...]:
+        if value is None:
+            return ()
+        if isinstance(value, (list, tuple)):
+            parts = [str(item).strip() for item in value]
+        else:
+            raw = str(value).strip()
+            if not raw or raw.casefold() == "none":
+                return ()
+            parts = [part.strip() for part in raw.split(",")]
+        return tuple(
+            CharacterId(part)
+            for part in parts
+            if part and part.casefold() != "none"
+        )
+
+    def __init__(
+        self,
+        number: int,
+        state: Mapping[str, Any] | None = None,
+        *,
+        purpose: str = "",
+        entry_location: str = "",
+        entry_present_ids: Any = (),
+        on_screen_character_ids: Any = (),
+        event: str = "",
+        exit_location: str = "",
+        exit_present_ids: Any = (),
+        next_cause: str = "",
+        extra_state: Mapping[str, str] | None = None,
+    ) -> None:
+        if state is not None:
+            normalized = {
+                str(key).upper(): value for key, value in dict(state).items()
+            }
+            known = {
+                "PURPOSE", "ENTRY_LOCATION", "ENTRY_PRESENT", "ON_SCREEN_PRESENT",
+                "EVENT", "EXIT_LOCATION", "EXIT_PRESENT", "NEXT_CAUSE",
+            }
+            extras = {
+                key: str(value)
+                for key, value in normalized.items()
+                if key not in known and value is not None
+            }
+            values = {
+                "number": int(number),
+                "purpose": str(normalized.get("PURPOSE", "") or ""),
+                "entry_location": str(normalized.get("ENTRY_LOCATION", "") or ""),
+                "entry_present_ids": self._coerce_ids(normalized.get("ENTRY_PRESENT")),
+                "on_screen_character_ids": self._coerce_ids(normalized.get("ON_SCREEN_PRESENT")),
+                "event": str(normalized.get("EVENT", "") or ""),
+                "exit_location": str(normalized.get("EXIT_LOCATION", "") or ""),
+                "exit_present_ids": self._coerce_ids(normalized.get("EXIT_PRESENT")),
+                "next_cause": str(normalized.get("NEXT_CAUSE", "") or ""),
+                "_extra_state": MappingProxyType(dict(extras)),
+            }
+        else:
+            values = {
+                "number": int(number),
+                "purpose": str(purpose or ""),
+                "entry_location": str(entry_location or ""),
+                "entry_present_ids": self._coerce_ids(entry_present_ids),
+                "on_screen_character_ids": self._coerce_ids(on_screen_character_ids),
+                "event": str(event or ""),
+                "exit_location": str(exit_location or ""),
+                "exit_present_ids": self._coerce_ids(exit_present_ids),
+                "next_cause": str(next_cause or ""),
+                "_extra_state": MappingProxyType(dict(extra_state or {})),
+            }
+        for name, value in values.items():
+            object.__setattr__(self, name, value)
+
+    @property
+    def state(self) -> Mapping[str, str]:
+        """Read-only wire-format adapter for checkpoints, prompts and legacy callers."""
+        rendered = {
+            "PURPOSE": self.purpose,
+            "ENTRY_LOCATION": self.entry_location,
+            "ENTRY_PRESENT": ", ".join(self.entry_present_ids) or "none",
+            "ON_SCREEN_PRESENT": ", ".join(self.on_screen_character_ids) or "none",
+            "EVENT": self.event,
+            "EXIT_LOCATION": self.exit_location,
+            "EXIT_PRESENT": ", ".join(self.exit_present_ids) or "none",
+            "NEXT_CAUSE": self.next_cause,
+        }
+        for key, value in self._extra_state.items():
+            rendered.setdefault(key, value)
+        return MappingProxyType(rendered)
 
     @property
     def text(self) -> str:
         """The one-line rendering of this scene (word counts and the audit's plan vocabulary read it)."""
-        return "; ".join(f"{key.upper()}={self.state[key.upper()]}" for key in SCENE_ORDER if key.upper() in self.state)
-
-    def _typed_ids(self, key: str) -> tuple[CharacterId, ...]:
-        raw = str(self.state.get(key, "") or "").strip()
-        if not raw or raw.casefold() == "none":
-            return ()
-        return tuple(
-            CharacterId(part.strip())
-            for part in raw.split(",")
-            if part.strip() and part.strip().casefold() != "none"
-        )
-
-    @property
-    def purpose(self) -> str:
-        return str(self.state.get("PURPOSE", "") or "")
-
-    @property
-    def event(self) -> str:
-        return str(self.state.get("EVENT", "") or "")
-
-    @property
-    def entry_location(self) -> str:
-        return str(self.state.get("ENTRY_LOCATION", "") or "")
-
-    @property
-    def exit_location(self) -> str:
-        return str(self.state.get("EXIT_LOCATION", "") or "")
-
-    @property
-    def next_cause(self) -> str:
-        return str(self.state.get("NEXT_CAUSE", "") or "")
-
-    @property
-    def entry_present_ids(self) -> tuple[CharacterId, ...]:
-        return self._typed_ids("ENTRY_PRESENT")
-
-    @property
-    def on_screen_character_ids(self) -> tuple[CharacterId, ...]:
-        return self._typed_ids("ON_SCREEN_PRESENT")
-
-    @property
-    def exit_present_ids(self) -> tuple[CharacterId, ...]:
-        return self._typed_ids("EXIT_PRESENT")
+        state = self.state
+        return "; ".join(f"{key.upper()}={state[key.upper()]}" for key in SCENE_ORDER if key.upper() in state)
 
 
 def _thaw(value: Any) -> Any:
@@ -383,12 +441,10 @@ def parse_scene_state(record: SceneRecord) -> dict[str, str]:
 
 
 def parse_scene_state_typed(record: SceneRecord) -> dict[str, Any]:
-    """Typed compatibility view with tuple character IDs and no ``none`` sentinels."""
+    """Typed view: character IDs are tuples and legacy comma/``none`` keys are omitted."""
     if not isinstance(record, SceneRecord):
         raise TypeError(f"a canonical SceneRecord is required, not {type(record).__name__}")
-    state = parse_scene_state(record)
     return {
-        **state,
         "PURPOSE": record.purpose,
         "EVENT": record.event,
         "ENTRY_LOCATION": record.entry_location,
@@ -408,6 +464,7 @@ def parse_cast(plan: StoryPlan) -> list[dict[str, Any]]:
             "aliases": list(item.get("aliases", ()) or ()),
             "scenes": list(item.get("scenes", ()) or ()),
             "on_screen_scenes": list(item.get("on_screen_scenes", ()) or ()),
+            "authored_on_screen_scenes": list(item.get("authored_on_screen_scenes", ()) or ()),
             "appearances": [dict(entry) for entry in (item.get("appearances", ()) or ()) if isinstance(entry, Mapping)],
         }
         for item in _require_plan(plan).cast
@@ -478,6 +535,28 @@ def build_plan(
         cast.append(record)
 
     states = {number: scene_state(scene) for number, scene in enumerate(scenes, 1)}
+    # Scene-level on_screen_character_ids is the authoritative physical-presence
+    # source. Keep the authored CAST reverse list for migration diagnostics only,
+    # and derive the canonical reverse index mechanically.
+    derived_on_screen: dict[str, list[int]] = {
+        str(record.get("character_id", "") or "").strip(): []
+        for record in cast
+        if str(record.get("character_id", "") or "").strip()
+    }
+    for number in sorted(states):
+        for cid in _state_id_tokens(states[number].get("ON_SCREEN_PRESENT", "")):
+            derived_on_screen.setdefault(str(cid), []).append(int(number))
+    for record in cast:
+        cid = str(record.get("character_id", "") or "").strip()
+        authored = [
+            int(value) for value in (record.get("on_screen_scenes", ()) or ())
+            if isinstance(value, int) and not isinstance(value, bool)
+        ]
+        record["authored_on_screen_scenes"] = authored
+        canonical_scenes = sorted(derived_on_screen.get(cid, []))
+        record["on_screen_scenes"] = canonical_scenes
+        record["scenes"] = canonical_scenes
+        record["metadata"] = cast_metadata(record)
     declared_raw = _clean(data.get("protagonist"))
     declared_member = resolve_cast_member(data, declared_raw) if declared_raw else None
     protagonist = str(declared_member.get("name", "") or "") if declared_member else ""
@@ -681,7 +760,24 @@ def _assemble_plan(
     return StoryPlan(
         plot_fields=_freeze(dict(fields)),
         cast=_freeze(list(cast)),
-        scenes=MappingProxyType({number: SceneRecord(number, _freeze(dict(state))) for number, state in sorted(states.items())}),
+        scenes=MappingProxyType({
+            number: SceneRecord(
+                number,
+                purpose=str(state.get("PURPOSE", "") or ""),
+                entry_location=str(state.get("ENTRY_LOCATION", "") or ""),
+                entry_present_ids=state.get("ENTRY_PRESENT", ()),
+                on_screen_character_ids=state.get("ON_SCREEN_PRESENT", ()),
+                event=str(state.get("EVENT", "") or ""),
+                exit_location=str(state.get("EXIT_LOCATION", "") or ""),
+                exit_present_ids=state.get("EXIT_PRESENT", ()),
+                next_cause=str(state.get("NEXT_CAUSE", "") or ""),
+                extra_state={
+                    str(key): str(value) for key, value in state.items()
+                    if str(key) not in {"PURPOSE", "ENTRY_LOCATION", "ENTRY_PRESENT", "ON_SCREEN_PRESENT", "EVENT", "EXIT_LOCATION", "EXIT_PRESENT", "NEXT_CAUSE"}
+                },
+            )
+            for number, state in sorted(states.items())
+        }),
         protagonist=protagonist,
         setup_payoff_map=_freeze(list(setup_payoff_map)),
         state_events=_freeze(list(state_events)),
@@ -917,7 +1013,11 @@ def validate_blueprint_state_contract(blueprint: StoryPlan, expected_scenes: int
         elif isinstance(death_scene, int):
             add(f"CAST character {name!r} fate_status={fate_status!r} must have death_scene=null", "character_fate", characters=(cid,), fields_=("death_scene",))
 
-        on_screen_scenes = list(item.get("on_screen_scenes", ()) or item.get("scenes", ()) or ())
+        on_screen_scenes = list(
+            item.get("authored_on_screen_scenes", item.get("on_screen_scenes", ()))
+            or item.get("scenes", ())
+            or ()
+        )
         if not on_screen_scenes:
             add(f"CAST character {name!r} has no planned on-screen scenes", "cast_no_scenes", characters=(cid,), hard=False)
         if any(not isinstance(v, int) or isinstance(v, bool) or not 1 <= v <= expected_scenes for v in on_screen_scenes):
@@ -1299,7 +1399,10 @@ def validate_blueprint_state_contract(blueprint: StoryPlan, expected_scenes: int
     for item in cast:
         cid = str(item.get("character_id", "") or "").strip()
         name = str(item.get("name", "") or "").strip()
-        planned = {int(v) for v in item.get("on_screen_scenes", ()) or () if isinstance(v, int) and not isinstance(v, bool)}
+        planned = {
+            int(v) for v in (item.get("authored_on_screen_scenes", item.get("on_screen_scenes", ())) or ())
+            if isinstance(v, int) and not isinstance(v, bool)
+        }
         for number in range(1, expected_scenes + 1):
             present = cid in scene_presence.get(number, set())
             if number in planned and not present:
@@ -1312,6 +1415,58 @@ def validate_blueprint_state_contract(blueprint: StoryPlan, expected_scenes: int
                     f"scene {number:02d} ON_SCREEN_PRESENT includes {name!r} ({cid}), but the CAST on_screen_scenes omits it",
                     "cast_presence", scenes=(number,), characters=(cid,), fields_=("on_screen_scenes",),
                 )
+
+    # Single production rule registry integration: deterministic Python rules are
+    # enforced in this same validation path. Findings already covered by a legacy
+    # check with the same repair code and overlapping target are not duplicated.
+    from planner.contract_rules import run_story_contract_rules
+    legacy_code = {
+        "DUPLICATE_CHARACTER_ID": "cast_duplicate",
+        "UNKNOWN_CHARACTER_REFERENCE": "cast_presence",
+        "CHARACTER_FATE_ALIGNMENT": "character_fate",
+        "SCENE_PRESENCE_INCONSISTENT": "cast_presence",
+        "STATE_EVENT_REFERENCE_INVALID": "state_event",
+        "SETUP_PAYOFF_REFERENCE_INVALID": "setup_payoff_map",
+        "entity_registry": "entity_registry",
+        "state_event": "state_event",
+    }
+    existing = list(findings)
+
+    def overlaps(existing_item, rule_item) -> bool:
+        for attr in ("scenes", "characters", "entity_ids", "event_ids", "pair_ids"):
+            left = set(getattr(existing_item, attr, ()) or ())
+            right = set(getattr(rule_item, attr, ()) or ())
+            if left and right and left & right:
+                return True
+        left_fields = set(getattr(existing_item, "fields", ()) or ())
+        right_fields = set(rule_item.fields or ())
+        if left_fields and right_fields and left_fields & right_fields:
+            return True
+        return False
+
+    for rule_finding in run_story_contract_rules(blueprint):
+        code = legacy_code.get(str(rule_finding.code), str(rule_finding.code))
+        proxy = structural_finding(
+            rule_finding.message, code=code,
+            scenes=tuple(rule_finding.scenes or ()),
+            fields=tuple(rule_finding.fields or ()),
+            characters=tuple(rule_finding.characters or ()),
+            entity_ids=tuple(rule_finding.entities or ()),
+            event_ids=tuple(rule_finding.events or ()),
+            pair_ids=tuple(rule_finding.pairs or ()),
+        )
+        if any(str(getattr(item, "code", "")) == code and overlaps(item, proxy) for item in existing):
+            continue
+        add(
+            rule_finding.message, code,
+            scenes=tuple(rule_finding.scenes or ()),
+            fields_=tuple(rule_finding.fields or ()),
+            characters=tuple(rule_finding.characters or ()),
+            entity_ids=tuple(rule_finding.entities or ()),
+            event_ids=tuple(rule_finding.events or ()),
+            pair_ids=tuple(rule_finding.pairs or ()),
+        )
+        existing.append(proxy)
     return findings
 
 

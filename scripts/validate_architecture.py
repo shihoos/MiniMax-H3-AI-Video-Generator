@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Validation for the typed Pydantic/Jinja2/Rust/tooling architecture additions."""
+"""Validation for the typed Python/Pydantic/Jinja2/tooling architecture additions."""
 from __future__ import annotations
 
 import copy
@@ -83,8 +83,12 @@ def test_typed_scene_ids_and_canonical_plan_index():
             "typed presence must not contain none sentinels")
     typed = parse_scene_state_typed(record)
     _assert(typed["ON_SCREEN_CHARACTER_IDS"] == record.on_screen_character_ids
-            and isinstance(typed["EVENT"], str),
-            "typed scene-state adapter must preserve IDs without comma strings")
+            and isinstance(typed["EVENT"], str)
+            and "ON_SCREEN_PRESENT" not in typed and "ENTRY_PRESENT" not in typed
+            and "EXIT_PRESENT" not in typed and "none" not in {
+                str(v).casefold() for value in typed.values() if isinstance(value, tuple) for v in value
+            },
+            "typed scene-state adapter must expose typed IDs without legacy comma/none keys")
     canonical = plan.canonical_model()
     derived = canonical.derived_on_screen_scenes()
     _assert(derived == plan.derived_on_screen_scenes(),
@@ -92,6 +96,17 @@ def test_typed_scene_ids_and_canonical_plan_index():
     cid = plan.cast[0]["character_id"]
     _assert(cid in derived and derived[cid] == sorted(derived[cid]),
             f"derived on-screen scenes must be a sorted reverse index for {cid!r}: {derived!r}")
+    from dataclasses import fields as dataclass_fields
+    _assert("entry_present_ids" in {item.name for item in dataclass_fields(type(record))}
+            and "state" not in {item.name for item in dataclass_fields(type(record))},
+            "SceneRecord must store typed ID collections internally, with state only as an adapter")
+    crate = vd._blueprint_json_from_fixture()
+    crate["cast"][0]["on_screen_scenes"] = [12]
+    crate["cast"][0]["appearances"] = [{"scene": 12, "context": "physical"}]
+    canonical_plan = build_plan(crate, DIRECTOR_STORY_SCENES, STORY_PLAN_BEAT_MIN_WORDS).canonical_model()
+    listed = canonical_plan.cast[0].on_screen_scenes
+    _assert(listed == canonical_plan.derived_on_screen_scenes()[cid],
+            "canonical CAST on_screen_scenes must be derived from scene-level presence, not authored duplicate")
 
 
 def test_finding_enum_rules_and_deduplicated_histogram():
@@ -338,45 +353,69 @@ def test_bootstrap_prebuilt_wheel_and_torch_wheelhouse_validation():
                 "tampered wheelhouse hash must be rejected")
 
 
-def test_rust_contract_core_bridge_and_source_artifact():
+def test_python_contract_rule_registry_is_enforced_and_no_rust_runtime_exists():
     import validate_director as vd
+    from pydantic import ValidationError
     from planner.config import DIRECTOR_STORY_SCENES, STORY_PLAN_BEAT_MIN_WORDS
     from planner.contract_rules import run_story_contract_rules
-    from planner.story_contracts import build_plan
-    import planner.rust_contract_core as rust_bridge
-    crate = ROOT / "rust" / "story_contract_core"
-    _assert((crate / "Cargo.toml").is_file() and (crate / "src" / "main.rs").is_file(),
-            "Rust deterministic contract crate must exist")
+    from planner.findings import Finding, FindingCode
+    from planner.story_contracts import build_plan, validate_blueprint_state_contract
+    from planner.story_models import canonical_plan_candidate, canonical_plan_from_story_plan, RepairPatchModel
     plan = build_plan(vd._blueprint_json_from_fixture(), DIRECTOR_STORY_SCENES, STORY_PLAN_BEAT_MIN_WORDS)
-    previous_bin = os.environ.get("H3_RUST_CONTRACT_BIN")
-    previous_required = os.environ.get("H3_RUST_CONTRACT_REQUIRED")
+    _assert(not (ROOT / "rust").exists() and not (ROOT / "planner" / "rust_contract_core.py").exists(),
+            "Rust runtime bridge/crate must be removed from this Python-only version")
+    _assert("H3_RUST_CONTRACT" not in (ROOT / ".env.example").read_text(encoding="utf-8"),
+            "Rust bridge environment controls must be removed")
+    _assert(run_story_contract_rules(plan) == [], "Python deterministic rules must pass valid fixture")
+    _assert(isinstance(Finding(code=FindingCode.CAST_IDENTITY, message="typed"), Finding),
+            "Finding must accept typed FindingCode")
     try:
-        os.environ["H3_RUST_CONTRACT_BIN"] = str(ROOT / "missing-rust-binary")
-        os.environ["H3_RUST_CONTRACT_REQUIRED"] = "0"
-        rust_bridge.find_rust_contract_binary.cache_clear()
-        result = rust_bridge.validate_story_contract(plan)
-        _assert(result["backend"] == "python_fallback" and result["rust_available"] is False
-                and result["findings"] == [],
-                f"missing Rust binary must fall back to Python rules: {result!r}")
-        _assert(len(run_story_contract_rules(plan)) == 0, "Python fallback rule registry must run")
-        os.environ["H3_RUST_CONTRACT_REQUIRED"] = "1"
-        try:
-            rust_bridge.validate_story_contract(plan)
-        except RuntimeError as exc:
-            _assert("Rust story_contract_core binary is unavailable" in str(exc),
-                    f"required Rust backend must fail closed: {exc}")
-        else:
-            raise AssertionError("required missing Rust core must fail closed")
+        Finding(code="not_a_real_finding_code", message="x")
+    except ValidationError:
+        pass
+    else:
+        raise AssertionError("Finding.code must reject unknown strings")
+    import planner.contract_rules as rules_module
+    original = rules_module.run_story_contract_rules
+    marker = Finding(
+        code=FindingCode.CAST_IDENTITY, message="python rule enforcement marker",
+        characters=("char_001",), fields=("identity",), stage="test_rule",
+    )
+    try:
+        rules_module.run_story_contract_rules = lambda payload: [marker]
+        findings = [str(item) for item in validate_blueprint_state_contract(plan, DIRECTOR_STORY_SCENES)]
+        _assert(any("python rule enforcement marker" in item for item in findings),
+                f"Python rule registry findings must be enforced in story validation: {findings!r}")
     finally:
-        if previous_bin is None:
-            os.environ.pop("H3_RUST_CONTRACT_BIN", None)
-        else:
-            os.environ["H3_RUST_CONTRACT_BIN"] = previous_bin
-        if previous_required is None:
-            os.environ.pop("H3_RUST_CONTRACT_REQUIRED", None)
-        else:
-            os.environ["H3_RUST_CONTRACT_REQUIRED"] = previous_required
-        rust_bridge.find_rust_contract_binary.cache_clear()
+        rules_module.run_story_contract_rules = original
+    candidate, errors = canonical_plan_candidate(plan)
+    _assert(candidate is not None and errors == [], "valid plan must produce canonical model")
+    broken = plan.to_dict()
+    broken["scenes"]["1"]["ON_SCREEN_PRESENT"] = "char_001"
+    delayed = broken["cast"][0]
+    delayed["death_scene"] = 12
+    delayed["fate_status"] = "dead"
+    # Use a truly invalid canonical payload to ensure no model_construct fallback.
+    invalid = plan.to_dict()
+    invalid["cast"][0].pop("character_id", None)
+    invalid_plan = type(plan).from_dict(plan.to_dict())
+    object.__setattr__(invalid_plan, "cast", (invalid["cast"][0],))
+    invalid_candidate, invalid_errors = canonical_plan_candidate(invalid_plan)
+    _assert(invalid_candidate is None and invalid_errors,
+            "invalid plan must not silently become a CanonicalStoryPlanModel")
+    try:
+        canonical_plan_from_story_plan(invalid_plan)
+    except ValidationError:
+        pass
+    else:
+        raise AssertionError("canonical_plan_from_story_plan must validate strictly without model_construct")
+    RepairPatchModel.model_validate({"scenes": [{"event": "typed scene patch"}]})
+    try:
+        RepairPatchModel.model_validate({"scenes": [{"on_screen_character_ids": "not-a-list"}]})
+    except ValidationError:
+        pass
+    else:
+        raise AssertionError("RepairPatchModel must deeply validate nested record fields")
 
 
 def test_sqlite_job_events_are_transactional_and_plans_remain_json():
@@ -412,6 +451,22 @@ def test_scene_event_id_reference_is_validated_when_authored():
     findings = [str(item) for item in validate_blueprint_state_contract(bad_plan, 12)]
     _assert(any("scene_event_id" in item and "scene_99_event" in item for item in findings),
             f"wrong scene_event_id must fail closed: {findings!r}")
+    # Multi-transition scene: multiple state events may reference the same authoritative
+    # per-scene causal event ID; the contract is one authoritative scene EVENT.
+    multi = copy.deepcopy(vd._blueprint_json_from_fixture())
+    first = copy.deepcopy(multi["state_events"][0])
+    first["state_event_id"] = "evt_multi_a"
+    first["scene_event_id"] = f"scene_{int(first['scene']):02d}_event"
+    second = copy.deepcopy(first)
+    second["state_event_id"] = "evt_multi_b"
+    second["kind"] = "entity_state"
+    second["from_state"] = "unverified"
+    second["to_state"] = "verified"
+    multi["state_events"] = [first, second]
+    multi_plan = build_plan(multi, DIRECTOR_STORY_SCENES, STORY_PLAN_BEAT_MIN_WORDS)
+    multi_findings = [str(item) for item in validate_blueprint_state_contract(multi_plan, 12)]
+    _assert(not any("scene_event_id" in item for item in multi_findings),
+            f"multiple transitions in one scene may share its authoritative scene event ID: {multi_findings!r}")
 
 
 def main():

@@ -139,11 +139,6 @@ class RuntimeDiagnostics:
                 "reference_analysis_enabled": bool(features.get("vlm_reference_analysis", True)),
                 "visual_qa_enabled": bool(features.get("vlm_visual_qa", True)),
             },
-            "contract_core": {
-                "rust_available": bool(__import__("planner.rust_contract_core", fromlist=["rust_contract_core_available"]).rust_contract_core_available()),
-                "rust_required": os.getenv("H3_RUST_CONTRACT_REQUIRED", "0").strip().lower() in {"1", "true", "yes", "on"},
-                "python_rule_registry": "planner.contract_rules",
-            },
             "vram_profile": {
                 "name": profile.name,
                 "async_offload_streams": profile.async_offload_streams,

@@ -660,34 +660,6 @@ class QwenDirectorStoryMixin:
         errors.extend(validate_blueprint_state_contract(blueprint, DIRECTOR_STORY_SCENES))
         if mode == EXPAND_USER_STORY_MODE and str(source_story or "").strip():
             errors.extend(validate_source_fact_ledger(blueprint, source_story or ""))
-        try:
-            from planner.rust_contract_core import validate_story_contract
-            rust_result = validate_story_contract(blueprint)
-            self._last_rust_contract_core = {
-                "backend": rust_result.get("backend"),
-                "rust_available": bool(rust_result.get("rust_available")),
-                "finding_count": len(rust_result.get("findings", []) or []),
-            }
-            if rust_result.get("backend") == "rust":
-                for row in rust_result.get("findings", []) or []:
-                    if not isinstance(row, dict):
-                        continue
-                    errors.append(structural_finding(
-                        str(row.get("message", "Rust story contract finding")),
-                        code=str(row.get("code", "story_contract")),
-                        scenes=tuple(row.get("scenes", ()) or ()),
-                        fields=tuple(row.get("fields", ()) or ()),
-                        characters=tuple(row.get("characters", ()) or ()),
-                        entity_ids=tuple(row.get("entities", ()) or ()),
-                    ))
-        except RuntimeError as rust_exc:
-            self._last_rust_contract_core = {
-                "backend": "rust_error", "rust_available": False, "error": str(rust_exc),
-            }
-            errors.append(structural_finding(
-                f"Rust story_contract_core validation required but failed: {rust_exc}",
-                code="story_contract_core",
-            ))
         errors, soft_findings = split_contract_findings(errors)
         if soft_findings:
             self._last_story_blueprint_warnings = list(dict.fromkeys(soft_findings))

@@ -8,7 +8,7 @@ from pathlib import Path
 import time
 
 from planner.story_contracts import CONTRACTS_REVISION
-from planner.findings import Finding, FindingSeverity, build_finding_histogram, finding_from_legacy
+from planner.findings import Finding, FindingCode, FindingSeverity, build_finding_histogram, coerce_finding_code, finding_from_legacy
 from planner.config import DIRECTOR_STORY_MAX_TOKENS, DIRECTOR_STORY_PLAN_MAX_TOKENS, DIRECTOR_STORY_SCENES, DIRECTOR_STORY_WRITER_MAX_TOKENS, DIRECTOR_STORY_WRITER_MIN_OUTPUT_TOKENS, STORY_ACCEPT_MIN_WORDS, STORY_ARCHITECT_REVISION_RETRIES, STORY_AUTHOR_REVISION_RETRIES, STORY_MIN_WORDS, STORY_SCENE_HARD_FLOOR_WORDS, STORY_TARGET_WORDS, story_scene_word_allocations
 
 
@@ -144,14 +144,6 @@ class QwenDirectorDiagnosticsMixin:
             # A diagnostic write must never replace the real story-contract exception.
             pass
 
-    @staticmethod
-    def _rust_contract_core_available() -> bool:
-        try:
-            from planner.rust_contract_core import rust_contract_core_available
-            return bool(rust_contract_core_available())
-        except Exception:
-            return False
-
     def _save_story_run_diagnostics(
         self, *, status: str, stage: str, reason: str = "", word_count: int | None = None,
     ) -> None:
@@ -233,7 +225,10 @@ class QwenDirectorDiagnosticsMixin:
                 for message in (item.get("items", []) or []):
                     text = str(message)
                     prefix = text.split(":", 1)[0].strip() if ":" in text else "entity_reference"
-                    code = prefix if prefix.replace("_", "").isalnum() else "entity_reference"
+                    raw_code = prefix if prefix.replace("_", "").isalnum() else "entity_reference"
+                    code = coerce_finding_code(raw_code)
+                    if not isinstance(code, FindingCode):
+                        code = FindingCode.UNCLASSIFIED
                     histogram_records.append(Finding(
                         code=code, message=text, severity=FindingSeverity.WARNING,
                         stage=f"entity_reference:{stage_name}", repairable=True,
@@ -241,8 +236,11 @@ class QwenDirectorDiagnosticsMixin:
             semantic_snapshot = getattr(self, "_last_story_semantic_audit", {}) or {}
             for finding in (semantic_snapshot.get("findings", []) or []):
                 if isinstance(finding, dict):
+                    semantic_code = coerce_finding_code(str(finding.get("code", "semantic_audit") or "semantic_audit"))
+                    if not isinstance(semantic_code, FindingCode):
+                        semantic_code = FindingCode.UNCLASSIFIED
                     histogram_records.append(Finding(
-                        code=str(finding.get("code", "semantic_audit") or "semantic_audit"),
+                        code=semantic_code,
                         message=str(finding.get("explanation", finding.get("message", finding.get("code", "semantic finding"))) or "semantic finding"),
                         severity=FindingSeverity.ERROR,
                         stage="semantic_audit",
@@ -320,12 +318,6 @@ class QwenDirectorDiagnosticsMixin:
                 "audit_coverage": story_generation_telemetry["audit_coverage"],
                 "story_generation_telemetry": story_generation_telemetry,
                 "finding_histogram": finding_histogram,
-                "contract_core": {
-                    "rust_available": self._rust_contract_core_available(),
-                    "python_rule_registry": "planner.contract_rules",
-                    "rust_crate": "rust/story_contract_core",
-                    "last_validation": dict(getattr(self, "_last_rust_contract_core", {}) or {}),
-                },
                 "scenes_at_least_120_words": sum(
                     1 for value in (getattr(self, "_last_story_scene_word_counts", {}) or {}).values()
                     if int(value) >= 120

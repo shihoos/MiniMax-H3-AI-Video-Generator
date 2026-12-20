@@ -82,9 +82,9 @@ def rule_duplicate_character_ids(payload: Mapping[str, Any]) -> list[Finding]:
     findings: list[Finding] = []
     for label, values, code in (
         ("character_id", cast_ids, FindingCode.DUPLICATE_CHARACTER_ID),
-        ("entity_id", entity_ids, "cast_duplicate"),
-        ("state_event_id", event_ids, "state_event"),
-        ("pair_id", pair_ids, "setup_payoff_map"),
+        ("entity_id", entity_ids, FindingCode.CAST_DUPLICATE),
+        ("state_event_id", event_ids, FindingCode.STATE_EVENT),
+        ("pair_id", pair_ids, FindingCode.SETUP_PAYOFF_MAP),
     ):
         seen = set()
         for value in values:
@@ -190,7 +190,7 @@ def rule_state_event_reference_consistency(payload: Mapping[str, Any]) -> list[F
         scene = event.get("scene")
         if not isinstance(scene, int) or scene not in scene_numbers:
             findings.append(Finding(
-                code="state_event",
+                code=FindingCode.STATE_EVENT,
                 message=f"state event {eid!r} references unknown scene {scene!r}",
                 events=(eid,),
                 fields=("scene",),
@@ -198,7 +198,7 @@ def rule_state_event_reference_consistency(payload: Mapping[str, Any]) -> list[F
         entity_id = str(event.get("entity_id", "") or "").strip()
         if entity_id not in entity_ids:
             findings.append(Finding(
-                code="state_event",
+                code=FindingCode.STATE_EVENT,
                 message=f"state event {eid!r} references unknown registry entity_id {entity_id!r}",
                 events=(eid,),
                 entities=(entity_id,),
@@ -207,7 +207,7 @@ def rule_state_event_reference_consistency(payload: Mapping[str, Any]) -> list[F
         actor_id = str(event.get("actor_id", "") or "").strip()
         if actor_id and actor_id not in cast_ids and actor_id not in entity_ids:
             findings.append(Finding(
-                code="state_event",
+                code=FindingCode.STATE_EVENT,
                 message=f"state event {eid!r} references unknown actor_id {actor_id!r}",
                 events=(eid,),
                 characters=(actor_id,),
@@ -247,7 +247,7 @@ def rule_entity_link_consistency(payload: Mapping[str, Any]) -> list[Finding]:
         cid = str(member.get("character_id", "") or "").strip()
         if cid and cid not in linked_cast:
             findings.append(Finding(
-                code="entity_registry",
+                code=FindingCode.ENTITY_REGISTRY,
                 message=f"CAST character_id {cid!r} has no linked entity_registry record",
                 characters=(cid,),
                 fields=("entity_registry", "character_id"),
@@ -256,7 +256,7 @@ def rule_entity_link_consistency(payload: Mapping[str, Any]) -> list[Finding]:
         cid = str(record.get("character_id", "") or "").strip()
         if cid and cid not in cast_ids:
             findings.append(Finding(
-                code="entity_registry",
+                code=FindingCode.ENTITY_REGISTRY,
                 message=f"entity {record.get('entity_id')!r} links unknown CAST character_id {cid!r}",
                 characters=(cid,),
                 entities=(str(record.get("entity_id", "") or ""),),

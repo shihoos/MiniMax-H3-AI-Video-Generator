@@ -38,6 +38,31 @@ class FindingCode(str, Enum):
     SETUP_PAYOFF_MAP = "setup_payoff_map"
     STATE_EVENT = "state_event"
     SOURCE_FACT_LEDGER = "source_fact_ledger"
+    ENTITY_STATE = "entity_state"
+    UNKNOWN = "unknown"
+    UNKNOWN_CODE = "unknown_code"
+    DUPLICATE_SCENE = "duplicate_scene"
+    CAST_CONTINUITY = "cast_continuity"
+    SEMANTIC_AUDIT_UNVERIFIED = "semantic_audit_unverified"
+    UNCLASSIFIED = "unclassified"
+
+    # Semantic audit finding codes (must remain in sync with story_semantic_audit).
+    UNPLANNED_CHARACTER = "UNPLANNED_CHARACTER"
+    CHARACTER_IDENTITY_DRIFT = "CHARACTER_IDENTITY_DRIFT"
+    CHARACTER_FATE_CONTRADICTION = "CHARACTER_FATE_CONTRADICTION"
+    LOCATION_TRANSITION_UNCLEAR = "LOCATION_TRANSITION_UNCLEAR"
+    OBJECT_STATE_CONTRADICTION = "OBJECT_STATE_CONTRADICTION"
+    KNOWLEDGE_LEAK = "KNOWLEDGE_LEAK"
+    SETUP_NOT_REALIZED = "SETUP_NOT_REALIZED"
+    PAYOFF_NOT_REALIZED = "PAYOFF_NOT_REALIZED"
+    CAUSAL_DISCONTINUITY = "CAUSAL_DISCONTINUITY"
+    CLIMAX_NOT_ENACTED = "CLIMAX_NOT_ENACTED"
+    RESOLUTION_CONTRADICTION = "RESOLUTION_CONTRADICTION"
+    UNSEEDED_ENTITY = "UNSEEDED_ENTITY"
+    STORY_CONTRADICTION = "STORY_CONTRADICTION"
+    DUPLICATE_SCENE_AUDIT = "DUPLICATE_SCENE"
+    REPEATED_DIALOGUE = "REPEATED_DIALOGUE"
+    REPEATED_ACTION = "REPEATED_ACTION"
 
     # Explicit architecture-plan codes.
     CHARACTER_FATE_ALIGNMENT = "CHARACTER_FATE_ALIGNMENT"
@@ -50,7 +75,6 @@ class FindingCode(str, Enum):
     SCENE_PRESENCE_INCONSISTENT = "SCENE_PRESENCE_INCONSISTENT"
     SETUP_PAYOFF_REFERENCE_INVALID = "SETUP_PAYOFF_REFERENCE_INVALID"
     REPAIR_SCOPE_VIOLATION = "REPAIR_SCOPE_VIOLATION"
-    STORY_CONTRACT_CORE = "story_contract_core"
 
     def __str__(self) -> str:
         return self.value
@@ -69,7 +93,7 @@ class Finding(BaseModel):
     """Typed structured Pydantic finding returned by deterministic rules and diagnostics."""
     model_config = ConfigDict(extra="forbid")
 
-    code: str
+    code: FindingCode
     message: str = Field(min_length=1)
     severity: FindingSeverity = FindingSeverity.ERROR
     stage: str = "story_contract"
@@ -176,6 +200,8 @@ def finding_from_legacy(item: Any, *, stage: str = "story_contract") -> Finding:
     if isinstance(item, Finding):
         return item
     code = coerce_finding_code(getattr(item, "code", "") or "unclassified")
+    if not isinstance(code, FindingCode):
+        code = FindingCode.UNCLASSIFIED
     hard = bool(getattr(item, "hard", True))
     return Finding(
         code=code,

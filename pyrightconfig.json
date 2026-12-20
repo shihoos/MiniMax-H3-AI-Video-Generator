@@ -4,7 +4,6 @@
     "planner/findings.py",
     "planner/contract_rules.py",
     "planner/settings.py",
-    "planner/rust_contract_core.py",
     "planner/prompt_templates.py",
     "execution/media_process.py"
   ],

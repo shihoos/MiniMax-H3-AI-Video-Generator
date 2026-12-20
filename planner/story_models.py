@@ -9,7 +9,7 @@ from __future__ import annotations
 from enum import Enum
 from typing import Annotated, Any, NewType
 
-from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
+from pydantic import BaseModel, ConfigDict, Field, StringConstraints, field_validator, model_validator
 
 from planner.story_schema_constants import (
     APPEARANCE_CONTEXTS,
@@ -26,11 +26,21 @@ CharacterId = NewType("CharacterId", str)
 EntityId = NewType("EntityId", str)
 StateEventId = NewType("StateEventId", str)
 SetupPayoffId = NewType("SetupPayoffId", str)
+ActorId = NewType("ActorId", str)
+SourceFactId = NewType("SourceFactId", str)
 SceneId = NewType("SceneId", str)
 ShotId = NewType("ShotId", str)
 
 Text = Annotated[str, Field(min_length=1)]
-IdText = Annotated[str, Field(min_length=1)]
+IdText = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1)]
+
+
+_ID_CONSTRAINTS = StringConstraints(strip_whitespace=True, min_length=1)
+CharacterIdField = Annotated[CharacterId, _ID_CONSTRAINTS]
+EntityIdField = Annotated[EntityId, _ID_CONSTRAINTS]
+StateEventIdField = Annotated[StateEventId, _ID_CONSTRAINTS]
+SetupPayoffIdField = Annotated[SetupPayoffId, _ID_CONSTRAINTS]
+SourceFactIdField = Annotated[SourceFactId, _ID_CONSTRAINTS]
 
 
 class AppearanceContext(str, Enum):
@@ -99,7 +109,7 @@ class AppearanceModel(StrictModel):
 
 
 class CastMemberModel(StrictModel):
-    character_id: IdText
+    character_id: CharacterIdField
     name: Text
     kind: Text
     embodiment: CastEmbodiment
@@ -128,8 +138,8 @@ class EntityEvidenceModel(StrictModel):
 
 
 class EntityRecordModel(StrictModel):
-    entity_id: IdText
-    character_id: IdText | None
+    entity_id: EntityIdField
+    character_id: CharacterIdField | None
     canonical_name: Text
     semantic_type: Text
     aliases: list[IdText]
@@ -142,20 +152,20 @@ class EntityRecordModel(StrictModel):
 
 class AuthoredSceneModel(StrictModel):
     purpose: Text
-    on_screen_character_ids: list[IdText]
+    on_screen_character_ids: list[CharacterIdField]
     event: Text
     exit_location: Text
-    exit_present_ids: list[IdText]
+    exit_present_ids: list[CharacterIdField]
     next_cause: Text
 
 
 class OpeningModel(StrictModel):
     location: Text
-    present_character_ids: list[IdText]
+    present_character_ids: list[CharacterIdField]
 
 
 class SetupPayoffPairModel(StrictModel):
-    pair_id: IdText
+    pair_id: SetupPayoffIdField
     plant_scene: Annotated[int, Field(ge=1, le=12)]
     plant: Text
     payoff_scene: Annotated[int, Field(ge=1, le=12)]
@@ -163,13 +173,14 @@ class SetupPayoffPairModel(StrictModel):
 
 
 class StateEventModel(StrictModel):
-    state_event_id: IdText
+    state_event_id: StateEventIdField
     scene: Annotated[int, Field(ge=1, le=12)]
     kind: Text
     entity: Text
-    entity_id: IdText
+    entity_id: EntityIdField
     actor: str
-    actor_id: str
+    actor_id: Annotated[ActorId, Field()]
+
     from_state: str
     to_state: Text
     cause: Text
@@ -178,13 +189,13 @@ class StateEventModel(StrictModel):
 
 
 class SourceFactModel(StrictModel):
-    fact_id: IdText
+    fact_id: SourceFactIdField
     category: SourceFactCategory
     certainty: SourceFactCertainty
     statement: Text
     evidence_quote: Text
-    character_ids: list[IdText]
-    entity_ids: list[IdText]
+    character_ids: list[CharacterIdField]
+    entity_ids: list[EntityIdField]
 
 
 class ArchitectBlueprintModel(StrictModel):
@@ -224,11 +235,11 @@ class CanonicalSceneRecord(StrictModel):
     number: int
     purpose: str
     entry_location: str
-    entry_present_ids: list[CharacterId]
-    on_screen_character_ids: list[CharacterId]
+    entry_present_ids: list[CharacterIdField]
+    on_screen_character_ids: list[CharacterIdField]
     event: str
     exit_location: str
-    exit_present_ids: list[CharacterId]
+    exit_present_ids: list[CharacterIdField]
     next_cause: str
 
     @property
@@ -248,6 +259,13 @@ class CanonicalStoryPlanModel(StrictModel):
     entity_diagnostics: list[str] = Field(default_factory=list)
     source_fact_ledger: list[SourceFactModel] = Field(default_factory=list)
 
+    def model_post_init(self, __context: Any) -> None:
+        derived = self.derived_on_screen_scenes()
+        for member in self.cast:
+            cid = str(getattr(member, "character_id", "") or "")
+            if cid in derived:
+                member.on_screen_scenes = list(derived[cid])
+
     def derived_on_screen_scenes(self) -> dict[str, list[int]]:
         def get(item: Any, key: str, default: Any = None) -> Any:
             return item.get(key, default) if isinstance(item, dict) else getattr(item, key, default)
@@ -263,20 +281,133 @@ class CanonicalStoryPlanModel(StrictModel):
                 result.setdefault(str(cid), []).append(number)
         return result
 
+    @model_validator(mode="after")
+    def validate_references(self) -> "CanonicalStoryPlanModel":
+        def ids(items: list[Any], attr: str) -> list[str]:
+            return [str(getattr(item, attr, "") or "").strip() for item in items]
+        cast_ids = ids(self.cast, "character_id")
+        if len(cast_ids) != len(set(cast_ids)) or any(not value for value in cast_ids):
+            raise ValueError("canonical CAST character_ids must be unique and non-empty")
+        cast_set = set(cast_ids)
+        registry_ids = ids(self.entity_registry, "entity_id")
+        if len(registry_ids) != len(set(registry_ids)) or any(not value for value in registry_ids):
+            raise ValueError("canonical entity_registry entity_ids must be unique and non-empty")
+        registry_set = set(registry_ids)
+        for record in self.entity_registry:
+            linked = getattr(record, "character_id", None)
+            if linked is not None and str(linked) not in cast_set:
+                raise ValueError(f"entity {record.entity_id!r} links unknown CAST character_id {linked!r}")
+        for scene in self.scenes:
+            for field in ("entry_present_ids", "on_screen_character_ids", "exit_present_ids"):
+                unknown = [str(cid) for cid in getattr(scene, field) if str(cid) not in cast_set]
+                if unknown:
+                    raise ValueError(f"scene {scene.number} {field} references unknown character_id(s) {unknown}")
+        event_ids = ids(self.state_events, "state_event_id")
+        if len(event_ids) != len(set(event_ids)):
+            raise ValueError("canonical state_event_ids must be unique")
+        for event in self.state_events:
+            if str(event.entity_id) not in registry_set:
+                raise ValueError(f"state event {event.state_event_id!r} references unknown entity_id {event.entity_id!r}")
+            actor = str(event.actor_id or "")
+            if actor and actor not in cast_set and actor not in registry_set:
+                raise ValueError(f"state event {event.state_event_id!r} references unknown actor_id {actor!r}")
+            if event.scene_event_id:
+                expected = f"scene_{int(event.scene):02d}_event"
+                if event.scene_event_id != expected:
+                    raise ValueError(f"state event {event.state_event_id!r} scene_event_id must be {expected!r}")
+        pair_ids = ids(self.setup_payoff_map, "pair_id")
+        if len(pair_ids) != len(set(pair_ids)):
+            raise ValueError("canonical setup/payoff pair_ids must be unique")
+        return self
+
+
+class RepairScenePatchModel(StrictModel):
+    """Typed partial scene record accepted in a bounded repair response."""
+    scene: int | None = Field(default=None, ge=1, le=12)
+    purpose: str | None = None
+    event: str | None = None
+    exit_location: str | None = None
+    on_screen_character_ids: list[CharacterIdField] | None = None
+    exit_present_ids: list[CharacterIdField] | None = None
+    next_cause: str | None = None
+
+
+class RepairCastPatchModel(StrictModel):
+    """Typed partial CAST record accepted in a bounded repair response."""
+    character_id: CharacterIdField | None = None
+    name: str | None = None
+    kind: str | None = None
+    embodiment: CastEmbodiment | None = None
+    role: str | None = None
+    wants: str | None = None
+    pressure: str | None = None
+    voice: str | None = None
+    aliases: list[IdText] | None = None
+    fate_status: FateStatus | None = None
+    death_scene: int | None = Field(default=None, ge=1, le=12)
+    on_screen_scenes: list[int] | None = None
+    appearances: list[AppearanceModel] | None = None
+
+
+class RepairStateEventPatchModel(StrictModel):
+    """Typed partial state-event record accepted in a bounded repair response."""
+    state_event_id: StateEventIdField | None = None
+    scene: int | None = Field(default=None, ge=1, le=12)
+    kind: str | None = None
+    entity: str | None = None
+    entity_id: EntityIdField | None = None
+    actor: str | None = None
+    actor_id: str | None = None
+    from_state: str | None = None
+    to_state: str | None = None
+    cause: str | None = None
+    declared_kind: str | None = None
+    scene_event_id: str | None = None
+
+
+class RepairEntityPatchModel(StrictModel):
+    """Typed partial entity-registry record accepted in a bounded repair response."""
+    entity_id: EntityIdField | None = None
+    character_id: CharacterIdField | None = None
+    canonical_name: str | None = None
+    semantic_type: str | None = None
+    aliases: list[IdText] | None = None
+    entity_class: str | None = None
+    embodiment: str | None = None
+    classification_status: str | None = None
+    description: str | None = None
+    evidence: list[EntityEvidenceModel] | None = None
+
+
+class RepairSetupPayoffPatchModel(StrictModel):
+    """Typed partial setup/payoff pair accepted in a bounded repair response."""
+    pair_id: SetupPayoffIdField | None = None
+    plant_scene: int | None = Field(default=None, ge=1, le=12)
+    plant: str | None = None
+    payoff_scene: int | None = Field(default=None, ge=1, le=12)
+    payoff: str | None = None
+
+
+class RepairSourceFactPatchModel(StrictModel):
+    """Typed partial Expand source-fact record accepted in a bounded repair response."""
+    fact_id: SourceFactIdField | None = None
+    category: SourceFactCategory | None = None
+    certainty: SourceFactCertainty | None = None
+    statement: str | None = None
+    evidence_quote: str | None = None
+    character_ids: list[CharacterIdField] | None = None
+    entity_ids: list[EntityIdField] | None = None
+
 
 class RepairPatchModel(StrictModel):
-    """Restricted repair envelope; per-record scope is checked against the base plan.
-
-    Record arrays remain mappings here so legacy/partial repair fixtures can be
-    diff-validated field-by-field without silently dropping their stable IDs.
-    """
-    scenes: list[dict[str, Any]] = Field(default_factory=list)
+    """Restricted, deeply typed repair envelope; exact field scope is still diff-checked."""
+    scenes: list[RepairScenePatchModel] = Field(default_factory=list)
     plot_fields: dict[str, str] | None = None
-    setup_payoff_map: list[dict[str, Any]] | None = None
-    cast: list[dict[str, Any]] | None = None
-    state_events: list[dict[str, Any]] | None = None
-    entity_registry: list[dict[str, Any]] | None = None
-    source_fact_ledger: list[dict[str, Any]] | None = None
+    setup_payoff_map: list[RepairSetupPayoffPatchModel] | None = None
+    cast: list[RepairCastPatchModel] | None = None
+    state_events: list[RepairStateEventPatchModel] | None = None
+    entity_registry: list[RepairEntityPatchModel] | None = None
+    source_fact_ledger: list[RepairSourceFactPatchModel] | None = None
 
 
 def _strip_schema_noise(node: Any) -> Any:
@@ -390,24 +521,54 @@ def canonical_plan_from_story_plan(plan: Any) -> CanonicalStoryPlanModel:
         "schema_version": payload.get("schema_version", STORY_PLAN_SCHEMA_VERSION),
         "protagonist": payload.get("protagonist", ""),
         "plot_fields": payload.get("plot_fields", {}),
-        "cast": payload.get("cast", []),
+        "cast": [
+            {key: value for key, value in member.items() if key in CastMemberModel.model_fields}
+            for member in (payload.get("cast", []) or [])
+            if isinstance(member, dict)
+        ],
         "scenes": scenes,
         "setup_payoff_map": payload.get("setup_payoff_map", []),
         "state_events": [
             {k: v for k, v in event.items() if k in StateEventModel.model_fields}
             for event in payload.get("state_events", [])
         ],
-        "entity_registry": payload.get("entity_registry", []),
+        "entity_registry": [
+            {
+                key: (
+                    [
+                        {ek: ev for ek, ev in item.items() if ek in EntityEvidenceModel.model_fields}
+                        for item in (value or []) if isinstance(item, dict)
+                    ]
+                    if key == "evidence" and isinstance(value, list) else value
+                )
+                for key, value in record.items() if key in EntityRecordModel.model_fields
+            }
+            for record in (payload.get("entity_registry", []) or [])
+            if isinstance(record, dict)
+        ],
         "entity_diagnostics": payload.get("entity_diagnostics", []),
-        "source_fact_ledger": payload.get("source_fact_ledger", []),
+        "source_fact_ledger": [
+            {key: value for key, value in record.items() if key in SourceFactModel.model_fields}
+            for record in (payload.get("source_fact_ledger", []) or [])
+            if isinstance(record, dict)
+        ],
     }
+    # Strict validation only: an invalid plan must never silently become an object
+    # labelled CanonicalStoryPlanModel. Callers that need diagnostics use
+    # canonical_plan_candidate() below.
+    return CanonicalStoryPlanModel.model_validate(data)
+
+
+def canonical_plan_candidate(plan: Any) -> tuple[CanonicalStoryPlanModel | None, list[str]]:
+    """Return (validated canonical model, errors); never fabricates a model on failure."""
     from pydantic import ValidationError
     try:
-        return CanonicalStoryPlanModel.model_validate(data)
-    except ValidationError:
-        # Preserve invalid/legacy payloads for structural validators; strict callers can
-        # still call CanonicalStoryPlanModel.model_validate directly.
-        return CanonicalStoryPlanModel.model_construct(**data)
+        return canonical_plan_from_story_plan(plan), []
+    except ValidationError as exc:
+        return None, [
+            f"{'.'.join(str(part) for part in error.get('loc', ()))}: {error.get('msg', 'invalid')}"
+            for error in exc.errors()
+        ]
 
 
 # Convenience names used by architecture tests and new call sites.
