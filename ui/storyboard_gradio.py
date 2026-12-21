@@ -802,8 +802,20 @@ class ProductionController:
                 f"{traceback.format_exc()}"
             )
 
+            # Put the actionable exception in the Studio result card as well as
+            # retaining the full traceback in the Production status panel/logs.
+            # The old headline-only summary made failures look like an empty UI.
+            visible_error = str(exc).strip().replace("\n", " ")
+            if len(visible_error) > 360:
+                visible_error = visible_error[:357] + "..."
+            failure_summary = (
+                "### STORYBOARD GENERATION FAILED\n\n"
+                f"**{type(exc).__name__}:** {visible_error or 'No error message was provided.'}\n\n"
+                "The full traceback is available in the Production status panel and server logs."
+            )
+
             return (
-                "### STORYBOARD GENERATION FAILED",
+                failure_summary,
                 "",
                 "",
                 "",
