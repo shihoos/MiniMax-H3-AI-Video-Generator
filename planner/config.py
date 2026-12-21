@@ -173,10 +173,6 @@ GROQ_CONVERSION_TEMPERATURE = float(_groq_conversion.get("temperature", 0.2))
 DIRECTOR_CONVERSION_MAX_TOKENS = int(_conversion.get("max_completion", 5400))
 DIRECTOR_SHOT_TEMPERATURE = float(_conversion.get("temperature", 0.2))
 DIRECTOR_SHOT_TOP_P = float(_conversion.get("top_p", 0.85))
-DIRECTOR_STORY_THINKING_TEMPERATURE = 0.6
-DIRECTOR_STORY_THINKING_TOP_P = 0.95
-DIRECTOR_STORY_THINKING_TOP_K = 20
-DIRECTOR_STORY_THINKING_MIN_P = 0.0
 
 if DIRECTOR_STORY_SCENES != 12 or DIRECTOR_SHOTS_PER_SCENE != 3:
     raise RuntimeError("Production topology must remain exactly 12 scenes x 3 shots.")
