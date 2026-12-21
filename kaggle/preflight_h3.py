@@ -38,7 +38,7 @@ else:
 MODEL_MANIFEST = (
     ROOT
     / "configs"
-    / "model_inventory.yaml"
+    / "model_paths.yaml"
 )
 
 NODE_MANIFEST = (
@@ -214,20 +214,34 @@ def _resolve_kaggle_asset(configured: str) -> Path:
     raise FileNotFoundError(f"Kaggle asset directory was not found: {configured}")
 
 def find_director_model() -> Path:
-    runtime = load_yaml(RUNTIME_MANIFEST)
-    director = dict(runtime.get("director", {}) or {})
-    if str(director.get("backend", "") or "").strip().lower() != "vllm":
-        raise RuntimeError("Director backend must be vllm.")
-    configured = str(director.get("model_path", "") or "").strip()
+    model_paths = load_yaml(MODEL_MANIFEST)
+    director = dict(model_paths.get("director_model", {}) or {})
+    if str(director.get("runtime", "") or "").strip().lower() != "vllm":
+        raise RuntimeError("model_paths.yaml director_model.runtime must be vllm.")
+    configured = str(director.get("path", "") or "").strip()
     if not configured:
-        raise RuntimeError("runtime_versions.yaml director.model_path is empty.")
-    try:
-        candidate = _resolve_kaggle_asset(configured)
-    except FileNotFoundError:
-        candidate = None
-    required = ("config.json", "model.safetensors.index.json", "model-00001-of-00002.safetensors", "model-00002-of-00002.safetensors", "tokenizer.json")
+        raise RuntimeError("model_paths.yaml director_model.path is empty.")
+    dataset = dict(director.get("dataset", {}) or {})
+    owner = str(dataset.get("owner", "") or "").strip()
+    slug = str(dataset.get("slug", "") or "").strip()
+    candidates = [configured]
+    if owner and slug:
+        candidates.insert(0, str(KAGGLE_INPUT / "datasets" / owner / slug))
+    candidate = None
+    for candidate_path in candidates:
+        try:
+            candidate = _resolve_kaggle_asset(candidate_path)
+            break
+        except FileNotFoundError:
+            candidate = None
+    checkpoint = dict(director.get("checkpoint", {}) or {})
+    index_name = str(checkpoint.get("index_file", "model.safetensors.index.json"))
+    required = tuple(str(name) for name in checkpoint.get("required_files", ("config.json", "tokenizer.json"))) + (index_name,)
     if candidate is not None and all((candidate / name).is_file() for name in required):
-        return candidate
+        index = json.loads((candidate / index_name).read_text(encoding="utf-8"))
+        shards = sorted({str(name) for name in (index.get("weight_map", {}) or {}).values()})
+        if shards and all((candidate / shard).is_file() for shard in shards):
+            return candidate
     raise RuntimeError("Complete Qwen3-14B-AWQ checkpoint was not found at " + configured)
 
 
