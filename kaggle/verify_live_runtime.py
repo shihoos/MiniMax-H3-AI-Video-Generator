@@ -183,7 +183,7 @@ def check_director_vllm() -> None:
     root = configured_base[:-3] if configured_base.endswith("/v1") else configured_base
     model_name = os.getenv(
         "H3_DIRECTOR_VLLM_MODEL_NAME",
-        Path(str(director.get("model_path", "Qwen3-14B-AWQ"))).name,
+        Path(str((yaml.safe_load((ROOT / "configs" / "model_paths.yaml").read_text(encoding="utf-8")).get("director_model", {}) or {}).get("path", "Qwen3-14B-AWQ"))).name,
     )
     timeout = max(5, int(os.getenv("H3_DIRECTOR_VLLM_SMOKE_TIMEOUT", "180")))
 
