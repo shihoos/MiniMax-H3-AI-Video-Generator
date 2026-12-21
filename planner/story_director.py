@@ -148,6 +148,7 @@ class StoryDirector:
             max_completion=DIRECTOR_CONVERSION_MAX_TOKENS,
             json_mode=True,
             disable_thinking=True,
+            creative=True,
             response_schema=schema,
         )
 
