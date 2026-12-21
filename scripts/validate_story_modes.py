@@ -115,6 +115,49 @@ def test_qwen_client_availability_property():
         _assert(not client.available, "an unset checkpoint path must not be available")
 
 
+
+def test_qwen_vllm_runtime_helpers_are_implemented():
+    from unittest import mock
+    from planner import qwen_director_runtime
+    from planner.qwen_director_runtime import LocalQwenClient, QwenDirectorRuntimeMixin
+
+    # The concrete runtime class must inherit every helper that load(), health
+    # checks and chat-completion calls invoke. This catches missing methods
+    # before an expensive GPU/vLLM startup is attempted.
+    _assert(isinstance(getattr(LocalQwenClient, "available", None), property),
+            "LocalQwenClient is missing its computed available property")
+    for method_name in ("_vllm_model_name", "_vllm_base_url", "_character_extraction_json_schema"):
+        descriptor = getattr(QwenDirectorRuntimeMixin, method_name, None)
+        _assert(callable(descriptor), f"QwenDirectorRuntimeMixin is missing {method_name}")
+    client = object.__new__(LocalQwenClient)
+    client._model_path = Path("/kaggle/input/qwen3-14b-awq")
+
+    with mock.patch.dict("os.environ", {"H3_DIRECTOR_VLLM_MODEL_NAME": ""}, clear=False):
+        with mock.patch.object(qwen_director_runtime, "DIRECTOR_VLLM_HOST", "127.0.0.1"):
+            with mock.patch.object(qwen_director_runtime, "DIRECTOR_VLLM_PORT", 8123):
+                _assert(client._vllm_model_name() == "qwen3-14b-awq",
+                        "default served model name must match the checkpoint directory")
+                _assert(client._vllm_base_url() == "http://127.0.0.1:8123/v1",
+                        "default vLLM URL must use the configured host and port")
+
+    with mock.patch.dict("os.environ", {
+        "H3_DIRECTOR_VLLM_MODEL_NAME": "director-custom-id",
+        "H3_DIRECTOR_VLLM_BASE_URL": "http://127.0.0.1:8124/",
+    }, clear=False):
+        _assert(client._vllm_model_name() == "director-custom-id",
+                "explicit served model name override must be honored")
+        _assert(client._vllm_base_url() == "http://127.0.0.1:8124/v1",
+                "base URL override without /v1 must be normalized")
+
+    schema = client._character_extraction_json_schema()
+    characters = schema.get("properties", {}).get("characters", {})
+    item_schema = characters.get("items", {})
+    _assert(schema.get("type") == "object" and characters.get("type") == "array",
+            "character extraction schema must have a canonical object/characters-array shape")
+    _assert({"character_id", "name"}.issubset(set(item_schema.get("properties", {}))),
+            "character extraction schema must derive its identity fields from ProductionCharacter")
+
+
 def test_qwen_conversion_uses_four_calls_and_no_repair_agent():
     backend = FakeDirectorBackend()
     plan = StoryDirector(backend=backend).convert_story("Mara crosses a storm-lit depot.")
@@ -375,6 +418,7 @@ def test_examples_match_the_canonical_schema():
 def main():
     tests = [test_production_schema_is_shared_and_provider_compatible,
              test_qwen_client_availability_property,
+             test_qwen_vllm_runtime_helpers_are_implemented,
              test_qwen_conversion_uses_four_calls_and_no_repair_agent,
              test_production_compiler_produces_runtime_plan,
              test_runtime_contracts_accept_action_subset_and_remote_dialogue,
