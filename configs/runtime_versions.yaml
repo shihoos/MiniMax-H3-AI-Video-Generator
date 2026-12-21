@@ -38,7 +38,9 @@ groq:
     max_tokens: 5000
     temperature: 0.75
   conversion:
-    max_completion_tokens: 5400
+    # Fallback only for direct Groq JSON calls that do not provide a stage cap.
+    # StoryDirector supplies tighter per-stage limits for overview and shot batches.
+    max_completion_tokens: 4400
     temperature: 0.2
 director:
   vllm_version: 0.35.0
@@ -51,23 +53,28 @@ director:
   # CUDA toolkit the published vLLM wheel was built against (informational; no torch of that build is installed).
   vllm_wheel_build_cuda: cu132
   vllm_install_mode: stable_abi_no_deps
-  # Single source of truth for the Director weight loader (bootstrap, preflight, planner and validators
-  # all read this key). lazy = mmap from the configured checkpoint path; local staging defaults to auto (stage once on network-backed Kaggle input); eager copies whole shards
-  # into RAM per TP worker and ran the 33 GB Kaggle host out of memory.
+  # Single source of truth for the Director weight loader. lazy reads the
+  # configured immutable Kaggle checkpoint directly; this project deliberately
+  # does not copy the 9+ GiB model into /tmp.
   safetensors_load_strategy: lazy
   # Startup vs generation speed. enforce_eager=true: no torch.compile, CUDA graphs or JIT warmup (shortest
   # start, slowest generation). enforce_eager=false + jit_warmup=false: compile and graphs stay (fast
   # generation), only the ~50 s up-front Triton kernel warmup is skipped (kernels compile on first use).
   enforce_eager: false
   jit_warmup: false
-  # Start the Director server in the background at the end of the bootstrap install chain, so its ~4 minute
-  # start overlaps the SageAttention compile (CPU only) instead of running after the bootstrap. The server
-  # is the same one the planner starts (same command), kept alive and reused; H3_DIRECTOR_PREWARM overrides.
+  # Keep cold startup out of bootstrap by default. Set H3_DIRECTOR_PREWARM=1 (or
+  # change this flag) only when a notebook prefers to pay startup time during bootstrap
+  # and have the first conversion reuse the already-running server.
   prewarm_during_bootstrap: false
   eager_ram_safety_factor: 1.25
   eager_ram_warning_reserve_gib: 4.0
   allow_transformers_vllm_constraint_override: false
-  vllm_env_dir: /tmp/h3_qwen_vllm_035_torch215_tf525_tok0233
+  # Keep runtime environments, compilation caches and logs outside the cloned
+  # source tree so deleting/re-cloning the repository does not destroy them.
+  vllm_env_dir: /kaggle/working/.h3_runtime/h3_qwen_vllm_035_torch215_tf525_tok0233
+  vllm_cache_root: /kaggle/working/.h3_runtime/vllm-cache
+  vllm_log_path: /kaggle/working/.h3_runtime/qwen3_vllm_server.log
+  vllm_lease_path: /kaggle/working/.h3_runtime/qwen_vllm_owner.json
   context: 10240
   max_tokens: 7000
   temperature: 0.2
@@ -86,7 +93,11 @@ director:
   conversion:
     temperature: 0.2
     top_p: 0.85
-    max_completion: 5400
+    # Hard caps only: generation stops as soon as a complete valid response is
+    # produced. The compact schema is intentionally much smaller than the old
+    # verbose canonical outline.
+    overview_max_completion: 6000
+    shot_batch_max_completion: 4200
 storyboard:
   host: 0.0.0.0
   port: 8765
@@ -136,6 +147,7 @@ assembly:
 storage:
   keep_worker_logs: true
   keep_concat_file: false
+  runtime_cache_root: /kaggle/working/.h3_runtime
 pytorch:
   # Optional locked local wheelhouse with torch_wheelhouse_manifest.json; an
   # invalid/incomplete wheelhouse falls back to the configured PyTorch index.
