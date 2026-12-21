@@ -26,9 +26,10 @@ class ProductionCheckpoint:
     processes on Linux/Kaggle as well.
     """
 
-    VERSION = 4
-    FILENAME = "director_checkpoint.json"
-    LOCK_FILENAME = ".director_checkpoint.lock"
+    VERSION = 5
+    FILENAME = "production_checkpoint.json"
+    LEGACY_FILENAME = "director_checkpoint.json"
+    LOCK_FILENAME = ".production_checkpoint.lock"
 
     _update_locks: dict[str, threading.RLock] = {}
     _update_locks_guard = threading.Lock()
@@ -149,7 +150,7 @@ class ProductionCheckpoint:
                     shot.pop(key, None)
         return cls.digest_object(normalized)
 
-    DIRECTOR_FINGERPRINT_FILES = (
+    PRODUCTION_FINGERPRINT_FILES = (
         "planner/qwen_director_runtime.py",
         "planner/entity_resolver.py",
         "planner/config.py",
@@ -171,31 +172,23 @@ class ProductionCheckpoint:
     )
 
     @classmethod
-    def director_fingerprint(cls, project_root: Path) -> str:
-        """The single Director fingerprint: the Director and the Orchestrator must both call this.
-
-        It covers every split Director module, the story contracts, the compiler and the resolved
-        YAML-backed story/frame settings (never environment variables that cannot override them).
-        """
+    def production_fingerprint(cls, project_root: Path) -> str:
+        """Stable provider-independent production fingerprint."""
         root = Path(project_root).resolve()
         material = "".join(
-            f"{name}:{cls.digest_file(root / name)}\n" for name in cls.DIRECTOR_FINGERPRINT_FILES
+            f"{name}:{cls.digest_file(root / name)}\n" for name in cls.PRODUCTION_FINGERPRINT_FILES
         )
         from planner.config import (
             DIRECTOR_STORY_SCENES,
             DIRECTOR_SHOTS_PER_SCENE,
             H3_FPS,
             H3_FRAMES_PER_SHOT,
-            STORY_TARGET_WORDS,
-            STORY_MIN_WORDS,
         )
         effective_settings = {
-            "story_scenes": DIRECTOR_STORY_SCENES,
+            "scene_count": DIRECTOR_STORY_SCENES,
             "shots_per_scene": DIRECTOR_SHOTS_PER_SCENE,
             "fps": H3_FPS,
             "frames_per_shot": H3_FRAMES_PER_SHOT,
-            "story_target_words": STORY_TARGET_WORDS,
-            "story_minimum_words": STORY_MIN_WORDS,
         }
         material += "runtime-settings:" + repr(sorted(effective_settings.items())) + "\n"
         return cls.digest_text(material)
@@ -227,6 +220,9 @@ class ProductionCheckpoint:
 
     def path(self, session_id: str) -> Path:
         return self.session_dir(session_id) / self.FILENAME
+
+    def legacy_path(self, session_id: str) -> Path:
+        return self.session_dir(session_id) / self.LEGACY_FILENAME
 
     def _lock_path(self, session_id: str) -> Path:
         return self.session_dir(session_id) / self.LOCK_FILENAME
@@ -300,7 +296,10 @@ class ProductionCheckpoint:
     def _load_unlocked(self, session_id: str) -> dict[str, Any]:
         path = self.path(session_id)
         if not path.is_file():
-            raise FileNotFoundError(path)
+            legacy = self.legacy_path(session_id)
+            if not legacy.is_file():
+                raise FileNotFoundError(path)
+            path = legacy
         try:
             data = json.loads(path.read_text(encoding="utf-8"))
         except json.JSONDecodeError as exc:
@@ -312,12 +311,20 @@ class ProductionCheckpoint:
             version = int(data.get("checkpoint_version", 0))
         except (TypeError, ValueError) as exc:
             raise RuntimeError("Production checkpoint version is invalid.") from exc
-        if version != self.VERSION:
+        if version not in {4, self.VERSION}:
             raise RuntimeError(
                 f"Incompatible production checkpoint version {version}; "
                 f"this simplified production schema requires version {self.VERSION}. "
                 "Start a new production instead of resuming the old plan."
             )
+        if version == 4:
+            data.setdefault("production_plan", data.get("director_plan", {}))
+            data.setdefault("production_fingerprint", data.get("director_sha256", ""))
+            data.setdefault("input_mode", data.get("mode", ""))
+            data.setdefault("provider", data.get("production_source", data.get("mode", "")))
+            data.pop("director_plan", None)
+            data.pop("director_sha256", None)
+            data["checkpoint_version"] = self.VERSION
         return data
 
     def load(self, session_id: str) -> dict[str, Any]:

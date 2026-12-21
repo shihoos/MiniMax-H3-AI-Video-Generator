@@ -160,34 +160,21 @@ DIRECTOR_STORY_SCENES = int(_production.get("scene_count", 12))
 DIRECTOR_SHOTS_PER_SCENE = int(_production.get("shots_per_scene", 3))
 STORY_TARGET_WORDS = int(_groq_story.get("target_words", 1920))
 STORY_MIN_WORDS = int(_groq_story.get("minimum_words", 1400))
+GROQ_STORY_MAX_TOKENS = int(_groq_story.get("max_tokens", 5000))
+GROQ_STORY_TEMPERATURE = float(_groq_story.get("temperature", 0.75))
 STORY_WORDS_PER_SCENE = max(1, STORY_TARGET_WORDS // max(1, DIRECTOR_STORY_SCENES))
-STORY_WRITER_WORDS_PER_SCENE = STORY_WORDS_PER_SCENE
-STORY_ACCEPT_MIN_WORDS = STORY_MIN_WORDS
-STORY_SCENE_HARD_FLOOR_WORDS = 0
-DIRECTOR_STORY_CAST_SIZE_POLICY = "plot_driven"
 
 # Local Qwen conversion budgets/sampling. These are inference settings, not a
 # second story-writing workflow.
 DIRECTOR_STORY_MAX_TOKENS = int(RUNTIME["director"]["story_max_tokens"])
-DIRECTOR_STORY_PLAN_MAX_TOKENS = int(_conversion.get("max_completion", 5400))
-DIRECTOR_STORY_PLAN_THINKING_BUDGET = int(_conversion.get("thinking_token_budget", 1280))
-DIRECTOR_STORY_WRITER_MAX_TOKENS = DIRECTOR_STORY_PLAN_MAX_TOKENS
-DIRECTOR_STORY_WRITER_MIN_OUTPUT_TOKENS = 0
+DIRECTOR_CONVERSION_MAX_TOKENS = int(_conversion.get("max_completion", 5400))
+DIRECTOR_CONVERSION_THINKING_BUDGET = int(_conversion.get("thinking_token_budget", 1280))
 DIRECTOR_SHOT_TEMPERATURE = float(_conversion.get("temperature", 0.2))
 DIRECTOR_SHOT_TOP_P = float(_conversion.get("top_p", 0.85))
 DIRECTOR_STORY_THINKING_TEMPERATURE = 0.6
 DIRECTOR_STORY_THINKING_TOP_P = 0.95
 DIRECTOR_STORY_THINKING_TOP_K = 20
 DIRECTOR_STORY_THINKING_MIN_P = 0.0
-DIRECTOR_STORY_WRITER_TEMPERATURE = 0.2
-DIRECTOR_STORY_WRITER_TOP_P = 0.85
-DIRECTOR_STORY_WRITER_TOP_K = 20
-DIRECTOR_STORY_WRITER_MIN_P = 0.0
-DIRECTOR_STORY_PRESENCE_PENALTY = 0.0
-STORY_ARCHITECT_REVISION_RETRIES = 0
-STORY_AUTHOR_REVISION_RETRIES = 0
-STORY_PLAN_BEAT_MIN_WORDS = 0
-STORY_PLAN_BEAT_MAX_WORDS = 0
 
 if DIRECTOR_STORY_MAX_TOKENS < 1:
     raise RuntimeError("runtime_versions.yaml director.story_max_tokens must be positive.")
@@ -687,3 +674,8 @@ WORKFLOW_TURBO_REF2VA = "turbo_ref2va"
 PROFILE_BASE = "base"
 PROFILE_TURBO = "turbo"
 PROFILE_UPSCALE = "upscale"
+
+# Local-Qwen conversion sampling settings.
+DIRECTOR_CONVERSION_TOP_K = 20
+DIRECTOR_CONVERSION_MIN_P = 0.0
+DIRECTOR_CONVERSION_PRESENCE_PENALTY = 0.0

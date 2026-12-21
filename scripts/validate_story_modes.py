@@ -139,11 +139,49 @@ def test_runtime_contracts_accept_action_subset_and_remote_dialogue():
             "extended dialogue delivery types must survive compilation")
 
 
+def test_imported_json_is_normalized_and_environment_shots_stay_empty():
+    data = _fixture()
+    for shot in data["shots"]:
+        if shot["scene_id"] == "scene_001" and shot["shot_number"] == 1:
+            shot["character_ids"] = []
+            shot["action_character_ids"] = []
+    data["scenes"] = list(reversed(data["scenes"]))
+    data["shots"] = list(reversed(data["shots"]))
+    plan = ProductionPlan.model_validate(data)
+    runtime = compile_production_plan(plan)
+    assert [scene["scene_number"] for scene in runtime["scenes"]] == list(range(1, 13))
+    assert [shot["order"] for shot in runtime["shots"][:3]] == [1, 2, 3]
+    assert runtime["shots"][0]["character_ids"] == []
+    assert runtime["shots"][0]["action_character_ids"] == []
+
+
+def test_schema_rejects_inconsistent_character_membership_and_empty_direction():
+    data = _fixture()
+    data["scenes"][0]["character_ids"] = []
+    try:
+        ProductionPlan.model_validate(data)
+    except Exception:
+        pass
+    else:
+        raise AssertionError("shot character absent from parent scene must be rejected")
+    data = _fixture()
+    data["shots"][0]["action"] = ""
+    data["shots"][0]["visual_prompt"] = ""
+    try:
+        ProductionPlan.model_validate(data)
+    except Exception:
+        pass
+    else:
+        raise AssertionError("empty shot direction must be rejected")
+
+
 def main():
     tests = [test_production_schema_is_shared_and_provider_compatible,
              test_qwen_conversion_uses_four_calls_and_no_repair_agent,
              test_production_compiler_produces_runtime_plan,
-             test_runtime_contracts_accept_action_subset_and_remote_dialogue]
+             test_runtime_contracts_accept_action_subset_and_remote_dialogue,
+             test_imported_json_is_normalized_and_environment_shots_stay_empty,
+             test_schema_rejects_inconsistent_character_membership_and_empty_direction]
     for test in tests:
         test()
     print(f"Story mode validation PASSED ({len(tests)} checks).")

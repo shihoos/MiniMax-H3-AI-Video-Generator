@@ -802,10 +802,9 @@ def main():
     elif local_qwen_preflight == "auto":
         try:
             find_director_model()
-        except Exception:
-            print("LOCAL QWEN: unavailable; Groq and imported JSON modes remain available.")
-        else:
             check_director()
+        except Exception as exc:
+            print(f"LOCAL QWEN: unavailable ({exc}); Groq and imported JSON modes remain available.")
     else:
         print("LOCAL QWEN: preflight skipped by H3_PREFLIGHT_LOCAL_QWEN=0.")
 

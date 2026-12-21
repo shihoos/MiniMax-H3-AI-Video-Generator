@@ -98,7 +98,7 @@ class DialogueTimeline:
 
         H3 durations live on the ``17*n+5`` frame grid. This helper intentionally
         works from required runtime rather than the caller's requested duration so
-        deterministic dialogue scheduling can expand a short Qwen-selected shot
+        deterministic dialogue scheduling can expand a short provider-selected shot
         without changing the spoken text.
         """
         required = max(0.0, float(required_seconds))
@@ -182,7 +182,7 @@ class DialogueTimeline:
                 speaker_id = str(event.get("speaker_id", "") or "").strip()
                 if not speaker_id:
                     raise ValueError(
-                        f"{shot.get('shot_id', '')}: dialogue event is missing a stable Qwen speaker_id."
+                        f"{shot.get('shot_id', '')}: dialogue event is missing a stable provider speaker_id."
                     )
                 speaker = str(event.get("speaker", "") or "").strip()
                 if not speaker:
@@ -233,7 +233,7 @@ class DialogueTimeline:
             candidate = None
         if candidate is None:
             raise ValueError(
-                f"Unknown dialogue speaker reference {name_or_id!r}; a stable Qwen speaker_id must be registered before scheduling."
+                f"Unknown dialogue speaker reference {name_or_id!r}; a stable provider speaker_id must be registered before scheduling."
             )
         if shot_characters and not allow_unbound:
             target_keys = self._identity_keys(str(candidate.get("name", "")))
@@ -293,7 +293,7 @@ class DialogueTimeline:
                 f"{shot_id}: dialogue scheduling infeasible before mutation; "
                 f"minimum_required_seconds={required:.3f}s exceeds maximum_h3_seconds={maximum:.3f}s "
                 f"({self.MAX_FRAMES} frames at {self.FPS:g} FPS). "
-                "Shorten/split dialogue upstream or change Qwen-authored composition; "
+                "Shorten/split dialogue upstream or change provider-authored composition; "
                 "the scheduler will not truncate speech or alter visible characters."
             )
             raise DialogueFeasibilityError(
@@ -344,7 +344,7 @@ class DialogueTimeline:
             delivery = normalize_delivery(raw.get("delivery", "in_person"))
             speaker_ref = str(raw.get("speaker_id", "") or "").strip()
             if not speaker_ref:
-                raise ValueError(f"{shot.get('shot_id', '')}: dialogue event is missing a stable Qwen speaker_id.")
+                raise ValueError(f"{shot.get('shot_id', '')}: dialogue event is missing a stable provider speaker_id.")
             speaker = self._resolve_speaker(
                 speaker_ref,
                 shot_characters,
@@ -589,7 +589,7 @@ class DialogueTimeline:
                     )
 
     def _register_remote_only_speakers(self, plan: dict) -> None:
-        """Register Qwen-authored non-CAST speaker IDs as transient dialogue-only identities.
+        """Register provider-authored non-CAST speaker IDs as transient dialogue-only identities.
 
         These entries live only in this timeline instance and are never appended to
         ``plan['characters']``. Python preserves the exact Qwen speaker_id and never
@@ -605,7 +605,7 @@ class DialogueTimeline:
                 speaker_id = str(event.get("speaker_id", "") or "").strip()
                 if not speaker_id:
                     raise ValueError(
-                        f"{shot.get('shot_id', '')}: dialogue event is missing a stable Qwen speaker_id."
+                        f"{shot.get('shot_id', '')}: dialogue event is missing a stable provider speaker_id."
                     )
                 if speaker_id in self._by_id:
                     continue
@@ -618,7 +618,7 @@ class DialogueTimeline:
                     "name": name or speaker_id,
                     "role": "remote_dialogue_source" if remote else "unrostered_dialogue_source",
                     "description": ("Audio-only source for explicitly remote dialogue; not a visible character."
-                                    if remote else "Qwen-attributed dialogue source outside the visible roster."),
+                                    if remote else "provider-attributed dialogue source outside the visible roster."),
                 }
                 if key:
                     self._by_name[key] = candidate

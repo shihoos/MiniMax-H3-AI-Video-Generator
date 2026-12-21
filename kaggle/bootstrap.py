@@ -3970,7 +3970,8 @@ def main():
         configured_model_path = str(director_config.get("model_path", "") or "").strip()
         director_model_path = os.getenv("H3_DIRECTOR_MODEL_PATH", "").strip() or configured_model_path
         director_model = Path(director_model_path).expanduser().resolve() if director_model_path else None
-        qwen_available = bool(director_model and director_model.is_dir())
+        qwen_required = ("config.json", "model.safetensors.index.json", "model-00001-of-00002.safetensors", "model-00002-of-00002.safetensors", "tokenizer.json")
+        qwen_available = bool(director_model and director_model.is_dir() and all((director_model / name).is_file() for name in qwen_required))
         if qwen_available:
             print("[DIRECTOR MODEL]", director_model)
         else:
@@ -4070,18 +4071,13 @@ def main():
                     print(f"[DIRECTOR] early start skipped: {type(exc).__name__}: {exc}", flush=True)
 
         background_failures = []
-        for background_label, background_future in (
-            ("SageAttention SM75 build", sage_future),
-            ("Director vLLM runtime install", director_future),
-        ):
-            if background_future is None:
-                continue
+        if sage_future is not None:
             try:
-                background_future.result()
+                sage_future.result()
             except Exception as background_exc:
-                background_failures.append((background_label, background_exc))
+                background_failures.append(("SageAttention SM75 build", background_exc))
                 print(
-                    f"[BOOTSTRAP FAILURE] {background_label}: {type(background_exc).__name__}: {background_exc}",
+                    f"[BOOTSTRAP FAILURE] SageAttention SM75 build: {type(background_exc).__name__}: {background_exc}",
                     flush=True,
                 )
         if background_failures:
@@ -4089,8 +4085,26 @@ def main():
                 "Bootstrap failed in "
                 + "; ".join(f"{label}: {exc}" for label, exc in background_failures)
             ) from background_failures[0][1]
+        if director_future is not None:
+            try:
+                director_future.result()
+            except Exception as background_exc:
+                print(
+                    f"[DIRECTOR] optional local-Qwen install failed; Option 1 unavailable: "
+                    f"{type(background_exc).__name__}: {background_exc}",
+                    flush=True,
+                )
+                qwen_available = False
         if qwen_available and director_future is None and not director_ready:
-            _timed_call("install_director_runtime", install_director_runtime, runtime)
+            try:
+                _timed_call("install_director_runtime", install_director_runtime, runtime)
+            except Exception as background_exc:
+                print(
+                    f"[DIRECTOR] optional local-Qwen install failed; Option 1 unavailable: "
+                    f"{type(background_exc).__name__}: {background_exc}",
+                    flush=True,
+                )
+                qwen_available = False
 
         if stage_future is not None:
             try:

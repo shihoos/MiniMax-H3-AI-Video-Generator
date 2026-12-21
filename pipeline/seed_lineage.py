@@ -24,8 +24,16 @@ def ensure_shot_uid(shot: dict[str, Any], production_id: str) -> str:
         "time_of_day": str(shot.get("time_of_day", "") or ""),
         "weather": str(shot.get("weather", "") or ""),
         "action": str(shot.get("action", "") or ""),
+        "action_character_ids": list(shot.get("action_character_ids", []) or []),
         "camera_shot": str(shot.get("camera_shot", "") or ""),
+        "camera_angle": str(shot.get("camera_angle", "") or ""),
         "camera_movement": str(shot.get("camera_movement", "") or ""),
+        "lens_and_depth_of_field": str(shot.get("lens_and_depth_of_field", "") or ""),
+        "composition_notes": str(shot.get("composition_notes", "") or ""),
+        "negative_prompt": str(shot.get("negative_prompt", "") or ""),
+        "continuity_notes": str(shot.get("continuity_notes", "") or ""),
+        "continuity_character_ids": list(shot.get("continuity_character_ids", []) or []),
+        "continuity_environment_refs": list(shot.get("continuity_environment_refs", []) or []),
         "visual_prompt": str(shot.get("visual_prompt", "") or ""),
         "dialogue_events": list(shot.get("dialogue_events", []) or []),
         "speech_text": str(shot.get("speech_text", "") or ""),
@@ -40,10 +48,11 @@ def ensure_shot_uid(shot: dict[str, Any], production_id: str) -> str:
 
 def semantic_content_digest(shot: dict[str, Any]) -> str:
     payload = {key: shot.get(key) for key in (
-        "scene_id", "characters", "character_ids", "location", "time_of_day", "weather", "action",
-        "camera_shot", "camera_movement", "lens_and_depth_of_field", "composition_notes",
-        "lighting", "color_temperature", "mood", "visual_prompt",
-        "dialogue_events", "speech_text", "continuity_start_state", "continuity_end_state",
+        "scene_id", "characters", "character_ids", "action_character_ids", "location", "time_of_day", "weather", "action",
+        "camera_shot", "camera_angle", "camera_movement", "lens_and_depth_of_field", "composition_notes",
+        "lighting", "color_temperature", "mood", "visual_prompt", "negative_prompt",
+        "dialogue_events", "speech_text", "continuity_notes", "continuity_character_ids",
+        "continuity_environment_refs", "continuity_start_state", "continuity_end_state",
         "is_scene_boundary", "continuity_mode",
     )}
     return hashlib.sha256(

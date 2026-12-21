@@ -593,6 +593,29 @@ class ProductionController:
     # GENERATION
     # ========================================================
 
+    def generate_groq_story(self, instruction: str, api_key: str = "") -> str:
+        from planner.groq_provider import GroqProvider
+        return GroqProvider(api_key=str(api_key or "") or None).generate_story(str(instruction or ""))
+
+    def resume_production(self, production_id: str):
+        production_id = str(production_id or "").strip()
+        if not production_id:
+            raise RuntimeError("Enter an existing Production ID to resume.")
+        store = ProductionCheckpoint(ROOT)
+        state = store.load(production_id)
+        plan = state.get("production_plan") or {}
+        if not isinstance(plan, dict) or not plan.get("shots"):
+            raise RuntimeError("Checkpoint contains no saved production plan.")
+        from planner.production_schema import PRODUCTION_SCHEMA_VERSION
+        version = str(plan.get("production_schema_version") or "")
+        if version and version != PRODUCTION_SCHEMA_VERSION:
+            raise RuntimeError(f"Incompatible checkpoint schema_version {version!r}; start a new production.")
+        plan["production_id"] = production_id
+        plan_path = store.session_dir(production_id) / "story_preview.json"
+        summary, character_text, scene_text, shot_text, status, final_video, stored_path = self._render_plan(plan, plan_path)
+        return (summary, character_text, scene_text, shot_text, status, final_video, stored_path,
+                self._draft_choices(), {})
+
     def generate_storyboard(
         self,
         story: str,
@@ -601,6 +624,7 @@ class ProductionController:
         progress_callback=None,
         instruction: str = "",
         production_json: str = "",
+        api_key: str = "",
     ):
 
         story = str(
@@ -621,9 +645,9 @@ class ProductionController:
                 "### ERROR\nPlease paste production JSON.",
                 "", "", "", "", None, "", self._draft_choices(), {},
             )
-        if mode == "groq" and not (instruction or story):
+        if mode == "groq" and not story:
             return (
-                "### ERROR\nPlease provide a Groq story instruction.",
+                "### ERROR\nClick Generate Story first, review/edit the story, then convert it.",
                 "", "", "", "", None, "", self._draft_choices(), {},
             )
         if mode == "local_qwen" and not story:
@@ -661,13 +685,10 @@ class ProductionController:
                 production = parse_production_json(production_json)
                 story = production.story
             elif mode == "groq":
+                if not story:
+                    raise RuntimeError("Generate or paste the Groq story first, review it, then convert it.")
                 from planner.groq_provider import GroqProvider
-                provider = GroqProvider()
-                story = provider.generate_story(
-                    instruction or story,
-                    progress_callback=lambda stage, detail="": progress_callback(stage + (" · " + detail if detail else "")) if callable(progress_callback) else None,
-                )
-                production = provider.convert_story(story)
+                production = GroqProvider(api_key=str(api_key or "") or None).convert_story(story)
             else:
                 from planner.story_director import StoryDirector
                 production = StoryDirector().convert_story(
@@ -677,7 +698,7 @@ class ProductionController:
 
             plan = orchestrator.create_production_plan_from_json(
                 production,
-                production_id=resume_id or "",
+                production_id="",
                 input_mode=mode,
                 workflow_mode="auto",
                 profile="turbo",
@@ -954,8 +975,8 @@ class ProductionController:
                     store = ProductionCheckpoint(ROOT)
                     try:
                         state = store.load(production_id)
-                        if isinstance(state.get("director_plan"), dict):
-                            state["director_plan"] = plan
+                        if isinstance(state.get("production_plan"), dict):
+                            state["production_plan"] = plan
                             state["plan_sha256"] = store.plan_digest(plan)
                             state["status"] = "ready"
                             state["stage"] = "timeline_edited"
@@ -1017,8 +1038,8 @@ class ProductionController:
                 store = ProductionCheckpoint(ROOT)
                 try:
                     state = store.load(production_id)
-                    if isinstance(state.get("director_plan"), dict):
-                        state["director_plan"] = plan
+                    if isinstance(state.get("production_plan"), dict):
+                        state["production_plan"] = plan
                         state["plan_sha256"] = store.plan_digest(plan)
                         state["status"] = "ready"
                         state["stage"] = "retake_requested"
@@ -1461,6 +1482,7 @@ def build_app(
         resume_id_value: str,
         instruction_value: str = "",
         production_json_value: str = "",
+        api_key_value: str = "",
     ):
         # Run the existing synchronous controller in a worker thread while
         # the Gradio callback yields heartbeat/status frames. This keeps the
@@ -1491,6 +1513,7 @@ def build_app(
                     progress_callback=progress_callback,
                     instruction=instruction_value,
                     production_json=production_json_value,
+                    api_key=api_key_value,
                 )
             except Exception as exc:  # controller already formats normal failures
                 error_holder["error"] = exc
@@ -1536,6 +1559,7 @@ def build_app(
         resume_id_value: str,
         instruction_value: str = "",
         production_json_value: str = "",
+        api_key_value: str = "",
     ):
         yield from _stream_generation_ui(
             story_value,
@@ -1543,6 +1567,7 @@ def build_app(
             resume_id_value,
             instruction_value,
             production_json_value,
+            api_key_value,
         )
 
     def preview_latest_ui(
@@ -1645,20 +1670,28 @@ def build_app(
                                 placeholder="Genre, concept, characters, setting, tone…",
                                 lines=5,
                             )
+                            groq_api_key = gr.Textbox(
+                                label="Groq API key (optional; not saved)",
+                                type="password",
+                                value="",
+                                lines=1,
+                            )
+                            generate_groq = gr.Button("1 · Generate Story with Groq")
                             production_json = gr.Code(
                                 label="Paste production JSON (Option 3)",
                                 language="json",
                                 lines=8,
                             )
                     resume_id = gr.Textbox(
-                        label="Resume Production ID (optional; incompatible old checkpoints are rejected)",
+                        label="Resume Production ID (loads an existing checkpoint)",
                         value="",
                         placeholder="production_YYYYMMDD_…",
                         lines=1,
                     )
                     with gr.Row(elem_classes=["h3-actions"]):
-                        generate = gr.Button("Generate Storyboard", variant="primary")
-                        regenerate = gr.Button("Regenerate")
+                        generate = gr.Button("2 · Convert / Validate and Generate Storyboard", variant="primary")
+                        regenerate = gr.Button("Retry Conversion / Validation")
+                        resume_button = gr.Button("Resume Saved Production")
                         refresh = gr.Button("Refresh Saved Drafts")
                     saved_draft = gr.Dropdown(
                         choices=controller._draft_choices(),
@@ -1745,8 +1778,10 @@ def build_app(
 
             generation_outputs = [status, characters, scenes, shots, result_status, final_video, session_plan_path, saved_draft, provider_metrics_panel]
 
-            generate.click(fn=generate_storyboard_ui, inputs=[story, mode, resume_id, instruction, production_json], outputs=generation_outputs)
-            regenerate.click(fn=regenerate_storyboard_ui, inputs=[story, mode, resume_id, instruction, production_json], outputs=generation_outputs)
+            generate_groq.click(fn=controller.generate_groq_story, inputs=[instruction, groq_api_key], outputs=[story])
+            generate.click(fn=generate_storyboard_ui, inputs=[story, mode, resume_id, instruction, production_json, groq_api_key], outputs=generation_outputs)
+            regenerate.click(fn=regenerate_storyboard_ui, inputs=[story, mode, resume_id, instruction, production_json, groq_api_key], outputs=generation_outputs)
+            resume_button.click(fn=controller.resume_production, inputs=[resume_id], outputs=generation_outputs)
             preview.click(fn=controller.preview_saved, inputs=[saved_draft], outputs=[status, characters, scenes, shots, result_status, final_video, session_plan_path])
             latest.click(fn=preview_latest_ui, inputs=[mode], outputs=[saved_draft, status, characters, scenes, shots, result_status, final_video, session_plan_path])
             refresh.click(fn=refresh_saved_drafts_ui, inputs=[saved_draft], outputs=[saved_draft])

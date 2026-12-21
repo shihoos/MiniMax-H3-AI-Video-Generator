@@ -20,7 +20,7 @@ from pathlib import Path
 import requests
 
 from planner.config import (
-    DIRECTOR_STORY_PLAN_THINKING_BUDGET,
+    DIRECTOR_CONVERSION_THINKING_BUDGET,
     DIRECTOR_KAGGLE_INPUT_ROOT,
     DIRECTOR_MAX_TOKENS,
     DIRECTOR_MODEL_ENV,
@@ -31,9 +31,9 @@ from planner.config import (
     DIRECTOR_STORY_THINKING_TOP_P,
     DIRECTOR_STORY_THINKING_TOP_K,
     DIRECTOR_STORY_THINKING_MIN_P,
-    DIRECTOR_STORY_WRITER_TOP_K,
-    DIRECTOR_STORY_WRITER_MIN_P,
-    DIRECTOR_STORY_PRESENCE_PENALTY,
+    DIRECTOR_CONVERSION_TOP_K,
+    DIRECTOR_CONVERSION_MIN_P,
+    DIRECTOR_CONVERSION_PRESENCE_PENALTY,
     DIRECTOR_VLLM_GPU_MEMORY_UTILIZATION,
     DIRECTOR_VLLM_MAX_MODEL_LEN,
     DIRECTOR_VLLM_PORT,
@@ -1543,7 +1543,7 @@ class QwenDirectorRuntimeMixin:
                         "model": model_name,
                         "messages": [{"role": "user", "content": "Say OK."}],
                         "max_tokens": 5,
-                        "thinking_token_budget": int(DIRECTOR_STORY_PLAN_THINKING_BUDGET),
+                        "thinking_token_budget": int(DIRECTOR_CONVERSION_THINKING_BUDGET),
                         "temperature": DIRECTOR_STORY_THINKING_TEMPERATURE,
                         "top_p": DIRECTOR_STORY_THINKING_TOP_P,
                         "top_k": DIRECTOR_STORY_THINKING_TOP_K,
@@ -1562,9 +1562,9 @@ class QwenDirectorRuntimeMixin:
                         "max_tokens": 5,
                         "temperature": DIRECTOR_STORY_THINKING_TEMPERATURE,
                         "top_p": DIRECTOR_STORY_THINKING_TOP_P,
-                        "top_k": DIRECTOR_STORY_WRITER_TOP_K,
-                        "min_p": DIRECTOR_STORY_WRITER_MIN_P,
-                        "presence_penalty": DIRECTOR_STORY_PRESENCE_PENALTY,
+                        "top_k": DIRECTOR_CONVERSION_TOP_K,
+                        "min_p": DIRECTOR_CONVERSION_MIN_P,
+                        "presence_penalty": DIRECTOR_CONVERSION_PRESENCE_PENALTY,
                         "chat_template_kwargs": {"enable_thinking": False},
                     }
                     try:
@@ -2019,12 +2019,12 @@ class QwenDirectorRuntimeMixin:
             payload["min_p"] = float(DIRECTOR_STORY_THINKING_MIN_P)
         elif creative:
             # Separate Qwen3 non-thinking writing sampler for clean prose output.
-            payload["top_k"] = int(DIRECTOR_STORY_WRITER_TOP_K)
-            payload["min_p"] = float(DIRECTOR_STORY_WRITER_MIN_P)
+            payload["top_k"] = int(DIRECTOR_CONVERSION_TOP_K)
+            payload["min_p"] = float(DIRECTOR_CONVERSION_MIN_P)
         if creative:
             # Qwen recommends 1.5 for quantized checkpoints but notes a language-mixing
             # tradeoff at higher values. Keep the model-card default configurable and
-            payload["presence_penalty"] = float(DIRECTOR_STORY_PRESENCE_PENALTY)
+            payload["presence_penalty"] = float(DIRECTOR_CONVERSION_PRESENCE_PENALTY)
         if int(min_tokens or 0) > 0:
             payload["min_tokens"] = int(min_tokens)
         if thinking_token_budget is not None:

@@ -9,16 +9,21 @@ import requests
 
 from planner.production_schema import ProductionPlan
 from planner.settings import get_groq_settings
+from planner.config import GROQ_STORY_MAX_TOKENS, GROQ_STORY_TEMPERATURE, STORY_MIN_WORDS, STORY_TARGET_WORDS
 
 
 class GroqProvider:
     """OpenAI-compatible Groq client; no separate planning architecture."""
 
-    def __init__(self) -> None:
+    def __init__(self, api_key: str | None = None) -> None:
         settings = get_groq_settings()
         self.api_key = (
-            settings.groq_api_key.get_secret_value()
-            if settings.groq_api_key is not None else ""
+            str(api_key).strip()
+            if api_key is not None and str(api_key).strip()
+            else (
+                settings.groq_api_key.get_secret_value()
+                if settings.groq_api_key is not None else ""
+            )
         )
         self.model = str(settings.groq_model or "").strip()
         self.base_url = str(settings.groq_base_url or "").strip().rstrip("/")
@@ -84,8 +89,8 @@ class GroqProvider:
         self,
         instruction: str,
         *,
-        target_words: int = 1920,
-        min_words: int = 1400,
+        target_words: int = STORY_TARGET_WORDS,
+        min_words: int = STORY_MIN_WORDS,
         progress_callback: Callable[[str, str], None] | None = None,
     ) -> str:
         if callable(progress_callback):
@@ -98,8 +103,8 @@ class GroqProvider:
         )
         text = self._post(
             [{"role": "system", "content": system}, {"role": "user", "content": str(instruction)}],
-            max_tokens=5000,
-            temperature=0.75,
+            max_tokens=int(GROQ_STORY_MAX_TOKENS),
+            temperature=float(GROQ_STORY_TEMPERATURE),
         ).strip()
         if len(re.findall(r"\S+", text)) < int(min_words):
             raise RuntimeError(
@@ -122,15 +127,37 @@ class GroqProvider:
             schema_text = "\nReturn only a JSON object matching this schema:\n" + json.dumps(
                 response_schema, ensure_ascii=False, separators=(",", ":")
             )
-        content = self._post(
-            [
-                {"role": "system", "content": str(system_prompt) + schema_text},
-                {"role": "user", "content": str(user_prompt)},
-            ],
-            response_format={"type": "json_object"},
-            max_tokens=int(max_completion),
-            temperature=float(kwargs.get("temperature", 0.2)),
-        ).strip()
+        messages = [
+            {"role": "system", "content": str(system_prompt) + schema_text},
+            {"role": "user", "content": str(user_prompt)},
+        ]
+        response_format: dict[str, Any] = {"type": "json_object"}
+        if response_schema is not None:
+            response_format = {
+                "type": "json_schema",
+                "json_schema": {
+                    "name": "production_plan",
+                    "strict": True,
+                    "schema": response_schema,
+                },
+            }
+        try:
+            content = self._post(
+                messages,
+                response_format=response_format,
+                max_tokens=int(GROQ_STORY_MAX_TOKENS),
+                temperature=float(kwargs.get("temperature", 0.2)),
+            ).strip()
+        except RuntimeError as exc:
+            if response_format.get("type") != "json_schema" or "HTTP 400" not in str(exc):
+                raise
+            response_format = {"type": "json_object"}
+            content = self._post(
+                messages,
+                response_format=response_format,
+                max_tokens=int(GROQ_STORY_MAX_TOKENS),
+                temperature=float(kwargs.get("temperature", 0.2)),
+            ).strip()
         content = re.sub(r"^```(?:json)?\s*", "", content, flags=re.IGNORECASE)
         content = re.sub(r"\s*```$", "", content).strip()
         try:

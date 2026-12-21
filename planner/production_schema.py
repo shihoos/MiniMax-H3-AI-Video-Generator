@@ -140,6 +140,8 @@ class ProductionShot(ProductionModel):
                 "action_character_ids must be a subset of character_ids; "
                 "use [] for strictly environment/object shots"
             )
+        if not str(self.action or "").strip() and not str(self.visual_prompt or "").strip():
+            raise ValueError("shot requires at least one visual direction field: action or visual_prompt")
         return self
 
 
@@ -176,6 +178,7 @@ class ProductionPlan(ProductionModel):
         if sorted(scene_order) != list(range(1, PRODUCTION_SCENE_COUNT + 1)):
             raise ValueError("scene_number values must be exactly 1..12")
         known_scenes = set(scene_ids)
+        scene_by_id = {item.scene_id: item for item in self.scenes}
         for scene in self.scenes:
             unknown = [cid for cid in scene.character_ids if cid not in known_characters]
             if unknown:
@@ -187,6 +190,12 @@ class ProductionPlan(ProductionModel):
             unknown = [cid for cid in shot.character_ids if cid not in known_characters]
             if unknown:
                 raise ValueError(f"shot {shot.shot_id} references unknown character_ids {unknown}")
+            parent_scene = scene_by_id[shot.scene_id]
+            outside_scene = [cid for cid in shot.character_ids if cid not in parent_scene.character_ids]
+            if outside_scene:
+                raise ValueError(
+                    f"shot {shot.shot_id} references character_ids {outside_scene} absent from parent scene {shot.scene_id}"
+                )
             # Remote-only/narrator/recorded speakers are valid dialogue
             # identities even when they are not physically visible cast.
             if shot.shot_number in per_scene[shot.scene_id]:

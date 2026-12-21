@@ -71,6 +71,15 @@ def load_project_env(
     root = Path(project_root).expanduser() if project_root is not None else PROJECT_ROOT
     target = Path(env_file) if env_file is not None else root / ".env"
     parsed = parse_env_file(target)
+    if not parsed and "GROQ_API_KEY" not in os.environ:
+        try:
+            from kaggle_secrets import UserSecretsClient  # type: ignore
+            secret = UserSecretsClient().get_secret("GROQ_API_KEY")
+            if secret:
+                os.environ["GROQ_API_KEY"] = str(secret)
+                parsed["GROQ_API_KEY"] = str(secret)
+        except Exception:
+            pass
     if not parsed:
         return {}
     try:

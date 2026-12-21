@@ -76,7 +76,7 @@ class ProductionManifest:
             director["runtime_version"] = str(runtime_director["vllm_version"])
         return {
             "production": production_models,
-            "director": director,
+            "local_qwen": director,
             "inventory_policy": dict(inventory.get("policy", {}) or {}),
         }
 
@@ -106,7 +106,7 @@ class ProductionManifest:
                 raise RuntimeError("Plan-supplied model provenance differs from the authoritative repository inventory.")
         model_manifest = authoritative_models
         production_models = model_manifest.get("production")
-        director_model = model_manifest.get("director")
+        director_model = model_manifest.get("local_qwen") or {}
         if not isinstance(production_models, dict) or not production_models:
             raise RuntimeError("Production model provenance is missing the production model inventory.")
         if not isinstance(director_model, dict):
@@ -187,7 +187,7 @@ class ProductionManifest:
             "production_id": str(plan.get("production_id", "")),
             "plan_sha256": ProductionCheckpoint.plan_digest(plan),
             "story_sha256": ProductionCheckpoint.digest_text(str(plan.get("story", "") or "")),
-            "director_notes_sha256": ProductionCheckpoint.digest_text(str(plan.get("director_notes", "") or "")),
+            "production_notes_sha256": ProductionCheckpoint.digest_text(str(plan.get("production_notes", "") or "")),
             "files": files,
             "models": model_manifest,
             "runtime": plan.get("runtime_diagnostics", {}) or {},

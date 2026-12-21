@@ -61,7 +61,7 @@ def main() -> None:
             "schemas/shot.py",
             "pipeline/continuity_ledger.py",
         ):
-            check(required_fingerprint in ProductionCheckpoint.DIRECTOR_FINGERPRINT_FILES,
+            check(required_fingerprint in ProductionCheckpoint.PRODUCTION_FINGERPRINT_FILES,
                   f"Director fingerprint omits {required_fingerprint}.")
 
         from planner.qwen_director_runtime import QwenDirectorRuntimeMixin

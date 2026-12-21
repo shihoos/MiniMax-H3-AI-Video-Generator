@@ -307,7 +307,7 @@ class ProductionOrchestrator:
                 raw_id = str(item.get("speaker_id", "") or "").strip()
                 if not raw_id:
                     raise RuntimeError(
-                        "Production dialogue event is missing its mandatory stable Qwen speaker_id."
+                        "Production dialogue event is missing its mandatory stable provider speaker_id."
                     )
                 matched = by_id.get(raw_id)
                 if matched is not None:
@@ -315,7 +315,7 @@ class ProductionOrchestrator:
                     if not str(item.get("speaker", "") or "").strip():
                         item["speaker"] = str(matched.name or "").strip()
                 else:
-                    # Non-CAST/remote/system identities keep their exact Qwen-authored
+                    # Non-CAST/remote/system identities keep their exact provider-authored
                     # stable ID; Python never converts display names into IDs.
                     item["speaker_id"] = raw_id
                 bound.append(item)
@@ -369,12 +369,14 @@ class ProductionOrchestrator:
             ).strip()
 
             scene = scenes_by_id.get(scene_id, {}) or {}
+            explicit_character_ids = "character_ids" in raw
             raw_character_ids = raw.get("character_ids")
             if not isinstance(raw_character_ids, (list, tuple, set)):
                 raw_character_ids = []
             raw_characters = raw.get("characters")
-            # character_ids are authoritative; legacy display-name bindings remain supported.
-            if not raw_character_ids:
+            # An explicit empty canonical character_ids list is authoritative:
+            # environment-only shots must not inherit scene characters.
+            if not raw_character_ids and not explicit_character_ids:
                 if not raw_characters:
                     raw_character_ids = scene.get("character_ids", []) or []
                 if not raw_character_ids:
@@ -428,7 +430,7 @@ class ProductionOrchestrator:
                 if outside_scene:
                     raise RuntimeError(
                         f"Shot {raw.get('shot_id', index)} references character_id(s) "
-                        f"{outside_scene} absent from scene {scene_id} Qwen presence."
+                        f"{outside_scene} absent from scene {scene_id} provider presence."
                     )
             selected = [by_id[cid] for cid in selected_ids if cid in by_id]
 
@@ -1002,9 +1004,9 @@ class ProductionOrchestrator:
         )
 
     @staticmethod
-    def _director_fingerprint(project_root: Path, checkpoint: ProductionCheckpoint) -> str:
-        """Single shared fingerprint (also used by the Director's own in-progress checkpoints)."""
-        return checkpoint.director_fingerprint(project_root)
+    def _production_fingerprint(project_root: Path, checkpoint: ProductionCheckpoint) -> str:
+        """Single shared production fingerprint used by checkpoint persistence."""
+        return checkpoint.production_fingerprint(project_root)
 
     def _save_checkpoint(
         self,
@@ -1017,7 +1019,7 @@ class ProductionOrchestrator:
         status: str,
         stage: str,
         base_plan: dict,
-        director_plan: dict,
+        production_plan: dict,
         completed_scene_ids: list[str] | None = None,
         current_scene_id: str = "",
         error: str = "",
@@ -1025,17 +1027,17 @@ class ProductionOrchestrator:
         store = self._checkpoint_store()
         state = {
             "mode": mode,
-            "input_mode": str((director_plan or {}).get("input_mode") or mode),
-            "production_source": str((director_plan or {}).get("production_source") or (director_plan or {}).get("input_mode") or mode),
-            "production_schema_version": str((director_plan or {}).get("production_schema_version") or ""),
+            "input_mode": str((production_plan or {}).get("input_mode") or mode),
+            "production_source": str((production_plan or {}).get("production_source") or (production_plan or {}).get("input_mode") or mode),
+            "production_schema_version": str((production_plan or {}).get("production_schema_version") or ""),
             "user_input": str(user_input or ""),
             "user_input_sha256": store.digest_text(user_input),
             "plan_sha256": (
-                store.plan_digest(director_plan)
-                if isinstance(director_plan, dict) and director_plan
+                store.plan_digest(production_plan)
+                if isinstance(production_plan, dict) and production_plan
                 else ""
             ),
-            "director_sha256": self._director_fingerprint(
+            "production_fingerprint": self._production_fingerprint(
                 self.project_root,
                 store,
             ),
@@ -1044,7 +1046,7 @@ class ProductionOrchestrator:
             "status": status,
             "stage": stage,
             "base_plan": base_plan,
-            "director_plan": director_plan,
+            "production_plan": production_plan,
             "completed_scene_ids": list(
                 completed_scene_ids or []
             ),
@@ -1090,11 +1092,11 @@ class ProductionOrchestrator:
                 "Checkpoint profile does not match the requested profile."
             )
 
-        expected_director = self._director_fingerprint(
+        expected_director = self._production_fingerprint(
             self.project_root,
             store,
         )
-        if state.get("director_sha256") != expected_director:
+        if state.get("production_fingerprint") != expected_director:
             raise RuntimeError(
                 "Checkpoint was created by a different qwen_director.py. "
                 "Start a new production instead of mixing director versions."
@@ -1116,15 +1118,15 @@ class ProductionOrchestrator:
                 "Checkpoint is missing base_plan."
             )
 
-        if not isinstance(state.get("director_plan"), dict):
-            raise RuntimeError("Checkpoint is missing director_plan.")
+        if not isinstance(state.get("production_plan"), dict):
+            raise RuntimeError("Checkpoint is missing production_plan.")
 
         checkpoint_plan_hash = str(state.get("plan_sha256", "") or "").strip()
         if not checkpoint_plan_hash:
             raise RuntimeError(
                 "Checkpoint has no plan fingerprint; refusing unsafe resume."
             )
-        actual_plan_hash = store.plan_digest(state["director_plan"])
+        actual_plan_hash = store.plan_digest(state["production_plan"])
         if checkpoint_plan_hash != actual_plan_hash:
             raise RuntimeError(
                 "Checkpoint plan fingerprint is invalid; the persisted production plan may have been modified."
@@ -1184,7 +1186,7 @@ class ProductionOrchestrator:
     ) -> None:
         """Keep each scene roster a superset of the final shot-level roster.
 
-        Shot-level entity binding is authoritative after Director enrichment.
+        Shot-level entity binding is authoritative after production binding.
         Scene metadata must therefore be synchronized from those final bindings
         before persistence so a scene cannot claim no characters while its shots
         reference canonical identities. Existing canonical scene members are
@@ -1255,20 +1257,19 @@ class ProductionOrchestrator:
         plan: dict,
         characters: list[Character],
     ) -> None:
-        """Refresh durable plan metadata after all Director enrichment passes."""
+        """Refresh durable plan metadata after deterministic production passes."""
         ProductionOrchestrator._synchronize_scene_characters(plan, characters)
         plan["characters"] = [character.to_dict() for character in characters]
         plan["character_count"] = len(plan.get("characters", []) or [])
         plan["scene_count"] = len(plan.get("scenes", []) or [])
         plan["shot_count"] = len(plan.get("shots", []) or [])
-        plan["director_pending"] = False
         plan["preview_ready"] = True
 
     @staticmethod
     def _snapshot_dialogue_contract(plan: dict) -> dict[tuple[str, str], int]:
         """Snapshot normalized dialogue before deterministic production passes.
 
-        The Director has already performed semantic speaker normalization at this
+        The provider has already performed semantic speaker normalization at this
         point. Downstream timing/continuity code is allowed to change timing fields
         but must not silently add, remove, or rewrite explicit dialogue text.
         """
@@ -1345,11 +1346,11 @@ class ProductionOrchestrator:
         plan: dict,
         characters: list[Character],
     ) -> dict:
-        """Run deterministic production contracts after the Qwen pass.
+        """Run deterministic production contracts after the provider pass.
 
         The director is intentionally unloaded before this method is called.
         Continuity repair therefore MUST remain deterministic here: never call
-        the Qwen director from this stage.
+        the local-Qwen converter from this stage.
         """
         character_dicts = [
             character.to_dict()
@@ -1385,7 +1386,7 @@ class ProductionOrchestrator:
             return plan
         except ContinuityViolation:
             # Deterministic field-level fallback only. The creative shot is
-            # never regenerated here, and the unloaded Qwen director is never
+            # never regenerated here, and the unloaded local-Qwen converter is never
             # called from this post-director phase.
             return ledger.apply_field_level_fallback(
                 plan,
@@ -1431,7 +1432,7 @@ class ProductionOrchestrator:
             status="running",
             stage="production_plan",
             base_plan=deepcopy(base_plan),
-            director_plan={},
+            production_plan={},
         )
 
         characters = self._character_objects(plan.get("characters", []) or [])
@@ -1539,7 +1540,7 @@ class ProductionOrchestrator:
                 status="ready",
                 stage="production_plan",
                 base_plan=deepcopy(base_plan),
-                director_plan=deepcopy(plan),
+                production_plan=deepcopy(plan),
                 completed_scene_ids=[],
             )
         except Exception as exc:

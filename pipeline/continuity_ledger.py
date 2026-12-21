@@ -309,7 +309,7 @@ class ContinuityLedger:
         return True
 
     def apply_field_level_fallback(self, plan: dict, characters: list[dict] | list[Character]) -> dict:
-        """Repair only continuity-carrying fields after bounded Qwen repair attempts."""
+        """Repair only continuity-carrying fields after bounded continuity repair attempts."""
         shots = self._ordered_shots(plan)
         previous_by_scene: dict[str, dict[str, Any] | None] = {}
         for shot in shots:

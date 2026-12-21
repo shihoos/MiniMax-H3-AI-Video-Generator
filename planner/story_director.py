@@ -12,6 +12,11 @@ from typing import Any, Callable
 
 from pydantic import BaseModel, Field, model_validator
 
+from planner.config import (
+    DIRECTOR_SHOT_TEMPERATURE,
+    DIRECTOR_SHOT_TOP_P,
+    DIRECTOR_CONVERSION_MAX_TOKENS,
+)
 from planner.production_schema import (
     PRODUCTION_SHOTS_PER_SCENE,
     PRODUCTION_SCENE_COUNT,
@@ -86,10 +91,10 @@ class StoryDirector:
         return backend._chat_json(
             system,
             user,
-            temperature=0.2,
-            top_p=0.85,
+            temperature=DIRECTOR_SHOT_TEMPERATURE,
+            top_p=DIRECTOR_SHOT_TOP_P,
             call_name=call_name,
-            max_completion=5400,
+            max_completion=DIRECTOR_CONVERSION_MAX_TOKENS,
             json_mode=True,
             disable_thinking=True,
             response_schema=schema,
@@ -162,6 +167,8 @@ class StoryDirector:
                 raise ValueError("Qwen must return exactly three shots for each requested scene.")
             all_shots.extend(batch.shots)
 
+        scene_order = {scene.scene_id: int(scene.scene_number) for scene in overview.scenes}
+        all_shots.sort(key=lambda shot: (scene_order.get(shot.scene_id, 0), int(shot.shot_number)))
         plan = ProductionPlan(
             title=overview.title or title,
             story=story,
