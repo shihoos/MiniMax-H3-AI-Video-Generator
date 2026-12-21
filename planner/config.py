@@ -18,9 +18,8 @@ CONFIG_ROOT = (
     PROJECT_ROOT / "configs"
 )
 
-RUNTIME_CONFIG_PATH = (
-    CONFIG_ROOT / "runtime_versions.yaml"
-)
+RUNTIME_CONFIG_PATH = CONFIG_ROOT / "runtime_versions.yaml"
+MODEL_PATHS_CONFIG_PATH = CONFIG_ROOT / "model_paths.yaml"
 
 class _RuntimeSectionModel(BaseModel):
     model_config = ConfigDict(extra="allow")
@@ -106,6 +105,23 @@ def _load_runtime_config() -> dict:
 RUNTIME = _load_runtime_config()
 
 
+def _load_model_paths_config() -> dict[str, Any]:
+    if not MODEL_PATHS_CONFIG_PATH.is_file():
+        raise RuntimeError(f"Missing model paths configuration: {MODEL_PATHS_CONFIG_PATH}")
+    with MODEL_PATHS_CONFIG_PATH.open("r", encoding="utf-8") as handle:
+        data = yaml.safe_load(handle)
+    if not isinstance(data, dict):
+        raise RuntimeError("model_paths.yaml must contain a mapping.")
+    director = data.get("director_model")
+    if not isinstance(director, dict) or not str(director.get("path", "")).strip():
+        raise RuntimeError("model_paths.yaml director_model.path is required.")
+    return data
+
+
+MODEL_PATHS = _load_model_paths_config()
+DIRECTOR_MODEL_CONFIG = dict(MODEL_PATHS.get("director_model", {}) or {})
+
+
 # ============================================================
 # DIRECTORIES
 # ============================================================
@@ -172,12 +188,12 @@ DIRECTOR_ENABLED_ENV = "H3_DIRECTOR_ENABLED"
 
 _configured_director_path = os.getenv(
     DIRECTOR_MODEL_ENV,
-    str(RUNTIME["director"].get("model_path", "")).strip(),
+    str(DIRECTOR_MODEL_CONFIG.get("path", "")).strip(),
 ).strip()
 
 if not _configured_director_path:
     raise RuntimeError(
-        "runtime_versions.yaml director.model_path is empty."
+        "model_paths.yaml director_model.path is empty."
     )
 
 DIRECTOR_MODEL_PATH = Path(
