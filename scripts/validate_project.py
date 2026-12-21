@@ -371,6 +371,11 @@ def validate_dependency_manifests() -> None:
         "requirements.txt must pin Gradio.",
     )
 
+    require(
+        re.search(r"(?m)^pydantic-settings==\d+\.\d+\.\d+\s*(?:#.*)?$", base_text) is not None,
+        "requirements.txt must pin pydantic-settings because CI imports pydantic_settings.",
+    )
+
     # Pillow is installed last by kaggle/bootstrap.py (Gradio 6.x metadata caps Pillow<13),
     # so the pin lives in configs/runtime_versions.yaml storyboard.pillow_version.
     import yaml
@@ -1280,14 +1285,14 @@ def validate_director_runtime_manifest() -> None:
         director_inventory.get("format") == "safetensors-awq",
         "model_paths.yaml director_model.format must be safetensors-awq.",
     )
+    configured_model_path = Path(str(director_inventory.get("path", "")).strip()).expanduser()
     require(
-        str(director_inventory.get("path", "")).strip() == "/kaggle/input/qwen3-14b-awq",
-        "model_paths.yaml must identify the logical Qwen3-14B-AWQ Kaggle dataset path.",
+        configured_model_path.is_absolute(),
+        "model_paths.yaml director_model.path must be one explicit absolute path.",
     )
     require(
-        str((director_inventory.get("dataset", {}) or {}).get("owner", "")).strip()
-        and str((director_inventory.get("dataset", {}) or {}).get("slug", "")).strip(),
-        "model_paths.yaml must declare the Kaggle dataset owner and slug.",
+        "dataset" not in director_inventory,
+        "Director dataset owner/slug metadata must not duplicate the authoritative model path.",
     )
     require(
         int(director_runtime.get("tensor_parallel_size", 0)) == 2,
@@ -1298,8 +1303,7 @@ def validate_director_runtime_manifest() -> None:
         "Director gpu_memory_utilization must be positive in runtime_versions.yaml.",
     )
 
-    model_env = os.getenv("H3_DIRECTOR_MODEL_PATH", "").strip()
-    model_path = Path(model_env).expanduser().resolve() if model_env else Path(str(director_inventory["path"]))
+    model_path = configured_model_path.resolve()
     checkpoint = dict(director_inventory.get("checkpoint", {}) or {})
     index_name = str(checkpoint.get("index_file", "model.safetensors.index.json"))
     required = tuple(checkpoint.get("required_files", ("config.json", "tokenizer.json"))) + (index_name,)

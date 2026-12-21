@@ -185,7 +185,7 @@ def _lock_manifest_literals(root: Path, runtime: dict | None = None) -> dict[str
         str(storyboard.get("gradio_version", "")): "storyboard.gradio_version",
         str(storyboard.get("pillow_version", "")): "storyboard.pillow_version",
     }
-    for name in ("transformers", "tokenizers", "psutil"):
+    for name in ("transformers", "tokenizers", "psutil", "pydantic", "pydantic-settings", "python-dotenv"):
         if pins.get(name):
             found[pins[name]] = f"requirements.txt {name}"
     return {value: origin for value, origin in found.items() if value}
@@ -314,7 +314,7 @@ def _validate_control_plane_requirements() -> None:
 
     # requirements.txt owns these versions; they only have to be exact pins here.
     # _lock_require_consistent() checks them against runtime_versions.yaml.
-    for name in ("transformers", "tokenizers", "psutil"):
+    for name in ("transformers", "tokenizers", "psutil", "pydantic", "pydantic-settings", "python-dotenv"):
         if not _LOCK_SEMVER.fullmatch(requirements.get(name, "")):
             raise RuntimeError(f"requirements.txt must contain one exact {name}==X.Y.Z pin; got {requirements.get(name)!r}.")
 
@@ -657,6 +657,54 @@ def main() -> int:
         raise RuntimeError("model_paths.yaml director_model.runtime must be vllm.")
     if not str(director_model.get("path", "") or "").strip():
         raise RuntimeError("model_paths.yaml director_model.path is required.")
+    configured_model_path = Path(str(director_model.get("path", "") or "").strip()).expanduser()
+    if not configured_model_path.is_absolute():
+        raise RuntimeError("model_paths.yaml director_model.path must be one explicit absolute path.")
+    if "dataset" in director_model:
+        raise RuntimeError("Director dataset owner/slug must not duplicate model_paths.yaml director_model.path.")
+
+    # The Director checkpoint path must be consumed exactly as authored in the inventory.
+    # Prevent path overrides and recursive/direct-mount fallback logic from returning.
+    director_path_sources = (
+        ROOT / ".env.example",
+        ROOT / "planner/config.py",
+        ROOT / "planner/qwen_director_runtime.py",
+        ROOT / "kaggle/bootstrap.py",
+        ROOT / "kaggle/preflight_h3.py",
+        ROOT / "kaggle/verify_live_runtime.py",
+        ROOT / "scripts/validate_project.py",
+        ROOT / "scripts/validate_story_modes.py",
+    )
+    for source_path in director_path_sources:
+        source = source_path.read_text(encoding="utf-8")
+        if "H3_DIRECTOR_MODEL_PATH" in source:
+            raise RuntimeError(f"{source_path.relative_to(ROOT)} must not override the Director path from model_paths.yaml.")
+
+    # Guard the exact resolver functions against recursive discovery. Other parts of
+    # bootstrap may still scan for unrelated runtime assets, so inspect function ASTs.
+    resolver_functions = (
+        (ROOT / "planner/qwen_director_runtime.py", "_find_model"),
+        (ROOT / "kaggle/bootstrap.py", "_resolve_director_checkpoint"),
+        (ROOT / "kaggle/preflight_h3.py", "find_director_model"),
+    )
+    for source_path, function_name in resolver_functions:
+        tree = ast.parse(source_path.read_text(encoding="utf-8"), filename=str(source_path))
+        function_nodes = [
+            node for node in ast.walk(tree)
+            if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)) and node.name == function_name
+        ]
+        if len(function_nodes) != 1:
+            raise RuntimeError(f"Expected one {function_name}() in {source_path.relative_to(ROOT)}.")
+        has_recursive_search = any(
+            isinstance(node, ast.Call)
+            and isinstance(node.func, ast.Attribute)
+            and node.func.attr in {"glob", "rglob"}
+            for node in ast.walk(function_nodes[0])
+        )
+        if has_recursive_search:
+            raise RuntimeError(
+                f"{source_path.relative_to(ROOT)}:{function_name}() must validate only the configured Director path; fallback search is forbidden."
+            )
     if any(key in director for key in ("model_path", "backend", "format")):
         raise RuntimeError("runtime_versions.yaml must not duplicate model asset path/backend/format metadata.")
     if not str(director.get("vllm_version", "") or "").strip():

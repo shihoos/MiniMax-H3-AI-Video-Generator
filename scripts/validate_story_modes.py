@@ -119,6 +119,7 @@ def test_qwen_client_availability_property():
 def test_qwen_vllm_runtime_helpers_are_implemented():
     from unittest import mock
     from planner import qwen_director_runtime
+    from planner.config import DIRECTOR_MODEL_PATH
     from planner.qwen_director_runtime import LocalQwenClient, QwenDirectorRuntimeMixin
 
     # The concrete runtime class must inherit every helper that load(), health
@@ -130,12 +131,12 @@ def test_qwen_vllm_runtime_helpers_are_implemented():
         descriptor = getattr(QwenDirectorRuntimeMixin, method_name, None)
         _assert(callable(descriptor), f"QwenDirectorRuntimeMixin is missing {method_name}")
     client = object.__new__(LocalQwenClient)
-    client._model_path = Path("/kaggle/input/qwen3-14b-awq")
+    client._model_path = DIRECTOR_MODEL_PATH
 
     with mock.patch.dict("os.environ", {"H3_DIRECTOR_VLLM_MODEL_NAME": ""}, clear=False):
         with mock.patch.object(qwen_director_runtime, "DIRECTOR_VLLM_HOST", "127.0.0.1"):
             with mock.patch.object(qwen_director_runtime, "DIRECTOR_VLLM_PORT", 8123):
-                _assert(client._vllm_model_name() == "qwen3-14b-awq",
+                _assert(client._vllm_model_name() == DIRECTOR_MODEL_PATH.name,
                         "default served model name must match the checkpoint directory")
                 _assert(client._vllm_base_url() == "http://127.0.0.1:8123/v1",
                         "default vLLM URL must use the configured host and port")
