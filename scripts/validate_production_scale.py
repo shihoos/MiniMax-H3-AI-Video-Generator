@@ -72,6 +72,8 @@ def main() -> None:
             _cache_namespace = "test-cache"
             def _vllm_model_name(self):
                 return "test-model"
+            def _model_artifact_fingerprint(self):
+                return "test-model-artifact-sha256"
         cache_probe = CacheProbe()
         cache_args = dict(
             call_name="shot_batch",
