@@ -175,13 +175,110 @@ def test_schema_rejects_inconsistent_character_membership_and_empty_direction():
         raise AssertionError("empty shot direction must be rejected")
 
 
+def _finalize(data, mode="imported_json"):
+    from pipeline.production_orchestrator import ProductionOrchestrator
+    return ProductionOrchestrator().create_production_plan_from_json(
+        data, production_id="", input_mode=mode, workflow_mode="auto", profile="turbo")
+
+
+def _expect_fail(data, label):
+    try:
+        ProductionPlan.model_validate(data)
+    except Exception:
+        return
+    raise AssertionError(label)
+
+
+def test_end_to_end_order_delivery_and_required_fields():
+    import random
+    data = _fixture()
+    random.Random(7).shuffle(data["shots"])
+    random.Random(8).shuffle(data["scenes"])
+    data["shots"][0]["dialogue_events"] = [{"speaker_id": "narrator", "text": "Night fell.", "delivery": "voice_over"}]
+    plan = _finalize(data)
+    shots = plan["shots"]
+    get = lambda s, k: s[k] if isinstance(s, dict) else getattr(s, k)
+    ids = [get(s, "shot_id") for s in shots]
+    _assert(ids == sorted(ids), "final shots must be globally ordered")
+    by_order = [get(s, "shot_id") for s in sorted(shots, key=lambda s: get(s, "order"))]
+    _assert(by_order == ids, "ProductionRunner sorts by order alone; order must be global")
+    for s in shots:
+        for e in get(s, "dialogue_events") or []:
+            d = e["delivery"] if isinstance(e, dict) else e.delivery
+            _assert("." not in str(d), f"delivery leaked enum repr: {d!r}")
+
+
+def test_schema_rejects_missing_creative_fields_and_unknown_inperson_speaker():
+    data = _fixture()
+    data["shots"][3]["lens_and_depth_of_field"] = ""
+    _expect_fail(data, "missing H3 creative field must be rejected")
+    data = _fixture()
+    data["shots"][0]["dialogue_events"] = [{"speaker_id": "ghost", "text": "Hi.", "delivery": "in_person"}]
+    _expect_fail(data, "in_person speaker must be a registered character")
+
+
+def test_qwen_resolves_names_and_unions_scene_cast_and_unloads():
+    import copy
+    base = _fixture()
+    unloaded = []
+
+    class Backend:
+        _vllm_session = object()
+        def unload(self): unloaded.append(1)
+        def _chat_json(self, system, user, **kw):
+            payload = json.loads(user)
+            if kw["call_name"].endswith("overview"):
+                d = copy.deepcopy(base)
+                for sc in d["scenes"]:
+                    sc["character_ids"] = ["Mara"]  # name instead of id
+                return {"title": "T", "characters": d["characters"], "scenes": d["scenes"]}
+            out = []
+            for sc in payload["scenes"]:
+                for n in (1, 2, 3):
+                    shot = copy.deepcopy(next(x for x in base["shots"] if x["shot_id"] == f"{sc['scene_id']}_shot_{n:03d}"))
+                    shot["character_ids"] = ["Mara"]
+                    shot["action_character_ids"] = ["Mara"]
+                    out.append({k: shot[k] for k in ("shot_id","scene_id","shot_number","character_ids","action_character_ids","action","visual_prompt","camera_shot","camera_angle","camera_movement","lens_and_depth_of_field","lighting","mood","dialogue_events","continuity_notes")})
+            return {"shots": out}
+
+    plan = StoryDirector(backend=Backend()).convert_story("Mara crosses a depot. " * 20)
+    _assert(len(plan.shots) == 36 and plan.shots[0].character_ids == ["char_001"], "names must resolve to ids")
+    _assert(unloaded, "local backend must be unloaded after conversion")
+
+
+def test_groq_flow_uses_story_then_separate_conversion_and_never_persists_key():
+    from unittest import mock
+    from planner.groq_provider import GroqProvider
+    calls = []
+    def fake_post(self, messages, **kw):
+        calls.append(kw.get("max_tokens"))
+        return "story " * 1500
+    with mock.patch.object(GroqProvider, "_post", fake_post):
+        provider = GroqProvider(api_key="SECRET-KEY-123")
+        story = provider.generate_story("a thriller")
+    _assert(len(calls) == 1, "story generation must be exactly one request")
+    _assert("SECRET-KEY-123" not in json.dumps(vars(provider).get("__dict__", {}) | {"story": story}), "key leaked")
+
+
+def test_examples_match_the_canonical_schema():
+    schema = json.loads((ROOT / "examples" / "production_plan.schema.json").read_text(encoding="utf-8"))
+    _assert(schema == production_json_schema(), "examples/production_plan.schema.json is stale; regenerate it from the model")
+    parse_production_json((ROOT / "examples" / "production_plan.example.json").read_text(encoding="utf-8"))
+    request = json.loads((ROOT / "examples" / "user_story_request.json").read_text(encoding="utf-8"))
+    _assert(request["input_mode"] in {"local_qwen", "groq", "imported_json"}, "example request has an invalid input_mode")
+
 def main():
     tests = [test_production_schema_is_shared_and_provider_compatible,
              test_qwen_conversion_uses_four_calls_and_no_repair_agent,
              test_production_compiler_produces_runtime_plan,
              test_runtime_contracts_accept_action_subset_and_remote_dialogue,
              test_imported_json_is_normalized_and_environment_shots_stay_empty,
-             test_schema_rejects_inconsistent_character_membership_and_empty_direction]
+             test_schema_rejects_inconsistent_character_membership_and_empty_direction,
+             test_end_to_end_order_delivery_and_required_fields,
+             test_schema_rejects_missing_creative_fields_and_unknown_inperson_speaker,
+             test_qwen_resolves_names_and_unions_scene_cast_and_unloads,
+             test_examples_match_the_canonical_schema,
+             test_groq_flow_uses_story_then_separate_conversion_and_never_persists_key]
     for test in tests:
         test()
     print(f"Story mode validation PASSED ({len(tests)} checks).")

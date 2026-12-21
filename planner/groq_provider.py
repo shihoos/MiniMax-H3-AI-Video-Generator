@@ -145,7 +145,7 @@ class GroqProvider:
             content = self._post(
                 messages,
                 response_format=response_format,
-                max_tokens=int(GROQ_STORY_MAX_TOKENS),
+                max_tokens=int(max_completion),
                 temperature=float(kwargs.get("temperature", 0.2)),
             ).strip()
         except RuntimeError as exc:
@@ -155,7 +155,7 @@ class GroqProvider:
             content = self._post(
                 messages,
                 response_format=response_format,
-                max_tokens=int(GROQ_STORY_MAX_TOKENS),
+                max_tokens=int(max_completion),
                 temperature=float(kwargs.get("temperature", 0.2)),
             ).strip()
         content = re.sub(r"^```(?:json)?\s*", "", content, flags=re.IGNORECASE)

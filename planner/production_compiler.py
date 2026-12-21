@@ -45,9 +45,9 @@ class ProductionCompiler:
                 if str(shot.get("scene_id", "")) == str(scene.get("scene_id", ""))
             ]
 
-        for shot in runtime["shots"]:
+        for global_order, shot in enumerate(runtime["shots"], start=1):
             scene = scenes_by_id.get(str(shot.get("scene_id", "")), {})
-            shot["order"] = int(shot.get("shot_number") or 0)
+            shot["order"] = global_order  # global 1..36: the runner sorts by order alone
             shot["characters"] = [
                 character_names.get(cid, cid) for cid in shot.get("character_ids", []) or []
             ]

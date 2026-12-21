@@ -1,0 +1,1174 @@
+{
+  "title": "Depot example",
+  "story": "Mara crosses a storm-lit depot.",
+  "characters": [
+    {
+      "character_id": "char_001",
+      "name": "Mara",
+      "aliases": [],
+      "description": "A courier.",
+      "role": "Protagonist",
+      "appearance": {},
+      "clothing": {},
+      "distinctive_features": [],
+      "continuity_rules": [],
+      "reference_paths": []
+    }
+  ],
+  "scenes": [
+    {
+      "scene_id": "scene_001",
+      "scene_number": 1,
+      "location": "depot",
+      "time_of_day": "night",
+      "description": "Mara crosses the depot in scene 1.",
+      "character_ids": [
+        "char_001"
+      ],
+      "continuity_notes": "",
+      "atmosphere": "",
+      "mood": "tense",
+      "environment_details": [],
+      "key_props": []
+    },
+    {
+      "scene_id": "scene_002",
+      "scene_number": 2,
+      "location": "depot",
+      "time_of_day": "night",
+      "description": "Mara crosses the depot in scene 2.",
+      "character_ids": [
+        "char_001"
+      ],
+      "continuity_notes": "",
+      "atmosphere": "",
+      "mood": "tense",
+      "environment_details": [],
+      "key_props": []
+    },
+    {
+      "scene_id": "scene_003",
+      "scene_number": 3,
+      "location": "depot",
+      "time_of_day": "night",
+      "description": "Mara crosses the depot in scene 3.",
+      "character_ids": [
+        "char_001"
+      ],
+      "continuity_notes": "",
+      "atmosphere": "",
+      "mood": "tense",
+      "environment_details": [],
+      "key_props": []
+    },
+    {
+      "scene_id": "scene_004",
+      "scene_number": 4,
+      "location": "depot",
+      "time_of_day": "night",
+      "description": "Mara crosses the depot in scene 4.",
+      "character_ids": [
+        "char_001"
+      ],
+      "continuity_notes": "",
+      "atmosphere": "",
+      "mood": "tense",
+      "environment_details": [],
+      "key_props": []
+    },
+    {
+      "scene_id": "scene_005",
+      "scene_number": 5,
+      "location": "depot",
+      "time_of_day": "night",
+      "description": "Mara crosses the depot in scene 5.",
+      "character_ids": [
+        "char_001"
+      ],
+      "continuity_notes": "",
+      "atmosphere": "",
+      "mood": "tense",
+      "environment_details": [],
+      "key_props": []
+    },
+    {
+      "scene_id": "scene_006",
+      "scene_number": 6,
+      "location": "depot",
+      "time_of_day": "night",
+      "description": "Mara crosses the depot in scene 6.",
+      "character_ids": [
+        "char_001"
+      ],
+      "continuity_notes": "",
+      "atmosphere": "",
+      "mood": "tense",
+      "environment_details": [],
+      "key_props": []
+    },
+    {
+      "scene_id": "scene_007",
+      "scene_number": 7,
+      "location": "depot",
+      "time_of_day": "night",
+      "description": "Mara crosses the depot in scene 7.",
+      "character_ids": [
+        "char_001"
+      ],
+      "continuity_notes": "",
+      "atmosphere": "",
+      "mood": "tense",
+      "environment_details": [],
+      "key_props": []
+    },
+    {
+      "scene_id": "scene_008",
+      "scene_number": 8,
+      "location": "depot",
+      "time_of_day": "night",
+      "description": "Mara crosses the depot in scene 8.",
+      "character_ids": [
+        "char_001"
+      ],
+      "continuity_notes": "",
+      "atmosphere": "",
+      "mood": "tense",
+      "environment_details": [],
+      "key_props": []
+    },
+    {
+      "scene_id": "scene_009",
+      "scene_number": 9,
+      "location": "depot",
+      "time_of_day": "night",
+      "description": "Mara crosses the depot in scene 9.",
+      "character_ids": [
+        "char_001"
+      ],
+      "continuity_notes": "",
+      "atmosphere": "",
+      "mood": "tense",
+      "environment_details": [],
+      "key_props": []
+    },
+    {
+      "scene_id": "scene_010",
+      "scene_number": 10,
+      "location": "depot",
+      "time_of_day": "night",
+      "description": "Mara crosses the depot in scene 10.",
+      "character_ids": [
+        "char_001"
+      ],
+      "continuity_notes": "",
+      "atmosphere": "",
+      "mood": "tense",
+      "environment_details": [],
+      "key_props": []
+    },
+    {
+      "scene_id": "scene_011",
+      "scene_number": 11,
+      "location": "depot",
+      "time_of_day": "night",
+      "description": "Mara crosses the depot in scene 11.",
+      "character_ids": [
+        "char_001"
+      ],
+      "continuity_notes": "",
+      "atmosphere": "",
+      "mood": "tense",
+      "environment_details": [],
+      "key_props": []
+    },
+    {
+      "scene_id": "scene_012",
+      "scene_number": 12,
+      "location": "depot",
+      "time_of_day": "night",
+      "description": "Mara crosses the depot in scene 12.",
+      "character_ids": [
+        "char_001"
+      ],
+      "continuity_notes": "",
+      "atmosphere": "",
+      "mood": "tense",
+      "environment_details": [],
+      "key_props": []
+    }
+  ],
+  "shots": [
+    {
+      "shot_id": "scene_001_shot_001",
+      "scene_id": "scene_001",
+      "shot_number": 1,
+      "character_ids": [
+        "char_001"
+      ],
+      "action_character_ids": [
+        "char_001"
+      ],
+      "action": "Mara crosses depot marker 1-1.",
+      "camera_shot": "wide",
+      "camera_angle": "eye level",
+      "camera_movement": "static",
+      "lens_and_depth_of_field": "normal lens",
+      "composition_notes": "clear",
+      "lighting": "cold light",
+      "color_temperature": "cool",
+      "mood": "tense",
+      "visual_prompt": "Mara at depot marker 1-1 under cold light.",
+      "dialogue_events": [],
+      "continuity_notes": "",
+      "continuity_start_state": {},
+      "continuity_end_state": {},
+      "duration_seconds": 5.875,
+      "location": "depot"
+    },
+    {
+      "shot_id": "scene_001_shot_002",
+      "scene_id": "scene_001",
+      "shot_number": 2,
+      "character_ids": [
+        "char_001"
+      ],
+      "action_character_ids": [
+        "char_001"
+      ],
+      "action": "Mara crosses depot marker 1-2.",
+      "camera_shot": "medium",
+      "camera_angle": "eye level",
+      "camera_movement": "static",
+      "lens_and_depth_of_field": "normal lens",
+      "composition_notes": "clear",
+      "lighting": "cold light",
+      "color_temperature": "cool",
+      "mood": "tense",
+      "visual_prompt": "Mara at depot marker 1-2 under cold light.",
+      "dialogue_events": [],
+      "continuity_notes": "",
+      "continuity_start_state": {},
+      "continuity_end_state": {},
+      "duration_seconds": 5.875,
+      "location": "depot"
+    },
+    {
+      "shot_id": "scene_001_shot_003",
+      "scene_id": "scene_001",
+      "shot_number": 3,
+      "character_ids": [
+        "char_001"
+      ],
+      "action_character_ids": [
+        "char_001"
+      ],
+      "action": "Mara crosses depot marker 1-3.",
+      "camera_shot": "close-up",
+      "camera_angle": "eye level",
+      "camera_movement": "static",
+      "lens_and_depth_of_field": "normal lens",
+      "composition_notes": "clear",
+      "lighting": "cold light",
+      "color_temperature": "cool",
+      "mood": "tense",
+      "visual_prompt": "Mara at depot marker 1-3 under cold light.",
+      "dialogue_events": [],
+      "continuity_notes": "",
+      "continuity_start_state": {},
+      "continuity_end_state": {},
+      "duration_seconds": 5.875,
+      "location": "depot"
+    },
+    {
+      "shot_id": "scene_002_shot_001",
+      "scene_id": "scene_002",
+      "shot_number": 1,
+      "character_ids": [
+        "char_001"
+      ],
+      "action_character_ids": [
+        "char_001"
+      ],
+      "action": "Mara crosses depot marker 2-1.",
+      "camera_shot": "wide",
+      "camera_angle": "eye level",
+      "camera_movement": "static",
+      "lens_and_depth_of_field": "normal lens",
+      "composition_notes": "clear",
+      "lighting": "cold light",
+      "color_temperature": "cool",
+      "mood": "tense",
+      "visual_prompt": "Mara at depot marker 2-1 under cold light.",
+      "dialogue_events": [],
+      "continuity_notes": "",
+      "continuity_start_state": {},
+      "continuity_end_state": {},
+      "duration_seconds": 5.875,
+      "location": "depot"
+    },
+    {
+      "shot_id": "scene_002_shot_002",
+      "scene_id": "scene_002",
+      "shot_number": 2,
+      "character_ids": [
+        "char_001"
+      ],
+      "action_character_ids": [
+        "char_001"
+      ],
+      "action": "Mara crosses depot marker 2-2.",
+      "camera_shot": "medium",
+      "camera_angle": "eye level",
+      "camera_movement": "static",
+      "lens_and_depth_of_field": "normal lens",
+      "composition_notes": "clear",
+      "lighting": "cold light",
+      "color_temperature": "cool",
+      "mood": "tense",
+      "visual_prompt": "Mara at depot marker 2-2 under cold light.",
+      "dialogue_events": [],
+      "continuity_notes": "",
+      "continuity_start_state": {},
+      "continuity_end_state": {},
+      "duration_seconds": 5.875,
+      "location": "depot"
+    },
+    {
+      "shot_id": "scene_002_shot_003",
+      "scene_id": "scene_002",
+      "shot_number": 3,
+      "character_ids": [
+        "char_001"
+      ],
+      "action_character_ids": [
+        "char_001"
+      ],
+      "action": "Mara crosses depot marker 2-3.",
+      "camera_shot": "close-up",
+      "camera_angle": "eye level",
+      "camera_movement": "static",
+      "lens_and_depth_of_field": "normal lens",
+      "composition_notes": "clear",
+      "lighting": "cold light",
+      "color_temperature": "cool",
+      "mood": "tense",
+      "visual_prompt": "Mara at depot marker 2-3 under cold light.",
+      "dialogue_events": [],
+      "continuity_notes": "",
+      "continuity_start_state": {},
+      "continuity_end_state": {},
+      "duration_seconds": 5.875,
+      "location": "depot"
+    },
+    {
+      "shot_id": "scene_003_shot_001",
+      "scene_id": "scene_003",
+      "shot_number": 1,
+      "character_ids": [
+        "char_001"
+      ],
+      "action_character_ids": [
+        "char_001"
+      ],
+      "action": "Mara crosses depot marker 3-1.",
+      "camera_shot": "wide",
+      "camera_angle": "eye level",
+      "camera_movement": "static",
+      "lens_and_depth_of_field": "normal lens",
+      "composition_notes": "clear",
+      "lighting": "cold light",
+      "color_temperature": "cool",
+      "mood": "tense",
+      "visual_prompt": "Mara at depot marker 3-1 under cold light.",
+      "dialogue_events": [],
+      "continuity_notes": "",
+      "continuity_start_state": {},
+      "continuity_end_state": {},
+      "duration_seconds": 5.875,
+      "location": "depot"
+    },
+    {
+      "shot_id": "scene_003_shot_002",
+      "scene_id": "scene_003",
+      "shot_number": 2,
+      "character_ids": [
+        "char_001"
+      ],
+      "action_character_ids": [
+        "char_001"
+      ],
+      "action": "Mara crosses depot marker 3-2.",
+      "camera_shot": "medium",
+      "camera_angle": "eye level",
+      "camera_movement": "static",
+      "lens_and_depth_of_field": "normal lens",
+      "composition_notes": "clear",
+      "lighting": "cold light",
+      "color_temperature": "cool",
+      "mood": "tense",
+      "visual_prompt": "Mara at depot marker 3-2 under cold light.",
+      "dialogue_events": [],
+      "continuity_notes": "",
+      "continuity_start_state": {},
+      "continuity_end_state": {},
+      "duration_seconds": 5.875,
+      "location": "depot"
+    },
+    {
+      "shot_id": "scene_003_shot_003",
+      "scene_id": "scene_003",
+      "shot_number": 3,
+      "character_ids": [
+        "char_001"
+      ],
+      "action_character_ids": [
+        "char_001"
+      ],
+      "action": "Mara crosses depot marker 3-3.",
+      "camera_shot": "close-up",
+      "camera_angle": "eye level",
+      "camera_movement": "static",
+      "lens_and_depth_of_field": "normal lens",
+      "composition_notes": "clear",
+      "lighting": "cold light",
+      "color_temperature": "cool",
+      "mood": "tense",
+      "visual_prompt": "Mara at depot marker 3-3 under cold light.",
+      "dialogue_events": [],
+      "continuity_notes": "",
+      "continuity_start_state": {},
+      "continuity_end_state": {},
+      "duration_seconds": 5.875,
+      "location": "depot"
+    },
+    {
+      "shot_id": "scene_004_shot_001",
+      "scene_id": "scene_004",
+      "shot_number": 1,
+      "character_ids": [
+        "char_001"
+      ],
+      "action_character_ids": [
+        "char_001"
+      ],
+      "action": "Mara crosses depot marker 4-1.",
+      "camera_shot": "wide",
+      "camera_angle": "eye level",
+      "camera_movement": "static",
+      "lens_and_depth_of_field": "normal lens",
+      "composition_notes": "clear",
+      "lighting": "cold light",
+      "color_temperature": "cool",
+      "mood": "tense",
+      "visual_prompt": "Mara at depot marker 4-1 under cold light.",
+      "dialogue_events": [],
+      "continuity_notes": "",
+      "continuity_start_state": {},
+      "continuity_end_state": {},
+      "duration_seconds": 5.875,
+      "location": "depot"
+    },
+    {
+      "shot_id": "scene_004_shot_002",
+      "scene_id": "scene_004",
+      "shot_number": 2,
+      "character_ids": [
+        "char_001"
+      ],
+      "action_character_ids": [
+        "char_001"
+      ],
+      "action": "Mara crosses depot marker 4-2.",
+      "camera_shot": "medium",
+      "camera_angle": "eye level",
+      "camera_movement": "static",
+      "lens_and_depth_of_field": "normal lens",
+      "composition_notes": "clear",
+      "lighting": "cold light",
+      "color_temperature": "cool",
+      "mood": "tense",
+      "visual_prompt": "Mara at depot marker 4-2 under cold light.",
+      "dialogue_events": [],
+      "continuity_notes": "",
+      "continuity_start_state": {},
+      "continuity_end_state": {},
+      "duration_seconds": 5.875,
+      "location": "depot"
+    },
+    {
+      "shot_id": "scene_004_shot_003",
+      "scene_id": "scene_004",
+      "shot_number": 3,
+      "character_ids": [
+        "char_001"
+      ],
+      "action_character_ids": [
+        "char_001"
+      ],
+      "action": "Mara crosses depot marker 4-3.",
+      "camera_shot": "close-up",
+      "camera_angle": "eye level",
+      "camera_movement": "static",
+      "lens_and_depth_of_field": "normal lens",
+      "composition_notes": "clear",
+      "lighting": "cold light",
+      "color_temperature": "cool",
+      "mood": "tense",
+      "visual_prompt": "Mara at depot marker 4-3 under cold light.",
+      "dialogue_events": [],
+      "continuity_notes": "",
+      "continuity_start_state": {},
+      "continuity_end_state": {},
+      "duration_seconds": 5.875,
+      "location": "depot"
+    },
+    {
+      "shot_id": "scene_005_shot_001",
+      "scene_id": "scene_005",
+      "shot_number": 1,
+      "character_ids": [
+        "char_001"
+      ],
+      "action_character_ids": [
+        "char_001"
+      ],
+      "action": "Mara crosses depot marker 5-1.",
+      "camera_shot": "wide",
+      "camera_angle": "eye level",
+      "camera_movement": "static",
+      "lens_and_depth_of_field": "normal lens",
+      "composition_notes": "clear",
+      "lighting": "cold light",
+      "color_temperature": "cool",
+      "mood": "tense",
+      "visual_prompt": "Mara at depot marker 5-1 under cold light.",
+      "dialogue_events": [],
+      "continuity_notes": "",
+      "continuity_start_state": {},
+      "continuity_end_state": {},
+      "duration_seconds": 5.875,
+      "location": "depot"
+    },
+    {
+      "shot_id": "scene_005_shot_002",
+      "scene_id": "scene_005",
+      "shot_number": 2,
+      "character_ids": [
+        "char_001"
+      ],
+      "action_character_ids": [
+        "char_001"
+      ],
+      "action": "Mara crosses depot marker 5-2.",
+      "camera_shot": "medium",
+      "camera_angle": "eye level",
+      "camera_movement": "static",
+      "lens_and_depth_of_field": "normal lens",
+      "composition_notes": "clear",
+      "lighting": "cold light",
+      "color_temperature": "cool",
+      "mood": "tense",
+      "visual_prompt": "Mara at depot marker 5-2 under cold light.",
+      "dialogue_events": [],
+      "continuity_notes": "",
+      "continuity_start_state": {},
+      "continuity_end_state": {},
+      "duration_seconds": 5.875,
+      "location": "depot"
+    },
+    {
+      "shot_id": "scene_005_shot_003",
+      "scene_id": "scene_005",
+      "shot_number": 3,
+      "character_ids": [
+        "char_001"
+      ],
+      "action_character_ids": [
+        "char_001"
+      ],
+      "action": "Mara crosses depot marker 5-3.",
+      "camera_shot": "close-up",
+      "camera_angle": "eye level",
+      "camera_movement": "static",
+      "lens_and_depth_of_field": "normal lens",
+      "composition_notes": "clear",
+      "lighting": "cold light",
+      "color_temperature": "cool",
+      "mood": "tense",
+      "visual_prompt": "Mara at depot marker 5-3 under cold light.",
+      "dialogue_events": [],
+      "continuity_notes": "",
+      "continuity_start_state": {},
+      "continuity_end_state": {},
+      "duration_seconds": 5.875,
+      "location": "depot"
+    },
+    {
+      "shot_id": "scene_006_shot_001",
+      "scene_id": "scene_006",
+      "shot_number": 1,
+      "character_ids": [
+        "char_001"
+      ],
+      "action_character_ids": [
+        "char_001"
+      ],
+      "action": "Mara crosses depot marker 6-1.",
+      "camera_shot": "wide",
+      "camera_angle": "eye level",
+      "camera_movement": "static",
+      "lens_and_depth_of_field": "normal lens",
+      "composition_notes": "clear",
+      "lighting": "cold light",
+      "color_temperature": "cool",
+      "mood": "tense",
+      "visual_prompt": "Mara at depot marker 6-1 under cold light.",
+      "dialogue_events": [],
+      "continuity_notes": "",
+      "continuity_start_state": {},
+      "continuity_end_state": {},
+      "duration_seconds": 5.875,
+      "location": "depot"
+    },
+    {
+      "shot_id": "scene_006_shot_002",
+      "scene_id": "scene_006",
+      "shot_number": 2,
+      "character_ids": [
+        "char_001"
+      ],
+      "action_character_ids": [
+        "char_001"
+      ],
+      "action": "Mara crosses depot marker 6-2.",
+      "camera_shot": "medium",
+      "camera_angle": "eye level",
+      "camera_movement": "static",
+      "lens_and_depth_of_field": "normal lens",
+      "composition_notes": "clear",
+      "lighting": "cold light",
+      "color_temperature": "cool",
+      "mood": "tense",
+      "visual_prompt": "Mara at depot marker 6-2 under cold light.",
+      "dialogue_events": [],
+      "continuity_notes": "",
+      "continuity_start_state": {},
+      "continuity_end_state": {},
+      "duration_seconds": 5.875,
+      "location": "depot"
+    },
+    {
+      "shot_id": "scene_006_shot_003",
+      "scene_id": "scene_006",
+      "shot_number": 3,
+      "character_ids": [
+        "char_001"
+      ],
+      "action_character_ids": [
+        "char_001"
+      ],
+      "action": "Mara crosses depot marker 6-3.",
+      "camera_shot": "close-up",
+      "camera_angle": "eye level",
+      "camera_movement": "static",
+      "lens_and_depth_of_field": "normal lens",
+      "composition_notes": "clear",
+      "lighting": "cold light",
+      "color_temperature": "cool",
+      "mood": "tense",
+      "visual_prompt": "Mara at depot marker 6-3 under cold light.",
+      "dialogue_events": [],
+      "continuity_notes": "",
+      "continuity_start_state": {},
+      "continuity_end_state": {},
+      "duration_seconds": 5.875,
+      "location": "depot"
+    },
+    {
+      "shot_id": "scene_007_shot_001",
+      "scene_id": "scene_007",
+      "shot_number": 1,
+      "character_ids": [
+        "char_001"
+      ],
+      "action_character_ids": [
+        "char_001"
+      ],
+      "action": "Mara crosses depot marker 7-1.",
+      "camera_shot": "wide",
+      "camera_angle": "eye level",
+      "camera_movement": "static",
+      "lens_and_depth_of_field": "normal lens",
+      "composition_notes": "clear",
+      "lighting": "cold light",
+      "color_temperature": "cool",
+      "mood": "tense",
+      "visual_prompt": "Mara at depot marker 7-1 under cold light.",
+      "dialogue_events": [],
+      "continuity_notes": "",
+      "continuity_start_state": {},
+      "continuity_end_state": {},
+      "duration_seconds": 5.875,
+      "location": "depot"
+    },
+    {
+      "shot_id": "scene_007_shot_002",
+      "scene_id": "scene_007",
+      "shot_number": 2,
+      "character_ids": [
+        "char_001"
+      ],
+      "action_character_ids": [
+        "char_001"
+      ],
+      "action": "Mara crosses depot marker 7-2.",
+      "camera_shot": "medium",
+      "camera_angle": "eye level",
+      "camera_movement": "static",
+      "lens_and_depth_of_field": "normal lens",
+      "composition_notes": "clear",
+      "lighting": "cold light",
+      "color_temperature": "cool",
+      "mood": "tense",
+      "visual_prompt": "Mara at depot marker 7-2 under cold light.",
+      "dialogue_events": [],
+      "continuity_notes": "",
+      "continuity_start_state": {},
+      "continuity_end_state": {},
+      "duration_seconds": 5.875,
+      "location": "depot"
+    },
+    {
+      "shot_id": "scene_007_shot_003",
+      "scene_id": "scene_007",
+      "shot_number": 3,
+      "character_ids": [
+        "char_001"
+      ],
+      "action_character_ids": [
+        "char_001"
+      ],
+      "action": "Mara crosses depot marker 7-3.",
+      "camera_shot": "close-up",
+      "camera_angle": "eye level",
+      "camera_movement": "static",
+      "lens_and_depth_of_field": "normal lens",
+      "composition_notes": "clear",
+      "lighting": "cold light",
+      "color_temperature": "cool",
+      "mood": "tense",
+      "visual_prompt": "Mara at depot marker 7-3 under cold light.",
+      "dialogue_events": [],
+      "continuity_notes": "",
+      "continuity_start_state": {},
+      "continuity_end_state": {},
+      "duration_seconds": 5.875,
+      "location": "depot"
+    },
+    {
+      "shot_id": "scene_008_shot_001",
+      "scene_id": "scene_008",
+      "shot_number": 1,
+      "character_ids": [
+        "char_001"
+      ],
+      "action_character_ids": [
+        "char_001"
+      ],
+      "action": "Mara crosses depot marker 8-1.",
+      "camera_shot": "wide",
+      "camera_angle": "eye level",
+      "camera_movement": "static",
+      "lens_and_depth_of_field": "normal lens",
+      "composition_notes": "clear",
+      "lighting": "cold light",
+      "color_temperature": "cool",
+      "mood": "tense",
+      "visual_prompt": "Mara at depot marker 8-1 under cold light.",
+      "dialogue_events": [],
+      "continuity_notes": "",
+      "continuity_start_state": {},
+      "continuity_end_state": {},
+      "duration_seconds": 5.875,
+      "location": "depot"
+    },
+    {
+      "shot_id": "scene_008_shot_002",
+      "scene_id": "scene_008",
+      "shot_number": 2,
+      "character_ids": [
+        "char_001"
+      ],
+      "action_character_ids": [
+        "char_001"
+      ],
+      "action": "Mara crosses depot marker 8-2.",
+      "camera_shot": "medium",
+      "camera_angle": "eye level",
+      "camera_movement": "static",
+      "lens_and_depth_of_field": "normal lens",
+      "composition_notes": "clear",
+      "lighting": "cold light",
+      "color_temperature": "cool",
+      "mood": "tense",
+      "visual_prompt": "Mara at depot marker 8-2 under cold light.",
+      "dialogue_events": [],
+      "continuity_notes": "",
+      "continuity_start_state": {},
+      "continuity_end_state": {},
+      "duration_seconds": 5.875,
+      "location": "depot"
+    },
+    {
+      "shot_id": "scene_008_shot_003",
+      "scene_id": "scene_008",
+      "shot_number": 3,
+      "character_ids": [
+        "char_001"
+      ],
+      "action_character_ids": [
+        "char_001"
+      ],
+      "action": "Mara crosses depot marker 8-3.",
+      "camera_shot": "close-up",
+      "camera_angle": "eye level",
+      "camera_movement": "static",
+      "lens_and_depth_of_field": "normal lens",
+      "composition_notes": "clear",
+      "lighting": "cold light",
+      "color_temperature": "cool",
+      "mood": "tense",
+      "visual_prompt": "Mara at depot marker 8-3 under cold light.",
+      "dialogue_events": [],
+      "continuity_notes": "",
+      "continuity_start_state": {},
+      "continuity_end_state": {},
+      "duration_seconds": 5.875,
+      "location": "depot"
+    },
+    {
+      "shot_id": "scene_009_shot_001",
+      "scene_id": "scene_009",
+      "shot_number": 1,
+      "character_ids": [
+        "char_001"
+      ],
+      "action_character_ids": [
+        "char_001"
+      ],
+      "action": "Mara crosses depot marker 9-1.",
+      "camera_shot": "wide",
+      "camera_angle": "eye level",
+      "camera_movement": "static",
+      "lens_and_depth_of_field": "normal lens",
+      "composition_notes": "clear",
+      "lighting": "cold light",
+      "color_temperature": "cool",
+      "mood": "tense",
+      "visual_prompt": "Mara at depot marker 9-1 under cold light.",
+      "dialogue_events": [],
+      "continuity_notes": "",
+      "continuity_start_state": {},
+      "continuity_end_state": {},
+      "duration_seconds": 5.875,
+      "location": "depot"
+    },
+    {
+      "shot_id": "scene_009_shot_002",
+      "scene_id": "scene_009",
+      "shot_number": 2,
+      "character_ids": [
+        "char_001"
+      ],
+      "action_character_ids": [
+        "char_001"
+      ],
+      "action": "Mara crosses depot marker 9-2.",
+      "camera_shot": "medium",
+      "camera_angle": "eye level",
+      "camera_movement": "static",
+      "lens_and_depth_of_field": "normal lens",
+      "composition_notes": "clear",
+      "lighting": "cold light",
+      "color_temperature": "cool",
+      "mood": "tense",
+      "visual_prompt": "Mara at depot marker 9-2 under cold light.",
+      "dialogue_events": [],
+      "continuity_notes": "",
+      "continuity_start_state": {},
+      "continuity_end_state": {},
+      "duration_seconds": 5.875,
+      "location": "depot"
+    },
+    {
+      "shot_id": "scene_009_shot_003",
+      "scene_id": "scene_009",
+      "shot_number": 3,
+      "character_ids": [
+        "char_001"
+      ],
+      "action_character_ids": [
+        "char_001"
+      ],
+      "action": "Mara crosses depot marker 9-3.",
+      "camera_shot": "close-up",
+      "camera_angle": "eye level",
+      "camera_movement": "static",
+      "lens_and_depth_of_field": "normal lens",
+      "composition_notes": "clear",
+      "lighting": "cold light",
+      "color_temperature": "cool",
+      "mood": "tense",
+      "visual_prompt": "Mara at depot marker 9-3 under cold light.",
+      "dialogue_events": [],
+      "continuity_notes": "",
+      "continuity_start_state": {},
+      "continuity_end_state": {},
+      "duration_seconds": 5.875,
+      "location": "depot"
+    },
+    {
+      "shot_id": "scene_010_shot_001",
+      "scene_id": "scene_010",
+      "shot_number": 1,
+      "character_ids": [
+        "char_001"
+      ],
+      "action_character_ids": [
+        "char_001"
+      ],
+      "action": "Mara crosses depot marker 10-1.",
+      "camera_shot": "wide",
+      "camera_angle": "eye level",
+      "camera_movement": "static",
+      "lens_and_depth_of_field": "normal lens",
+      "composition_notes": "clear",
+      "lighting": "cold light",
+      "color_temperature": "cool",
+      "mood": "tense",
+      "visual_prompt": "Mara at depot marker 10-1 under cold light.",
+      "dialogue_events": [],
+      "continuity_notes": "",
+      "continuity_start_state": {},
+      "continuity_end_state": {},
+      "duration_seconds": 5.875,
+      "location": "depot"
+    },
+    {
+      "shot_id": "scene_010_shot_002",
+      "scene_id": "scene_010",
+      "shot_number": 2,
+      "character_ids": [
+        "char_001"
+      ],
+      "action_character_ids": [
+        "char_001"
+      ],
+      "action": "Mara crosses depot marker 10-2.",
+      "camera_shot": "medium",
+      "camera_angle": "eye level",
+      "camera_movement": "static",
+      "lens_and_depth_of_field": "normal lens",
+      "composition_notes": "clear",
+      "lighting": "cold light",
+      "color_temperature": "cool",
+      "mood": "tense",
+      "visual_prompt": "Mara at depot marker 10-2 under cold light.",
+      "dialogue_events": [],
+      "continuity_notes": "",
+      "continuity_start_state": {},
+      "continuity_end_state": {},
+      "duration_seconds": 5.875,
+      "location": "depot"
+    },
+    {
+      "shot_id": "scene_010_shot_003",
+      "scene_id": "scene_010",
+      "shot_number": 3,
+      "character_ids": [
+        "char_001"
+      ],
+      "action_character_ids": [
+        "char_001"
+      ],
+      "action": "Mara crosses depot marker 10-3.",
+      "camera_shot": "close-up",
+      "camera_angle": "eye level",
+      "camera_movement": "static",
+      "lens_and_depth_of_field": "normal lens",
+      "composition_notes": "clear",
+      "lighting": "cold light",
+      "color_temperature": "cool",
+      "mood": "tense",
+      "visual_prompt": "Mara at depot marker 10-3 under cold light.",
+      "dialogue_events": [],
+      "continuity_notes": "",
+      "continuity_start_state": {},
+      "continuity_end_state": {},
+      "duration_seconds": 5.875,
+      "location": "depot"
+    },
+    {
+      "shot_id": "scene_011_shot_001",
+      "scene_id": "scene_011",
+      "shot_number": 1,
+      "character_ids": [
+        "char_001"
+      ],
+      "action_character_ids": [
+        "char_001"
+      ],
+      "action": "Mara crosses depot marker 11-1.",
+      "camera_shot": "wide",
+      "camera_angle": "eye level",
+      "camera_movement": "static",
+      "lens_and_depth_of_field": "normal lens",
+      "composition_notes": "clear",
+      "lighting": "cold light",
+      "color_temperature": "cool",
+      "mood": "tense",
+      "visual_prompt": "Mara at depot marker 11-1 under cold light.",
+      "dialogue_events": [],
+      "continuity_notes": "",
+      "continuity_start_state": {},
+      "continuity_end_state": {},
+      "duration_seconds": 5.875,
+      "location": "depot"
+    },
+    {
+      "shot_id": "scene_011_shot_002",
+      "scene_id": "scene_011",
+      "shot_number": 2,
+      "character_ids": [
+        "char_001"
+      ],
+      "action_character_ids": [
+        "char_001"
+      ],
+      "action": "Mara crosses depot marker 11-2.",
+      "camera_shot": "medium",
+      "camera_angle": "eye level",
+      "camera_movement": "static",
+      "lens_and_depth_of_field": "normal lens",
+      "composition_notes": "clear",
+      "lighting": "cold light",
+      "color_temperature": "cool",
+      "mood": "tense",
+      "visual_prompt": "Mara at depot marker 11-2 under cold light.",
+      "dialogue_events": [],
+      "continuity_notes": "",
+      "continuity_start_state": {},
+      "continuity_end_state": {},
+      "duration_seconds": 5.875,
+      "location": "depot"
+    },
+    {
+      "shot_id": "scene_011_shot_003",
+      "scene_id": "scene_011",
+      "shot_number": 3,
+      "character_ids": [
+        "char_001"
+      ],
+      "action_character_ids": [
+        "char_001"
+      ],
+      "action": "Mara crosses depot marker 11-3.",
+      "camera_shot": "close-up",
+      "camera_angle": "eye level",
+      "camera_movement": "static",
+      "lens_and_depth_of_field": "normal lens",
+      "composition_notes": "clear",
+      "lighting": "cold light",
+      "color_temperature": "cool",
+      "mood": "tense",
+      "visual_prompt": "Mara at depot marker 11-3 under cold light.",
+      "dialogue_events": [],
+      "continuity_notes": "",
+      "continuity_start_state": {},
+      "continuity_end_state": {},
+      "duration_seconds": 5.875,
+      "location": "depot"
+    },
+    {
+      "shot_id": "scene_012_shot_001",
+      "scene_id": "scene_012",
+      "shot_number": 1,
+      "character_ids": [
+        "char_001"
+      ],
+      "action_character_ids": [
+        "char_001"
+      ],
+      "action": "Mara crosses depot marker 12-1.",
+      "camera_shot": "wide",
+      "camera_angle": "eye level",
+      "camera_movement": "static",
+      "lens_and_depth_of_field": "normal lens",
+      "composition_notes": "clear",
+      "lighting": "cold light",
+      "color_temperature": "cool",
+      "mood": "tense",
+      "visual_prompt": "Mara at depot marker 12-1 under cold light.",
+      "dialogue_events": [],
+      "continuity_notes": "",
+      "continuity_start_state": {},
+      "continuity_end_state": {},
+      "duration_seconds": 5.875,
+      "location": "depot"
+    },
+    {
+      "shot_id": "scene_012_shot_002",
+      "scene_id": "scene_012",
+      "shot_number": 2,
+      "character_ids": [
+        "char_001"
+      ],
+      "action_character_ids": [
+        "char_001"
+      ],
+      "action": "Mara crosses depot marker 12-2.",
+      "camera_shot": "medium",
+      "camera_angle": "eye level",
+      "camera_movement": "static",
+      "lens_and_depth_of_field": "normal lens",
+      "composition_notes": "clear",
+      "lighting": "cold light",
+      "color_temperature": "cool",
+      "mood": "tense",
+      "visual_prompt": "Mara at depot marker 12-2 under cold light.",
+      "dialogue_events": [],
+      "continuity_notes": "",
+      "continuity_start_state": {},
+      "continuity_end_state": {},
+      "duration_seconds": 5.875,
+      "location": "depot"
+    },
+    {
+      "shot_id": "scene_012_shot_003",
+      "scene_id": "scene_012",
+      "shot_number": 3,
+      "character_ids": [
+        "char_001"
+      ],
+      "action_character_ids": [
+        "char_001"
+      ],
+      "action": "Mara crosses depot marker 12-3.",
+      "camera_shot": "close-up",
+      "camera_angle": "eye level",
+      "camera_movement": "static",
+      "lens_and_depth_of_field": "normal lens",
+      "composition_notes": "clear",
+      "lighting": "cold light",
+      "color_temperature": "cool",
+      "mood": "tense",
+      "visual_prompt": "Mara at depot marker 12-3 under cold light.",
+      "dialogue_events": [],
+      "continuity_notes": "",
+      "continuity_start_state": {},
+      "continuity_end_state": {},
+      "duration_seconds": 5.875,
+      "location": "depot"
+    }
+  ]
+}

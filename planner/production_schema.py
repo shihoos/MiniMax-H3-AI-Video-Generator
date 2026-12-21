@@ -99,6 +99,8 @@ class ProductionDialogue(ProductionModel):
     delivery: DeliveryType = DeliveryType.IN_PERSON
     start_seconds: float | None = None
     end_seconds: float | None = None
+    continues_from_previous_shot: bool = False
+    continues_to_next_shot: bool = False
 
 
 class ProductionShot(ProductionModel):
@@ -142,6 +144,12 @@ class ProductionShot(ProductionModel):
             )
         if not str(self.action or "").strip() and not str(self.visual_prompt or "").strip():
             raise ValueError("shot requires at least one visual direction field: action or visual_prompt")
+        missing = [
+            name for name in ("camera_shot", "camera_movement", "lens_and_depth_of_field", "lighting", "mood")
+            if not str(getattr(self, name) or "").strip()
+        ]
+        if missing:
+            raise ValueError(f"shot {self.shot_id} is missing required H3 creative fields: {missing}")
         return self
 
 
@@ -196,8 +204,14 @@ class ProductionPlan(ProductionModel):
                 raise ValueError(
                     f"shot {shot.shot_id} references character_ids {outside_scene} absent from parent scene {shot.scene_id}"
                 )
-            # Remote-only/narrator/recorded speakers are valid dialogue
-            # identities even when they are not physically visible cast.
+            # Remote-only/narrator/recorded speakers are valid dialogue identities even
+            # when they are not visible cast; a physically present (in_person) speaker
+            # must be a registered character.
+            for event in shot.dialogue_events:
+                if event.delivery == DeliveryType.IN_PERSON and event.speaker_id not in known_characters:
+                    raise ValueError(
+                        f"shot {shot.shot_id} in_person speaker_id {event.speaker_id!r} is not a registered character"
+                    )
             if shot.shot_number in per_scene[shot.scene_id]:
                 raise ValueError(f"scene {shot.scene_id} repeats shot_number {shot.shot_number}")
             per_scene[shot.scene_id].add(shot.shot_number)
@@ -208,7 +222,7 @@ class ProductionPlan(ProductionModel):
 
     def to_runtime_plan(self) -> dict[str, Any]:
         """Convert the canonical production JSON to the existing H3 runtime shape."""
-        payload = self.model_dump(mode="python")
+        payload = self.model_dump(mode="json")
         payload["characters"] = [
             {
                 **dict(character),

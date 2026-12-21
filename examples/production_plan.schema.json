@@ -140,6 +140,16 @@
           ],
           "default": null,
           "title": "End Seconds"
+        },
+        "continues_from_previous_shot": {
+          "default": false,
+          "title": "Continues From Previous Shot",
+          "type": "boolean"
+        },
+        "continues_to_next_shot": {
+          "default": false,
+          "title": "Continues To Next Shot",
+          "type": "boolean"
         }
       },
       "required": [

@@ -853,7 +853,7 @@ class H3ContextIRCompiler:
                 display = cls._clean(matched.get("name")) or value
                 visible_labels.append(f"{display} ({value})")
             lines.append(
-                "Target shot visibility constraint: only these Qwen-authorized characters may appear or act in this shot: "
+                "Target shot visibility constraint: only these production-plan characters may appear or act in this shot: "
                 + ", ".join(dict.fromkeys(visible_labels))
                 + ". Do not depict any other CAST member."
             )

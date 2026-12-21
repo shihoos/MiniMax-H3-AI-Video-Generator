@@ -1098,7 +1098,7 @@ class ProductionOrchestrator:
         )
         if state.get("production_fingerprint") != expected_director:
             raise RuntimeError(
-                "Checkpoint was created by a different qwen_director.py. "
+                "Checkpoint was created by a different production planner configuration. "
                 "Start a new production instead of mixing director versions."
             )
 

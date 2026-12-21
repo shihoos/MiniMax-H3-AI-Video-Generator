@@ -592,7 +592,7 @@ class DialogueTimeline:
         """Register provider-authored non-CAST speaker IDs as transient dialogue-only identities.
 
         These entries live only in this timeline instance and are never appended to
-        ``plan['characters']``. Python preserves the exact Qwen speaker_id and never
+        ``plan['characters']``. Python preserves the exact production-plan speaker_id and never
         generates a replacement ID from a display name.
         """
         for shot in (plan.get("shots", []) or []):

@@ -180,9 +180,6 @@ class RuntimeDiagnostics:
             "websocket_client": self._version("websocket"),
             "director_backend": str((RUNTIME.get("director", {}) or {}).get("backend", "")),
             "director_model_path": str((RUNTIME.get("director", {}) or {}).get("model_path", "")),
-            "director_speculative_method": str((RUNTIME.get("director", {}) or {}).get("speculative_method", "")),
-            "director_speculative_model_path": str((RUNTIME.get("director", {}) or {}).get("speculative_model_path", "")),
-            "director_speculative_tokens": int((RUNTIME.get("director", {}) or {}).get("speculative_tokens", 0) or 0),
             "providers": {
                 "local_qwen": {
                     "backend": str((RUNTIME.get("director", {}) or {}).get("backend", "")),

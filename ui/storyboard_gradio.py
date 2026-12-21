@@ -1490,15 +1490,15 @@ def build_app(
         # changing the controller's locking/checkpoint behavior.
         result_holder = {}
         error_holder = {}
-        progress_state = {"message": "Preparing Director"}
+        progress_state = {"message": "Preparing production plan"}
         done = threading.Event()
 
         def progress_callback(message: str):
-            progress_state["message"] = str(message or "Preparing Director")
+            progress_state["message"] = str(message or "Preparing production plan")
 
         def progress_frame() -> str:
             """Show the real current Director phase; heartbeat repeats state, never a guessed percentage."""
-            message = str(progress_state.get("message", "Preparing Director") or "Preparing Director")
+            message = str(progress_state.get("message", "Preparing production plan") or "Preparing production plan")
             stage, separator, detail = message.partition(" · ")
             if separator:
                 return f"### {stage.upper()}\n\n{detail}"
@@ -1634,9 +1634,9 @@ def build_app(
 
     with gr.Blocks(
         title="MiniMax H3 Film Studio",
-        theme=theme,
-        css=css,
     ) as demo:
+        # Gradio 6 takes theme/css in launch(); keep them on the app object.
+        demo.h3_launch_options = {"theme": theme, "css": css}
 
         with gr.Column(elem_classes=["h3-shell"]):
             gr.HTML(
@@ -1711,14 +1711,14 @@ def build_app(
                         with gr.Column(elem_classes=["h3-panel"]):
                             with gr.Accordion("Scenes", open=True):
                                 scenes = gr.Markdown()
-                    with gr.Accordion("Shots & Director Plan", open=True):
+                    with gr.Accordion("Shots & Production Plan", open=True):
                         shots = gr.Markdown()
                     with gr.Accordion("Provider Diagnostics", open=False):
                         provider_metrics_panel = gr.JSON(label="Run metrics and actionable findings")
                     with gr.Row():
                         shot_selector = gr.Dropdown(label="Selected Shot", choices=[], value=None, interactive=True)
                         shot_refresh = gr.Button("Load Shot Details")
-                    shot_detail = gr.Markdown("### Select a shot\nThe selected shot's prompt, references, continuity, critic, VLM and QA state will appear here.", elem_classes=["h3-panel"])
+                    shot_detail = gr.Markdown("### Select a shot\nThe selected shot's prompt, references, continuity, VLM and QA state will appear here.", elem_classes=["h3-panel"])
                     gr.Markdown("Select a shot to inspect its visual result, quality decision, and retake controls.", elem_classes=["h3-shot-inspector-hint"])
                     with gr.Row():
                         with gr.Column(scale=2):
@@ -1734,7 +1734,7 @@ def build_app(
                     timeline_table = gr.Dataframe(
                         headers=["Shot", "Scene", "Start (s)", "End (s)", "Duration (s)", "Continuity"],
                         datatype=["str", "str", "number", "number", "number", "str"],
-                        value=[], interactive=True, row_count=(1, "dynamic"), col_count=(6, "fixed"),
+                        value=[], interactive=True, row_count=(1, "dynamic"), column_count=(6, "fixed"),
                     )
                     with gr.Row(elem_classes=["h3-actions"]):
                         load_timeline = gr.Button("Load Timeline")
@@ -1841,6 +1841,7 @@ def serve_storyboard_gradio(
         server_port=STORYBOARD_PORT,
         share=storyboard_share_enabled(),
         show_error=True,
+        **{k: v for k, v in getattr(demo, "h3_launch_options", {}).items() if v},
     )
 
 def main():

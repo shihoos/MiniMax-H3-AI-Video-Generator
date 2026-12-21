@@ -21,6 +21,7 @@ from planner.production_schema import (
     PRODUCTION_SHOTS_PER_SCENE,
     PRODUCTION_SCENE_COUNT,
     ProductionCharacter,
+    ProductionDialogue,
     ProductionPlan,
     ProductionScene,
     ProductionShot,
@@ -31,13 +32,32 @@ from planner.production_schema import (
 class ProductionOverview(BaseModel):
     """First conversion call: identities and scene breakdown; shots are separate."""
     title: str = ""
-    story: str = ""
     characters: list[ProductionCharacter] = Field(default_factory=list)
     scenes: list[ProductionScene] = Field(default_factory=list)
 
 
+class ShotDraft(BaseModel):
+    """Lean shot the LLM must write; remaining ProductionShot fields default or are inherited
+    from the scene by the compiler. Keeps 12-shot responses inside the local context window."""
+    shot_id: str = Field(min_length=1)
+    scene_id: str = Field(min_length=1)
+    shot_number: int = Field(ge=1, le=PRODUCTION_SHOTS_PER_SCENE)
+    character_ids: list[str] = Field(default_factory=list)
+    action_character_ids: list[str] = Field(default_factory=list)
+    action: str = ""
+    visual_prompt: str = ""
+    camera_shot: str = ""
+    camera_angle: str = ""
+    camera_movement: str = ""
+    lens_and_depth_of_field: str = ""
+    lighting: str = ""
+    mood: str = ""
+    dialogue_events: list[ProductionDialogue] = Field(default_factory=list)
+    continuity_notes: str = ""
+
+
 class ProductionShotBatch(BaseModel):
-    shots: list[ProductionShot] = Field(default_factory=list)
+    shots: list[ShotDraft] = Field(default_factory=list)
 
     @model_validator(mode="after")
     def batch_shape(self):
@@ -65,7 +85,7 @@ class StoryDirector:
     def _overview_system_prompt() -> str:
         return (
             "You are a cinematic story interpreter, not a story writer. Read the supplied completed "
-            "story and convert it into production JSON. Preserve the supplied story verbatim in `story`. "
+            "story and convert it into production JSON. "
             "Identify only characters explicitly present in the story; give each a stable character_id. "
             "Create exactly 12 ordered scenes with scene_number 1..12, preserving locations, chronology and "
             "dialogue meaning. Do not add, remove or rewrite story events. Return JSON matching the schema."
@@ -79,8 +99,25 @@ class StoryDirector:
             "scene order, dialogue and continuity. Use stable character_ids from the supplied roster. "
             "action_character_ids must be a subset of character_ids and may be empty when nobody acts; "
             "use [] for a truly character-free environment/object shot. Camera direction is allowed; do not "
-            "invent plot events. Return JSON matching the schema."
+            "invent plot events. Keep every spoken line verbatim and short enough for one 5.9 second shot "
+            "(about 30 words at most); split a longer line across consecutive shots and set "
+            "continues_to_next_shot / continues_from_previous_shot. Every shot must fill camera_shot, "
+            "camera_movement, lens_and_depth_of_field, lighting and mood. Only name a speaker who is a "
+            "registered character_id unless the line is voice_over, remote or recorded. Return JSON matching the schema."
         )
+
+    @staticmethod
+    def _resolver(characters: list[ProductionCharacter]):
+        table: dict[str, str] = {}
+        for item in characters:
+            for key in [item.character_id, item.name, *item.aliases]:
+                if str(key).strip():
+                    table.setdefault(str(key).strip().lower(), item.character_id)
+
+        def resolve(value: str) -> str:
+            return table.get(str(value).strip().lower(), str(value).strip())
+
+        return resolve
 
     @staticmethod
     def _call_json(backend: Any, system: str, user: str, schema: dict, call_name: str) -> dict:
@@ -111,7 +148,17 @@ class StoryDirector:
         if not story:
             raise ValueError("A completed story is required for local-Qwen conversion.")
         backend = self._backend()
+        try:
+            return self._convert(backend, story, title, progress_callback)
+        finally:
+            unload = getattr(backend, "unload", None) or getattr(backend, "close", None)
+            if callable(unload):
+                try:
+                    unload()
+                except Exception:
+                    pass
 
+    def _convert(self, backend, story, title, progress_callback) -> ProductionPlan:
         def progress(stage: str, detail: str = "") -> None:
             if callable(progress_callback):
                 progress_callback(stage, detail)
@@ -127,11 +174,12 @@ class StoryDirector:
         overview = ProductionOverview.model_validate(overview_raw)
         if len(overview.scenes) != PRODUCTION_SCENE_COUNT:
             raise ValueError(f"Qwen scene conversion must return exactly {PRODUCTION_SCENE_COUNT} scenes.")
+        resolve = self._resolver(overview.characters)
+        for scene in overview.scenes:
+            scene.character_ids = list(dict.fromkeys(resolve(c) for c in scene.character_ids))
         overview.scenes = sorted(overview.scenes, key=lambda item: int(item.scene_number))
         if [item.scene_number for item in overview.scenes] != list(range(1, PRODUCTION_SCENE_COUNT + 1)):
             raise ValueError("Qwen scene conversion must return scene_number values 1..12.")
-        # Preserve the user's exact story; Qwen may not rewrite or replace it.
-        overview.story = story
         if title:
             overview.title = title
 
@@ -145,6 +193,7 @@ class StoryDirector:
             ]
             payload = {
                 "story": story,
+                "dialogue_limit": "about 30 words per shot",
                 "characters": [item.model_dump(mode="python") for item in overview.characters],
                 "scenes": scenes,
             }
@@ -165,7 +214,24 @@ class StoryDirector:
                 counts[shot.scene_id] += 1
             if set(counts.values()) != {PRODUCTION_SHOTS_PER_SCENE}:
                 raise ValueError("Qwen must return exactly three shots for each requested scene.")
-            all_shots.extend(batch.shots)
+            scene_by_id = {scene.scene_id: scene for scene in overview.scenes}
+            for draft in batch.shots:
+                data = draft.model_dump(mode="python")
+                data["character_ids"] = list(dict.fromkeys(resolve(c) for c in data["character_ids"]))
+                data["action_character_ids"] = [
+                    c for c in dict.fromkeys(resolve(c) for c in data["action_character_ids"]) if c in data["character_ids"]
+                ]
+                for event in data["dialogue_events"]:
+                    event["speaker_id"] = resolve(event["speaker_id"])
+                known = {c.character_id for c in overview.characters}
+                scene = scene_by_id[data["scene_id"]]
+                # A visible, registered character implies scene presence.
+                for cid in data["character_ids"]:
+                    if cid not in known:
+                        raise ValueError(f"Qwen shot {data['shot_id']} references unregistered character {cid!r}.")
+                    if cid not in scene.character_ids:
+                        scene.character_ids.append(cid)
+                all_shots.append(ProductionShot.model_validate(data))
 
         scene_order = {scene.scene_id: int(scene.scene_number) for scene in overview.scenes}
         all_shots.sort(key=lambda shot: (scene_order.get(shot.scene_id, 0), int(shot.shot_number)))
