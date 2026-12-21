@@ -1422,7 +1422,7 @@ class ProductionController:
 def build_app(
     controller: ProductionController | None = None,
     initial_story: str | None = None,
-    initial_mode: str = "groq",
+    initial_mode: str = "local_qwen",
 ):
     try:
 
@@ -1479,15 +1479,42 @@ def build_app(
         )
 
     def _mode_visibility_ui(mode_value: str):
-        mode_value = str(mode_value or "groq")
+        mode_value = str(mode_value or "local_qwen")
         is_groq = mode_value == "groq"
         is_json = mode_value == "imported_json"
+        if is_groq:
+            story_label = "Editable story · Groq generated or manually revised"
+            story_placeholder = "Generate a story with Groq, then edit the complete story here before conversion…"
+            help_text = (
+                "**GROQ WORKFLOW**\n\n"
+                "1. Enter your creative brief.\n"
+                "2. Generate the story with Groq.\n"
+                "3. Edit the story in the editor.\n"
+                "4. Convert the edited story into the canonical production plan."
+            )
+        elif is_json:
+            story_label = "Completed story"
+            story_placeholder = "Paste or edit your completed story here…"
+            help_text = (
+                "**JSON IMPORT**\n\n"
+                "Paste the canonical production JSON below. The same production finalizer, "
+                "validation and H3 rendering pipeline will be used."
+            )
+        else:
+            story_label = "Editable completed story · Local Qwen"
+            story_placeholder = "Paste or write your completed story here. You can edit it before asking local Qwen to convert it into a production plan…"
+            help_text = (
+                "**LOCAL QWEN WORKFLOW**\n\n"
+                "Paste or write your completed story, edit it here, then convert it with your local "
+                "Qwen Director. Qwen converts the story; it does not write the story."
+            )
         return (
-            gr.update(visible=not is_json),
+            gr.update(visible=not is_json, label=story_label, placeholder=story_placeholder),
             gr.update(visible=is_groq),
             gr.update(visible=is_groq),
             gr.update(visible=is_groq),
             gr.update(visible=is_json),
+            gr.update(value=help_text, visible=True),
         )
 
     def _stream_generation_ui(
@@ -1615,182 +1642,396 @@ def build_app(
         )
 
     css = """
-    .h3-shell { max-width: 1500px; margin: 0 auto; }
-    .h3-hero { padding: 20px 24px; border-radius: 18px; border: 1px solid var(--border-color-primary); background: linear-gradient(135deg, var(--background-fill-secondary), var(--background-fill-primary)); }
-    .h3-title { font-size: 28px; font-weight: 700; margin: 0 0 6px 0; }
-    .h3-subtitle { opacity: .78; margin: 0; }
-    .h3-panel { border: 1px solid var(--border-color-primary); border-radius: 14px; padding: 10px; }
-    .h3-actions button { min-height: 46px; }
-    .h3-status { min-height: 42px; }
+    :root {
+      --h3-bg: #080d18;
+      --h3-bg-soft: #0d1524;
+      --h3-card: rgba(17, 27, 45, .92);
+      --h3-card-2: rgba(22, 35, 56, .92);
+      --h3-border: rgba(148, 163, 184, .17);
+      --h3-border-strong: rgba(125, 211, 252, .34);
+      --h3-text: #edf4ff;
+      --h3-muted: #94a6bf;
+      --h3-cyan: #67e8f9;
+      --h3-blue: #60a5fa;
+      --h3-violet: #a78bfa;
+      --h3-green: #86efac;
+    }
+
+    body, .gradio-container {
+      background:
+        radial-gradient(900px 520px at 10% -10%, rgba(59,130,246,.15), transparent 60%),
+        radial-gradient(760px 480px at 95% 0%, rgba(139,92,246,.13), transparent 58%),
+        var(--h3-bg) !important;
+      color: var(--h3-text) !important;
+    }
+    .gradio-container { max-width: 1540px !important; margin: 0 auto !important; }
+    .gradio-container, .gradio-container * { box-sizing: border-box; }
+    .gradio-container p, .gradio-container li { color: #c4d0e1; }
+    .gradio-container h1, .gradio-container h2, .gradio-container h3,
+    .gradio-container strong, .gradio-container label { color: var(--h3-text) !important; }
+    .gradio-container .wrap { min-width: 0; }
+
+    .h3-shell { width: min(100%, 1480px); margin: 0 auto; padding: 22px 24px 52px; gap: 18px !important; }
+    .h3-hero {
+      position: relative; overflow: hidden; display: flex; align-items: center; justify-content: space-between;
+      min-height: 174px; padding: 30px 34px; border-radius: 24px;
+      border: 1px solid rgba(125,211,252,.22);
+      background: linear-gradient(115deg, rgba(16,30,52,.98), rgba(13,21,38,.96) 58%, rgba(34,25,61,.9));
+      box-shadow: 0 22px 65px rgba(0,0,0,.25), inset 0 1px rgba(255,255,255,.04);
+    }
+    .h3-hero:after {
+      content: ""; position: absolute; width: 280px; height: 280px; right: 6%; top: -105px;
+      border: 1px solid rgba(103,232,249,.22); border-radius: 50%;
+      box-shadow: 0 0 0 24px rgba(103,232,249,.025), 0 0 0 52px rgba(167,139,250,.035), 0 0 90px rgba(96,165,250,.12);
+      pointer-events: none;
+    }
+    .h3-hero-copy { position: relative; z-index: 1; max-width: 820px; }
+    .h3-kicker { color: var(--h3-cyan); font-size: 11px; font-weight: 800; letter-spacing: .22em; margin-bottom: 12px; }
+    .h3-title { color: #f8fbff; font-size: clamp(30px, 4vw, 43px); line-height: 1.05; letter-spacing: -.04em; font-weight: 800; margin: 0 0 11px; }
+    .h3-subtitle { color: #aebed2; font-size: 14px; line-height: 1.65; max-width: 760px; }
+    .h3-hero-pills { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 18px; }
+    .h3-hero-pills span { color: #dbeafe; font-size: 11px; font-weight: 700; letter-spacing: .06em; padding: 7px 10px; border: 1px solid rgba(148,163,184,.2); border-radius: 999px; background: rgba(8,15,28,.5); }
+
+    .h3-tabs { gap: 16px !important; }
+    .h3-tabs .tab-nav { display: flex; gap: 8px; border-bottom: 1px solid var(--h3-border) !important; padding: 0 2px 9px; }
+    .h3-tabs .tab-nav button { border: 1px solid transparent !important; border-radius: 11px !important; color: var(--h3-muted) !important; background: transparent !important; padding: 11px 17px !important; font-weight: 700 !important; transition: .18s ease; }
+    .h3-tabs .tab-nav button:hover { color: var(--h3-text) !important; background: rgba(148,163,184,.08) !important; }
+    .h3-tabs .tab-nav button.selected { color: #eafaff !important; border-color: rgba(103,232,249,.25) !important; background: linear-gradient(135deg, rgba(8,145,178,.2), rgba(99,102,241,.16)) !important; box-shadow: inset 0 -2px var(--h3-cyan); }
+
+    .h3-section-kicker { color: var(--h3-cyan) !important; font-size: 11px !important; font-weight: 800 !important; letter-spacing: .18em !important; margin: 6px 0 2px !important; }
+    .h3-section-title { color: var(--h3-text) !important; font-size: 21px !important; font-weight: 750 !important; letter-spacing: -.02em !important; margin: 0 0 4px !important; }
+    .h3-section-copy { color: var(--h3-muted) !important; font-size: 13px !important; margin: 0 0 10px !important; }
+    .h3-card {
+      min-width: 0; padding: 20px !important; border: 1px solid var(--h3-border) !important; border-radius: 18px !important;
+      background: linear-gradient(155deg, rgba(20,31,50,.94), rgba(13,21,36,.96)) !important;
+      box-shadow: 0 12px 35px rgba(0,0,0,.14), inset 0 1px rgba(255,255,255,.025);
+    }
+    .h3-card-accent { border-color: rgba(103,232,249,.24) !important; }
+    .h3-card-heading { color: #d8e7fa !important; font-size: 13px !important; font-weight: 800 !important; letter-spacing: .08em !important; text-transform: uppercase; }
+    .h3-input-grid { align-items: stretch !important; gap: 16px !important; }
+    .h3-story-card, .h3-source-card { height: 100%; }
+    .h3-story-editor textarea { min-height: 430px !important; line-height: 1.68 !important; font-size: 14px !important; }
+    .h3-json-editor textarea, .h3-json-editor pre { min-height: 350px !important; }
+    .h3-mode-picker { padding: 17px 18px 13px !important; border: 1px solid var(--h3-border) !important; border-radius: 16px !important; background: rgba(15,25,42,.86) !important; }
+    .h3-mode-picker fieldset { border: 0 !important; }
+    .h3-mode-picker .wrap { display: grid !important; grid-template-columns: repeat(3, minmax(0,1fr)) !important; gap: 10px !important; }
+    .h3-mode-picker label { min-width: 0; border: 1px solid rgba(148,163,184,.2) !important; border-radius: 12px !important; background: rgba(255,255,255,.025) !important; padding: 13px 14px !important; transition: .18s ease; }
+    .h3-mode-picker label:has(input:checked) { border-color: rgba(103,232,249,.55) !important; background: linear-gradient(135deg, rgba(8,145,178,.17), rgba(99,102,241,.14)) !important; box-shadow: 0 0 0 1px rgba(103,232,249,.12), 0 8px 24px rgba(8,145,178,.08); }
+    .h3-mode-picker label span { color: #dce8f8 !important; font-size: 13px !important; font-weight: 700 !important; }
+    .h3-mode-picker input { accent-color: #67e8f9 !important; }
+
+    .h3-mode-help { padding: 14px 15px !important; border-radius: 12px !important; border: 1px solid rgba(103,232,249,.17) !important; background: rgba(8,145,178,.07) !important; color: #c4d8ec !important; font-size: 13px !important; }
+    .h3-mode-help p { margin: 4px 0 !important; }
+    .h3-mode-help strong { color: #a5f3fc !important; }
+    .h3-field label, .h3-field .label-wrap { color: #bdcce0 !important; font-size: 12px !important; font-weight: 700 !important; }
+    .h3-field input, .h3-field textarea, .h3-field select,
+    .h3-card input, .h3-card textarea, .h3-card select,
+    .h3-shell input, .h3-shell textarea {
+      background: rgba(5,11,22,.62) !important; color: #edf4ff !important;
+      border: 1px solid rgba(148,163,184,.22) !important; border-radius: 11px !important;
+    }
+    .h3-shell input:focus, .h3-shell textarea:focus { border-color: rgba(103,232,249,.65) !important; box-shadow: 0 0 0 3px rgba(103,232,249,.10) !important; }
+    .h3-shell textarea::placeholder, .h3-shell input::placeholder { color: #71839b !important; }
+    .h3-shell button { border-radius: 11px !important; min-height: 43px; font-weight: 700 !important; transition: transform .16s ease, filter .16s ease, border-color .16s ease; }
+    .h3-shell button:hover { filter: brightness(1.08); transform: translateY(-1px); }
+    .h3-shell button.primary, .h3-primary button, button.h3-primary {
+      color: #071321 !important; border: 0 !important;
+      background: linear-gradient(110deg, #67e8f9, #60a5fa 58%, #a78bfa) !important;
+      box-shadow: 0 9px 24px rgba(59,130,246,.19) !important;
+    }
+    .h3-shell button.secondary, .h3-secondary button, button.h3-secondary {
+      color: #d4e1f2 !important; border: 1px solid rgba(148,163,184,.23) !important; background: rgba(148,163,184,.08) !important;
+    }
+    .h3-actions { gap: 10px !important; align-items: center !important; }
+    .h3-actions button { min-height: 46px !important; }
+    .h3-main-actions { padding: 14px; border: 1px solid rgba(103,232,249,.18); border-radius: 16px; background: rgba(13,24,41,.88); }
+    .h3-main-actions button { min-height: 52px !important; }
+    .h3-status { min-height: 46px; border: 1px solid var(--h3-border); border-radius: 13px; padding: 12px 15px; background: rgba(17,27,45,.72); color: #d5e3f5 !important; }
+    .h3-utility-row { align-items: end !important; gap: 12px !important; }
+    .h3-draft-card { padding: 14px 16px !important; border: 1px solid var(--h3-border) !important; border-radius: 15px !important; background: rgba(17,27,45,.72) !important; }
+    .h3-result-grid { gap: 15px !important; align-items: stretch !important; }
+    .h3-result-card { border: 1px solid var(--h3-border) !important; border-radius: 16px !important; padding: 15px !important; background: var(--h3-card) !important; min-width: 0; }
+    .h3-shot-inspector { padding: 18px !important; border: 1px solid var(--h3-border) !important; border-radius: 17px !important; background: var(--h3-card) !important; }
+    .h3-shot-inspector-hint { padding: 11px 14px; border: 1px dashed rgba(148,163,184,.28); border-radius: 11px; color: var(--h3-muted) !important; font-size: 12px !important; }
+    .h3-preview, .h3-video { border: 1px solid var(--h3-border) !important; border-radius: 15px !important; overflow: hidden !important; background: #060a12 !important; }
     .h3-preview img { object-fit: contain !important; }
-    .h3-shot-card { border: 1px solid var(--border-color-primary); border-radius: 16px; padding: 16px; background: var(--background-fill-secondary); }
-    .h3-shot-title { font-size: 1.15rem; display: flex; gap: 8px; align-items: center; flex-wrap: wrap; }
+    .h3-shot-card { border: 1px solid var(--h3-border); border-radius: 15px; padding: 16px; background: var(--h3-card-2); }
+    .h3-shot-title { font-size: 1.12rem; display: flex; gap: 8px; align-items: center; flex-wrap: wrap; }
     .h3-shot-meta { margin: 10px 0; display: flex; gap: 6px; flex-wrap: wrap; }
     .h3-shot-grid { display: grid; grid-template-columns: 2fr 1fr 1fr; gap: 14px; }
     .h3-shot-grid section { min-width: 0; }
     .h3-shot-grid pre { white-space: pre-wrap; max-height: 260px; overflow: auto; padding: 10px; border-radius: 10px; }
-    .h3-badge { display: inline-block; border: 1px solid var(--border-color-primary); border-radius: 999px; padding: 3px 8px; margin: 2px; font-size: 0.78rem; }
-    .h3-shot-inspector-hint { padding: 10px 12px; border: 1px solid var(--border-color-primary); border-radius: 10px; margin: 8px 0; opacity: 0.82; }
-    .h3-good { border-color: #3b8f5f; }
-    .h3-warn { border-color: #c48a2b; }
-    .h3-bad { border-color: #bd4a4a; }
-    @media (max-width: 1000px) { .h3-shot-grid { grid-template-columns: 1fr; } }
+    .h3-badge { display: inline-block; border: 1px solid var(--h3-border); border-radius: 999px; padding: 4px 9px; margin: 2px; font-size: .76rem; color: #c8d8ec; background: rgba(148,163,184,.06); }
+    .h3-good { border-color: #3b8f5f; } .h3-warn { border-color: #c48a2b; } .h3-bad { border-color: #bd4a4a; }
+    .h3-accordion { border: 1px solid var(--h3-border) !important; border-radius: 14px !important; background: rgba(17,27,45,.70) !important; padding: 4px 12px !important; }
+    .h3-accordion summary { color: #dbeafe !important; font-weight: 750 !important; padding: 12px 4px !important; }
+    .h3-dataframe { border: 1px solid var(--h3-border) !important; border-radius: 14px !important; overflow: hidden !important; }
+    .h3-final-action { border: 1px solid rgba(103,232,249,.3); border-radius: 16px; padding: 14px; background: linear-gradient(120deg, rgba(8,145,178,.10), rgba(99,102,241,.12)); }
+    .h3-final-action button { min-height: 54px !important; font-size: 15px !important; }
+    .h3-muted-note { color: var(--h3-muted) !important; font-size: 12px !important; }
+
+    @media (max-width: 900px) {
+      .h3-shell { padding: 12px 12px 32px; }
+      .h3-hero { padding: 24px 20px; min-height: 150px; }
+      .h3-hero:after { right: -130px; opacity: .45; }
+      .h3-mode-picker .wrap { grid-template-columns: 1fr !important; }
+      .h3-story-editor textarea { min-height: 300px !important; }
+      .h3-shot-grid { grid-template-columns: 1fr; }
+    }
     """
 
+    initial_mode = initial_mode if initial_mode in {"local_qwen", "groq", "imported_json"} else "local_qwen"
+    initial_is_groq = initial_mode == "groq"
+    initial_is_json = initial_mode == "imported_json"
+    if initial_is_groq:
+        initial_story_label = "Editable story · Groq generated or manually revised"
+        initial_story_placeholder = "Generate a story with Groq, then edit the complete story here before conversion…"
+        initial_mode_help = (
+            "**GROQ WORKFLOW**\n\n"
+            "1. Enter your creative brief.\n"
+            "2. Generate the story with Groq.\n"
+            "3. Edit the story in the editor.\n"
+            "4. Convert the edited story into the canonical production plan."
+        )
+    elif initial_is_json:
+        initial_story_label = "Completed story"
+        initial_story_placeholder = "Paste or edit your completed story here…"
+        initial_mode_help = (
+            "**JSON IMPORT**\n\n"
+            "Paste the canonical production JSON below. The same production finalizer, "
+            "validation and H3 rendering pipeline will be used."
+        )
+    else:
+        initial_story_label = "Editable completed story · Local Qwen"
+        initial_story_placeholder = "Paste or write your completed story here. You can edit it before asking local Qwen to convert it into a production plan…"
+        initial_mode_help = (
+            "**LOCAL QWEN WORKFLOW**\n\n"
+            "Paste or write your completed story, edit it here, then convert it with your local "
+            "Qwen Director. Qwen converts the story; it does not write the story."
+        )
+
     try:
-        theme = gr.themes.Soft(spacing_size="sm", radius_size="md")
+        theme = gr.themes.Soft(
+            primary_hue="cyan",
+            secondary_hue="blue",
+            neutral_hue="slate",
+            spacing_size="md",
+            radius_size="lg",
+        )
     except Exception:
         theme = None
 
-    with gr.Blocks(
-        title="MiniMax H3 Film Studio",
-    ) as demo:
-        # Gradio 6 takes theme/css in launch(); keep them on the app object.
+    with gr.Blocks(title="MiniMax H3 Film Studio") as demo:
+        # Gradio 6 consumes theme/css from launch(); preserve the existing launch contract.
         demo.h3_launch_options = {"theme": theme, "css": css}
 
         with gr.Column(elem_classes=["h3-shell"]):
             gr.HTML(
-                "<div class='h3-hero'><div class='h3-title'>MiniMax H3 Film Studio</div>"
-                "<div class='h3-subtitle'>Three input modes → canonical production JSON → production finalizer → H3 → visual QA → retake → upscale → final film</div></div>"
+                "<header class='h3-hero'>"
+                "<div class='h3-hero-copy'>"
+                "<div class='h3-kicker'>MINIMAX H3 · AI FILM PRODUCTION</div>"
+                "<h1 class='h3-title'>Your story. Directed into film.</h1>"
+                "<div class='h3-subtitle'>Build a production plan from a completed story, a Groq-generated draft, or imported production JSON. "
+                "Every route shares the same validated production pipeline and H3 renderer.</div>"
+                "<div class='h3-hero-pills'><span>3 INPUT PATHS</span><span>CANONICAL PRODUCTION PLAN</span><span>H3 RENDER PIPELINE</span></div>"
+                "</div></header>"
             )
 
-            with gr.Tabs():
-                with gr.Tab("🎬 Studio", id="studio"):
+            with gr.Tabs(elem_classes=["h3-tabs"]):
+                with gr.Tab("Studio", id="studio"):
+                    gr.Markdown("01 / STORY WORKSPACE", elem_classes=["h3-section-kicker"])
+                    gr.Markdown("Choose how to build your production", elem_classes=["h3-section-title"])
+                    gr.Markdown(
+                        "Select one input route. The resulting production plan always enters the same validation and H3 pipeline.",
+                        elem_classes=["h3-section-copy"],
+                    )
                     mode = gr.Radio(
                         choices=[
-                            ("1 · Create with Groq", "groq"),
-                            ("2 · Convert my story with local Qwen", "local_qwen"),
-                            ("3 · Paste production JSON", "imported_json"),
+                            ("01 · Local Qwen — convert my story", "local_qwen"),
+                            ("02 · Groq — generate, edit & convert", "groq"),
+                            ("03 · Import production JSON", "imported_json"),
                         ],
-                        value=initial_mode if initial_mode in {"local_qwen", "groq", "imported_json"} else "groq",
-                        label="Production Input Mode",
-                        info="Every mode produces the same canonical production JSON and uses the same H3 production finalizer.",
+                        value=initial_mode,
+                        label="PRODUCTION INPUT",
+                        info=None,
+                        elem_classes=["h3-mode-picker"],
                     )
-                    with gr.Row():
-                        with gr.Column():
+
+                    with gr.Row(elem_classes=["h3-input-grid"]):
+                        with gr.Column(scale=7, elem_classes=["h3-card", "h3-card-accent", "h3-story-card"]):
+                            gr.Markdown("STORY EDITOR", elem_classes=["h3-card-heading"])
                             story = gr.Textbox(
-                                label="Editable Groq story (Option 1) / Completed story (Option 2)",
+                                label=initial_story_label,
                                 value=initial_story or "",
-                                placeholder="Edit/generate the Groq story (Option 1) or paste a completed story for local Qwen (Option 2)…",
-                                lines=12,
-                                visible=initial_mode != "imported_json",
+                                placeholder=initial_story_placeholder,
+                                lines=18,
+                                visible=not initial_is_json,
+                                elem_classes=["h3-field", "h3-story-editor"],
                             )
-                        with gr.Column():
+                            gr.Markdown(
+                                "Your story remains editable before conversion. Keep the narrative, character details and important continuity information in this editor.",
+                                elem_classes=["h3-muted-note"],
+                            )
+                            production_json = gr.Code(
+                                label="Canonical production JSON",
+                                language="json",
+                                lines=16,
+                                visible=initial_is_json,
+                                elem_classes=["h3-field", "h3-json-editor"],
+                            )
+                        with gr.Column(scale=5, elem_classes=["h3-card", "h3-source-card"]):
+                            gr.Markdown("INPUT SETTINGS", elem_classes=["h3-card-heading"])
+                            mode_help = gr.Markdown(
+                                initial_mode_help,
+                                elem_classes=["h3-mode-help"],
+                            )
                             instruction = gr.Textbox(
-                                label="Groq story instruction (Option 1)",
-                                placeholder="Genre, concept, characters, setting, tone…",
-                                lines=5,
-                                visible=initial_mode == "groq",
+                                label="Groq story brief",
+                                placeholder="Genre, premise, characters, setting, tone, ending…",
+                                lines=6,
+                                visible=initial_is_groq,
+                                elem_classes=["h3-field"],
                             )
                             groq_api_key = gr.Textbox(
-                                label="Groq API key (optional; not saved)",
+                                label="Groq API key · optional, session only",
                                 type="password",
                                 value="",
                                 lines=1,
-                                visible=initial_mode == "groq",
+                                visible=initial_is_groq,
+                                elem_classes=["h3-field"],
                             )
-                            generate_groq = gr.Button("1 · Generate Story with Groq", visible=initial_mode == "groq")
-                            production_json = gr.Code(
-                                label="Paste production JSON (Option 3)",
-                                language="json",
-                                lines=8,
-                                visible=initial_mode == "imported_json",
+                            generate_groq = gr.Button(
+                                "Generate story with Groq",
+                                variant="primary",
+                                visible=initial_is_groq,
+                                elem_classes=["h3-primary"],
                             )
-                    resume_id = gr.Textbox(
-                        label="Resume Production ID (loads an existing checkpoint)",
-                        value="",
-                        placeholder="production_YYYYMMDD_…",
-                        lines=1,
-                    )
                     mode.change(
                         fn=_mode_visibility_ui,
                         inputs=[mode],
-                        outputs=[story, instruction, groq_api_key, generate_groq, production_json],
+                        outputs=[story, instruction, groq_api_key, generate_groq, production_json, mode_help],
                     )
-                    with gr.Row(elem_classes=["h3-actions"]):
-                        generate = gr.Button("2 · Convert / Validate and Generate Storyboard", variant="primary")
-                        regenerate = gr.Button("Retry Conversion / Validation")
-                        resume_button = gr.Button("Resume Saved Production")
-                        refresh = gr.Button("Refresh Saved Drafts")
-                    saved_draft = gr.Dropdown(
-                        choices=controller._draft_choices(),
-                        label="Saved Storyboard",
-                        value=None,
-                        interactive=True,
-                        allow_custom_value=False,
-                    )
-                    with gr.Row(elem_classes=["h3-actions"]):
-                        preview = gr.Button("Preview Selected")
-                        latest = gr.Button("Preview Latest For Mode")
-                    status = gr.Markdown("Write your story and generate a storyboard.", elem_classes=["h3-status"])
-                    with gr.Row():
-                        with gr.Column(elem_classes=["h3-panel"]):
-                            with gr.Accordion("Characters", open=True):
-                                characters = gr.Markdown()
-                        with gr.Column(elem_classes=["h3-panel"]):
-                            with gr.Accordion("Scenes", open=True):
-                                scenes = gr.Markdown()
-                    with gr.Accordion("Shots & Production Plan", open=True):
-                        shots = gr.Markdown()
-                    with gr.Accordion("Provider Diagnostics", open=False):
-                        provider_metrics_panel = gr.JSON(label="Run metrics and actionable findings")
-                    with gr.Row():
-                        shot_selector = gr.Dropdown(label="Selected Shot", choices=[], value=None, interactive=True)
-                        shot_refresh = gr.Button("Load Shot Details")
-                    shot_detail = gr.Markdown("### Select a shot\nThe selected shot's prompt, references, continuity, VLM and QA state will appear here.", elem_classes=["h3-panel"])
-                    gr.Markdown("Select a shot to inspect its visual result, quality decision, and retake controls.", elem_classes=["h3-shot-inspector-hint"])
-                    with gr.Row():
-                        with gr.Column(scale=2):
-                            shot_visual = gr.Image(label="Selected Shot Preview", type="filepath", height=360, elem_classes=["h3-preview"])
-                            shot_visual_status = gr.Markdown()
-                        with gr.Column(scale=1, elem_classes=["h3-panel"]):
-                            gr.Markdown("### Shot Actions")
-                            shot_load_retake = gr.Button("Use Selected Shot for Retake", variant="primary")
-                            gr.Markdown("Select a shot above; the retake controls are populated automatically from its duration and current QA reason.")
 
-                with gr.Tab("⏱ Timeline & Preview", id="timeline"):
-                    gr.Markdown("### Timeline Editor\nEdit duration and continuity mode, then apply the changes. The cinematic compiler remains the single production source of truth.")
-                    timeline_table = gr.Dataframe(
-                        headers=["Shot", "Scene", "Start (s)", "End (s)", "Duration (s)", "Continuity"],
-                        datatype=["str", "str", "number", "number", "number", "str"],
-                        value=[], interactive=True, row_count=(1, "dynamic"), column_count=(6, "fixed"),
-                    )
-                    with gr.Row(elem_classes=["h3-actions"]):
-                        load_timeline = gr.Button("Load Timeline")
-                        apply_timeline = gr.Button("Apply Timeline Edits", variant="primary")
-                    timeline_status = gr.Markdown()
-                    gr.Markdown("### Live H3 Sampling Preview\nThe preview is optional and does not replace the ComfyUI rendering backend. Refresh is safe during long renders.")
-                    live_preview = gr.Image(label="Current Sampling Preview", type="filepath", height=480, elem_classes=["h3-preview"])
-                    live_preview_status = gr.Markdown()
-                    with gr.Row(elem_classes=["h3-actions"]):
-                        refresh_live_preview = gr.Button("Refresh Live Preview", variant="primary")
-                    live_preview_timer = gr.Timer(value=3.0, active=False)
-                    gr.Markdown("### Final Output")
-                    final_video = gr.Video(label="Final Film / Latest Output")
+                    with gr.Row(elem_classes=["h3-main-actions", "h3-actions"]):
+                        generate = gr.Button("Build storyboard · convert & validate", variant="primary", scale=3, elem_classes=["h3-primary"])
+                        regenerate = gr.Button("Retry conversion", variant="secondary", scale=1, elem_classes=["h3-secondary"])
+                    gr.Markdown("The next step creates the canonical production plan. Review the storyboard before approving any H3 rendering.", elem_classes=["h3-muted-note"])
 
-                with gr.Tab("🛠 Production", id="production"):
-                    with gr.Row():
-                        runtime_status_card = gr.Markdown("**Runtime:** press Check Runtime Health", elem_classes=["h3-panel"])
-                        vlm_status_card = gr.Markdown(
-                            "**VLM:** configured automatically from `H3_VLM_ENABLED`, `H3_VLM_ENDPOINT`, and `H3_VLM_MODEL`.",
-                            elem_classes=["h3-panel"],
+                    with gr.Accordion("Open a saved production or resume a checkpoint", open=False, elem_classes=["h3-accordion"]):
+                        resume_id = gr.Textbox(
+                            label="Production ID",
+                            value="",
+                            placeholder="production_YYYYMMDD_…",
+                            lines=1,
+                            elem_classes=["h3-field"],
                         )
-                    with gr.Accordion("Runtime Diagnostics", open=True):
+                        saved_draft = gr.Dropdown(
+                            choices=controller._draft_choices(),
+                            label="Saved storyboard",
+                            value=None,
+                            interactive=True,
+                            allow_custom_value=False,
+                            elem_classes=["h3-field"],
+                        )
+                        with gr.Row(elem_classes=["h3-actions"]):
+                            resume_button = gr.Button("Resume saved production", variant="secondary", elem_classes=["h3-secondary"])
+                            refresh = gr.Button("Refresh saved drafts", variant="secondary", elem_classes=["h3-secondary"])
+                            preview = gr.Button("Preview selected", variant="secondary", elem_classes=["h3-secondary"])
+                            latest = gr.Button("Preview latest for mode", variant="secondary", elem_classes=["h3-secondary"])
+
+                    status = gr.Markdown("Ready when you are. Choose an input mode and build your production storyboard.", elem_classes=["h3-status"])
+
+                    gr.Markdown("02 / STORYBOARD REVIEW", elem_classes=["h3-section-kicker"])
+                    gr.Markdown("Review the production plan", elem_classes=["h3-section-title"])
+                    gr.Markdown("Inspect the cast, scene progression and shot-level direction before rendering.", elem_classes=["h3-section-copy"])
+                    with gr.Row(elem_classes=["h3-result-grid"]):
+                        with gr.Column(scale=1, elem_classes=["h3-result-card"]):
+                            gr.Markdown("CHARACTER ROSTER", elem_classes=["h3-card-heading"])
+                            with gr.Accordion("Characters", open=True, elem_classes=["h3-accordion"]):
+                                characters = gr.Markdown()
+                        with gr.Column(scale=1, elem_classes=["h3-result-card"]):
+                            gr.Markdown("SCENE BREAKDOWN", elem_classes=["h3-card-heading"])
+                            with gr.Accordion("Scenes", open=True, elem_classes=["h3-accordion"]):
+                                scenes = gr.Markdown()
+                    with gr.Accordion("Shots & complete production plan", open=False, elem_classes=["h3-accordion"]):
+                        shots = gr.Markdown()
+                    with gr.Accordion("Provider diagnostics", open=False, elem_classes=["h3-accordion"]):
+                        provider_metrics_panel = gr.JSON(label="Run metrics and actionable findings")
+
+                    gr.Markdown("03 / SHOT INSPECTOR", elem_classes=["h3-section-kicker"])
+                    gr.Markdown("Inspect individual shots", elem_classes=["h3-section-title"])
+                    with gr.Row(elem_classes=["h3-actions"]):
+                        shot_selector = gr.Dropdown(label="Select a shot", choices=[], value=None, interactive=True, scale=4, elem_classes=["h3-field"])
+                        shot_refresh = gr.Button("Load shot details", variant="secondary", scale=1, elem_classes=["h3-secondary"])
+                    shot_detail = gr.Markdown(
+                        "### No shot selected\nChoose a shot to inspect its prompt, references, continuity state and QA findings.",
+                        elem_classes=["h3-shot-inspector"],
+                    )
+                    with gr.Row(elem_classes=["h3-result-grid"]):
+                        with gr.Column(scale=2, elem_classes=["h3-result-card"]):
+                            shot_visual = gr.Image(label="Selected shot preview", type="filepath", height=390, elem_classes=["h3-preview"])
+                            shot_visual_status = gr.Markdown()
+                        with gr.Column(scale=1, elem_classes=["h3-result-card"]):
+                            gr.Markdown("SHOT ACTIONS", elem_classes=["h3-card-heading"])
+                            gr.Markdown("Use the selected shot's duration and QA reason to prepare a focused retake.", elem_classes=["h3-muted-note"])
+                            shot_load_retake = gr.Button("Prepare retake from selected shot", variant="primary", elem_classes=["h3-primary"])
+
+                with gr.Tab("Timeline & Preview", id="timeline"):
+                    gr.Markdown("TIMING & VISUAL REVIEW", elem_classes=["h3-section-kicker"])
+                    gr.Markdown("Timeline and live preview", elem_classes=["h3-section-title"])
+                    gr.Markdown("Adjust shot duration and continuity, then inspect the latest sampling preview and final film.", elem_classes=["h3-section-copy"])
+                    with gr.Column(elem_classes=["h3-card"]):
+                        gr.Markdown("TIMELINE EDITOR", elem_classes=["h3-card-heading"])
+                        timeline_table = gr.Dataframe(
+                            headers=["Shot", "Scene", "Start (s)", "End (s)", "Duration (s)", "Continuity"],
+                            datatype=["str", "str", "number", "number", "number", "str"],
+                            value=[], interactive=True, row_count=(1, "dynamic"), column_count=(6, "fixed"),
+                            elem_classes=["h3-dataframe"],
+                        )
+                        with gr.Row(elem_classes=["h3-actions"]):
+                            load_timeline = gr.Button("Load timeline", variant="secondary", elem_classes=["h3-secondary"])
+                            apply_timeline = gr.Button("Apply timeline edits", variant="primary", elem_classes=["h3-primary"])
+                    timeline_status = gr.Markdown(elem_classes=["h3-status"])
+                    with gr.Row(elem_classes=["h3-result-grid"]):
+                        with gr.Column(scale=1, elem_classes=["h3-card"]):
+                            gr.Markdown("LIVE H3 SAMPLING", elem_classes=["h3-card-heading"])
+                            gr.Markdown("Optional live sampling preview. It does not replace the ComfyUI rendering backend.", elem_classes=["h3-muted-note"])
+                            live_preview = gr.Image(label="Current sampling preview", type="filepath", height=340, elem_classes=["h3-preview"])
+                            live_preview_status = gr.Markdown()
+                            refresh_live_preview = gr.Button("Refresh live preview", variant="secondary", elem_classes=["h3-secondary"])
+                            live_preview_timer = gr.Timer(value=3.0, active=False)
+                        with gr.Column(scale=1, elem_classes=["h3-card"]):
+                            gr.Markdown("FINAL FILM", elem_classes=["h3-card-heading"])
+                            gr.Markdown("The assembled video appears here after production rendering completes.", elem_classes=["h3-muted-note"])
+                            final_video = gr.Video(label="Final output", elem_classes=["h3-video"])
+
+                with gr.Tab("Production", id="production"):
+                    gr.Markdown("RENDER OPERATIONS", elem_classes=["h3-section-kicker"])
+                    gr.Markdown("Production control room", elem_classes=["h3-section-title"])
+                    gr.Markdown("Check runtime readiness, manage focused retakes and approve the final H3 render.", elem_classes=["h3-section-copy"])
+                    with gr.Row(elem_classes=["h3-result-grid"]):
+                        runtime_status_card = gr.Markdown("**Runtime**\n\nPress Check Runtime Health to inspect the configured environment.", elem_classes=["h3-card"])
+                        vlm_status_card = gr.Markdown(
+                            "**VLM**\n\nConfigured from `H3_VLM_ENABLED`, `H3_VLM_ENDPOINT` and `H3_VLM_MODEL`.",
+                            elem_classes=["h3-card"],
+                        )
+                    with gr.Accordion("Runtime diagnostics", open=False, elem_classes=["h3-accordion"]):
                         runtime_json = gr.JSON()
                         runtime_status = gr.Markdown()
-                        runtime_check = gr.Button("Check Runtime Health", variant="primary")
-                    with gr.Accordion("Selective Retake", open=True):
-                        gr.Markdown("Mark only the bad range. The retake manager persists the request so the renderer can replace that range and reassemble the shot.")
-                        retake_shot_id = gr.Textbox(label="Shot ID")
+                        runtime_check = gr.Button("Check runtime health", variant="secondary", elem_classes=["h3-secondary"])
+                    with gr.Accordion("Selective retake", open=False, elem_classes=["h3-accordion"]):
+                        gr.Markdown("Mark only the defective time range. The retake manager persists the request so the renderer can replace that range and reassemble the shot.", elem_classes=["h3-muted-note"])
+                        retake_shot_id = gr.Textbox(label="Shot ID", elem_classes=["h3-field"])
                         with gr.Row():
-                            retake_start = gr.Number(label="Start (s)", value=0.0, minimum=0.0)
-                            retake_end = gr.Number(label="End (s)", value=4.0, minimum=0.01)
-                        retake_reason = gr.Textbox(label="Why retake this range?", lines=3)
-                        request_retake = gr.Button("Create Retake Request", variant="primary")
+                            retake_start = gr.Number(label="Start (seconds)", value=0.0, minimum=0.0)
+                            retake_end = gr.Number(label="End (seconds)", value=4.0, minimum=0.01)
+                        retake_reason = gr.Textbox(label="Why should this range be retaken?", lines=3, elem_classes=["h3-field"])
+                        request_retake = gr.Button("Create retake request", variant="secondary", elem_classes=["h3-secondary"])
                         retake_status = gr.Markdown()
-                    with gr.Row(elem_classes=["h3-actions"]):
-                        approve = gr.Button("Approve & Generate Video", variant="primary", scale=2)
-                        refresh_job = gr.Button("Refresh Generation Status")
+                    gr.Markdown("FINAL APPROVAL", elem_classes=["h3-section-kicker"])
+                    with gr.Row(elem_classes=["h3-final-action", "h3-actions"]):
+                        approve = gr.Button("Approve storyboard & generate final video", variant="primary", scale=3, elem_classes=["h3-primary"])
+                        refresh_job = gr.Button("Refresh job status", variant="secondary", scale=1, elem_classes=["h3-secondary"])
                     result_status = gr.Markdown(elem_classes=["h3-status"])
 
             session_plan_path = gr.Textbox(value="", visible=False, interactive=False)
@@ -1844,7 +2085,7 @@ def serve_storyboard_gradio(
     plan_path: Path | None = None,
     wait_for_approval: bool = False,
     initial_story: str | None = None,
-    initial_mode: str = "groq",
+    initial_mode: str = "local_qwen",
 ):
 
     del plan_path
