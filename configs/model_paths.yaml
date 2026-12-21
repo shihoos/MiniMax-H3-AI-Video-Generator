@@ -37,7 +37,8 @@ models:
     purpose: "MiniMax H3 2D Conv v1 latent upscaler (FP16, sharpness tier 1)"
 
 director_model:
-  path: "/kaggle/input/qwen3-14b-awq"
+  # Exact Kaggle mount path. This value is authoritative; consumers must not search or rewrite it.
+  path: "/kaggle/input/datasets/shihoos/qwen3-14b-awq"
   runtime: "vllm"
   format: "safetensors-awq"
   purpose: >
@@ -51,11 +52,6 @@ director_model:
     - upscale
     - final_assembly
 
-  # Kaggle dataset identity and checkpoint layout; paths are resolved at runtime.
-  provider: kaggle
-  dataset:
-    owner: shihoos
-    slug: qwen3-14b-awq
   checkpoint:
     index_file: model.safetensors.index.json
     required_files:
