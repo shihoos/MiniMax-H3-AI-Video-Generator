@@ -53,6 +53,9 @@ director:
   # CUDA toolkit the published vLLM wheel was built against (informational; no torch of that build is installed).
   vllm_wheel_build_cuda: cu132
   vllm_install_mode: stable_abi_no_deps
+  # Keep vLLM isolated, but reuse the project's exact Torch/TorchVision/TorchAudio
+  # from system site-packages instead of installing a second multi-GiB Torch stack.
+  system_site_packages: true
   # Single source of truth for the Director weight loader. lazy reads the
   # configured immutable Kaggle checkpoint directly; this project deliberately
   # does not copy the 9+ GiB model into /tmp.
@@ -148,6 +151,12 @@ storage:
   keep_worker_logs: true
   keep_concat_file: false
   runtime_cache_root: /kaggle/working/.h3_runtime
+  # Purge only disposable pip/uv download caches when free space falls below this threshold.
+  trim_package_caches_below_gib: 5.0
+  # Stop before native builds or Git writes can fail halfway through due to a full Kaggle disk.
+  minimum_free_gib: 2.5
+  # A source CUDA build needs more headroom than a cached/prebuilt Sage wheel install.
+  sage_source_build_minimum_free_gib: 3.5
 pytorch:
   # Optional locked local wheelhouse with torch_wheelhouse_manifest.json; an
   # invalid/incomplete wheelhouse falls back to the configured PyTorch index.
