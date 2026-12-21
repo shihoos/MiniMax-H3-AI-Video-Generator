@@ -853,10 +853,27 @@ class H3ContextIRCompiler:
                 display = cls._clean(matched.get("name")) or value
                 visible_labels.append(f"{display} ({value})")
             lines.append(
-                "Target shot visibility constraint: only these production-plan characters may appear or act in this shot: "
+                "Target shot visibility constraint: only these production-plan characters may appear or be visible in this shot: "
                 + ", ".join(dict.fromkeys(visible_labels))
                 + ". Do not depict any other CAST member."
             )
+            action_ids = [cls._clean(x) for x in (shot.get("action_character_ids", []) or []) if cls._clean(x)]
+            if action_ids:
+                action_labels = []
+                for value in action_ids:
+                    matched = cls._find_character(plan, value)
+                    display = cls._clean(matched.get("name")) or value
+                    action_labels.append(f"{display} ({value})")
+                lines.append(
+                    "Action-performing characters: only these characters may perform the shot action: "
+                    + ", ".join(dict.fromkeys(action_labels))
+                    + ". Other visible characters may appear only as passive background/context and must not perform the action."
+                )
+            else:
+                lines.append(
+                    "Action-performing characters: none. No visible character may perform the shot action; "
+                    "the action belongs to the environment/object or is non-character action."
+                )
         else:
             lines.append(
                 "Target shot visibility constraint: NO CAST characters are permitted to appear, act, or be visible in this shot; "

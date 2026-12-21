@@ -151,13 +151,10 @@ class ProductionCheckpoint:
         return cls.digest_object(normalized)
 
     PRODUCTION_FINGERPRINT_FILES = (
-        "planner/qwen_director_runtime.py",
         "planner/entity_resolver.py",
         "planner/config.py",
         "planner/settings.py",
         "planner/production_schema.py",
-        "planner/story_director.py",
-        "planner/groq_provider.py",
         "planner/production_compiler.py",
         "configs/runtime_versions.yaml",
         "pipeline/production_orchestrator.py",
@@ -191,6 +188,21 @@ class ProductionCheckpoint:
             "frames_per_shot": H3_FRAMES_PER_SHOT,
         }
         material += "runtime-settings:" + repr(sorted(effective_settings.items())) + "\n"
+        return cls.digest_text(material)
+
+
+    PROVIDER_FINGERPRINT_FILES = {
+        "local_qwen": ("planner/qwen_director_runtime.py", "planner/story_director.py"),
+        "groq": ("planner/groq_provider.py", "planner/story_director.py"),
+        "imported_json": (),
+    }
+
+    @classmethod
+    def provider_fingerprint(cls, project_root: Path, input_mode: str) -> str:
+        root = Path(project_root).resolve()
+        files = cls.PROVIDER_FINGERPRINT_FILES.get(str(input_mode or "imported_json"), ())
+        material = "".join(f"{name}:{cls.digest_file(root / name)}\n" for name in files)
+        material += f"mode:{input_mode or 'imported_json'}\n"
         return cls.digest_text(material)
 
     @staticmethod

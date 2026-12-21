@@ -183,6 +183,11 @@ class ProductionManifest:
         manifest = {
             "version": self.VERSION,
             "production_source": str(plan.get("production_source") or plan.get("input_mode") or "imported_json"),
+            "production_plan_provenance": {
+                "source": str(plan.get("production_source") or plan.get("input_mode") or "imported_json"),
+                "provider": str(plan.get("provider") or plan.get("production_source") or plan.get("input_mode") or "external"),
+                "model": str(plan.get("provider_model") or ""),
+            },
             "production_schema_version": str(plan.get("production_schema_version") or ""),
             "production_id": str(plan.get("production_id", "")),
             "plan_sha256": ProductionCheckpoint.plan_digest(plan),

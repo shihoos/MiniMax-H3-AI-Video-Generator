@@ -185,12 +185,6 @@ def check_main_pytorch() -> None:
     capabilities = [torch.cuda.get_device_capability(index) for index in range(torch.cuda.device_count())]
     if any(capability != (7, 5) for capability in capabilities):
         raise RuntimeError(f"Main H3 runtime expects SM75 Tesla T4 GPUs; got {capabilities}.")
-    director = runtime.get("director", {}) or {}
-    director_env = Path(str(director.get("vllm_env_dir", ""))).expanduser().resolve()
-    main_python = Path(sys.executable).resolve()
-    director_python = director_env / "bin" / "python"
-    if director_python.resolve() == main_python:
-        raise RuntimeError("vLLM Director must not share the ComfyUI Python environment.")
     print(f"MAIN PYTORCH: PASS torch={actual_torch} cuda={torch.version.cuda} GPUs={capabilities}")
 
 

@@ -54,15 +54,17 @@ def main() -> None:
               "plan_digest must ignore per-shot runtime telemetry and compiled artifacts.")
         for required_fingerprint in (
             "planner/production_schema.py",
-            "planner/story_director.py",
-            "planner/groq_provider.py",
             "planner/production_compiler.py",
-            "planner/qwen_director_runtime.py",
             "schemas/shot.py",
             "pipeline/continuity_ledger.py",
         ):
             check(required_fingerprint in ProductionCheckpoint.PRODUCTION_FINGERPRINT_FILES,
-                  f"Director fingerprint omits {required_fingerprint}.")
+                  f"Production fingerprint omits {required_fingerprint}.")
+        for provider_file in ("planner/qwen_director_runtime.py", "planner/story_director.py", "planner/groq_provider.py"):
+            check(provider_file not in ProductionCheckpoint.PRODUCTION_FINGERPRINT_FILES,
+                  f"Provider file {provider_file} must not be in shared production fingerprint.")
+        check(ProductionCheckpoint.provider_fingerprint(ROOT, "groq") != ProductionCheckpoint.provider_fingerprint(ROOT, "local_qwen"),
+              "Provider fingerprints must be mode-specific.")
 
         from planner.qwen_director_runtime import QwenDirectorRuntimeMixin
         class CacheProbe(QwenDirectorRuntimeMixin):

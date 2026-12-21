@@ -163,13 +163,11 @@ class ProductionOrchestrator:
                     )
                     or []
                 ),
-                semantic_aliases=list(
-                    value.get(
-                        "semantic_aliases",
-                        (value.get("identity_profile", {}) or {}).get("semantic_aliases", []),
-                    )
-                    or []
-                ),
+                semantic_aliases=list(dict.fromkeys([
+                    *([str(x).strip() for x in (value.get("aliases", []) or []) if str(x).strip()]),
+                    *([str(x).strip() for x in (value.get("semantic_aliases", []) or []) if str(x).strip()]),
+                    *([str(x).strip() for x in ((value.get("identity_profile", {}) or {}).get("semantic_aliases", []) or []) if str(x).strip()]),
+                ])),
                 identity_type=str(
                     value.get(
                         "identity_type",
@@ -1041,6 +1039,10 @@ class ProductionOrchestrator:
                 self.project_root,
                 store,
             ),
+            "provider_fingerprint": store.provider_fingerprint(
+                self.project_root,
+                str((production_plan or {}).get("input_mode") or mode),
+            ),
             "workflow_mode": workflow_mode,
             "profile": profile,
             "status": status,
@@ -1058,85 +1060,6 @@ class ProductionOrchestrator:
             session_id,
             state,
         )
-
-    def _load_resume_state(
-        self,
-        session_id: str,
-        mode: str,
-        user_input: str,
-        workflow_mode: str,
-        profile: str,
-    ) -> dict:
-        store = self._checkpoint_store()
-        state = store.load(
-            session_id
-        )
-
-        if state.get("mode") != mode:
-            raise RuntimeError(
-                "Checkpoint mode does not match the requested mode."
-            )
-
-        if state.get("user_input_sha256") != store.digest_text(user_input):
-            raise RuntimeError(
-                "Checkpoint story/input does not match the requested story."
-            )
-
-        if state.get("workflow_mode", workflow_mode) != workflow_mode:
-            raise RuntimeError(
-                "Checkpoint workflow mode does not match the requested workflow."
-            )
-
-        if state.get("profile", profile) != profile:
-            raise RuntimeError(
-                "Checkpoint profile does not match the requested profile."
-            )
-
-        expected_director = self._production_fingerprint(
-            self.project_root,
-            store,
-        )
-        if state.get("production_fingerprint") != expected_director:
-            raise RuntimeError(
-                "Checkpoint was created by a different production planner configuration. "
-                "Start a new production instead of mixing director versions."
-            )
-
-        status = str(
-            state.get("status", "") or ""
-        )
-        if status == "completed":
-            raise RuntimeError(
-                "Production checkpoint is already completed."
-            )
-
-        if not isinstance(
-            state.get("base_plan"),
-            dict,
-        ):
-            raise RuntimeError(
-                "Checkpoint is missing base_plan."
-            )
-
-        if not isinstance(state.get("production_plan"), dict):
-            raise RuntimeError("Checkpoint is missing production_plan.")
-
-        checkpoint_plan_hash = str(state.get("plan_sha256", "") or "").strip()
-        if not checkpoint_plan_hash:
-            raise RuntimeError(
-                "Checkpoint has no plan fingerprint; refusing unsafe resume."
-            )
-        actual_plan_hash = store.plan_digest(state["production_plan"])
-        if checkpoint_plan_hash != actual_plan_hash:
-            raise RuntimeError(
-                "Checkpoint plan fingerprint is invalid; the persisted production plan may have been modified."
-            )
-
-        return state
-
-    # ========================================================
-    # PLAN
-    # ========================================================
 
     @staticmethod
     def _write_storyboard(
@@ -1415,6 +1338,15 @@ class ProductionOrchestrator:
         production_id = str(production_id or "").strip() or self._new_session_id()
         plan["production_id"] = production_id
         plan["input_mode"] = str(input_mode or "imported_json")
+        plan["provider"] = {"local_qwen": "local_qwen", "groq": "groq", "imported_json": "external"}.get(plan["input_mode"], "external")
+        if plan["provider"] == "groq":
+            from planner.settings import get_groq_settings
+            plan["provider_model"] = str(get_groq_settings().groq_model or "")
+        elif plan["provider"] == "local_qwen":
+            from planner.config import RUNTIME
+            plan["provider_model"] = str((RUNTIME.get("director", {}) or {}).get("model_path", ""))
+        else:
+            plan["provider_model"] = ""
         plan["approval"] = dict(plan.get("approval", {}) or {})
         plan["approval"].setdefault("status", "draft")
         plan.setdefault("profile", profile)

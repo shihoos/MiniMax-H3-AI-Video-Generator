@@ -594,8 +594,11 @@ class ProductionController:
     # ========================================================
 
     def generate_groq_story(self, instruction: str, api_key: str = "") -> str:
+        instruction = str(instruction or "").strip()
+        if not instruction:
+            raise ValueError("Enter a Groq story instruction first.")
         from planner.groq_provider import GroqProvider
-        return GroqProvider(api_key=str(api_key or "") or None).generate_story(str(instruction or ""))
+        return GroqProvider(api_key=str(api_key or "") or None).generate_story(instruction)
 
     def resume_production(self, production_id: str):
         production_id = str(production_id or "").strip()
@@ -620,7 +623,6 @@ class ProductionController:
         self,
         story: str,
         mode: str,
-        resume_id: str | None = None,
         progress_callback=None,
         instruction: str = "",
         production_json: str = "",
@@ -630,15 +632,15 @@ class ProductionController:
         story = str(
             story or ""
         ).strip()
-        mode = str(mode or "local_qwen").strip()
-        if mode in {"ai_story", "expand_user_story", "preserve_user_story"}:
-            mode = "local_qwen" if story else "groq"
+        mode = str(mode or "groq").strip()
         instruction = str(instruction or "").strip()
         production_json = str(production_json or "").strip()
 
-        resume_id = str(
-            resume_id or ""
-        ).strip()
+        if mode not in {"local_qwen", "groq", "imported_json"}:
+            return (
+                "### ERROR\nUnknown production input mode. Use local_qwen, groq, or imported_json.",
+                "", "", "", "", None, "", self._draft_choices(), {},
+            )
 
         if mode == "imported_json" and not production_json:
             return (
@@ -1420,7 +1422,7 @@ class ProductionController:
 def build_app(
     controller: ProductionController | None = None,
     initial_story: str | None = None,
-    initial_mode: str = "local_qwen",
+    initial_mode: str = "groq",
 ):
     try:
 
@@ -1476,10 +1478,21 @@ def build_app(
         allow_custom_value=False,
         )
 
+    def _mode_visibility_ui(mode_value: str):
+        mode_value = str(mode_value or "groq")
+        is_groq = mode_value == "groq"
+        is_json = mode_value == "imported_json"
+        return (
+            gr.update(visible=not is_json),
+            gr.update(visible=is_groq),
+            gr.update(visible=is_groq),
+            gr.update(visible=is_groq),
+            gr.update(visible=is_json),
+        )
+
     def _stream_generation_ui(
         story_value: str,
         mode_value: str,
-        resume_id_value: str,
         instruction_value: str = "",
         production_json_value: str = "",
         api_key_value: str = "",
@@ -1509,7 +1522,6 @@ def build_app(
                 result_holder["result"] = controller.generate_storyboard(
                     story_value,
                     mode_value,
-                    resume_id_value,
                     progress_callback=progress_callback,
                     instruction=instruction_value,
                     production_json=production_json_value,
@@ -1556,7 +1568,6 @@ def build_app(
     def regenerate_storyboard_ui(
         story_value: str,
         mode_value: str,
-        resume_id_value: str,
         instruction_value: str = "",
         production_json_value: str = "",
         api_key_value: str = "",
@@ -1564,7 +1575,6 @@ def build_app(
         yield from _stream_generation_ui(
             story_value,
             mode_value,
-            resume_id_value,
             instruction_value,
             production_json_value,
             api_key_value,
@@ -1648,45 +1658,54 @@ def build_app(
                 with gr.Tab("🎬 Studio", id="studio"):
                     mode = gr.Radio(
                         choices=[
-                            ("1 · Convert my story with local Qwen", "local_qwen"),
-                            ("2 · Create with Groq", "groq"),
+                            ("1 · Create with Groq", "groq"),
+                            ("2 · Convert my story with local Qwen", "local_qwen"),
                             ("3 · Paste production JSON", "imported_json"),
                         ],
-                        value=initial_mode if initial_mode in {"local_qwen", "groq", "imported_json"} else "local_qwen",
+                        value=initial_mode if initial_mode in {"local_qwen", "groq", "imported_json"} else "groq",
                         label="Production Input Mode",
                         info="Every mode produces the same canonical production JSON and uses the same H3 production finalizer.",
                     )
                     with gr.Row():
                         with gr.Column():
                             story = gr.Textbox(
-                                label="Completed story (Option 1) / editable story (Option 2)",
+                                label="Editable Groq story (Option 1) / Completed story (Option 2)",
                                 value=initial_story or "",
-                                placeholder="Paste a completed story or edit the Groq-generated story…",
+                                placeholder="Edit/generate the Groq story (Option 1) or paste a completed story for local Qwen (Option 2)…",
                                 lines=12,
+                                visible=initial_mode != "imported_json",
                             )
                         with gr.Column():
                             instruction = gr.Textbox(
-                                label="Groq story instruction (Option 2)",
+                                label="Groq story instruction (Option 1)",
                                 placeholder="Genre, concept, characters, setting, tone…",
                                 lines=5,
+                                visible=initial_mode == "groq",
                             )
                             groq_api_key = gr.Textbox(
                                 label="Groq API key (optional; not saved)",
                                 type="password",
                                 value="",
                                 lines=1,
+                                visible=initial_mode == "groq",
                             )
-                            generate_groq = gr.Button("1 · Generate Story with Groq")
+                            generate_groq = gr.Button("1 · Generate Story with Groq", visible=initial_mode == "groq")
                             production_json = gr.Code(
                                 label="Paste production JSON (Option 3)",
                                 language="json",
                                 lines=8,
+                                visible=initial_mode == "imported_json",
                             )
                     resume_id = gr.Textbox(
                         label="Resume Production ID (loads an existing checkpoint)",
                         value="",
                         placeholder="production_YYYYMMDD_…",
                         lines=1,
+                    )
+                    mode.change(
+                        fn=_mode_visibility_ui,
+                        inputs=[mode],
+                        outputs=[story, instruction, groq_api_key, generate_groq, production_json],
                     )
                     with gr.Row(elem_classes=["h3-actions"]):
                         generate = gr.Button("2 · Convert / Validate and Generate Storyboard", variant="primary")
@@ -1779,8 +1798,8 @@ def build_app(
             generation_outputs = [status, characters, scenes, shots, result_status, final_video, session_plan_path, saved_draft, provider_metrics_panel]
 
             generate_groq.click(fn=controller.generate_groq_story, inputs=[instruction, groq_api_key], outputs=[story])
-            generate.click(fn=generate_storyboard_ui, inputs=[story, mode, resume_id, instruction, production_json, groq_api_key], outputs=generation_outputs)
-            regenerate.click(fn=regenerate_storyboard_ui, inputs=[story, mode, resume_id, instruction, production_json, groq_api_key], outputs=generation_outputs)
+            generate.click(fn=generate_storyboard_ui, inputs=[story, mode, instruction, production_json, groq_api_key], outputs=generation_outputs)
+            regenerate.click(fn=regenerate_storyboard_ui, inputs=[story, mode, instruction, production_json, groq_api_key], outputs=generation_outputs)
             resume_button.click(fn=controller.resume_production, inputs=[resume_id], outputs=generation_outputs)
             preview.click(fn=controller.preview_saved, inputs=[saved_draft], outputs=[status, characters, scenes, shots, result_status, final_video, session_plan_path])
             latest.click(fn=preview_latest_ui, inputs=[mode], outputs=[saved_draft, status, characters, scenes, shots, result_status, final_video, session_plan_path])
@@ -1801,15 +1820,22 @@ def build_app(
             runtime_check.click(fn=controller.runtime_health, inputs=[session_plan_path], outputs=[runtime_json, runtime_status])
             request_retake.click(fn=controller.create_retake_request, inputs=[session_plan_path, retake_shot_id, retake_start, retake_end, retake_reason], outputs=[retake_status, session_plan_path])
 
-            def runtime_card_ui():
+            def runtime_card_ui(session_groq_key: str = ""):
                 try:
                     from ui.storyboard_services import runtime_status_cards
                     report = RuntimeDiagnostics(ROOT).collect()
-                    return runtime_status_cards(report)
+                    runtime_text, vlm_text = runtime_status_cards(report)
+                    server_key = bool((report.get("providers", {}) or {}).get("groq", {}).get("configured"))
+                    session_key = bool(str(session_groq_key or "").strip())
+                    runtime_text += (
+                        f" · Groq key: session={'yes' if session_key else 'no'}, "
+                        f"server={'yes' if server_key else 'no'}"
+                    )
+                    return runtime_text, vlm_text
                 except Exception as exc:
                     return "**Runtime:** 🔴 diagnostics failed", f"**VLM:** status unavailable — {exc}"
 
-            runtime_check.click(fn=runtime_card_ui, inputs=[], outputs=[runtime_status_card, vlm_status_card])
+            runtime_check.click(fn=runtime_card_ui, inputs=[groq_api_key], outputs=[runtime_status_card, vlm_status_card])
 
     return demo
 
@@ -1818,7 +1844,7 @@ def serve_storyboard_gradio(
     plan_path: Path | None = None,
     wait_for_approval: bool = False,
     initial_story: str | None = None,
-    initial_mode: str = "local_qwen",
+    initial_mode: str = "groq",
 ):
 
     del plan_path

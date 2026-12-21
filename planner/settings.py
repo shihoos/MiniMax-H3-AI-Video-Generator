@@ -45,7 +45,6 @@ class GroqConfigModel(RuntimeSectionModel):
 
 class DirectorConfigModel(RuntimeSectionModel):
     context: int = Field(gt=0)
-    story_max_tokens: int = Field(gt=0)
     tensor_parallel_size: int = Field(gt=0)
     conversion: dict[str, Any] = Field(default_factory=dict)
 
@@ -88,7 +87,7 @@ class BaseEnvSettings(BaseSettings):
 
 class AppEnvSettings(BaseEnvSettings):
     h3_director_enabled: bool = True
-    h3_gradio_share: bool = False
+    h3_gradio_share: bool = True
     h3_profile: str = ""
 
     def as_public_dict(self) -> dict[str, Any]:

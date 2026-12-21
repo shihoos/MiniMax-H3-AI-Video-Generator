@@ -162,11 +162,9 @@ STORY_TARGET_WORDS = int(_groq_story.get("target_words", 1920))
 STORY_MIN_WORDS = int(_groq_story.get("minimum_words", 1400))
 GROQ_STORY_MAX_TOKENS = int(_groq_story.get("max_tokens", 5000))
 GROQ_STORY_TEMPERATURE = float(_groq_story.get("temperature", 0.75))
-STORY_WORDS_PER_SCENE = max(1, STORY_TARGET_WORDS // max(1, DIRECTOR_STORY_SCENES))
 
 # Local Qwen conversion budgets/sampling. These are inference settings, not a
 # second story-writing workflow.
-DIRECTOR_STORY_MAX_TOKENS = int(RUNTIME["director"]["story_max_tokens"])
 DIRECTOR_CONVERSION_MAX_TOKENS = int(_conversion.get("max_completion", 5400))
 DIRECTOR_CONVERSION_THINKING_BUDGET = int(_conversion.get("thinking_token_budget", 1280))
 DIRECTOR_SHOT_TEMPERATURE = float(_conversion.get("temperature", 0.2))
@@ -176,42 +174,11 @@ DIRECTOR_STORY_THINKING_TOP_P = 0.95
 DIRECTOR_STORY_THINKING_TOP_K = 20
 DIRECTOR_STORY_THINKING_MIN_P = 0.0
 
-if DIRECTOR_STORY_MAX_TOKENS < 1:
-    raise RuntimeError("runtime_versions.yaml director.story_max_tokens must be positive.")
 if DIRECTOR_STORY_SCENES != 12 or DIRECTOR_SHOTS_PER_SCENE != 3:
     raise RuntimeError("Production topology must remain exactly 12 scenes x 3 shots.")
 if STORY_MIN_WORDS != 1400 or STORY_TARGET_WORDS < STORY_MIN_WORDS:
     raise RuntimeError("Groq story generation must keep the 1,400-word floor and 1,920-word target.")
 
-
-def story_scene_word_allocations(scene_count: int | None = None, target_words: int | None = None) -> list[int]:
-    """Return the canonical per-scene word allocation derived from runtime config.
-
-    Prompts, validation and telemetry all read this same schedule. The schedule is a
-    drafting guidance allocation only; it never replaces the story minimum/acceptance gate.
-    """
-    n = int(DIRECTOR_STORY_SCENES if scene_count is None else scene_count)
-    target = int(STORY_TARGET_WORDS if target_words is None else target_words)
-    if n < 1:
-        raise ValueError("scene_count must be positive")
-    base_schedule = [120, 125, 125, 130, 130, 130, 130, 130, 135, 135, 135, 135]
-    if n == len(base_schedule):
-        raw_total = sum(base_schedule)
-        scaled = [value * target / raw_total for value in base_schedule]
-        allocations = [int(value) for value in scaled]
-        remainder = target - sum(allocations)
-        order = sorted(range(n), key=lambda i: (scaled[i] - allocations[i], -i), reverse=True)
-        for index in order[:max(0, remainder)]:
-            allocations[index] += 1
-        if remainder < 0:
-            order = sorted(range(n), key=lambda i: (scaled[i] - allocations[i], i))
-            for index in order[:abs(remainder)]:
-                allocations[index] = max(0, allocations[index] - 1)
-        return allocations
-    allocations = [target // n for _ in range(n)]
-    for index in range(target - sum(allocations)):
-        allocations[index] += 1
-    return allocations
 
 DIRECTOR_VLLM_TENSOR_PARALLEL_SIZE = int(
     os.getenv(
@@ -408,17 +375,6 @@ STORAGE_KEEP_CONCAT_FILE = _resolve_bool_env(
 
 # Story topology and length constants are defined above from runtime_versions.yaml.
 
-# Prompt-compaction limits are production behavior, so they are also owned by
-# runtime_versions.yaml instead of environment defaults in this module.
-_prompt_limits = RUNTIME["director"]["prompt_limits"]
-DIRECTOR_SHOT_STORY_CONTEXT_CHARS = int(_prompt_limits["shot_story_context_chars"])
-DIRECTOR_SHOT_SCENE_DESCRIPTION_CHARS = int(_prompt_limits["shot_scene_description_chars"])
-DIRECTOR_SHOT_SCENE_OBJECTIVE_CHARS = int(_prompt_limits["shot_scene_objective_chars"])
-DIRECTOR_SHOT_SCENE_CONTINUITY_CHARS = int(_prompt_limits["shot_scene_continuity_chars"])
-DIRECTOR_SHOT_SCENE_ATMOSPHERE_CHARS = int(_prompt_limits["shot_scene_atmosphere_chars"])
-DIRECTOR_STORY_CONTEXT_CHARS = int(_prompt_limits["story_context_chars"])
-
-
 _configured_input_root = os.getenv("H3_INPUT_ROOT", "").strip()
 if _configured_input_root:
     DIRECTOR_KAGGLE_INPUT_ROOT = Path(_configured_input_root).expanduser().resolve()
@@ -587,12 +543,6 @@ def validate_runtime_values() -> None:
         ("DIRECTOR_N_CTX", DIRECTOR_N_CTX),
         ("DIRECTOR_MAX_TOKENS", DIRECTOR_MAX_TOKENS),
         ("DIRECTOR_SHOTS_PER_SCENE", DIRECTOR_SHOTS_PER_SCENE),
-        ("DIRECTOR_STORY_CONTEXT_CHARS", DIRECTOR_STORY_CONTEXT_CHARS),
-        ("DIRECTOR_SHOT_STORY_CONTEXT_CHARS", DIRECTOR_SHOT_STORY_CONTEXT_CHARS),
-        ("DIRECTOR_SHOT_SCENE_DESCRIPTION_CHARS", DIRECTOR_SHOT_SCENE_DESCRIPTION_CHARS),
-        ("DIRECTOR_SHOT_SCENE_OBJECTIVE_CHARS", DIRECTOR_SHOT_SCENE_OBJECTIVE_CHARS),
-        ("DIRECTOR_SHOT_SCENE_CONTINUITY_CHARS", DIRECTOR_SHOT_SCENE_CONTINUITY_CHARS),
-        ("DIRECTOR_SHOT_SCENE_ATMOSPHERE_CHARS", DIRECTOR_SHOT_SCENE_ATMOSPHERE_CHARS),
         ("STORYBOARD_PORT", STORYBOARD_PORT),
     )
 

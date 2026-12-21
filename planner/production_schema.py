@@ -64,7 +64,6 @@ class ProductionCharacter(ProductionModel):
     clothing: dict[str, Any] = Field(default_factory=dict)
     distinctive_features: list[str] = Field(default_factory=list)
     continuity_rules: list[str] = Field(default_factory=list)
-    reference_paths: list[str] = Field(default_factory=list)
 
     @field_validator("character_id", "name")
     @classmethod
@@ -97,8 +96,6 @@ class ProductionDialogue(ProductionModel):
     speaker: str = ""
     text: str = Field(min_length=1)
     delivery: DeliveryType = DeliveryType.IN_PERSON
-    start_seconds: float | None = None
-    end_seconds: float | None = None
     continues_from_previous_shot: bool = False
     continues_to_next_shot: bool = False
 
@@ -125,7 +122,7 @@ class ProductionShot(ProductionModel):
     continuity_environment_refs: list[str] = Field(default_factory=list)
     continuity_start_state: dict[str, Any] = Field(default_factory=dict)
     continuity_end_state: dict[str, Any] = Field(default_factory=dict)
-    duration_seconds: float = 5.875
+    duration_seconds: float = Field(default=5.875, gt=0)
     time_of_day: str = ""
     weather: str = ""
     location: str = ""
@@ -212,6 +209,9 @@ class ProductionPlan(ProductionModel):
                     raise ValueError(
                         f"shot {shot.shot_id} in_person speaker_id {event.speaker_id!r} is not a registered character"
                     )
+            unknown_continuity = [cid for cid in shot.continuity_character_ids if cid not in known_characters]
+            if unknown_continuity:
+                raise ValueError(f"shot {shot.shot_id} continuity_character_ids reference unknown characters {unknown_continuity}")
             if shot.shot_number in per_scene[shot.scene_id]:
                 raise ValueError(f"scene {shot.scene_id} repeats shot_number {shot.shot_number}")
             per_scene[shot.scene_id].add(shot.shot_number)
@@ -246,8 +246,16 @@ def parse_production_json(raw: str | bytes) -> ProductionPlan:
     """Parse and validate pasted/provided production JSON."""
     if isinstance(raw, bytes):
         raw = raw.decode("utf-8")
+    text = str(raw).strip()
+    if text.startswith("```"):
+        lines = text.splitlines()
+        if lines and lines[0].strip().startswith("```"):
+            lines = lines[1:]
+        if lines and lines[-1].strip() == "```":
+            lines = lines[:-1]
+        text = "\n".join(lines).strip()
     try:
-        data = json.loads(str(raw))
+        data = json.loads(text)
     except json.JSONDecodeError as exc:
         raise ValueError(f"Production JSON is not valid JSON: {exc}") from exc
     if not isinstance(data, dict):

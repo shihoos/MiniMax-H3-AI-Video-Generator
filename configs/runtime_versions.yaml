@@ -70,7 +70,6 @@ director:
   vllm_env_dir: /tmp/h3_qwen_vllm_035_torch215_tf525_tok0233
   context: 10240
   max_tokens: 7000
-  story_max_tokens: 6500
   temperature: 0.2
   top_p: 0.85
   tensor_parallel_size: 2
@@ -89,15 +88,6 @@ director:
     top_p: 0.85
     max_completion: 5400
     thinking_token_budget: 1280
-  prompt_limits:
-    story_context_chars: 12000
-    # Critic evidence must preserve the complete generated story (usually ~12k chars).
-    # Shot metadata is compacted instead of deleting the middle of the story.
-    shot_story_context_chars: 3000
-    shot_scene_description_chars: 1500
-    shot_scene_objective_chars: 220
-    shot_scene_continuity_chars: 180
-    shot_scene_atmosphere_chars: 180
 storyboard:
   host: 0.0.0.0
   port: 8765

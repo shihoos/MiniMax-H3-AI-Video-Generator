@@ -37,6 +37,10 @@ def ensure_shot_uid(shot: dict[str, Any], production_id: str) -> str:
         "visual_prompt": str(shot.get("visual_prompt", "") or ""),
         "dialogue_events": list(shot.get("dialogue_events", []) or []),
         "speech_text": str(shot.get("speech_text", "") or ""),
+        "overall_soundscape": str(shot.get("overall_soundscape", "") or ""),
+        "non_diegetic_music": str(shot.get("non_diegetic_music", "") or ""),
+        "duration_seconds": shot.get("duration_seconds"),
+        "frames_per_shot": shot.get("frames_per_shot"),
         "continuity_start_state": shot.get("continuity_start_state", {}) or {},
         "continuity_end_state": shot.get("continuity_end_state", {}) or {},
     }
@@ -51,6 +55,7 @@ def semantic_content_digest(shot: dict[str, Any]) -> str:
         "scene_id", "characters", "character_ids", "action_character_ids", "location", "time_of_day", "weather", "action",
         "camera_shot", "camera_angle", "camera_movement", "lens_and_depth_of_field", "composition_notes",
         "lighting", "color_temperature", "mood", "visual_prompt", "negative_prompt",
+        "overall_soundscape", "non_diegetic_music", "duration_seconds", "frames_per_shot",
         "dialogue_events", "speech_text", "continuity_notes", "continuity_character_ids",
         "continuity_environment_refs", "continuity_start_state", "continuity_end_state",
         "is_scene_boundary", "continuity_mode",

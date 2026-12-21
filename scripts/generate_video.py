@@ -296,10 +296,10 @@ def main():
 
     parser.add_argument(
         "--mode",
-        default="local_qwen",
+        default="groq",
         choices=[
-            "local_qwen",
             "groq",
+            "local_qwen",
             "imported_json",
         ],
         help="Production input mode: local Qwen conversion, Groq generation, or imported JSON.",

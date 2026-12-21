@@ -472,8 +472,8 @@ def _validate_runtime_configuration_contract(runtime: dict) -> None:
         raise RuntimeError("Kaggle runtime Python must be 3.12.")
     if director.get("tensor_parallel_size") != 2 or director.get("gpu_memory_utilization") != 0.82 or director.get("max_num_seqs") != 1:
         raise RuntimeError("Director TP=2, GPU memory=0.82 (torch 2.15/cu132 start-up overhead), max_num_seqs=1 must be preserved.")
-    if director.get("context") != 10240 or director.get("story_max_tokens") != 6500:
-        raise RuntimeError("Director context/story global ceilings must be preserved.")
+    if director.get("context") != 10240:
+        raise RuntimeError("Local Qwen context ceiling must be preserved.")
     production = dict(runtime.get("production", {}) or {})
     groq_story = dict(runtime.get("groq", {}) or {}).get("story_generation", {}) or {}
     if production.get("scene_count") != 12 or production.get("shots_per_scene") != 3:
@@ -515,8 +515,6 @@ def _validate_single_pass_story_writer(runtime: dict) -> None:
     director = dict(runtime.get("director", {}) or {})
     production = dict(runtime.get("production", {}) or {})
     groq_story = dict(runtime.get("groq", {}) or {}).get("story_generation", {}) or {}
-    if int(director.get("story_max_tokens", 0) or 0) != 6500:
-        raise RuntimeError("Local Qwen conversion ceiling must remain 6,500 tokens.")
     if int(groq_story.get("minimum_words", 0) or 0) < 1400:
         raise RuntimeError("Groq story generation must enforce the 1,400-word minimum.")
     if int(production.get("scene_count", 0) or 0) != 12 or int(production.get("shots_per_scene", 0) or 0) != 3:

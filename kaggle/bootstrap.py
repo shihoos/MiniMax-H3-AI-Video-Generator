@@ -3971,7 +3971,14 @@ def main():
         director_model_path = os.getenv("H3_DIRECTOR_MODEL_PATH", "").strip() or configured_model_path
         director_model = Path(director_model_path).expanduser().resolve() if director_model_path else None
         qwen_required = ("config.json", "model.safetensors.index.json", "model-00001-of-00002.safetensors", "model-00002-of-00002.safetensors", "tokenizer.json")
-        qwen_available = bool(director_model and director_model.is_dir() and all((director_model / name).is_file() for name in qwen_required))
+        install_qwen_value = os.getenv("H3_INSTALL_LOCAL_QWEN", "1").strip().lower()
+        if install_qwen_value in {"0", "false", "no", "off"}:
+            qwen_enabled = False
+        elif install_qwen_value in {"1", "true", "yes", "on"}:
+            qwen_enabled = True
+        else:
+            raise RuntimeError("H3_INSTALL_LOCAL_QWEN must be a boolean value.")
+        qwen_available = bool(qwen_enabled and director_model and director_model.is_dir() and all((director_model / name).is_file() for name in qwen_required))
         if qwen_available:
             print("[DIRECTOR MODEL]", director_model)
         else:

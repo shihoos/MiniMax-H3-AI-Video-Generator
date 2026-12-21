@@ -218,9 +218,13 @@ class StoryDirector:
             for draft in batch.shots:
                 data = draft.model_dump(mode="python")
                 data["character_ids"] = list(dict.fromkeys(resolve(c) for c in data["character_ids"]))
-                data["action_character_ids"] = [
-                    c for c in dict.fromkeys(resolve(c) for c in data["action_character_ids"]) if c in data["character_ids"]
-                ]
+                resolved_action_ids = list(dict.fromkeys(resolve(c) for c in data["action_character_ids"]))
+                not_visible = [c for c in resolved_action_ids if c not in data["character_ids"]]
+                if not_visible:
+                    raise ValueError(
+                        f"Qwen shot {data['shot_id']} assigns action to character(s) not visible: {not_visible}"
+                    )
+                data["action_character_ids"] = resolved_action_ids
                 for event in data["dialogue_events"]:
                     event["speaker_id"] = resolve(event["speaker_id"])
                 known = {c.character_id for c in overview.characters}

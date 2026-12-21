@@ -32,7 +32,7 @@ def _fixture():
     characters = [{
         "character_id": "char_001", "name": "Mara", "aliases": [], "description": "A courier.",
         "role": "Protagonist", "appearance": {}, "clothing": {}, "distinctive_features": [],
-        "continuity_rules": [], "reference_paths": [],
+        "continuity_rules": [],
     }]
     scenes = [{
         "scene_id": f"scene_{n:03d}", "scene_number": n, "location": "depot",
@@ -176,9 +176,29 @@ def test_schema_rejects_inconsistent_character_membership_and_empty_direction():
 
 
 def _finalize(data, mode="imported_json"):
+    import shutil
+    import tempfile
+    from pipeline.production_manifest import ProductionManifest
     from pipeline.production_orchestrator import ProductionOrchestrator
-    return ProductionOrchestrator().create_production_plan_from_json(
+    from pipeline.reference_manager import ReferenceManager
+    from pipeline.runtime_diagnostics import RuntimeDiagnostics
+    temp = tempfile.TemporaryDirectory(prefix="h3_story_mode_test_")
+    root = Path(temp.name)
+    for directory in ("configs", "planner", "pipeline", "execution", "schemas"):
+        shutil.copytree(
+            ROOT / directory,
+            root / directory,
+            ignore=shutil.ignore_patterns("__pycache__", "*.pyc"),
+        )
+    orchestrator = ProductionOrchestrator()
+    orchestrator.project_root = root
+    orchestrator.references = ReferenceManager(root)
+    orchestrator.runtime_diagnostics = RuntimeDiagnostics(root)
+    orchestrator.manifest = ProductionManifest(root)
+    plan = orchestrator.create_production_plan_from_json(
         data, production_id="", input_mode=mode, workflow_mode="auto", profile="turbo")
+    plan["_test_tempdir"] = temp
+    return plan
 
 
 def _expect_fail(data, label):
@@ -257,7 +277,9 @@ def test_groq_flow_uses_story_then_separate_conversion_and_never_persists_key():
         provider = GroqProvider(api_key="SECRET-KEY-123")
         story = provider.generate_story("a thriller")
     _assert(len(calls) == 1, "story generation must be exactly one request")
-    _assert("SECRET-KEY-123" not in json.dumps(vars(provider).get("__dict__", {}) | {"story": story}), "key leaked")
+    serialized = json.dumps({"story": story, "warning": provider.configuration_warning, "model": provider.model})
+    _assert("SECRET-KEY-123" not in serialized, "API key leaked into story or provider metadata")
+    _assert(provider.api_key == "SECRET-KEY-123", "provider must keep the supplied key only in memory")
 
 
 def test_examples_match_the_canonical_schema():

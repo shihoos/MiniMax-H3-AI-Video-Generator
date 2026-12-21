@@ -93,6 +93,8 @@ class GroqProvider:
         min_words: int = STORY_MIN_WORDS,
         progress_callback: Callable[[str, str], None] | None = None,
     ) -> str:
+        if not str(instruction or "").strip():
+            raise ValueError("A non-empty Groq story instruction is required.")
         if callable(progress_callback):
             progress_callback("Groq story", "generating complete story")
         system = (
@@ -149,7 +151,12 @@ class GroqProvider:
                 temperature=float(kwargs.get("temperature", 0.2)),
             ).strip()
         except RuntimeError as exc:
-            if response_format.get("type") != "json_schema" or "HTTP 400" not in str(exc):
+            error_text = str(exc).lower()
+            schema_unsupported = response_format.get("type") == "json_schema" and "http 400" in error_text and any(
+                token in error_text
+                for token in ("json_schema", "response_format", "structured output", "unsupported schema", "schema is not supported")
+            )
+            if not schema_unsupported:
                 raise
             response_format = {"type": "json_object"}
             content = self._post(
