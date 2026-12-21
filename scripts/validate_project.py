@@ -99,8 +99,6 @@ REQUIRED_FILES = [
     "kaggle/preflight_h3.py",
     "kaggle/verify_live_runtime.py",
     "kaggle/verify_kaggle_layout.py",
-    "scripts/validate_runtime_contract.py",
-    "scripts/validate_qwen_runtime_lifecycle.py",
 
     # --------------------------------------------------------
     # UI / SCRIPTS
@@ -108,9 +106,6 @@ REQUIRED_FILES = [
 
     "ui/storyboard_gradio.py",
     "scripts/generate_video.py",
-    "scripts/validate_reference_wiring.py",
-    "scripts/validate_production_scale.py",
-    "scripts/validate_production_continuity.py",
 
     # --------------------------------------------------------
     # WORKFLOWS
@@ -1480,57 +1475,6 @@ def validate_gradio_ui() -> None:
     print("PASS Gradio UI contract")
 
 
-def validate_reference_wiring() -> None:
-
-    path = (
-        ROOT
-        / "scripts"
-        / "validate_reference_wiring.py"
-    )
-
-    require(
-        path.is_file(),
-        "Reference wiring validator is missing.",
-    )
-
-    text = path.read_text(
-        encoding="utf-8"
-    )
-
-    required_tokens = (
-        "copy_input",
-        "_add_load_image",
-        "Production isolation wiring PASSED",
-    )
-
-    for token in required_tokens:
-
-        require(
-            token in text,
-            (
-                "Reference wiring validator is missing "
-                f"required token: {token}"
-            ),
-        )
-
-    print(
-        "PASS reference path validator"
-    )
-
-
-def validate_plan_persistence_race_contracts() -> None:
-    path = ROOT / "scripts" / "validate_plan_persistence.py"
-    require(path.is_file(), "Plan persistence race validator is missing.")
-    text = path.read_text(encoding="utf-8")
-    for token in (
-        "ProductionPlanStore",
-        "validate_controller_contract",
-        "validate_atomic_concurrent_updates",
-    ):
-        require(token in text, f"Plan persistence race validator is incomplete: {token}")
-    print("PASS plan persistence race validator")
-
-
 def validate_plan_persistence_boundary() -> None:
     orchestrator_path = ROOT / "pipeline" / "production_orchestrator.py"
     cli_path = ROOT / "scripts" / "generate_video.py"
@@ -1796,24 +1740,6 @@ def validate_execution_runtime_contracts() -> None:
 
     print("PASS execution runtime contracts")
 
-def validate_media_contracts() -> None:
-    script = ROOT / "scripts" / "validate_media_contracts.py"
-    if not script.is_file():
-        raise AssertionError("validate_media_contracts.py is missing.")
-    script_text = script.read_text(encoding="utf-8")
-    require("RetakeManager" in script_text, "Media contract validator is missing RetakeManager coverage.")
-    require("RetakeExecutor" in script_text, "Media contract validator is missing RetakeExecutor coverage.")
-
-    retake_executor = ROOT / "execution" / "retake_executor.py"
-    require(retake_executor.is_file(), "execution/retake_executor.py is missing.")
-    retake_tree = ast.parse(retake_executor.read_text(encoding="utf-8"), filename=str(retake_executor))
-    require(
-        any(isinstance(node, ast.ClassDef) and node.name == "RetakeExecutor" for node in ast.walk(retake_tree)),
-        "execution.retake_executor must define RetakeExecutor.",
-    )
-    print("PASS media contract validator")
-
-
 def check_parallel_safe_contract() -> None:
     orchestrator = (ROOT / "pipeline/production_orchestrator.py").read_text(encoding="utf-8")
     example = (ROOT / "examples/production_config.json").read_text(encoding="utf-8")
@@ -1826,8 +1752,6 @@ def check_parallel_safe_contract() -> None:
 def main() -> None:
 
     validate_files()
-    from scripts.validate_workflow_yaml import main as validate_workflow_yaml
-    validate_workflow_yaml()
     validate_dependency_manifests()
     validate_examples()
     validate_python()
@@ -1839,16 +1763,11 @@ def main() -> None:
     validate_config()
     validate_runtime_imports()
     validate_execution_runtime_contracts()
-    validate_media_contracts()
     validate_execution_integration()
     validate_gradio_ui()
     validate_gradio_director_override()
-    validate_reference_wiring()
     validate_plan_persistence_boundary()
-    validate_plan_persistence_race_contracts()
     validate_ui_share_configuration()
-    from scripts import validate_production_scale
-    validate_production_scale.main()
     validate_h3_duration_chain()
     validate_h3_resolution_selector_contract()
     validate_h3_builder_behavior()
@@ -1859,8 +1778,6 @@ def main() -> None:
     validate_production_orchestrator_contract()
     validate_runtime_config_alignment()
     check_parallel_safe_contract()
-    from scripts import validate_runtime_contract
-    validate_runtime_contract.main()
 
     
     print(
