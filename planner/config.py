@@ -3,8 +3,11 @@ from __future__ import annotations
 import os
 import re
 from pathlib import Path
+from typing import Any
+from urllib.parse import urlsplit
 
 import yaml
+from pydantic import BaseModel, ConfigDict, Field, SecretStr
 
 
 PROJECT_ROOT = (
@@ -18,6 +21,53 @@ CONFIG_ROOT = (
 RUNTIME_CONFIG_PATH = (
     CONFIG_ROOT / "runtime_versions.yaml"
 )
+
+class _RuntimeSectionModel(BaseModel):
+    model_config = ConfigDict(extra="allow")
+
+
+class _ProductionTopologyModel(_RuntimeSectionModel):
+    scene_count: int = Field(default=12, ge=1)
+    shots_per_scene: int = Field(default=3, ge=1)
+
+
+class _GroqStoryRuntimeModel(_RuntimeSectionModel):
+    target_words: int = Field(default=1920, ge=1)
+    minimum_words: int = Field(default=1400, ge=1)
+    max_tokens: int = Field(default=5000, ge=1)
+
+
+class _GroqConversionRuntimeModel(_RuntimeSectionModel):
+    max_completion_tokens: int = Field(default=5400, ge=1)
+    temperature: float = Field(default=0.2, ge=0.0, le=2.0)
+
+
+class _GroqRuntimeModel(_RuntimeSectionModel):
+    story_generation: _GroqStoryRuntimeModel = Field(default_factory=_GroqStoryRuntimeModel)
+    conversion: _GroqConversionRuntimeModel = Field(default_factory=_GroqConversionRuntimeModel)
+
+
+class _DirectorRuntimeModel(_RuntimeSectionModel):
+    context: int = Field(gt=0)
+    tensor_parallel_size: int = Field(gt=0)
+    conversion: dict[str, Any] = Field(default_factory=dict)
+
+
+class _RuntimeVersionsModel(_RuntimeSectionModel):
+    director: _DirectorRuntimeModel
+    production: _ProductionTopologyModel = Field(default_factory=_ProductionTopologyModel)
+    groq: _GroqRuntimeModel = Field(default_factory=_GroqRuntimeModel)
+    generation: dict[str, Any] = Field(default_factory=dict)
+    pytorch: dict[str, Any] = Field(default_factory=dict)
+    sage_attention: dict[str, Any] = Field(default_factory=dict)
+    comfyui: dict[str, Any] = Field(default_factory=dict)
+    features: dict[str, Any] = Field(default_factory=dict)
+
+
+def validate_runtime_config(config: dict[str, Any]) -> _RuntimeVersionsModel:
+    """Validate the pinned runtime manifest before any component consumes it."""
+    return _RuntimeVersionsModel.model_validate(config)
+
 
 try:
     from kaggle.env import load_project_env
@@ -49,7 +99,6 @@ def _load_runtime_config() -> dict:
         raise RuntimeError(
             "runtime_versions.yaml must contain a mapping."
         )
-    from planner.settings import validate_runtime_config
     validate_runtime_config(data)
     return data
 
@@ -167,6 +216,45 @@ GROQ_CONVERSION_MAX_COMPLETION_TOKENS = int(
     _groq_conversion.get("max_completion_tokens", 5400)
 )
 GROQ_CONVERSION_TEMPERATURE = float(_groq_conversion.get("temperature", 0.2))
+
+# Optional Groq credentials and transport settings are read here, alongside all
+# other application environment configuration. Model/budget defaults remain
+# owned by configs/runtime_versions.yaml where applicable.
+_groq_api_key_value = os.getenv("GROQ_API_KEY", "").strip()
+GROQ_API_KEY = SecretStr(_groq_api_key_value) if _groq_api_key_value else None
+GROQ_MODEL = os.getenv("GROQ_MODEL", "openai/gpt-oss-120b").strip()
+GROQ_BASE_URL = os.getenv(
+    "GROQ_BASE_URL",
+    "https://api.groq.com/openai/v1",
+).strip().rstrip("/")
+try:
+    GROQ_TIMEOUT = float(os.getenv("GROQ_TIMEOUT", "120"))
+except ValueError as exc:
+    raise RuntimeError("GROQ_TIMEOUT must be a number of seconds.") from exc
+if GROQ_TIMEOUT < 5.0:
+    raise RuntimeError("GROQ_TIMEOUT must be at least 5 seconds.")
+
+
+def groq_available(api_key: str | None = None) -> bool:
+    """Return whether the configured Groq transport has the required values."""
+    effective_key = (
+        GROQ_API_KEY.get_secret_value() if GROQ_API_KEY is not None
+        else ""
+    ) if api_key is None else str(api_key).strip()
+    return bool(
+        effective_key
+        and GROQ_MODEL
+        and GROQ_BASE_URL.startswith(("http://", "https://"))
+    )
+
+
+def groq_public_config() -> dict[str, Any]:
+    """Return safe Groq configuration diagnostics without exposing credentials."""
+    return {
+        "available": groq_available(),
+        "model_configured": bool(GROQ_MODEL),
+        "api_key_configured": bool(GROQ_API_KEY and GROQ_API_KEY.get_secret_value()),
+    }
 
 # Local Qwen conversion budgets/sampling. These are inference settings, not a
 # second story-writing workflow.
@@ -525,6 +613,67 @@ H3_QA_ENABLED = feature_enabled("qa_enabled", True)
 H3_VLM_REFERENCE_ANALYSIS = feature_enabled("vlm_reference_analysis", True)
 H3_VLM_VISUAL_QA = feature_enabled("vlm_visual_qa", True)
 H3_VLM_QA_REQUIRED = feature_enabled("vlm_qa_required", False)
+
+# Optional VLM endpoint settings are part of this same central configuration.
+# The feature-enabled flag is resolved above from H3_VLM_ENABLED first, then
+# configs/runtime_versions.yaml; credentials/endpoints are never stored in YAML.
+H3_VLM_ENDPOINT = os.getenv("H3_VLM_ENDPOINT", "").strip()
+H3_VLM_MODEL = os.getenv("H3_VLM_MODEL", "").strip()
+_vlm_api_key_value = os.getenv("H3_VLM_API_KEY", "").strip()
+H3_VLM_API_KEY = SecretStr(_vlm_api_key_value) if _vlm_api_key_value else None
+_vlm_timeout_seconds_override = os.getenv("H3_VLM_TIMEOUT_SECONDS", "").strip()
+_vlm_timeout_value = _vlm_timeout_seconds_override or os.getenv("H3_VLM_TIMEOUT", "90")
+try:
+    H3_VLM_TIMEOUT_SECONDS = float(_vlm_timeout_value)
+except ValueError as exc:
+    raise RuntimeError("H3_VLM_TIMEOUT/H3_VLM_TIMEOUT_SECONDS must be numeric seconds.") from exc
+if H3_VLM_TIMEOUT_SECONDS < 5.0:
+    raise RuntimeError("H3_VLM_TIMEOUT/H3_VLM_TIMEOUT_SECONDS must be at least 5 seconds.")
+try:
+    H3_VLM_MAX_IMAGE_BYTES = int(os.getenv("H3_VLM_MAX_IMAGE_BYTES", str(12 * 1024 * 1024)))
+except ValueError as exc:
+    raise RuntimeError("H3_VLM_MAX_IMAGE_BYTES must be an integer.") from exc
+if H3_VLM_MAX_IMAGE_BYTES < 1_000_000:
+    raise RuntimeError("H3_VLM_MAX_IMAGE_BYTES must be at least 1,000,000 bytes.")
+H3_VLM_CACHE_DIR = os.getenv("H3_VLM_CACHE_DIR", "").strip()
+
+
+def vlm_endpoint_is_valid_http(value: str) -> bool:
+    endpoint = str(value or "").strip()
+    if not endpoint:
+        return False
+    try:
+        parsed = urlsplit(endpoint)
+        hostname = parsed.hostname
+        _port = parsed.port  # Raises ValueError for malformed/out-of-range ports.
+    except ValueError:
+        return False
+    if not hostname or any(char.isspace() for char in hostname):
+        return False
+    if hostname.startswith((".", "-")) or hostname.endswith((".", "-")):
+        return False
+    return parsed.scheme in {"http", "https"}
+
+
+def vlm_available() -> bool:
+    return bool(
+        H3_VLM_ENABLED
+        and vlm_endpoint_is_valid_http(H3_VLM_ENDPOINT)
+        and H3_VLM_MODEL
+    )
+
+
+def vlm_public_config() -> dict[str, Any]:
+    """Return safe VLM configuration diagnostics without exposing credentials."""
+    return {
+        "enabled": bool(H3_VLM_ENABLED),
+        "endpoint_configured": bool(H3_VLM_ENDPOINT),
+        "endpoint_valid": vlm_endpoint_is_valid_http(H3_VLM_ENDPOINT),
+        "model_configured": bool(H3_VLM_MODEL),
+        "api_key_configured": bool(H3_VLM_API_KEY and H3_VLM_API_KEY.get_secret_value()),
+        "available": vlm_available(),
+        "timeout_seconds": H3_VLM_TIMEOUT_SECONDS,
+    }
 
 
 # ============================================================
