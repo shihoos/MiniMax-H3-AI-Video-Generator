@@ -600,6 +600,45 @@ class ProductionController:
         from planner.groq_provider import GroqProvider
         return GroqProvider(api_key=str(api_key or "") or None).generate_story(instruction)
 
+    def test_groq_connection(self, api_key: str = "") -> str:
+        """Test Groq authentication without exposing or persisting the supplied key."""
+        from planner.groq_provider import GroqAPIError, GroqProvider
+
+        provider = GroqProvider(api_key=str(api_key or "").strip() or None)
+        if not provider.available:
+            return (
+                "### Groq is not configured\n\n"
+                "Enter a session-only API key, or configure `GROQ_API_KEY` through "
+                "Kaggle Secrets / `.env`. The key is never written to the production files."
+            )
+
+        try:
+            provider.check_connection()
+        except GroqAPIError as exc:
+            if exc.status_code == 401:
+                return "### Authentication failed\n\nGroq rejected the API key (HTTP 401). Check the key and try again."
+            if exc.status_code == 403:
+                return "### Access denied\n\nGroq refused access (HTTP 403). Check account/model permissions."
+            if exc.status_code == 404:
+                return f"### Model unavailable\n\nGroq could not find model `{provider.model}` (HTTP 404). Check `GROQ_MODEL`."
+            if exc.status_code == 429:
+                return "### Rate limit reached\n\nGroq accepted the endpoint but rate-limited the test. Wait and try again."
+            return f"### Groq test failed\n\nThe API returned HTTP {exc.status_code}. Check the provider configuration."
+        except Exception as exc:
+            # Do not display raw request/provider payloads in the UI. They may
+            # contain provider diagnostics that are not appropriate for users.
+            return (
+                "### Groq connection failed\n\n"
+                f"`{type(exc).__name__}` — check internet access, `GROQ_BASE_URL`, "
+                "`GROQ_MODEL` and the server log."
+            )
+
+        return (
+            "### Connected to Groq\n\n"
+            f"Authentication and a test completion succeeded for `{provider.model}`. "
+            "Your API key was not saved."
+        )
+
     def resume_production(self, production_id: str):
         production_id = str(production_id or "").strip()
         if not production_id:
@@ -1562,10 +1601,13 @@ def build_app(
             )
         return (
             gr.update(visible=not is_json, label=story_label, placeholder=story_placeholder),
-            gr.update(visible=is_groq),
-            gr.update(visible=is_groq),
-            gr.update(visible=is_groq),
-            gr.update(visible=is_json),
+            gr.update(visible=is_groq),  # Groq brief
+            gr.update(visible=is_groq),  # session key
+            gr.update(visible=is_groq),  # show/hide key button
+            gr.update(visible=is_groq),  # test connection button
+            gr.update(visible=is_groq),  # generate story button
+            gr.update(visible=is_groq, value="Credentials have not been tested. Use Test connection before generating a story."),  # connection result
+            gr.update(visible=is_json),  # imported JSON
             gr.update(value=help_text, visible=True),
         )
 
@@ -1695,117 +1737,139 @@ def build_app(
 
     css = """
     :root {
-      --h3-bg: #080d18;
-      --h3-bg-soft: #0d1524;
-      --h3-card: rgba(17, 27, 45, .92);
-      --h3-card-2: rgba(22, 35, 56, .92);
-      --h3-border: rgba(148, 163, 184, .17);
-      --h3-border-strong: rgba(125, 211, 252, .34);
-      --h3-text: #edf4ff;
-      --h3-muted: #94a6bf;
-      --h3-cyan: #67e8f9;
-      --h3-blue: #60a5fa;
-      --h3-violet: #a78bfa;
-      --h3-green: #86efac;
+      --h3-bg: #07080b;
+      --h3-bg-soft: #10131a;
+      --h3-card: rgba(17, 20, 28, .88);
+      --h3-card-2: rgba(22, 26, 36, .92);
+      --h3-border: rgba(226, 232, 240, .12);
+      --h3-border-strong: rgba(230, 188, 115, .38);
+      --h3-text: #f4f5f7;
+      --h3-muted: #9aa3b2;
+      --h3-cyan: #e6bc73;
+      --h3-blue: #93c5fd;
+      --h3-violet: #b8a6d9;
+      --h3-green: #4ade80;
     }
 
-    body, .gradio-container {
-      background:
-        radial-gradient(900px 520px at 10% -10%, rgba(59,130,246,.15), transparent 60%),
-        radial-gradient(760px 480px at 95% 0%, rgba(139,92,246,.13), transparent 58%),
-        var(--h3-bg) !important;
-      color: var(--h3-text) !important;
+    /* Natural document scrolling: no fixed-height app shell or wheel-trapping panels. */
+    html, body { min-height: 100% !important; height: auto !important; overflow-x: hidden !important; overflow-y: auto !important; }
+    body { background: var(--h3-bg) !important; color: var(--h3-text) !important; scroll-behavior: smooth; }
+    gradio-app, #root, .gradio-container, .gradio-container main, .gradio-container .contain {
+      min-height: 100vh !important; height: auto !important; max-height: none !important;
+      overflow: visible !important;
     }
-    .gradio-container { max-width: 1540px !important; margin: 0 auto !important; }
+    .gradio-container {
+      max-width: 1600px !important; margin: 0 auto !important;
+      background:
+        radial-gradient(ellipse 70% 34% at 50% -12%, rgba(230,188,115,.10), transparent 72%),
+        radial-gradient(ellipse 42% 32% at 94% 10%, rgba(125,211,252,.055), transparent 68%),
+        radial-gradient(ellipse 45% 38% at 3% 80%, rgba(184,166,217,.045), transparent 72%),
+        var(--h3-bg) !important;
+    }
     .gradio-container, .gradio-container * { box-sizing: border-box; }
-    .gradio-container p, .gradio-container li { color: #c4d0e1; }
+    .gradio-container p, .gradio-container li { color: #c4ccd8; }
     .gradio-container h1, .gradio-container h2, .gradio-container h3,
     .gradio-container strong, .gradio-container label { color: var(--h3-text) !important; }
     .gradio-container .wrap { min-width: 0; }
 
-    .h3-shell { width: min(100%, 1480px); margin: 0 auto; padding: 22px 24px 52px; gap: 18px !important; }
+    .h3-shell { width: min(100%, 1520px); margin: 0 auto; padding: 18px 24px 64px; gap: 20px !important; }
     .h3-hero {
-      position: relative; overflow: hidden; display: flex; align-items: center; justify-content: space-between;
-      min-height: 174px; padding: 30px 34px; border-radius: 24px;
-      border: 1px solid rgba(125,211,252,.22);
-      background: linear-gradient(115deg, rgba(16,30,52,.98), rgba(13,21,38,.96) 58%, rgba(34,25,61,.9));
-      box-shadow: 0 22px 65px rgba(0,0,0,.25), inset 0 1px rgba(255,255,255,.04);
+      position: relative; isolation: isolate; overflow: hidden; display: flex; align-items: center;
+      min-height: 184px; padding: 30px 36px; border-radius: 24px;
+      border: 1px solid rgba(230,188,115,.22);
+      background: linear-gradient(112deg, rgba(18,20,27,.98), rgba(16,22,31,.97) 56%, rgba(30,25,34,.92));
+      box-shadow: 0 26px 70px rgba(0,0,0,.48), inset 0 1px rgba(255,255,255,.09);
+      transform-style: preserve-3d;
+    }
+    .h3-hero:before {
+      content: ""; position: absolute; z-index: -1; width: 360px; height: 360px; right: 5%; top: -185px;
+      border-radius: 50%; border: 1px solid rgba(230,188,115,.32);
+      box-shadow: 0 0 0 22px rgba(230,188,115,.035), 0 0 0 50px rgba(147,197,253,.035),
+        0 0 0 86px rgba(255,255,255,.018), 0 0 100px rgba(230,188,115,.13), inset 0 0 55px rgba(147,197,253,.08);
+      transform: perspective(700px) rotateX(62deg) rotateZ(-16deg); pointer-events: none;
     }
     .h3-hero:after {
-      content: ""; position: absolute; width: 280px; height: 280px; right: 6%; top: -105px;
-      border: 1px solid rgba(103,232,249,.22); border-radius: 50%;
-      box-shadow: 0 0 0 24px rgba(103,232,249,.025), 0 0 0 52px rgba(167,139,250,.035), 0 0 90px rgba(96,165,250,.12);
-      pointer-events: none;
+      content: ""; position: absolute; z-index: -1; width: 118px; height: 118px; right: calc(5% + 120px); top: 5px;
+      border-radius: 50%; background: radial-gradient(circle at 35% 30%, #fff1ca 0, #e6bc73 20%, #8f6d3d 47%, #1d2633 72%);
+      box-shadow: 0 0 40px rgba(230,188,115,.22), inset -12px -16px 24px rgba(0,0,0,.55), inset 5px 5px 12px rgba(255,255,255,.32);
+      transform: translateZ(35px); pointer-events: none;
     }
-    .h3-hero-copy { position: relative; z-index: 1; max-width: 820px; }
-    .h3-kicker { color: var(--h3-cyan); font-size: 11px; font-weight: 800; letter-spacing: .22em; margin-bottom: 12px; }
-    .h3-title { color: #f8fbff; font-size: clamp(30px, 4vw, 43px); line-height: 1.05; letter-spacing: -.04em; font-weight: 800; margin: 0 0 11px; }
-    .h3-subtitle { color: #aebed2; font-size: 14px; line-height: 1.65; max-width: 760px; }
-    .h3-hero-pills { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 18px; }
-    .h3-hero-pills span { color: #dbeafe; font-size: 11px; font-weight: 700; letter-spacing: .06em; padding: 7px 10px; border: 1px solid rgba(148,163,184,.2); border-radius: 999px; background: rgba(8,15,28,.5); }
+    .h3-hero-copy { position: relative; z-index: 1; max-width: 900px; }
+    .h3-kicker { color: var(--h3-cyan); font-size: 10px; font-weight: 800; letter-spacing: .23em; margin-bottom: 12px; }
+    .h3-title { color: #f8f9fb; font-size: clamp(30px, 4vw, 45px); line-height: 1.04; letter-spacing: -.045em; font-weight: 800; margin: 0 0 11px; }
+    .h3-subtitle { color: #aeb8c7; font-size: 14px; line-height: 1.65; max-width: 760px; }
+    .h3-hero-pills { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 17px; }
+    .h3-hero-pills span { color: #e6e9ef; font-size: 10px; font-weight: 700; letter-spacing: .08em; padding: 7px 10px; border: 1px solid rgba(230,188,115,.17); border-radius: 999px; background: rgba(7,9,13,.55); }
 
-    .h3-tabs { gap: 16px !important; }
-    .h3-tabs .tab-nav { display: flex; gap: 8px; border-bottom: 1px solid var(--h3-border) !important; padding: 0 2px 9px; }
-    .h3-tabs .tab-nav button { border: 1px solid transparent !important; border-radius: 11px !important; color: var(--h3-muted) !important; background: transparent !important; padding: 11px 17px !important; font-weight: 700 !important; transition: .18s ease; }
-    .h3-tabs .tab-nav button:hover { color: var(--h3-text) !important; background: rgba(148,163,184,.08) !important; }
-    .h3-tabs .tab-nav button.selected { color: #eafaff !important; border-color: rgba(103,232,249,.25) !important; background: linear-gradient(135deg, rgba(8,145,178,.2), rgba(99,102,241,.16)) !important; box-shadow: inset 0 -2px var(--h3-cyan); }
-
-    .h3-section-kicker { color: var(--h3-cyan) !important; font-size: 11px !important; font-weight: 800 !important; letter-spacing: .18em !important; margin: 6px 0 2px !important; }
-    .h3-section-title { color: var(--h3-text) !important; font-size: 21px !important; font-weight: 750 !important; letter-spacing: -.02em !important; margin: 0 0 4px !important; }
-    .h3-section-copy { color: var(--h3-muted) !important; font-size: 13px !important; margin: 0 0 10px !important; }
-    .h3-card {
-      min-width: 0; padding: 20px !important; border: 1px solid var(--h3-border) !important; border-radius: 18px !important;
-      background: linear-gradient(155deg, rgba(20,31,50,.94), rgba(13,21,36,.96)) !important;
-      box-shadow: 0 12px 35px rgba(0,0,0,.14), inset 0 1px rgba(255,255,255,.025);
+    .h3-tabs { gap: 18px !important; }
+    .h3-tabs .tab-nav { display: flex; flex-wrap: wrap; gap: 8px; border-bottom: 1px solid var(--h3-border) !important; padding: 0 2px 10px; }
+    .h3-tabs .tab-nav button {
+      border: 1px solid rgba(255,255,255,.075) !important; border-radius: 11px !important;
+      color: var(--h3-muted) !important; background: rgba(255,255,255,.025) !important;
+      padding: 11px 17px !important; font-weight: 750 !important; transition: .2s ease;
     }
-    .h3-card-accent { border-color: rgba(103,232,249,.24) !important; }
-    .h3-card-heading { color: #d8e7fa !important; font-size: 13px !important; font-weight: 800 !important; letter-spacing: .08em !important; text-transform: uppercase; }
+    .h3-tabs .tab-nav button:hover { color: var(--h3-text) !important; background: rgba(255,255,255,.065) !important; border-color: rgba(230,188,115,.25) !important; }
+    .h3-tabs .tab-nav button.selected { color: #fff5df !important; border-color: rgba(230,188,115,.38) !important; background: linear-gradient(180deg, rgba(230,188,115,.14), rgba(230,188,115,.045)) !important; box-shadow: inset 0 -2px #e6bc73, 0 6px 20px rgba(0,0,0,.24); }
+
+    .h3-section-kicker { color: var(--h3-cyan) !important; font-size: 10px !important; font-weight: 800 !important; letter-spacing: .18em !important; margin: 6px 0 2px !important; }
+    .h3-section-title { color: var(--h3-text) !important; font-size: 22px !important; font-weight: 780 !important; letter-spacing: -.025em !important; margin: 0 0 4px !important; }
+    .h3-section-copy { color: var(--h3-muted) !important; font-size: 13px !important; margin: 0 0 12px !important; }
+    .h3-card, .h3-result-card {
+      position: relative; min-width: 0; padding: 19px !important;
+      border: 1px solid var(--h3-border) !important; border-radius: 18px !important;
+      background: linear-gradient(155deg, rgba(23,27,36,.92), rgba(12,15,21,.96)) !important;
+      box-shadow: 0 18px 46px rgba(0,0,0,.32), inset 0 1px rgba(255,255,255,.075);
+      transform-style: preserve-3d; transition: transform .22s ease, border-color .22s ease, box-shadow .22s ease;
+    }
+    .h3-card:hover, .h3-result-card:hover {
+      transform: perspective(1500px) rotateX(.25deg) rotateY(-.25deg) translateY(-2px);
+      border-color: rgba(230,188,115,.22) !important; box-shadow: 0 22px 52px rgba(0,0,0,.38), inset 0 1px rgba(255,255,255,.09);
+    }
+    .h3-card-accent { border-color: rgba(230,188,115,.26) !important; }
+    .h3-card-heading { color: #e9edf4 !important; font-size: 12px !important; font-weight: 800 !important; letter-spacing: .10em !important; text-transform: uppercase; }
     .h3-input-grid { align-items: stretch !important; gap: 16px !important; }
     .h3-story-card, .h3-source-card { height: 100%; }
-    .h3-story-editor textarea { min-height: 430px !important; line-height: 1.68 !important; font-size: 14px !important; }
+    .h3-story-editor textarea { min-height: 440px !important; line-height: 1.72 !important; font-size: 14px !important; }
     .h3-json-editor textarea, .h3-json-editor pre { min-height: 350px !important; }
-    .h3-mode-picker { padding: 17px 18px 13px !important; border: 1px solid var(--h3-border) !important; border-radius: 16px !important; background: rgba(15,25,42,.86) !important; }
+    .h3-mode-picker { padding: 16px 18px 13px !important; border: 1px solid var(--h3-border) !important; border-radius: 16px !important; background: rgba(13,16,23,.86) !important; }
     .h3-mode-picker fieldset { border: 0 !important; }
     .h3-mode-picker .wrap { display: grid !important; grid-template-columns: repeat(3, minmax(0,1fr)) !important; gap: 10px !important; }
-    .h3-mode-picker label { min-width: 0; border: 1px solid rgba(148,163,184,.2) !important; border-radius: 12px !important; background: rgba(255,255,255,.025) !important; padding: 13px 14px !important; transition: .18s ease; }
-    .h3-mode-picker label:has(input:checked) { border-color: rgba(103,232,249,.55) !important; background: linear-gradient(135deg, rgba(8,145,178,.17), rgba(99,102,241,.14)) !important; box-shadow: 0 0 0 1px rgba(103,232,249,.12), 0 8px 24px rgba(8,145,178,.08); }
-    .h3-mode-picker label span { color: #dce8f8 !important; font-size: 13px !important; font-weight: 700 !important; }
-    .h3-mode-picker input { accent-color: #67e8f9 !important; }
+    .h3-mode-picker label { min-width: 0; border: 1px solid rgba(255,255,255,.10) !important; border-radius: 12px !important; background: rgba(255,255,255,.025) !important; padding: 13px 14px !important; transition: .18s ease; }
+    .h3-mode-picker label:has(input:checked) { border-color: rgba(230,188,115,.58) !important; background: linear-gradient(135deg, rgba(230,188,115,.15), rgba(147,197,253,.06)) !important; box-shadow: 0 0 0 1px rgba(230,188,115,.12), 0 8px 24px rgba(0,0,0,.18); }
+    .h3-mode-picker label span { color: #e5e8ee !important; font-size: 13px !important; font-weight: 700 !important; }
+    .h3-mode-picker input { accent-color: #e6bc73 !important; }
 
-    .h3-mode-help { padding: 14px 15px !important; border-radius: 12px !important; border: 1px solid rgba(103,232,249,.17) !important; background: rgba(8,145,178,.07) !important; color: #c4d8ec !important; font-size: 13px !important; }
+    .h3-mode-help { padding: 14px 15px !important; border-radius: 12px !important; border: 1px solid rgba(230,188,115,.18) !important; background: rgba(230,188,115,.055) !important; color: #d7d1c5 !important; font-size: 13px !important; }
     .h3-mode-help p { margin: 4px 0 !important; }
-    .h3-mode-help strong { color: #a5f3fc !important; }
-    .h3-field label, .h3-field .label-wrap { color: #bdcce0 !important; font-size: 12px !important; font-weight: 700 !important; }
-    .h3-field input, .h3-field textarea, .h3-field select,
-    .h3-card input, .h3-card textarea, .h3-card select,
-    .h3-shell input, .h3-shell textarea {
-      background: rgba(5,11,22,.62) !important; color: #edf4ff !important;
-      border: 1px solid rgba(148,163,184,.22) !important; border-radius: 11px !important;
+    .h3-mode-help strong { color: #f0d19a !important; }
+    .h3-field label, .h3-field .label-wrap { color: #c3cad5 !important; font-size: 12px !important; font-weight: 700 !important; }
+    .h3-field input, .h3-field textarea, .h3-field select, .h3-card input, .h3-card textarea, .h3-card select, .h3-shell input, .h3-shell textarea {
+      background: rgba(5,7,11,.78) !important; color: #f2f4f7 !important;
+      border: 1px solid rgba(255,255,255,.13) !important; border-radius: 11px !important;
     }
-    .h3-shell input:focus, .h3-shell textarea:focus { border-color: rgba(103,232,249,.65) !important; box-shadow: 0 0 0 3px rgba(103,232,249,.10) !important; }
-    .h3-shell textarea::placeholder, .h3-shell input::placeholder { color: #71839b !important; }
-    .h3-shell button { border-radius: 11px !important; min-height: 43px; font-weight: 700 !important; transition: transform .16s ease, filter .16s ease, border-color .16s ease; }
-    .h3-shell button:hover { filter: brightness(1.08); transform: translateY(-1px); }
+    .h3-shell input:focus, .h3-shell textarea:focus { border-color: rgba(230,188,115,.62) !important; box-shadow: 0 0 0 3px rgba(230,188,115,.10) !important; }
+    .h3-shell textarea::placeholder, .h3-shell input::placeholder { color: #748091 !important; }
+    .h3-shell button { border-radius: 11px !important; min-height: 42px; font-weight: 750 !important; transition: transform .16s ease, filter .16s ease, border-color .16s ease; }
+    .h3-shell button:hover { filter: brightness(1.07); transform: translateY(-1px); }
     .h3-shell button.primary, .h3-primary button, button.h3-primary {
-      color: #071321 !important; border: 0 !important;
-      background: linear-gradient(110deg, #67e8f9, #60a5fa 58%, #a78bfa) !important;
-      box-shadow: 0 9px 24px rgba(59,130,246,.19) !important;
+      color: #17110a !important; border: 1px solid rgba(255,240,210,.45) !important;
+      background: linear-gradient(180deg, #f0cb88, #d9a956) !important;
+      box-shadow: 0 9px 24px rgba(230,188,115,.17), inset 0 1px rgba(255,255,255,.45) !important;
     }
     .h3-shell button.secondary, .h3-secondary button, button.h3-secondary {
-      color: #d4e1f2 !important; border: 1px solid rgba(148,163,184,.23) !important; background: rgba(148,163,184,.08) !important;
+      color: #e0e5ed !important; border: 1px solid rgba(255,255,255,.13) !important; background: rgba(255,255,255,.055) !important;
     }
     .h3-actions { gap: 10px !important; align-items: center !important; }
     .h3-actions button { min-height: 46px !important; }
-    .h3-main-actions { padding: 14px; border: 1px solid rgba(103,232,249,.18); border-radius: 16px; background: rgba(13,24,41,.88); }
+    .h3-main-actions { padding: 14px; border: 1px solid rgba(230,188,115,.20); border-radius: 16px; background: rgba(13,16,22,.88); }
     .h3-main-actions button { min-height: 52px !important; }
-    .h3-status { min-height: 46px; border: 1px solid var(--h3-border); border-radius: 13px; padding: 12px 15px; background: rgba(17,27,45,.72); color: #d5e3f5 !important; }
+    .h3-status { min-height: 46px; border: 1px solid var(--h3-border); border-radius: 13px; padding: 12px 15px; background: rgba(17,20,28,.82); color: #dce2eb !important; }
     .h3-utility-row { align-items: end !important; gap: 12px !important; }
-    .h3-draft-card { padding: 14px 16px !important; border: 1px solid var(--h3-border) !important; border-radius: 15px !important; background: rgba(17,27,45,.72) !important; }
+    .h3-draft-card { padding: 14px 16px !important; border: 1px solid var(--h3-border) !important; border-radius: 15px !important; background: rgba(17,20,28,.84) !important; }
     .h3-result-grid { gap: 15px !important; align-items: stretch !important; }
-    .h3-result-card { border: 1px solid var(--h3-border) !important; border-radius: 16px !important; padding: 15px !important; background: var(--h3-card) !important; min-width: 0; }
     .h3-shot-inspector { padding: 18px !important; border: 1px solid var(--h3-border) !important; border-radius: 17px !important; background: var(--h3-card) !important; }
-    .h3-shot-inspector-hint { padding: 11px 14px; border: 1px dashed rgba(148,163,184,.28); border-radius: 11px; color: var(--h3-muted) !important; font-size: 12px !important; }
-    .h3-preview, .h3-video { border: 1px solid var(--h3-border) !important; border-radius: 15px !important; overflow: hidden !important; background: #060a12 !important; }
+    .h3-shot-inspector-hint { padding: 11px 14px; border: 1px dashed rgba(255,255,255,.20); border-radius: 11px; color: var(--h3-muted) !important; font-size: 12px !important; }
+    .h3-preview, .h3-video { border: 1px solid var(--h3-border) !important; border-radius: 15px !important; overflow: hidden !important; background: #06080c !important; }
     .h3-preview img { object-fit: contain !important; }
     .h3-shot-card { border: 1px solid var(--h3-border); border-radius: 15px; padding: 16px; background: var(--h3-card-2); }
     .h3-shot-title { font-size: 1.12rem; display: flex; gap: 8px; align-items: center; flex-wrap: wrap; }
@@ -1813,22 +1877,37 @@ def build_app(
     .h3-shot-grid { display: grid; grid-template-columns: 2fr 1fr 1fr; gap: 14px; }
     .h3-shot-grid section { min-width: 0; }
     .h3-shot-grid pre { white-space: pre-wrap; max-height: 260px; overflow: auto; padding: 10px; border-radius: 10px; }
-    .h3-badge { display: inline-block; border: 1px solid var(--h3-border); border-radius: 999px; padding: 4px 9px; margin: 2px; font-size: .76rem; color: #c8d8ec; background: rgba(148,163,184,.06); }
+    .h3-badge { display: inline-block; border: 1px solid var(--h3-border); border-radius: 999px; padding: 4px 9px; margin: 2px; font-size: .76rem; color: #d4dbe5; background: rgba(255,255,255,.045); }
     .h3-good { border-color: #3b8f5f; } .h3-warn { border-color: #c48a2b; } .h3-bad { border-color: #bd4a4a; }
-    .h3-accordion { border: 1px solid var(--h3-border) !important; border-radius: 14px !important; background: rgba(17,27,45,.70) !important; padding: 4px 12px !important; }
-    .h3-accordion summary { color: #dbeafe !important; font-weight: 750 !important; padding: 12px 4px !important; }
+    .h3-accordion { border: 1px solid var(--h3-border) !important; border-radius: 14px !important; background: rgba(17,20,28,.78) !important; padding: 4px 12px !important; }
+    .h3-accordion summary { color: #e6eaf0 !important; font-weight: 750 !important; padding: 12px 4px !important; }
     .h3-dataframe { border: 1px solid var(--h3-border) !important; border-radius: 14px !important; overflow: hidden !important; }
-    .h3-final-action { border: 1px solid rgba(103,232,249,.3); border-radius: 16px; padding: 14px; background: linear-gradient(120deg, rgba(8,145,178,.10), rgba(99,102,241,.12)); }
+    .h3-final-action { border: 1px solid rgba(230,188,115,.28); border-radius: 16px; padding: 14px; background: linear-gradient(120deg, rgba(230,188,115,.08), rgba(147,197,253,.055)); }
     .h3-final-action button { min-height: 54px !important; font-size: 15px !important; }
     .h3-muted-note { color: var(--h3-muted) !important; font-size: 12px !important; }
+    .h3-groq-credentials { padding: 15px !important; border: 1px solid rgba(230,188,115,.25) !important; border-radius: 15px !important; background: linear-gradient(145deg, rgba(32,27,21,.68), rgba(15,18,24,.92)) !important; gap: 10px !important; }
+    .h3-groq-key-row { align-items: end !important; gap: 8px !important; }
+    .h3-groq-key-row > div:first-child { min-width: 0; flex: 1 1 auto; }
+    .h3-groq-key-toggle button { min-width: 92px; }
+    .h3-groq-action-row { gap: 9px !important; align-items: stretch !important; }
+    .h3-groq-status { border: 1px solid rgba(230,188,115,.16); border-radius: 11px; padding: 10px 12px; background: rgba(0,0,0,.22); font-size: 12px !important; }
+    .h3-stage-note { color: #e7c98f !important; font-size: 10px !important; font-family: ui-monospace, SFMono-Regular, Menlo, monospace !important; letter-spacing: .12em !important; }
 
     @media (max-width: 900px) {
-      .h3-shell { padding: 12px 12px 32px; }
-      .h3-hero { padding: 24px 20px; min-height: 150px; }
-      .h3-hero:after { right: -130px; opacity: .45; }
+      .h3-shell { padding: 12px 12px 38px; }
+      .h3-hero { padding: 24px 20px; min-height: 160px; }
+      .h3-hero:before { right: -150px; opacity: .6; }
+      .h3-hero:after { right: 12px; opacity: .3; }
       .h3-mode-picker .wrap { grid-template-columns: 1fr !important; }
       .h3-story-editor textarea { min-height: 300px !important; }
       .h3-shot-grid { grid-template-columns: 1fr; }
+      .h3-input-grid { flex-direction: column !important; }
+      .h3-groq-action-row { flex-direction: column !important; }
+      .h3-groq-key-row { flex-wrap: nowrap !important; }
+    }
+    @media (prefers-reduced-motion: reduce) {
+      html { scroll-behavior: auto !important; }
+      .h3-card, .h3-result-card, .h3-shell button { transition: none !important; }
     }
     """
 
@@ -1873,7 +1952,7 @@ def build_app(
     except Exception:
         theme = None
 
-    with gr.Blocks(title="MiniMax H3 Film Studio") as demo:
+    with gr.Blocks(title="MiniMax H3 Film Studio", elem_id="h3-film-studio") as demo:
         # Gradio 6 consumes theme/css from launch(); preserve the existing launch contract.
         demo.h3_launch_options = {"theme": theme, "css": css}
 
@@ -1881,30 +1960,30 @@ def build_app(
             gr.HTML(
                 "<header class='h3-hero'>"
                 "<div class='h3-hero-copy'>"
-                "<div class='h3-kicker'>MINIMAX H3 · AI FILM PRODUCTION</div>"
+                "<div class='h3-kicker'>MINIMAX H3 · SPATIAL FILM STUDIO</div>"
                 "<h1 class='h3-title'>Your story. Directed into film.</h1>"
-                "<div class='h3-subtitle'>Build a production plan from a completed story, a Groq-generated draft, or imported production JSON. "
-                "Every route shares the same validated production pipeline and H3 renderer.</div>"
-                "<div class='h3-hero-pills'><span>3 INPUT PATHS</span><span>CANONICAL PRODUCTION PLAN</span><span>H3 RENDER PIPELINE</span></div>"
+                "<div class='h3-subtitle'>A cinematic production workstation for story conversion, 36-shot direction, timeline editing and final H3 rendering. "
+                "Local Qwen converts your completed story; Groq can draft it; imported JSON enters the same production pipeline.</div>"
+                "<div class='h3-hero-pills'><span>01 · STORY</span><span>02 · STORYBOARD</span><span>03 · TIMELINE</span><span>04 · RENDER</span></div>"
                 "</div></header>"
             )
 
             with gr.Tabs(elem_classes=["h3-tabs"]):
-                with gr.Tab("Studio", id="studio"):
+                with gr.Tab("01 · Story", id="story"):
                     gr.Markdown("01 / STORY WORKSPACE", elem_classes=["h3-section-kicker"])
-                    gr.Markdown("Choose how to build your production", elem_classes=["h3-section-title"])
+                    gr.Markdown("Start with the story. Keep the story intact.", elem_classes=["h3-section-title"])
                     gr.Markdown(
-                        "Select one input route. The resulting production plan always enters the same validation and H3 pipeline.",
+                        "Choose a source, edit the story or import a canonical plan. The production backend remains the same for every route.",
                         elem_classes=["h3-section-copy"],
                     )
                     mode = gr.Radio(
                         choices=[
-                            ("01 · Local Qwen — convert my story", "local_qwen"),
-                            ("02 · Groq — generate, edit & convert", "groq"),
-                            ("03 · Import production JSON", "imported_json"),
+                            ("Local Qwen · Convert completed story", "local_qwen"),
+                            ("Groq · Generate, edit & convert", "groq"),
+                            ("Import canonical JSON", "imported_json"),
                         ],
                         value=initial_mode,
-                        label="PRODUCTION INPUT",
+                        label="SOURCE & CONVERSION MODE",
                         info=None,
                         elem_classes=["h3-mode-picker"],
                     )
@@ -1916,87 +1995,154 @@ def build_app(
                                 label=initial_story_label,
                                 value=initial_story or "",
                                 placeholder=initial_story_placeholder,
-                                lines=18,
+                                lines=19,
                                 visible=not initial_is_json,
                                 elem_classes=["h3-field", "h3-story-editor"],
                             )
                             gr.Markdown(
-                                "Your story remains editable before conversion. Keep the narrative, character details and important continuity information in this editor.",
+                                "Your narrative is authoritative. Local Qwen converts it into production data; it does not rewrite or review the story.",
                                 elem_classes=["h3-muted-note"],
                             )
                             production_json = gr.Code(
                                 label="Canonical production JSON",
                                 language="json",
-                                lines=16,
+                                lines=18,
                                 visible=initial_is_json,
                                 elem_classes=["h3-field", "h3-json-editor"],
                             )
                         with gr.Column(scale=5, elem_classes=["h3-card", "h3-source-card"]):
-                            gr.Markdown("INPUT SETTINGS", elem_classes=["h3-card-heading"])
-                            mode_help = gr.Markdown(
-                                initial_mode_help,
-                                elem_classes=["h3-mode-help"],
-                            )
+                            gr.Markdown("DIRECTOR CONSOLE", elem_classes=["h3-card-heading"])
+                            mode_help = gr.Markdown(initial_mode_help, elem_classes=["h3-mode-help"])
                             instruction = gr.Textbox(
                                 label="Groq story brief",
                                 placeholder="Genre, premise, characters, setting, tone, ending…",
-                                lines=6,
+                                lines=5,
                                 visible=initial_is_groq,
                                 elem_classes=["h3-field"],
                             )
+                            gr.Markdown(
+                                "GROQ CREDENTIALS · SESSION OVERRIDE",
+                                elem_classes=["h3-card-heading"],
+                                visible=initial_is_groq,
+                            )
                             groq_api_key = gr.Textbox(
-                                label="Groq API key · optional, session only",
+                                label="Groq API key",
                                 type="password",
                                 value="",
                                 lines=1,
+                                placeholder="gsk_••••••••••••••••••••",
                                 visible=initial_is_groq,
+                                elem_id="groq-api-key",
                                 elem_classes=["h3-field"],
                             )
+                            with gr.Row(elem_classes=["h3-actions", "h3-groq-key-row"]):
+                                groq_key_toggle = gr.Button(
+                                    "Show key",
+                                    variant="secondary",
+                                    visible=initial_is_groq,
+                                    elem_id="groq-key-toggle",
+                                    elem_classes=["h3-secondary", "h3-groq-key-toggle"],
+                                )
+                                test_groq = gr.Button(
+                                    "Test connection",
+                                    variant="secondary",
+                                    visible=initial_is_groq,
+                                    elem_id="test-groq-connection",
+                                    elem_classes=["h3-secondary"],
+                                )
+                            gr.Markdown(
+                                "Leave blank to use `GROQ_API_KEY` from Kaggle Secrets or `.env`. A typed key is used only for this Gradio session/request and is never written to a production file.",
+                                elem_classes=["h3-muted-note"],
+                                visible=initial_is_groq,
+                            )
+                            groq_connection_status = gr.Markdown(
+                                "Credentials have not been tested. Use Test connection before generating a story.",
+                                visible=initial_is_groq,
+                                elem_classes=["h3-groq-status"],
+                            )
                             generate_groq = gr.Button(
-                                "Generate story with Groq",
+                                "Generate story draft with Groq",
                                 variant="primary",
                                 visible=initial_is_groq,
                                 elem_classes=["h3-primary"],
                             )
+
                     mode.change(
                         fn=_mode_visibility_ui,
                         inputs=[mode],
-                        outputs=[story, instruction, groq_api_key, generate_groq, production_json, mode_help],
+                        outputs=[
+                            story, instruction, groq_api_key, groq_key_toggle,
+                            test_groq, generate_groq, groq_connection_status,
+                            production_json, mode_help,
+                        ],
+                    )
+                    # Show/hide is a client-side presentation toggle only. The
+                    # credential value remains a password by default and is
+                    # never copied into browser storage or sent to JavaScript.
+                    groq_key_toggle.click(
+                        fn=None,
+                        inputs=None,
+                        outputs=None,
+                        js="""() => {
+                            const root = document.getElementById('groq-api-key');
+                            const control = root && root.querySelector('input, textarea');
+                            const buttonRoot = document.getElementById('groq-key-toggle');
+                            const button = buttonRoot && buttonRoot.querySelector('button');
+                            if (!control) return [];
+                            const currentlyHidden = control.type === 'password' || control.style.webkitTextSecurity === 'disc';
+                            if ('type' in control && control.tagName === 'INPUT') {
+                                control.type = currentlyHidden ? 'text' : 'password';
+                            } else {
+                                control.style.webkitTextSecurity = currentlyHidden ? 'none' : 'disc';
+                            }
+                            if (button) button.textContent = currentlyHidden ? 'Hide key' : 'Show key';
+                            return [];
+                        }""",
+                    )
+                    test_groq.click(
+                        fn=controller.test_groq_connection,
+                        inputs=[groq_api_key],
+                        outputs=[groq_connection_status],
+                        show_progress="minimal",
+                        api_visibility="private",
+                    )
+                    groq_api_key.change(
+                        fn=lambda _key: "Credentials changed. Test the connection again before generating a story.",
+                        inputs=[groq_api_key],
+                        outputs=[groq_connection_status],
+                        show_progress="hidden",
+                        api_visibility="private",
                     )
 
                     with gr.Row(elem_classes=["h3-main-actions", "h3-actions"]):
                         generate = gr.Button("Generate Storyboard · Convert & Validate", variant="primary", scale=3, elem_classes=["h3-primary"])
                         regenerate = gr.Button("Retry conversion", variant="secondary", scale=1, elem_classes=["h3-secondary"])
-                    gr.Markdown("The next step creates the canonical production plan. Review the storyboard before approving any H3 rendering.", elem_classes=["h3-muted-note"])
+                    gr.Markdown(
+                        "Conversion creates the canonical plan and 36-shot storyboard. Review it before approving H3 rendering.",
+                        elem_classes=["h3-muted-note"],
+                    )
+                    status = gr.Markdown("Ready when you are. Choose an input mode and build your production storyboard.", elem_classes=["h3-status"])
 
-                    with gr.Accordion("Open a saved production or resume a checkpoint", open=False, elem_classes=["h3-accordion"]):
+                    with gr.Accordion("Sessions & checkpoints · resume a saved production", open=False, elem_classes=["h3-accordion"]):
                         resume_id = gr.Textbox(
-                            label="Production ID",
-                            value="",
-                            placeholder="production_YYYYMMDD_…",
-                            lines=1,
+                            label="Production ID", value="", placeholder="production_YYYYMMDD_…", lines=1,
                             elem_classes=["h3-field"],
                         )
                         saved_draft = gr.Dropdown(
-                            choices=controller._draft_choices(),
-                            label="Saved storyboard",
-                            value=None,
-                            interactive=True,
-                            allow_custom_value=False,
-                            elem_classes=["h3-field"],
+                            choices=controller._draft_choices(), label="Saved storyboard", value=None,
+                            interactive=True, allow_custom_value=False, elem_classes=["h3-field"],
                         )
                         with gr.Row(elem_classes=["h3-actions"]):
-                            resume_button = gr.Button("Resume saved production", variant="secondary", elem_classes=["h3-secondary"])
-                            retry_finalization_button = gr.Button("Retry failed finalization", variant="secondary", elem_classes=["h3-secondary"])
-                            refresh = gr.Button("Refresh saved drafts", variant="secondary", elem_classes=["h3-secondary"])
+                            resume_button = gr.Button("Resume production", variant="secondary", elem_classes=["h3-secondary"])
+                            retry_finalization_button = gr.Button("Retry finalization", variant="secondary", elem_classes=["h3-secondary"])
+                            refresh = gr.Button("Refresh drafts", variant="secondary", elem_classes=["h3-secondary"])
                             preview = gr.Button("Preview selected", variant="secondary", elem_classes=["h3-secondary"])
-                            latest = gr.Button("Preview latest for mode", variant="secondary", elem_classes=["h3-secondary"])
+                            latest = gr.Button("Preview latest", variant="secondary", elem_classes=["h3-secondary"])
 
-                    status = gr.Markdown("Ready when you are. Choose an input mode and build your production storyboard.", elem_classes=["h3-status"])
-
-                    gr.Markdown("02 / STORYBOARD REVIEW", elem_classes=["h3-section-kicker"])
-                    gr.Markdown("Review the production plan", elem_classes=["h3-section-title"])
-                    gr.Markdown("Inspect the cast, scene progression and shot-level direction before rendering.", elem_classes=["h3-section-copy"])
+                with gr.Tab("02 · Storyboard", id="storyboard"):
+                    gr.Markdown("02 / STORYBOARD & DIRECTION", elem_classes=["h3-section-kicker"])
+                    gr.Markdown("Review the film before rendering.", elem_classes=["h3-section-title"])
+                    gr.Markdown("Inspect the character roster, scene progression and shot-level direction. All edits remain attached to the current production plan.", elem_classes=["h3-section-copy"])
                     with gr.Row(elem_classes=["h3-result-grid"]):
                         with gr.Column(scale=1, elem_classes=["h3-result-card"]):
                             gr.Markdown("CHARACTER ROSTER", elem_classes=["h3-card-heading"])
@@ -2011,8 +2157,8 @@ def build_app(
                     with gr.Accordion("Provider diagnostics", open=False, elem_classes=["h3-accordion"]):
                         provider_metrics_panel = gr.JSON(label="Run metrics and actionable findings")
 
-                    gr.Markdown("03 / SHOT INSPECTOR", elem_classes=["h3-section-kicker"])
-                    gr.Markdown("Inspect individual shots", elem_classes=["h3-section-title"])
+                    gr.Markdown("SHOT INSPECTOR", elem_classes=["h3-section-kicker"])
+                    gr.Markdown("Select a shot to inspect its direction.", elem_classes=["h3-section-title"])
                     with gr.Row(elem_classes=["h3-actions"]):
                         shot_selector = gr.Dropdown(label="Select a shot", choices=[], value=None, interactive=True, scale=4, elem_classes=["h3-field"])
                         shot_refresh = gr.Button("Load shot details", variant="secondary", scale=1, elem_classes=["h3-secondary"])
@@ -2026,13 +2172,13 @@ def build_app(
                             shot_visual_status = gr.Markdown()
                         with gr.Column(scale=1, elem_classes=["h3-result-card"]):
                             gr.Markdown("SHOT ACTIONS", elem_classes=["h3-card-heading"])
-                            gr.Markdown("Use the selected shot's duration and QA reason to prepare a focused retake.", elem_classes=["h3-muted-note"])
-                            shot_load_retake = gr.Button("Prepare retake from selected shot", variant="primary", elem_classes=["h3-primary"])
+                            gr.Markdown("Prepare a focused retake from this shot. The request appears in the Render stage.", elem_classes=["h3-muted-note"])
+                            shot_load_retake = gr.Button("Prepare selective retake", variant="primary", elem_classes=["h3-primary"])
 
-                with gr.Tab("Timeline & Preview", id="timeline"):
-                    gr.Markdown("TIMING & VISUAL REVIEW", elem_classes=["h3-section-kicker"])
-                    gr.Markdown("Timeline and live preview", elem_classes=["h3-section-title"])
-                    gr.Markdown("Adjust shot duration and continuity, then inspect the latest sampling preview and final film.", elem_classes=["h3-section-copy"])
+                with gr.Tab("03 · Timeline", id="timeline"):
+                    gr.Markdown("03 / EDITORIAL TIMELINE", elem_classes=["h3-section-kicker"])
+                    gr.Markdown("One sequence. Every shot accounted for.", elem_classes=["h3-section-title"])
+                    gr.Markdown("Review timing and continuity, then inspect the latest sampling preview. The table edits the saved production plan.", elem_classes=["h3-section-copy"])
                     with gr.Column(elem_classes=["h3-card"]):
                         gr.Markdown("TIMELINE EDITOR", elem_classes=["h3-card-heading"])
                         timeline_table = gr.Dataframe(
@@ -2048,31 +2194,35 @@ def build_app(
                     with gr.Row(elem_classes=["h3-result-grid"]):
                         with gr.Column(scale=1, elem_classes=["h3-card"]):
                             gr.Markdown("LIVE H3 SAMPLING", elem_classes=["h3-card-heading"])
-                            gr.Markdown("Optional live sampling preview. It does not replace the ComfyUI rendering backend.", elem_classes=["h3-muted-note"])
-                            live_preview = gr.Image(label="Current sampling preview", type="filepath", height=340, elem_classes=["h3-preview"])
+                            gr.Markdown("Optional current sampling preview. It does not replace the ComfyUI rendering backend.", elem_classes=["h3-muted-note"])
+                            live_preview = gr.Image(label="Current sampling preview", type="filepath", height=360, elem_classes=["h3-preview"])
                             live_preview_status = gr.Markdown()
                             refresh_live_preview = gr.Button("Refresh live preview", variant="secondary", elem_classes=["h3-secondary"])
                             live_preview_timer = gr.Timer(value=3.0, active=False)
                         with gr.Column(scale=1, elem_classes=["h3-card"]):
-                            gr.Markdown("FINAL FILM", elem_classes=["h3-card-heading"])
-                            gr.Markdown("The assembled video appears here after production rendering completes.", elem_classes=["h3-muted-note"])
-                            final_video = gr.Video(label="Final output", elem_classes=["h3-video"])
+                            gr.Markdown("SEQUENCE SUMMARY", elem_classes=["h3-card-heading"])
+                            gr.Markdown("The timeline is loaded from the saved production plan. Apply edits to persist the revised timing before rendering.", elem_classes=["h3-muted-note"])
 
-                with gr.Tab("Production", id="production"):
-                    gr.Markdown("RENDER OPERATIONS", elem_classes=["h3-section-kicker"])
-                    gr.Markdown("Production control room", elem_classes=["h3-section-title"])
-                    gr.Markdown("Check runtime readiness, manage focused retakes and approve the final H3 render.", elem_classes=["h3-section-copy"])
+                with gr.Tab("04 · Render", id="render"):
+                    gr.Markdown("04 / RENDER & DELIVERY", elem_classes=["h3-section-kicker"])
+                    gr.Markdown("Final film control room.", elem_classes=["h3-section-title"])
+                    gr.Markdown("Check runtime readiness, prepare selective retakes and approve the final H3 render.", elem_classes=["h3-section-copy"])
                     with gr.Row(elem_classes=["h3-result-grid"]):
-                        runtime_status_card = gr.Markdown("**Runtime**\n\nPress Check Runtime Health to inspect the configured environment.", elem_classes=["h3-card"])
-                        vlm_status_card = gr.Markdown(
-                            "**VLM**\n\nConfigured from `H3_VLM_ENABLED`, `H3_VLM_ENDPOINT` and `H3_VLM_MODEL`.",
-                            elem_classes=["h3-card"],
-                        )
+                        with gr.Column(scale=2, elem_classes=["h3-card"]):
+                            gr.Markdown("FILM MONITOR", elem_classes=["h3-card-heading"])
+                            final_video = gr.Video(label="Final output", elem_classes=["h3-video"])
+                        with gr.Column(scale=1, elem_classes=["h3-card"]):
+                            gr.Markdown("PRE-FLIGHT READINESS", elem_classes=["h3-card-heading"])
+                            runtime_status_card = gr.Markdown("**Runtime**\n\nPress Check Runtime Health to inspect the configured environment.", elem_classes=["h3-status"])
+                            vlm_status_card = gr.Markdown(
+                                "**VLM**\n\nConfigured from `H3_VLM_ENABLED`, `H3_VLM_ENDPOINT` and `H3_VLM_MODEL`.",
+                                elem_classes=["h3-status"],
+                            )
+                            runtime_check = gr.Button("Check runtime health", variant="secondary", elem_classes=["h3-secondary"])
                     with gr.Accordion("Runtime diagnostics", open=False, elem_classes=["h3-accordion"]):
                         runtime_json = gr.JSON()
                         runtime_status = gr.Markdown()
-                        runtime_check = gr.Button("Check runtime health", variant="secondary", elem_classes=["h3-secondary"])
-                    with gr.Accordion("Selective retake", open=False, elem_classes=["h3-accordion"]):
+                    with gr.Accordion("Selective retake workbench", open=False, elem_classes=["h3-accordion"]):
                         gr.Markdown("Mark only the defective time range. The retake manager persists the request so the renderer can replace that range and reassemble the shot.", elem_classes=["h3-muted-note"])
                         retake_shot_id = gr.Textbox(label="Shot ID", elem_classes=["h3-field"])
                         with gr.Row():
@@ -2091,9 +2241,18 @@ def build_app(
 
             generation_outputs = [status, characters, scenes, shots, result_status, final_video, session_plan_path, saved_draft, provider_metrics_panel]
 
-            generate_groq.click(fn=controller.generate_groq_story, inputs=[instruction, groq_api_key], outputs=[story])
-            generate.click(fn=generate_storyboard_ui, inputs=[story, mode, instruction, production_json, groq_api_key], outputs=generation_outputs)
-            regenerate.click(fn=regenerate_storyboard_ui, inputs=[story, mode, instruction, production_json, groq_api_key], outputs=generation_outputs)
+            generate_groq.click(
+                fn=controller.generate_groq_story, inputs=[instruction, groq_api_key], outputs=[story],
+                api_visibility="private",
+            )
+            generate.click(
+                fn=generate_storyboard_ui, inputs=[story, mode, instruction, production_json, groq_api_key],
+                outputs=generation_outputs, api_visibility="private",
+            )
+            regenerate.click(
+                fn=regenerate_storyboard_ui, inputs=[story, mode, instruction, production_json, groq_api_key],
+                outputs=generation_outputs, api_visibility="private",
+            )
             resume_button.click(fn=controller.resume_production, inputs=[resume_id], outputs=generation_outputs)
             retry_finalization_button.click(fn=controller.retry_finalization, inputs=[resume_id], outputs=generation_outputs)
             preview.click(fn=controller.preview_saved, inputs=[saved_draft], outputs=[status, characters, scenes, shots, result_status, final_video, session_plan_path])
@@ -2130,7 +2289,10 @@ def build_app(
                 except Exception as exc:
                     return "**Runtime:** 🔴 diagnostics failed", f"**VLM:** status unavailable — {exc}"
 
-            runtime_check.click(fn=runtime_card_ui, inputs=[groq_api_key], outputs=[runtime_status_card, vlm_status_card])
+            runtime_check.click(
+                fn=runtime_card_ui, inputs=[groq_api_key], outputs=[runtime_status_card, vlm_status_card],
+                api_visibility="private",
+            )
 
     return demo
 
