@@ -474,6 +474,25 @@ def _validate_runtime_configuration_contract(runtime: dict) -> None:
         raise RuntimeError("Director TP=2, GPU memory=0.82 (torch 2.15/cu132 start-up overhead), max_num_seqs=1 must be preserved.")
     if director.get("context") != 10240:
         raise RuntimeError("Local Qwen context ceiling must be preserved.")
+    conversion = dict(director.get("conversion", {}) or {})
+    overview_cap = int(conversion.get("overview_max_completion", 0) or 0)
+    shot_batch_cap = int(conversion.get("shot_batch_max_completion", 0) or 0)
+    if not (1200 <= overview_cap < int(director["context"])):
+        raise RuntimeError("Director overview completion cap must be a bounded positive value below the model context.")
+    if not (1200 <= shot_batch_cap < int(director["context"])):
+        raise RuntimeError("Director four-scene shot-batch completion cap must be a bounded positive value below the model context.")
+    if int((runtime.get("groq", {}).get("conversion", {}) or {}).get("max_completion_tokens", 0) or 0) < shot_batch_cap:
+        raise RuntimeError("Groq fallback conversion cap must be at least the configured shot-batch cap.")
+    storage = dict(runtime.get("storage", {}) or {})
+    cache_root = str(storage.get("runtime_cache_root", "") or "").strip()
+    if not cache_root or not Path(cache_root).is_absolute():
+        raise RuntimeError("storage.runtime_cache_root must be an absolute persistent runtime-cache path.")
+    for key in ("vllm_cache_root", "vllm_log_path", "vllm_lease_path", "vllm_env_dir"):
+        configured_path = str(director.get(key, "") or "").strip()
+        if not configured_path or not Path(configured_path).is_absolute():
+            raise RuntimeError(f"director.{key} must be an absolute path outside the disposable repository checkout.")
+        if str(Path(configured_path)).startswith(str(ROOT)):
+            raise RuntimeError(f"director.{key} must not be stored inside the disposable repository checkout.")
     production = dict(runtime.get("production", {}) or {})
     groq_story = dict(runtime.get("groq", {}) or {}).get("story_generation", {}) or {}
     if production.get("scene_count") != 12 or production.get("shots_per_scene") != 3:
@@ -492,19 +511,26 @@ def _validate_director_runtime_source() -> None:
         "--safetensors-load-strategy",
         "DIRECTOR_VLLM_VERSION",
         '"/version"',
-        "def _stage_to_local_scratch(",
-        "def _parallel_copy_file(",
         "def _resolve_safetensors_strategy(",
-        "def prestage_director_checkpoints(",
         "def prewarm_director_server(",
         "def available(self) -> bool:",
         "apply_chat_template(",
     ):
         if marker not in source:
             raise RuntimeError(f"Director runtime source is missing required vLLM Director contract: {marker}")
-    # Direct checkpoint loading is the default; local staging is explicit opt-in only.
-    if 'os.getenv("H3_DIRECTOR_STAGE_LOCAL", "auto")' not in source:
-        raise RuntimeError("Checkpoint staging must default to auto (stage once on network-backed Kaggle input; H3_DIRECTOR_STAGE_LOCAL=0 disables it).")
+    for forbidden in (
+        "_stage_to_local_scratch",
+        "_parallel_copy_file",
+        "prestage_director_checkpoints",
+        "H3_DIRECTOR_STAGE_LOCAL",
+        "/tmp/staged_models",
+    ):
+        if forbidden in source:
+            raise RuntimeError(f"Director runtime must use the inventory path directly; staging code remains: {forbidden}")
+    if "DIRECTOR_MODEL_PATH" not in source or "staging=disabled" not in source:
+        raise RuntimeError("Director runtime must load the exact configured model_paths.yaml path without staging.")
+    if '"weight_shards_identity"' not in source:
+        raise RuntimeError("Large immutable Kaggle weight shards must not be fully re-hashed for request-cache identity.")
 
 
 def _validate_single_pass_story_writer(runtime: dict) -> None:

@@ -12,7 +12,7 @@ if str(ROOT) not in sys.path:
 
 from planner.production_compiler import compile_production_plan
 from planner.production_schema import ProductionPlan, parse_production_json, production_json_schema
-from planner.story_director import StoryDirector
+from planner.story_director import DirectorDialogueDraft, DirectorSceneOverview, ShotDraft, StoryDirector
 
 
 def _assert(condition, message):
@@ -61,22 +61,71 @@ def _fixture():
             "scenes": scenes, "shots": shots}
 
 
+def _director_overview_fixture():
+    """Return the deliberately compact intermediate response expected from Qwen."""
+    base = _fixture()
+    characters = [{
+        "character_id": item["character_id"],
+        "name": item["name"],
+        "aliases": item["aliases"],
+        "role": item["role"],
+        "description": item["description"],
+        "personality": "determined",
+        "appearance_summary": "Short dark hair; weathered face.",
+        "clothing_summary": "Dark courier jacket.",
+        "distinctive_features": [],
+        "continuity_rules": [],
+    } for item in base["characters"]]
+    scenes = [{
+        "scene_id": item["scene_id"],
+        "scene_number": item["scene_number"],
+        "location": item["location"],
+        "time_of_day": item["time_of_day"],
+        "weather": "rain",
+        "description": item["description"],
+        "character_ids": item["character_ids"],
+        "continuity_notes": item["continuity_notes"],
+        "atmosphere": "rain on metal roofing",
+        "mood": item["mood"],
+        "environment_details": [],
+        "key_props": [],
+        "source_beats": [
+            f"Mara enters the depot in scene {item['scene_number']}.",
+            f"Mara crosses the depot marker in scene {item['scene_number']}.",
+        ],
+        "dialogue_quotes": [],
+    } for item in base["scenes"]]
+    return {"title": "Depot", "characters": characters, "scenes": scenes}
+
+
+def _director_shots_for_scenes(scene_ids):
+    base = _fixture()
+    selected = [shot for shot in base["shots"] if shot["scene_id"] in set(scene_ids)]
+    fields = (
+        "shot_id", "scene_id", "shot_number", "character_ids", "action_character_ids",
+        "action", "visual_prompt", "camera_shot", "camera_angle", "camera_movement",
+        "lens_and_depth_of_field", "lighting", "mood", "dialogue_events", "continuity_notes",
+    )
+    return [{key: shot[key] for key in fields} for shot in selected]
+
+
 class FakeDirectorBackend:
     def __init__(self):
         self.calls = []
         self.schemas = []
+        self.users = []
+        self.budgets = []
 
     def _chat_json(self, system, user, **kwargs):
         self.calls.append(kwargs.get("call_name", ""))
         self.schemas.append(kwargs.get("response_schema"))
+        self.users.append(user)
+        self.budgets.append(kwargs.get("max_completion"))
         payload = json.loads(user)
         if kwargs.get("call_name") == "story_director_overview":
-            fixture = _fixture()
-            return {"title": "Depot", "story": payload["story"],
-                    "characters": fixture["characters"], "scenes": fixture["scenes"]}
-        fixture = _fixture()
+            return _director_overview_fixture()
         requested = {scene["scene_id"] for scene in payload["scenes"]}
-        shots = [shot for shot in fixture["shots"] if shot["scene_id"] in requested]
+        shots = _director_shots_for_scenes(requested)
         return {"shots": shots}
 
 
@@ -159,6 +208,31 @@ def test_qwen_vllm_runtime_helpers_are_implemented():
             "character extraction schema must derive its identity fields from ProductionCharacter")
 
 
+def test_story_director_rejects_dialogue_not_grounded_in_source_quotes():
+    scene = DirectorSceneOverview(
+        scene_id="scene_001",
+        scene_number=1,
+        source_beats=["Mara reaches the gate."],
+        dialogue_quotes=["We have to leave before dawn."],
+    )
+    valid_shot = ShotDraft(
+        shot_id="scene_001_shot_001",
+        scene_id="scene_001",
+        shot_number=1,
+        dialogue_events=[DirectorDialogueDraft(speaker_id="char_001", text="We have to leave")],
+    )
+    StoryDirector._validate_dialogue_sources(valid_shot, scene)
+    invalid_shot = valid_shot.model_copy(update={
+        "dialogue_events": [DirectorDialogueDraft(speaker_id="char_001", text="Run, the guards are coming!")]
+    })
+    try:
+        StoryDirector._validate_dialogue_sources(invalid_shot, scene)
+    except ValueError as exc:
+        _assert("not copied from a supplied source quote" in str(exc), "dialogue source failure should be explicit")
+    else:
+        raise AssertionError("invented dialogue must be rejected")
+
+
 def test_qwen_conversion_uses_four_calls_and_no_repair_agent():
     backend = FakeDirectorBackend()
     plan = StoryDirector(backend=backend).convert_story("Mara crosses a storm-lit depot.")
@@ -170,6 +244,19 @@ def test_qwen_conversion_uses_four_calls_and_no_repair_agent():
             "conversion response schemas must be vLLM compatible")
     _assert(len(plan.scenes) == 12 and len(plan.shots) == 36,
             "conversion must maintain the canonical production topology")
+    overview_payload = json.loads(backend.users[0])
+    _assert(set(overview_payload) == {"story"}, "the original story must be supplied once to the structural overview call")
+    for index, raw_user in enumerate(backend.users[1:], 1):
+        batch_payload = json.loads(raw_user)
+        _assert("story" not in batch_payload, "shot batches must not repeat the complete original story")
+        _assert(len(batch_payload["scenes"]) == 4, "each shot call must be limited to four relevant scenes")
+        _assert(all(1 <= len(scene["source_beats"]) <= 3 for scene in batch_payload["scenes"]),
+                "each shot batch must preserve grounded source beats")
+    from planner.config import DIRECTOR_OVERVIEW_MAX_TOKENS, DIRECTOR_SHOT_BATCH_MAX_TOKENS
+    _assert(DIRECTOR_OVERVIEW_MAX_TOKENS == 6000 and DIRECTOR_SHOT_BATCH_MAX_TOKENS == 4200,
+            "overview and shot-batch completion caps must be configured independently")
+    _assert(backend.budgets == [6000, 4200, 4200, 4200],
+            "each Qwen stage must receive its own hard completion cap")
 
 
 def test_production_compiler_produces_runtime_plan():
@@ -314,7 +401,7 @@ def test_qwen_resolves_names_and_unions_scene_cast_and_unloads():
         def _chat_json(self, system, user, **kw):
             payload = json.loads(user)
             if kw["call_name"].endswith("overview"):
-                d = copy.deepcopy(base)
+                d = copy.deepcopy(_director_overview_fixture())
                 for sc in d["scenes"]:
                     sc["character_ids"] = ["Mara"]  # name instead of id
                 return {"title": "T", "characters": d["characters"], "scenes": d["scenes"]}
@@ -392,7 +479,23 @@ def test_groq_api_uses_current_token_parameter_and_scoped_schema_fallback():
     _assert(fallback_payload["response_format"] == {"type": "json_object"},
             "fallback must use JSON-object mode")
     _assert(fallback_payload["max_completion_tokens"] == GROQ_CONVERSION_MAX_COMPLETION_TOKENS,
-            "Groq conversion must use its own configured token budget")
+            "Groq conversion without an explicit stage cap must use its configured fallback budget")
+
+    # The shared StoryDirector supplies a different explicit cap for the overview
+    # and each shot batch. Groq must honor that value on both the primary schema
+    # request and the JSON-object fallback path.
+    with mock.patch("planner.groq_provider.requests.post", return_value=json_ok) as post:
+        provider._chat_json("system", "user", response_schema={"type": "object"}, max_completion=3210)
+    _assert(post.call_args.kwargs["json"]["max_completion_tokens"] == 3210,
+            "Groq StoryDirector conversion must honor the per-stage completion cap")
+
+    with mock.patch(
+        "planner.groq_provider.requests.post", side_effect=[schema_unsupported, json_ok]
+    ) as post:
+        provider._chat_json("system", "user", response_schema={"type": "object"}, max_completion=2345)
+    _assert(post.call_count == 2, "unsupported schema should make exactly one JSON-object fallback")
+    _assert(post.call_args.kwargs["json"]["max_completion_tokens"] == 2345,
+            "Groq JSON-object fallback must preserve the explicit stage completion cap")
 
     unrelated_bad_request = SimpleNamespace(
         status_code=400,
@@ -421,6 +524,7 @@ def main():
              test_qwen_client_availability_property,
              test_qwen_vllm_runtime_helpers_are_implemented,
              test_qwen_conversion_uses_four_calls_and_no_repair_agent,
+             test_story_director_rejects_dialogue_not_grounded_in_source_quotes,
              test_production_compiler_produces_runtime_plan,
              test_runtime_contracts_accept_action_subset_and_remote_dialogue,
              test_imported_json_is_normalized_and_environment_shots_stay_empty,
