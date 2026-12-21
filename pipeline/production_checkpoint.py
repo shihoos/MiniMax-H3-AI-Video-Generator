@@ -12,6 +12,8 @@ from pathlib import Path
 from typing import Any, Iterator
 from contextlib import contextmanager
 
+import yaml
+
 try:
     import fcntl  # type: ignore
 except ImportError:  # pragma: no cover - Windows fallback
@@ -150,63 +152,249 @@ class ProductionCheckpoint:
                     shot.pop(key, None)
         return cls.digest_object(normalized)
 
+    RENDER_FINGERPRINT_VERSION = 3
+
+    # Only code that can affect the compiled plan, reference binding, H3 shot
+    # execution, QA/retake decisions or final media assembly belongs here.
+    # Provider implementations and broad planner/config modules are deliberately
+    # excluded: editing Groq or Qwen story-generation settings must not invalidate
+    # a saved production whose canonical plan is already persisted.
     PRODUCTION_FINGERPRINT_FILES = (
         "planner/entity_resolver.py",
-        "planner/config.py",
-        "planner/settings.py",
         "planner/production_schema.py",
         "planner/production_compiler.py",
-        "configs/runtime_versions.yaml",
+        "schemas/__init__.py",
+        "schemas/character.py",
+        "schemas/scene.py",
+        "schemas/shot.py",
+        "schemas/dialogue.py",
+        "schemas/parser.py",
         "pipeline/production_orchestrator.py",
+        "pipeline/production_checkpoint.py",
+        "pipeline/dialogue_duration.py",
         "pipeline/dialogue_timeline.py",
         "pipeline/continuity_ledger.py",
         "pipeline/context_ir.py",
-        "execution/h3_workflow_builder.py",
+        "pipeline/seed_lineage.py",
+        "pipeline/storyboard_reference_builder.py",
+        "pipeline/storyboard_cache.py",
+        "pipeline/reference_manager.py",
+        "pipeline/identity_continuity.py",
+        "pipeline/identity_anchor_store.py",
+        "pipeline/h3_scene_continuity.py",
+        "pipeline/quality_gate.py",
+        "pipeline/visual_feedback.py",
+        "pipeline/visual_state_observer.py",
+        "pipeline/retake_manager.py",
+        "pipeline/vram_profile.py",
+        "pipeline/vlm_analyzer.py",
+        "pipeline/production_manifest.py",
+        "pipeline/timeline.py",
         "execution/production_runner.py",
         "execution/shot_executor.py",
         "execution/retake_executor.py",
         "execution/assembly_manager.py",
         "execution/h3_runtime.py",
+        "execution/h3_workflow_builder.py",
         "execution/h3_upscaled_workflow_builder.py",
         "execution/execution_policy.py",
-        "pipeline/seed_lineage.py",
+        "execution/comfy_client.py",
+        "execution/media_process.py",
+        "scheduler/gpu_scheduler.py",
+    )
+
+    PRODUCTION_FINGERPRINT_GLOBS = (
         "workflows/**/*.json",
-        "schemas/character.py",
-        "schemas/scene.py",
-        "schemas/shot.py",
-        "schemas/dialogue.py",
+    )
+
+    RENDER_RUNTIME_CONFIG_SECTIONS = (
+        "comfyui",
+        "cuda_runtime",
+        "generation",
+        "upscale",
+        "delivery",
+        "production",
+        "runtime",
+        "features",
+        "assembly",
+        "storage",
+        "pytorch",
+        "sage_attention",
+        "h3_optimization",
     )
 
     @classmethod
     def production_fingerprint(cls, project_root: Path) -> str:
-        """Stable provider-independent production fingerprint."""
+        """Hash render-affecting source, workflows and effective runtime settings.
+
+        Provider story-generation code/configuration is recorded separately in
+        provider_fingerprint and does not invalidate already-rendered shots.
+        """
         root = Path(project_root).resolve()
-        entries: list[str] = []
-        for pattern in cls.PRODUCTION_FINGERPRINT_FILES:
-            if any(ch in pattern for ch in "*?["):
-                entries.extend(
-                    path.relative_to(root).as_posix()
-                    for path in sorted(root.glob(pattern))
-                    if path.is_file()
-                )
-            else:
-                entries.append(pattern)
+        entries = set(cls.PRODUCTION_FINGERPRINT_FILES)
+        for pattern in cls.PRODUCTION_FINGERPRINT_GLOBS:
+            entries.update(
+                path.relative_to(root).as_posix()
+                for path in sorted(root.glob(pattern))
+                if path.is_file()
+            )
+        missing = sorted(name for name in entries if not (root / name).is_file())
+        if missing:
+            raise FileNotFoundError(
+                "Render fingerprint cannot be computed because required source files are missing: "
+                + ", ".join(missing)
+            )
+
         material = "".join(
-            f"{name}:{cls.digest_file(root / name)}\n" for name in entries
+            f"{name}:{cls.digest_file(root / name)}\n"
+            for name in sorted(entries)
         )
+
+        runtime_path = root / "configs" / "runtime_versions.yaml"
+        runtime: dict[str, Any] = {}
+        if runtime_path.is_file():
+            loaded = yaml.safe_load(runtime_path.read_text(encoding="utf-8"))
+            if not isinstance(loaded, dict):
+                raise RuntimeError("configs/runtime_versions.yaml must contain a mapping.")
+            runtime = loaded
+        selected_runtime = {
+            key: runtime.get(key)
+            for key in cls.RENDER_RUNTIME_CONFIG_SECTIONS
+            if key in runtime
+        }
+
+        inventory_path = root / "configs" / "model_inventory.yaml"
+        inventory: dict[str, Any] = {}
+        if inventory_path.is_file():
+            loaded = yaml.safe_load(inventory_path.read_text(encoding="utf-8"))
+            if isinstance(loaded, dict):
+                # Keep the H3 rendering models/policy only. The optional Qwen
+                # Director model is plan-generation provenance, not an H3 render dependency.
+                inventory = {
+                    "models": loaded.get("models", {}),
+                    "policy": loaded.get("policy", {}),
+                }
+        custom_nodes_path = root / "configs" / "custom_nodes.yaml"
+        custom_nodes: dict[str, Any] = {}
+        if custom_nodes_path.is_file():
+            loaded = yaml.safe_load(custom_nodes_path.read_text(encoding="utf-8"))
+            if isinstance(loaded, dict):
+                custom_nodes = loaded
+
         from planner.config import (
-            DIRECTOR_STORY_SCENES,
+            DELIVERY_FPS,
+            DELIVERY_HEIGHT,
+            DELIVERY_WIDTH,
             DIRECTOR_SHOTS_PER_SCENE,
+            DIRECTOR_STORY_SCENES,
+            H3_ASSEMBLY_AUDIO_BITRATE,
+            H3_ASSEMBLY_AUDIO_CODEC,
+            H3_ASSEMBLY_CRF,
+            H3_ASSEMBLY_PRESET,
+            H3_ASSEMBLY_VIDEO_CODEC,
+            H3_COMFY_CPU_VAE_POLICY,
+            H3_COMFY_LOWVRAM,
+            H3_CONTEXT_IR_VERSION,
             H3_FPS,
             H3_FRAMES_PER_SHOT,
+            H3_HEIGHT,
+            H3_MAX_REFERENCE_AUDIO,
+            H3_MAX_REFERENCE_IMAGES,
+            H3_MAX_REFERENCE_VIDEOS,
+            H3_QA_ENABLED,
+            H3_REF_IMAGE_SIZE,
+            H3_STEPS,
+            H3_VLM_ENABLED,
+            H3_VLM_QA_REQUIRED,
+            H3_VLM_REFERENCE_ANALYSIS,
+            H3_VLM_VISUAL_QA,
+            H3_WIDTH,
+            TURBO_STEPS,
+            UPSCALE_HEIGHT,
+            UPSCALE_WIDTH,
         )
         effective_settings = {
             "scene_count": DIRECTOR_STORY_SCENES,
             "shots_per_scene": DIRECTOR_SHOTS_PER_SCENE,
-            "fps": H3_FPS,
-            "frames_per_shot": H3_FRAMES_PER_SHOT,
+            "generation": {
+                "width": H3_WIDTH,
+                "height": H3_HEIGHT,
+                "fps": H3_FPS,
+                "frames_per_shot": H3_FRAMES_PER_SHOT,
+                "normal_steps": H3_STEPS,
+                "turbo_steps": TURBO_STEPS,
+                "ref_image_size": H3_REF_IMAGE_SIZE,
+            },
+            "upscale": {"width": UPSCALE_WIDTH, "height": UPSCALE_HEIGHT},
+            "delivery": {
+                "width": DELIVERY_WIDTH,
+                "height": DELIVERY_HEIGHT,
+                "fps": DELIVERY_FPS,
+            },
+            "assembly": {
+                "video_codec": H3_ASSEMBLY_VIDEO_CODEC,
+                "preset": H3_ASSEMBLY_PRESET,
+                "crf": H3_ASSEMBLY_CRF,
+                "audio_codec": H3_ASSEMBLY_AUDIO_CODEC,
+                "audio_bitrate": H3_ASSEMBLY_AUDIO_BITRATE,
+            },
+            "runtime": {
+                "lowvram": H3_COMFY_LOWVRAM,
+                "cpu_vae": H3_COMFY_CPU_VAE_POLICY,
+            },
+            "features": {
+                "context_ir_version": H3_CONTEXT_IR_VERSION,
+                "qa_enabled": H3_QA_ENABLED,
+                "vlm_enabled": H3_VLM_ENABLED,
+                "vlm_reference_analysis": H3_VLM_REFERENCE_ANALYSIS,
+                "vlm_visual_qa": H3_VLM_VISUAL_QA,
+                "vlm_qa_required": H3_VLM_QA_REQUIRED,
+            },
+            "max_references": {
+                "images": H3_MAX_REFERENCE_IMAGES,
+                "videos": H3_MAX_REFERENCE_VIDEOS,
+                "audio": H3_MAX_REFERENCE_AUDIO,
+            },
         }
-        material += "runtime-settings:" + repr(sorted(effective_settings.items())) + "\n"
+        relevant_env_names = (
+            "H3_COMFY_LOWVRAM",
+            "H3_COMFY_CPU_VAE",
+            "H3_UPSCALE_WIDTH",
+            "H3_UPSCALE_HEIGHT",
+            "H3_FFMPEG_VIDEO_CODEC",
+            "H3_FFMPEG_PRESET",
+            "H3_FFMPEG_CRF",
+            "H3_FFMPEG_AUDIO_CODEC",
+            "H3_FFMPEG_AUDIO_BITRATE",
+            "H3_CONTEXT_IR_VERSION",
+            "H3_VLM_ENABLED",
+            "H3_QA_ENABLED",
+            "H3_VLM_REFERENCE_ANALYSIS",
+            "H3_VLM_VISUAL_QA",
+            "H3_VLM_QA_REQUIRED",
+            "H3_VLM_MODEL",
+            "H3_VLM_TIMEOUT",
+            "H3_VLM_TIMEOUT_SECONDS",
+        )
+        effective_env = {
+            name: os.getenv(name)
+            for name in relevant_env_names
+            if os.getenv(name) is not None
+        }
+        # The endpoint can contain deployment details. Hash it so it affects
+        # compatibility without persisting the raw URL or any embedded credential.
+        endpoint = os.getenv("H3_VLM_ENDPOINT", "").strip()
+        if endpoint:
+            effective_env["H3_VLM_ENDPOINT_SHA256"] = hashlib.sha256(endpoint.encode("utf-8")).hexdigest()
+
+        material += "render-config:" + cls.digest_object({
+            "runtime_versions": selected_runtime,
+            "h3_model_inventory": inventory,
+            "custom_nodes": custom_nodes,
+            "effective_settings": effective_settings,
+            "effective_environment": effective_env,
+            "fingerprint_version": cls.RENDER_FINGERPRINT_VERSION,
+        }) + "\n"
         return cls.digest_text(material)
 
 
