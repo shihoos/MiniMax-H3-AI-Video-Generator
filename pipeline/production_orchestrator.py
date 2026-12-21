@@ -1360,8 +1360,8 @@ class ProductionOrchestrator:
             plan["provider_runtime_version"] = ""
             plan["provider_model_fingerprint_source"] = ""
             if plan["provider"] == "groq":
-                from planner.settings import get_groq_settings
-                plan["provider_model"] = str(get_groq_settings().groq_model or "")
+                from planner.config import GROQ_MODEL
+                plan["provider_model"] = GROQ_MODEL
                 plan["provider_runtime_version"] = "groq-chat-completions"
                 plan["provider_model_fingerprint_source"] = "provider_model_id"
             elif plan["provider"] == "local_qwen":
