@@ -249,7 +249,7 @@ def _finalize(data, mode="imported_json"):
     from pipeline.runtime_diagnostics import RuntimeDiagnostics
     temp = tempfile.TemporaryDirectory(prefix="h3_story_mode_test_")
     root = Path(temp.name)
-    for directory in ("configs", "planner", "pipeline", "execution", "schemas"):
+    for directory in ("configs", "planner", "pipeline", "execution", "schemas", "scheduler", "workflows"):
         shutil.copytree(
             ROOT / directory,
             root / directory,
