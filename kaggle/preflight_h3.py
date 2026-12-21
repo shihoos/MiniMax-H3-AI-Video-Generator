@@ -275,8 +275,10 @@ def check_director() -> None:
     if not version or not venv_python.is_file() or not pyvenv_cfg.is_file():
         raise RuntimeError("Pinned isolated vLLM environment is missing; run bootstrap first.")
     pyvenv_text = pyvenv_cfg.read_text(encoding="utf-8", errors="replace").lower()
-    if not re.search(r"(?m)^\s*include-system-site-packages\s*=\s*false\s*$", pyvenv_text):
-        raise RuntimeError("Director venv must set include-system-site-packages=false.")
+    if director.get("system_site_packages") is not True:
+        raise RuntimeError("runtime_versions.yaml director.system_site_packages must be true.")
+    if not re.search(r"(?m)^\s*include-system-site-packages\s*=\s*true\s*$", pyvenv_text):
+        raise RuntimeError("Director venv must share the project site-packages Torch stack.")
     pytorch = runtime.get("pytorch", {}) or {}
     torch_version = str(director.get("vllm_torch_version", "") or "").strip()
     cuda_tag = str(director.get("vllm_cuda", "") or "").strip().lower()
@@ -301,6 +303,7 @@ def check_director() -> None:
         raise RuntimeError("Kaggle runtime must use Python 3.12 for the pinned vLLM environment.")
     probe = (
         "import importlib, importlib.metadata as md, inspect, pathlib, sys, vllm, torch, transformers, tokenizers; "
+        f"assert not pathlib.Path(torch.__file__).resolve().is_relative_to(pathlib.Path({str(env_dir.resolve())!r}).resolve()), 'Director installed a duplicate Torch'; "
         "from transformers import Qwen3Config; "
         "from vllm.model_executor.models.qwen3 import Qwen3ForCausalLM; "
         "from vllm.config.load import LoadConfig; "
