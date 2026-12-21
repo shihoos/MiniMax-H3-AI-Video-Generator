@@ -1365,8 +1365,8 @@ class ProductionOrchestrator:
                 plan["provider_runtime_version"] = "groq-chat-completions"
                 plan["provider_model_fingerprint_source"] = "provider_model_id"
             elif plan["provider"] == "local_qwen":
-                from planner.config import RUNTIME
-                configured_path = str((RUNTIME.get("director", {}) or {}).get("model_path", ""))
+                from planner.config import DIRECTOR_MODEL_PATH
+                configured_path = str(DIRECTOR_MODEL_PATH)
                 try:
                     from planner.qwen_director_runtime import last_qwen_model_identity
                     identity = last_qwen_model_identity()

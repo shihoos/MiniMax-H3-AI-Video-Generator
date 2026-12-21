@@ -263,7 +263,7 @@ class ProductionCheckpoint:
             if key in runtime
         }
 
-        inventory_path = root / "configs" / "model_inventory.yaml"
+        inventory_path = root / "configs" / "model_paths.yaml"
         inventory: dict[str, Any] = {}
         if inventory_path.is_file():
             loaded = yaml.safe_load(inventory_path.read_text(encoding="utf-8"))

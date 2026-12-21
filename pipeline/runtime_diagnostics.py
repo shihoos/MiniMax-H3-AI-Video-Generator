@@ -10,7 +10,10 @@ from pathlib import Path
 from typing import Any
 
 from pipeline.vram_profile import resolve_vram_profile
-from planner.config import RUNTIME, GROQ_MODEL, groq_public_config, vlm_public_config
+from planner.config import (
+    RUNTIME, DIRECTOR_MODEL_CONFIG, DIRECTOR_MODEL_PATH, GROQ_MODEL,
+    groq_public_config, vlm_public_config,
+)
 
 
 class RuntimeDiagnostics:
@@ -167,11 +170,11 @@ class RuntimeDiagnostics:
             "yaml": self._version("yaml"),
             "websocket_client": self._version("websocket"),
             "director_backend": str((RUNTIME.get("director", {}) or {}).get("backend", "")),
-            "director_model_path": str((RUNTIME.get("director", {}) or {}).get("model_path", "")),
+            "director_model_path": str(DIRECTOR_MODEL_PATH),
             "providers": {
                 "local_qwen": {
                     "backend": str((RUNTIME.get("director", {}) or {}).get("backend", "")),
-                    "configured": bool((RUNTIME.get("director", {}) or {}).get("model_path")),
+                    "configured": bool(DIRECTOR_MODEL_CONFIG.get("path")),
                 },
                 "groq": self._groq_status(),
             },

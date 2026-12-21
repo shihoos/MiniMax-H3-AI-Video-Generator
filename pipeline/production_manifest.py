@@ -47,7 +47,7 @@ class ProductionManifest:
 
     def default_model_manifest(self) -> dict[str, Any]:
         """Return authoritative model provenance from the repository inventories."""
-        inventory_path = self.project_root / "configs" / "model_inventory.yaml"
+        inventory_path = self.project_root / "configs" / "model_paths.yaml"
         runtime_path = self.project_root / "configs" / "runtime_versions.yaml"
         inventory: dict[str, Any] = {}
         runtime: dict[str, Any] = {}
@@ -66,12 +66,6 @@ class ProductionManifest:
         # inventory remains authoritative regardless of the input provider.
         director = dict(inventory.get("director_model", {}) or {})
         runtime_director = dict(runtime.get("director", {}) or {})
-        if runtime_director.get("model_path"):
-            director["path"] = str(runtime_director["model_path"])
-        if runtime_director.get("backend"):
-            director["runtime"] = str(runtime_director["backend"])
-        if runtime_director.get("format"):
-            director["format"] = str(runtime_director["format"])
         if runtime_director.get("vllm_version"):
             director["runtime_version"] = str(runtime_director["vllm_version"])
         return {
@@ -108,7 +102,7 @@ class ProductionManifest:
         production_models = model_manifest.get("production")
         director_model = model_manifest.get("local_qwen") or {}
         if not isinstance(production_models, dict) or not production_models:
-            raise RuntimeError("Production model provenance is missing the production model inventory.")
+            raise RuntimeError("Production model provenance is missing the production model paths.")
         if not isinstance(director_model, dict):
             director_model = {}
 
