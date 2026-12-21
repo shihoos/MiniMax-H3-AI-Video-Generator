@@ -22,9 +22,7 @@ from urllib.parse import urlsplit, urlunsplit
 import requests
 
 from planner.config import (
-    DIRECTOR_KAGGLE_INPUT_ROOT,
     DIRECTOR_MAX_TOKENS,
-    DIRECTOR_MODEL_ENV,
     DIRECTOR_MODEL_PATH,
     DIRECTOR_TEMPERATURE,
     DIRECTOR_TOP_P,
@@ -1519,58 +1517,23 @@ class QwenDirectorRuntimeMixin:
 
     @staticmethod
     def _find_model() -> Path:
-        """Resolve and validate a complete sharded AWQ checkpoint from its index."""
-        explicit = os.getenv(DIRECTOR_MODEL_ENV, "").strip()
-        candidates: list[Path] = []
-        if explicit:
-            candidates.append(Path(explicit).expanduser())
-        candidates.append(Path(DIRECTOR_MODEL_PATH))
-        if DIRECTOR_KAGGLE_INPUT_ROOT.is_dir():
-            try:
-                candidates.extend(
-                    path
-                    for path in DIRECTOR_KAGGLE_INPUT_ROOT.rglob(Path(DIRECTOR_MODEL_PATH).name)
-                    if path.is_dir()
+        """Validate the exact checkpoint directory declared in model_paths.yaml."""
+        path = Path(DIRECTOR_MODEL_PATH).expanduser().resolve()
+        if not path.is_dir():
+            raise FileNotFoundError(
+                "The Director checkpoint directory configured in "
+                f"configs/model_paths.yaml does not exist: {path}. "
+                "No alternate-path search or environment override is performed."
+            )
+
+        for required in ("config.json", "model.safetensors.index.json", "tokenizer.json"):
+            if not (path / required).is_file():
+                raise FileNotFoundError(
+                    f"Configured Qwen3-14B-AWQ checkpoint is incomplete at {path}: missing {required}."
                 )
-            except OSError:
-                pass
 
-        unique: list[Path] = []
-        seen: set[str] = set()
-        for candidate in candidates:
-            try:
-                resolved = Path(candidate).expanduser().resolve()
-            except OSError:
-                resolved = Path(candidate).expanduser()
-            key = str(resolved)
-            if key not in seen:
-                seen.add(key)
-                unique.append(resolved)
-
-        failures: list[str] = []
-        for path in unique:
-            if not path.is_dir():
-                continue
-            try:
-                for required in ("config.json", "model.safetensors.index.json", "tokenizer.json"):
-                    if not (path / required).is_file():
-                        raise FileNotFoundError(f"missing {required}")
-                shards = QwenDirectorRuntimeMixin._checkpoint_shard_paths(path)
-                if not shards:
-                    raise FileNotFoundError("index does not reference any safetensors shards")
-                return path
-            except (OSError, RuntimeError) as exc:
-                failures.append(f"{path}: {exc}")
-
-        detail = "\n".join(failures)
-        raise FileNotFoundError(
-            "Qwen3-14B-AWQ Director checkpoint was not found as a complete indexed safetensors model.\n"
-            f"Expected directory: {DIRECTOR_MODEL_PATH}\n"
-            "Required files: config.json, model.safetensors.index.json, tokenizer.json, "
-            "and every shard referenced by weight_map.\n"
-            f"Candidate errors: {detail or 'no candidate directory exists'}\n"
-            f"Attach the Kaggle qwen3-14b-awq dataset or set {DIRECTOR_MODEL_ENV} to its directory."
-        )
+        QwenDirectorRuntimeMixin._checkpoint_shard_paths(path)
+        return path
 
     @classmethod
     def _resolve_safetensors_strategy(cls, qwen_path: Path) -> str:

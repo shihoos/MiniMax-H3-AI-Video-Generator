@@ -183,22 +183,16 @@ H3_LATENT_UPSCALER_2D = (
 )
 H3_UPSCALE_SHARPNESS = 1
 
-DIRECTOR_MODEL_ENV = "H3_DIRECTOR_MODEL_PATH"
 DIRECTOR_ENABLED_ENV = "H3_DIRECTOR_ENABLED"
 
-_configured_director_path = os.getenv(
-    DIRECTOR_MODEL_ENV,
-    str(DIRECTOR_MODEL_CONFIG.get("path", "")).strip(),
-).strip()
-
+_configured_director_path = str(DIRECTOR_MODEL_CONFIG.get("path", "")).strip()
 if not _configured_director_path:
-    raise RuntimeError(
-        "model_paths.yaml director_model.path is empty."
-    )
+    raise RuntimeError("model_paths.yaml director_model.path is empty.")
 
-DIRECTOR_MODEL_PATH = Path(
-    _configured_director_path
-).expanduser().resolve()
+DIRECTOR_MODEL_PATH = Path(_configured_director_path).expanduser()
+if not DIRECTOR_MODEL_PATH.is_absolute():
+    raise RuntimeError("model_paths.yaml director_model.path must be an absolute path.")
+DIRECTOR_MODEL_PATH = DIRECTOR_MODEL_PATH.resolve()
 
 # Kept as compatibility aliases for existing diagnostics; the Director runtime
 # now loads a sharded AWQ checkpoint directory rather than a GGUF file.
@@ -481,17 +475,6 @@ STORAGE_KEEP_CONCAT_FILE = _resolve_bool_env(
 
 # Prompt-compaction limits are production behavior, so they are also owned by
 # runtime_versions.yaml instead of environment defaults in this module.
-
-
-_configured_input_root = os.getenv("H3_INPUT_ROOT", "").strip()
-if _configured_input_root:
-    DIRECTOR_KAGGLE_INPUT_ROOT = Path(_configured_input_root).expanduser().resolve()
-elif Path("/kaggle/input").is_dir():
-    DIRECTOR_KAGGLE_INPUT_ROOT = Path("/kaggle/input").resolve()
-else:
-    DIRECTOR_KAGGLE_INPUT_ROOT = (
-        Path(__file__).resolve().parents[1] / "input"
-    ).resolve()
 
 
 def director_enabled() -> bool:
