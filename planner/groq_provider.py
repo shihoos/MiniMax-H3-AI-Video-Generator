@@ -9,7 +9,25 @@ import requests
 
 from planner.production_schema import ProductionPlan
 from planner.settings import get_groq_settings
-from planner.config import GROQ_STORY_MAX_TOKENS, GROQ_STORY_TEMPERATURE, STORY_MIN_WORDS, STORY_TARGET_WORDS
+from planner.config import (
+    GROQ_CONVERSION_MAX_COMPLETION_TOKENS,
+    GROQ_CONVERSION_TEMPERATURE,
+    GROQ_STORY_MAX_TOKENS,
+    GROQ_STORY_TEMPERATURE,
+    STORY_MIN_WORDS,
+    STORY_TARGET_WORDS,
+)
+
+
+class GroqAPIError(RuntimeError):
+    """HTTP error returned by the Groq API, retaining safe classification data."""
+
+    def __init__(self, status_code: int, response_text: str) -> None:
+        self.status_code = int(status_code)
+        self.response_text = str(response_text or "")
+        super().__init__(
+            f"Groq request failed with HTTP {self.status_code}: {self.response_text[:2000]}"
+        )
 
 
 class GroqProvider:
@@ -39,14 +57,14 @@ class GroqProvider:
         return bool(self.api_key and self.model and self.base_url)
 
     def _post(self, messages: list[dict[str, str]], *, response_format: dict[str, Any] | None = None,
-              max_tokens: int = 4096, temperature: float = 0.7) -> str:
+              max_completion_tokens: int = 4096, temperature: float = 0.7) -> str:
         if not self.available:
             raise RuntimeError(self.configuration_warning or "Groq is not configured.")
         payload: dict[str, Any] = {
             "model": self.model,
             "messages": messages,
             "temperature": float(temperature),
-            "max_tokens": int(max_tokens),
+            "max_completion_tokens": int(max_completion_tokens),
         }
         if response_format is not None:
             payload["response_format"] = response_format
@@ -67,9 +85,7 @@ class GroqProvider:
         if response.status_code == 429:
             raise RuntimeError("Groq rate limit reached; wait and retry. No automatic story repair loop is used.")
         if response.status_code >= 400:
-            raise RuntimeError(
-                f"Groq request failed with HTTP {response.status_code}: {response.text[:2000]}"
-            )
+            raise GroqAPIError(response.status_code, response.text)
         try:
             data = response.json()
             choice = data["choices"][0]
@@ -85,6 +101,14 @@ class GroqProvider:
         except (ValueError, KeyError, IndexError, TypeError) as exc:
             raise RuntimeError("Groq returned an unexpected completion response.") from exc
 
+    def check_connection(self) -> str:
+        """Make one small authenticated chat request to verify key/model access."""
+        return self._post(
+            [{"role": "user", "content": "Reply with the text GROQ_API_OK."}],
+            max_completion_tokens=128,
+            temperature=0.0,
+        ).strip()
+
     def generate_story(
         self,
         instruction: str,
@@ -93,6 +117,10 @@ class GroqProvider:
         min_words: int = STORY_MIN_WORDS,
         progress_callback: Callable[[str, str], None] | None = None,
     ) -> str:
+        if not str(instruction or "").strip():
+            raise ValueError("A non-empty Groq story instruction is required.")
+        if not str(instruction or "").strip():
+            raise ValueError("A non-empty Groq story instruction is required.")
         if not str(instruction or "").strip():
             raise ValueError("A non-empty Groq story instruction is required.")
         if callable(progress_callback):
@@ -105,7 +133,7 @@ class GroqProvider:
         )
         text = self._post(
             [{"role": "system", "content": system}, {"role": "user", "content": str(instruction)}],
-            max_tokens=int(GROQ_STORY_MAX_TOKENS),
+            max_completion_tokens=int(GROQ_STORY_MAX_TOKENS),
             temperature=float(GROQ_STORY_TEMPERATURE),
         ).strip()
         if len(re.findall(r"\S+", text)) < int(min_words):
@@ -139,7 +167,7 @@ class GroqProvider:
                 "type": "json_schema",
                 "json_schema": {
                     "name": "production_plan",
-                    "strict": True,
+                    "strict": False,
                     "schema": response_schema,
                 },
             }
@@ -147,23 +175,47 @@ class GroqProvider:
             content = self._post(
                 messages,
                 response_format=response_format,
-                max_tokens=int(max_completion),
-                temperature=float(kwargs.get("temperature", 0.2)),
+                # Groq owns its conversion budget and sampling config. The
+                # StoryDirector also serves local Qwen, so its Qwen budget must
+                # not leak into Groq requests.
+                max_completion_tokens=int(GROQ_CONVERSION_MAX_COMPLETION_TOKENS),
+                temperature=float(GROQ_CONVERSION_TEMPERATURE),
             ).strip()
-        except RuntimeError as exc:
-            error_text = str(exc).lower()
-            schema_unsupported = response_format.get("type") == "json_schema" and "http 400" in error_text and any(
-                token in error_text
-                for token in ("json_schema", "response_format", "structured output", "unsupported schema", "schema is not supported")
+        except GroqAPIError as exc:
+            # Fall back only when the API explicitly reports that this model
+            # does not support JSON Schema. Invalid schemas and unrelated 400s
+            # must remain visible instead of being hidden by JSON-object mode.
+            error_text = exc.response_text.lower()
+            mentions_schema = any(
+                marker in error_text
+                for marker in (
+                    "json_schema",
+                    "json schema",
+                    "response_format",
+                    "structured output",
+                )
             )
-            if not schema_unsupported:
+            says_unsupported = any(
+                marker in error_text
+                for marker in (
+                    "not supported",
+                    "unsupported",
+                    "does not support",
+                    "not available for this model",
+                )
+            )
+            if (
+                response_format.get("type") != "json_schema"
+                or exc.status_code != 400
+                or not (mentions_schema and says_unsupported)
+            ):
                 raise
             response_format = {"type": "json_object"}
             content = self._post(
                 messages,
                 response_format=response_format,
-                max_tokens=int(max_completion),
-                temperature=float(kwargs.get("temperature", 0.2)),
+                max_completion_tokens=int(GROQ_CONVERSION_MAX_COMPLETION_TOKENS),
+                temperature=float(GROQ_CONVERSION_TEMPERATURE),
             ).strip()
         content = re.sub(r"^```(?:json)?\s*", "", content, flags=re.IGNORECASE)
         content = re.sub(r"\s*```$", "", content).strip()

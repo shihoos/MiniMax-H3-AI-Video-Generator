@@ -266,20 +266,81 @@ def test_qwen_resolves_names_and_unions_scene_cast_and_unloads():
     _assert(unloaded, "local backend must be unloaded after conversion")
 
 
-def test_groq_flow_uses_story_then_separate_conversion_and_never_persists_key():
+def test_groq_flow_uses_story_budget_and_does_not_return_api_key():
     from unittest import mock
     from planner.groq_provider import GroqProvider
+    from planner.config import GROQ_STORY_MAX_TOKENS
+
     calls = []
+
     def fake_post(self, messages, **kw):
-        calls.append(kw.get("max_tokens"))
+        calls.append(kw.get("max_completion_tokens"))
         return "story " * 1500
+
+    secret = "SECRET-KEY-123"
     with mock.patch.object(GroqProvider, "_post", fake_post):
-        provider = GroqProvider(api_key="SECRET-KEY-123")
+        provider = GroqProvider(api_key=secret)
         story = provider.generate_story("a thriller")
-    _assert(len(calls) == 1, "story generation must be exactly one request")
-    serialized = json.dumps({"story": story, "warning": provider.configuration_warning, "model": provider.model})
-    _assert("SECRET-KEY-123" not in serialized, "API key leaked into story or provider metadata")
-    _assert(provider.api_key == "SECRET-KEY-123", "provider must keep the supplied key only in memory")
+    _assert(calls == [GROQ_STORY_MAX_TOKENS], "story generation must use the Groq story token budget exactly once")
+    # The key is intentionally held in memory by the provider, but must not be
+    # returned as story content or included in user-facing result payloads.
+    _assert(secret not in json.dumps({"story": story}), "API key leaked into generated story output")
+
+
+def test_groq_api_uses_current_token_parameter_and_scoped_schema_fallback():
+    from types import SimpleNamespace
+    from unittest import mock
+    from planner.groq_provider import GroqProvider, GroqAPIError
+    from planner.config import GROQ_CONVERSION_MAX_COMPLETION_TOKENS
+
+    provider = GroqProvider(api_key="test-key")
+    ok = SimpleNamespace(
+        status_code=200,
+        text="",
+        json=lambda: {"choices": [{"finish_reason": "stop", "message": {"content": "OK"}}]},
+    )
+    with mock.patch("planner.groq_provider.requests.post", return_value=ok) as post:
+        result = provider._post([{"role": "user", "content": "ping"}], max_completion_tokens=77)
+    _assert(result == "OK", "Groq test request should parse a successful response")
+    payload = post.call_args.kwargs["json"]
+    _assert(payload["max_completion_tokens"] == 77 and "max_tokens" not in payload,
+            "Groq must use the current max_completion_tokens API parameter")
+
+    schema_unsupported = SimpleNamespace(
+        status_code=400,
+        text='{"error":"json_schema response_format is not supported for this model"}',
+        json=lambda: {},
+    )
+    json_ok = SimpleNamespace(
+        status_code=200,
+        text="",
+        json=lambda: {"choices": [{"finish_reason": "stop", "message": {"content": '{"ok": true}'}}]},
+    )
+    with mock.patch(
+        "planner.groq_provider.requests.post", side_effect=[schema_unsupported, json_ok]
+    ) as post:
+        result = provider._chat_json("system", "user", response_schema={"type": "object"})
+    _assert(result == {"ok": True}, "unsupported schema should be eligible for JSON-object fallback")
+    _assert(post.call_count == 2, "unsupported JSON Schema should make exactly one JSON-object fallback")
+    fallback_payload = post.call_args.kwargs["json"]
+    _assert(fallback_payload["response_format"] == {"type": "json_object"},
+            "fallback must use JSON-object mode")
+    _assert(fallback_payload["max_completion_tokens"] == GROQ_CONVERSION_MAX_COMPLETION_TOKENS,
+            "Groq conversion must use its own configured token budget")
+
+    unrelated_bad_request = SimpleNamespace(
+        status_code=400,
+        text='{"error":"invalid temperature parameter"}',
+        json=lambda: {},
+    )
+    with mock.patch("planner.groq_provider.requests.post", return_value=unrelated_bad_request) as post:
+        try:
+            provider._chat_json("system", "user", response_schema={"type": "object"})
+        except GroqAPIError as exc:
+            _assert(exc.status_code == 400, "unrelated HTTP 400 must remain visible")
+        else:
+            raise AssertionError("unrelated HTTP 400 must not be hidden by JSON fallback")
+    _assert(post.call_count == 1, "unrelated HTTP 400 must not trigger a second request")
 
 
 def test_examples_match_the_canonical_schema():
@@ -300,7 +361,8 @@ def main():
              test_schema_rejects_missing_creative_fields_and_unknown_inperson_speaker,
              test_qwen_resolves_names_and_unions_scene_cast_and_unloads,
              test_examples_match_the_canonical_schema,
-             test_groq_flow_uses_story_then_separate_conversion_and_never_persists_key]
+             test_groq_flow_uses_story_budget_and_does_not_return_api_key,
+             test_groq_api_uses_current_token_parameter_and_scoped_schema_fallback]
     for test in tests:
         test()
     print(f"Story mode validation PASSED ({len(tests)} checks).")

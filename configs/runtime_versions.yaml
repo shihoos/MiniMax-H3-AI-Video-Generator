@@ -37,6 +37,9 @@ groq:
     minimum_words: 1400
     max_tokens: 5000
     temperature: 0.75
+  conversion:
+    max_completion_tokens: 5400
+    temperature: 0.2
 director:
   model_path: /kaggle/input/qwen3-14b-awq
   format: safetensors-awq

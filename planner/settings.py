@@ -39,8 +39,14 @@ class GroqStoryModel(RuntimeSectionModel):
     max_tokens: int = Field(default=5000, ge=1)
 
 
+class GroqConversionModel(RuntimeSectionModel):
+    max_completion_tokens: int = Field(default=5400, ge=1)
+    temperature: float = Field(default=0.2, ge=0.0, le=2.0)
+
+
 class GroqConfigModel(RuntimeSectionModel):
     story_generation: GroqStoryModel = Field(default_factory=GroqStoryModel)
+    conversion: GroqConversionModel = Field(default_factory=GroqConversionModel)
 
 
 class DirectorConfigModel(RuntimeSectionModel):
@@ -164,7 +170,7 @@ class VLMSettings(BaseEnvSettings):
 
 class GroqSettings(BaseEnvSettings):
     groq_api_key: SecretStr | None = None
-    groq_model: str = "llama-3.3-70b-versatile"
+    groq_model: str = "openai/gpt-oss-120b"
     groq_base_url: str = "https://api.groq.com/openai/v1"
     groq_timeout: float = Field(default=120.0, ge=5.0)
 
@@ -181,7 +187,9 @@ class GroqSettings(BaseEnvSettings):
         return {
             "available": self.available,
             "model_configured": bool(self.groq_model.strip()),
-            "api_key_configured": self.groq_api_key is not None,
+            "api_key_configured": bool(
+                self.groq_api_key and self.groq_api_key.get_secret_value().strip()
+            ),
         }
 
 

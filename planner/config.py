@@ -152,6 +152,7 @@ DIRECTOR_TOP_P = float(RUNTIME["director"]["top_p"])
 _production = dict(RUNTIME.get("production", {}) or {})
 _groq_config = dict(RUNTIME.get("groq", {}) or {})
 _groq_story = dict(_groq_config.get("story_generation", {}) or {})
+_groq_conversion = dict(_groq_config.get("conversion", {}) or {})
 _conversion = dict(RUNTIME.get("director", {}).get("conversion", {}) or {})
 
 # Fixed production topology and the Groq-only story-length contract. User-supplied
@@ -162,6 +163,10 @@ STORY_TARGET_WORDS = int(_groq_story.get("target_words", 1920))
 STORY_MIN_WORDS = int(_groq_story.get("minimum_words", 1400))
 GROQ_STORY_MAX_TOKENS = int(_groq_story.get("max_tokens", 5000))
 GROQ_STORY_TEMPERATURE = float(_groq_story.get("temperature", 0.75))
+GROQ_CONVERSION_MAX_COMPLETION_TOKENS = int(
+    _groq_conversion.get("max_completion_tokens", 5400)
+)
+GROQ_CONVERSION_TEMPERATURE = float(_groq_conversion.get("temperature", 0.2))
 
 # Local Qwen conversion budgets/sampling. These are inference settings, not a
 # second story-writing workflow.
@@ -374,6 +379,10 @@ STORAGE_KEEP_CONCAT_FILE = _resolve_bool_env(
 )
 
 # Story topology and length constants are defined above from runtime_versions.yaml.
+
+# Prompt-compaction limits are production behavior, so they are also owned by
+# runtime_versions.yaml instead of environment defaults in this module.
+
 
 _configured_input_root = os.getenv("H3_INPUT_ROOT", "").strip()
 if _configured_input_root:

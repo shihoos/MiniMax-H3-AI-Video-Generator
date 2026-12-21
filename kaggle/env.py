@@ -71,14 +71,26 @@ def load_project_env(
     root = Path(project_root).expanduser() if project_root is not None else PROJECT_ROOT
     target = Path(env_file) if env_file is not None else root / ".env"
     parsed = parse_env_file(target)
-    if "GROQ_API_KEY" not in os.environ and "GROQ_API_KEY" not in parsed:
+    process_key = str(os.environ.get("GROQ_API_KEY", "") or "").strip()
+    file_key = str(parsed.get("GROQ_API_KEY", "") or "").strip()
+
+    # Precedence: non-empty process environment > non-empty project .env >
+    # Kaggle Secret. An unrelated .env setting must never suppress Secret lookup.
+    if process_key:
+        pass
+    elif file_key:
+        # An empty process variable should not mask a usable .env value.
+        os.environ["GROQ_API_KEY"] = file_key
+    else:
         try:
             from kaggle_secrets import UserSecretsClient  # type: ignore
             secret = UserSecretsClient().get_secret("GROQ_API_KEY")
-            if secret:
-                os.environ["GROQ_API_KEY"] = str(secret)
-                parsed["GROQ_API_KEY"] = str(secret)
+            if secret and str(secret).strip():
+                os.environ["GROQ_API_KEY"] = str(secret).strip()
+                parsed["GROQ_API_KEY"] = str(secret).strip()
         except Exception:
+            # Local environments do not have Kaggle Secrets; .env/process env
+            # remains the supported configuration path there.
             pass
     if not parsed:
         return {}
