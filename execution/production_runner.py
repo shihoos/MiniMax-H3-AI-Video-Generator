@@ -190,6 +190,22 @@ class ProductionRunner:
                     f"checkpoint={existing_hash} supplied={plan_hash}"
                 )
             expected_fingerprint = self._checkpoint_store().production_fingerprint(self.project_root)
+            stored_version = checkpoint.get("render_fingerprint_version")
+            if stored_version is None:
+                raise RuntimeError(
+                    "This checkpoint predates render-fingerprint versioning. "
+                    "Its completed shots cannot be safely reused; start a new production or explicitly migrate it."
+                )
+            try:
+                stored_version = int(stored_version)
+            except (TypeError, ValueError) as exc:
+                raise RuntimeError("Checkpoint render-fingerprint version is invalid; refusing unsafe resume.") from exc
+            if stored_version != ProductionCheckpoint.RENDER_FINGERPRINT_VERSION:
+                raise RuntimeError(
+                    "Checkpoint render-fingerprint version is incompatible with this renderer: "
+                    f"checkpoint={stored_version}, current={ProductionCheckpoint.RENDER_FINGERPRINT_VERSION}. "
+                    "Refusing to reuse completed shots."
+                )
             stored_fingerprint = str(checkpoint.get("production_fingerprint", "") or "").strip()
             if not stored_fingerprint:
                 raise RuntimeError(
