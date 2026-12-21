@@ -58,10 +58,6 @@ jobs:
         run: |
           python -m pip check
 
-      - name: Validate workflow YAML
-        run: |
-          python scripts/validate_workflow_yaml.py
-
       - name: Verify required dependencies
         run: |
           python - <<'PY'
@@ -103,22 +99,34 @@ jobs:
       - name: Pyright typed contract modules
         run: pyright
 
-      - name: Reference path wiring
-        run: |
-          python scripts/validate_reference_wiring.py
-
-      - name: Simplified story modes
-        run: python scripts/validate_story_modes.py
-
-      - name: Media / retake contracts
-        run: python scripts/validate_media_contracts.py
-
-      - name: Project validator
+      - name: Run every repository validator
         env:
           H3_DIRECTOR_ENABLED: "0"
           H3_GRADIO_SHARE: "0"
         run: |
-          python scripts/validate_project.py
+          python - <<'PY'
+          from pathlib import Path
+          import subprocess
+          import sys
+
+          validator_dir = Path("scripts")
+          validators = sorted(
+              path for path in validator_dir.rglob("validate_*.py")
+              if path.is_file() and "__pycache__" not in path.parts
+          )
+          if not validators:
+              raise SystemExit("No scripts/validate_*.py validators were found.")
+
+          print(f"Discovered {len(validators)} repository validators:", flush=True)
+          for validator in validators:
+              print(f"\n===== {validator.as_posix()} =====", flush=True)
+              subprocess.run(
+                  [sys.executable, str(validator)],
+                  check=True,
+              )
+
+          print(f"\nAll {len(validators)} discovered validators passed.", flush=True)
+          PY
 
       - name: H3 semantic workflow topology
         run: |
@@ -204,42 +212,6 @@ jobs:
 
           print("H3 semantic workflow topology PASSED.")
           PY
-
-      - name: Runtime install contract
-        env:
-          H3_DIRECTOR_ENABLED: "0"
-          H3_GRADIO_SHARE: "0"
-        run: |
-          python scripts/validate_runtime_contract.py
-
-      - name: Production continuity validation
-        env:
-          H3_DIRECTOR_ENABLED: "0"
-          H3_GRADIO_SHARE: "0"
-        run: |
-          test -f scripts/validate_production_continuity.py
-          python scripts/validate_production_continuity.py
-
-      - name: Production scale validation
-        env:
-          H3_DIRECTOR_ENABLED: "0"
-          H3_GRADIO_SHARE: "0"
-        run: |
-          python scripts/validate_production_scale.py
-
-      - name: Enhancement validation
-        env:
-          H3_DIRECTOR_ENABLED: "0"
-          H3_GRADIO_SHARE: "0"
-        run: |
-          python scripts/validate_enhancements.py
-
-      - name: Plan persistence race regression
-        env:
-          H3_DIRECTOR_ENABLED: "0"
-          H3_GRADIO_SHARE: "0"
-        run: |
-          python scripts/validate_plan_persistence.py
 
       - name: Planner smoke tests
         env:
