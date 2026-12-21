@@ -39,7 +39,7 @@ else:
 MODEL_MANIFEST = (
     ROOT
     / "configs"
-    / "model_inventory.yaml"
+    / "model_paths.yaml"
 )
 NODE_MANIFEST = (
     ROOT
@@ -1338,7 +1338,7 @@ def verify_inventory() -> None:
         ]
         if q4:
             raise RuntimeError(
-                "Q4/GGUF production models are forbidden by model_inventory.yaml policy:\n"
+                "Q4/GGUF production models are forbidden by model_paths.yaml policy:\n"
                 + "\n".join(f"{d}/{f}" for d, f in sorted(q4))
             )
     if not allow_additional_qwen:
@@ -1356,7 +1356,7 @@ def verify_inventory() -> None:
         }
         if unexpected_qwen:
             raise RuntimeError(
-                "Additional Qwen production models are forbidden by model_inventory.yaml policy:\n"
+                "Additional Qwen production models are forbidden by model_paths.yaml policy:\n"
                 + "\n".join(f"{d}/{f}" for d, f in sorted(unexpected_qwen))
             )
 
@@ -1852,16 +1852,18 @@ def _resolve_director_checkpoint(configured: str) -> Path:
     """Resolve the logical Qwen path against direct and nested Kaggle mounts."""
     configured_value = str(configured or "").strip()
     if not configured_value:
-        raise FileNotFoundError("runtime_versions.yaml director.model_path is empty.")
+        raise FileNotFoundError("model_paths.yaml director_model.path is empty.")
     configured_path = Path(configured_value).expanduser()
-    required = (
-        "config.json",
-        "model.safetensors.index.json",
-        "model-00001-of-00002.safetensors",
-        "model-00002-of-00002.safetensors",
-        "tokenizer.json",
-    )
+    model_config = dict(load_yaml(MODEL_MANIFEST).get("director_model", {}) or {})
+    checkpoint = dict(model_config.get("checkpoint", {}) or {})
+    index_name = str(checkpoint.get("index_file", "model.safetensors.index.json"))
+    required = tuple(str(name) for name in checkpoint.get("required_files", ("config.json", "tokenizer.json"))) + (index_name,)
+    dataset = dict(model_config.get("dataset", {}) or {})
+    owner = str(dataset.get("owner", "") or "").strip()
+    slug = str(dataset.get("slug", "") or "").strip()
     candidates = [configured_path, KAGGLE_INPUT / configured_path.name]
+    if owner and slug:
+        candidates.append(KAGGLE_INPUT / "datasets" / owner / slug)
     if KAGGLE_INPUT.is_dir():
         try:
             candidates.extend(
@@ -1878,11 +1880,21 @@ def _resolve_director_checkpoint(configured: str) -> Path:
         if str(resolved) in seen or not resolved.is_dir():
             continue
         seen.add(str(resolved))
-        if all((resolved / name).is_file() for name in required):
+        if not all((resolved / name).is_file() for name in required):
+            continue
+        try:
+            index_data = json.loads((resolved / index_name).read_text(encoding="utf-8"))
+            weight_map = index_data.get("weight_map", {})
+            shards = sorted({str(name) for name in weight_map.values()})
+        except (OSError, ValueError, TypeError) as exc:
+            raise FileNotFoundError(f"Invalid checkpoint index {resolved / index_name}: {exc}") from exc
+        if not shards:
+            continue
+        if all((resolved / shard).is_file() for shard in shards):
             return resolved
     raise FileNotFoundError(
         f"Complete Qwen3-14B-AWQ checkpoint was not found at {configured_path} "
-        f"or under {KAGGLE_INPUT}. Required files: {', '.join(required)}."
+        f"or under {KAGGLE_INPUT}. Required files: {', '.join(required)} and all index-referenced shards."
     )
 
 
@@ -1894,13 +1906,14 @@ def install_director_runtime(
     inventory_policy = dict(inventory.get("policy", {}) or {})
     if inventory_policy.get("allow_director_qwen") is not True:
         raise RuntimeError(
-            "model_inventory.yaml policy.allow_director_qwen must be true for the locked Director runtime."
+            "model_paths.yaml policy.allow_director_qwen must be true for the locked Director runtime."
         )
     director = runtime.get("director", {}) or {}
-    if str(director.get("backend", "") or "").strip().lower() != "vllm":
-        raise RuntimeError("runtime_versions.yaml director.backend must be 'vllm'.")
+    model_config = dict(inventory.get("director_model", {}) or {})
+    if str(model_config.get("runtime", "") or "").strip().lower() != "vllm":
+        raise RuntimeError("model_paths.yaml director_model.runtime must be 'vllm'.")
     configured_model_path = os.getenv("H3_DIRECTOR_MODEL_PATH", "").strip() or str(
-        director.get("model_path", "") or ""
+        model_config.get("path", "") or ""
     ).strip()
     model_path = _resolve_director_checkpoint(configured_model_path)
     vllm_version = str(director.get("vllm_version", "") or "").strip()
@@ -3956,7 +3969,7 @@ def main():
         _timed_call("ensure_kaggle_startup_wrapt", ensure_kaggle_startup_wrapt, runtime)
         director_config = dict(runtime.get("director", {}) or {})
         configured_model_path = os.getenv("H3_DIRECTOR_MODEL_PATH", "").strip() or str(
-            director_config.get("model_path", "") or ""
+            (load_yaml(MODEL_MANIFEST).get("director_model", {}) or {}).get("path", "") or ""
         ).strip()
         install_qwen_value = os.getenv("H3_INSTALL_LOCAL_QWEN", "1").strip().lower()
         if install_qwen_value in {"0", "false", "no", "off"}:
