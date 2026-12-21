@@ -110,6 +110,8 @@ jobs:
       - name: Simplified story modes
         run: python scripts/validate_story_modes.py
 
+      - name: Qwen runtime lifecycle and checkpoint contracts
+        run: python scripts/validate_qwen_runtime_lifecycle.py
 
       - name: Media / retake contracts
         run: python scripts/validate_media_contracts.py
