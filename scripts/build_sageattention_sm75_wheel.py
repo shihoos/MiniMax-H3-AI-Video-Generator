@@ -84,7 +84,7 @@ def main() -> None:
     install_dir = bootstrap.CUSTOM / str(sage.get("directory", "SageAttention-T4"))
     install_dir.parent.mkdir(parents=True, exist_ok=True)
     if not install_dir.exists():
-        _run(["git", "clone", repository, str(install_dir)])
+        _run(["git", "clone", "--filter=blob:none", "--no-checkout", repository, str(install_dir)])
     bootstrap._ensure_git_revision(install_dir, revision)
     _run(["git", "-C", str(install_dir), "reset", "--hard", revision])
     actual_revision = subprocess.check_output(
@@ -144,7 +144,9 @@ def main() -> None:
 
     # Exercise the exact production prebuilt-wheel path and both physical T4s;
     # a wheel is not considered complete until the normal runtime verifier passes.
-    os.environ["H3_SAGEATTENTION_WHEEL_DIR"] = str(output_dir)
+    sage_runtime = dict(runtime.get("sage_attention", {}) or {})
+    sage_runtime["prebuilt_wheel_dir"] = str(output_dir)
+    runtime["sage_attention"] = sage_runtime
     bootstrap.install_sageattention_sm75(runtime)
     print("[SAGE WHEEL] build and production verification PASSED", flush=True)
     print(f"[SAGE WHEEL] artifact directory: {output_dir}", flush=True)
