@@ -28,7 +28,7 @@ REQUIRED_FILES = [
     # --------------------------------------------------------
 
     "configs/runtime_versions.yaml",
-    "configs/model_inventory.yaml",
+    "configs/model_paths.yaml",
     "configs/custom_nodes.yaml",
 
     # --------------------------------------------------------
@@ -1252,7 +1252,7 @@ def validate_model_inventory() -> None:
                 )
 
     print(
-        "PASS executable model inventory"
+        "PASS executable model paths"
     )
 
 
@@ -1260,79 +1260,58 @@ def validate_director_runtime_manifest() -> None:
     import yaml
 
     runtime_path = ROOT / "configs" / "runtime_versions.yaml"
-    inventory_path = ROOT / "configs" / "model_inventory.yaml"
+    inventory_path = ROOT / "configs" / "model_paths.yaml"
 
-    runtime = yaml.safe_load(
-        runtime_path.read_text(encoding="utf-8")
-    )
-    director = runtime.get("director", {}) or {}
-
-    require(
-        director.get("backend") == "vllm",
-        "Director backend must be vllm.",
-    )
-    require(
-        str(director.get("model_path", "")).strip()
-        == "/kaggle/input/qwen3-14b-awq",
-        "Director model_path must target the locked Qwen3-14B-AWQ Kaggle dataset.",
-    )
-    require(
-        int(director.get("tensor_parallel_size", 0)) == 2,
-        "Director tensor_parallel_size must be 2.",
-    )
-    require(
-        float(director.get("gpu_memory_utilization", 0.0)) > 0.0,
-        "Director gpu_memory_utilization must be positive.",
-    )
-
-    inventory = yaml.safe_load(
-        inventory_path.read_text(encoding="utf-8")
-    )
-    policy = inventory.get("policy", {}) or {}
-    director_inventory = inventory.get("director_model", {}) or {}
+    runtime = yaml.safe_load(runtime_path.read_text(encoding="utf-8"))
+    inventory = yaml.safe_load(inventory_path.read_text(encoding="utf-8"))
+    director_runtime = dict(runtime.get("director", {}) or {})
+    director_inventory = dict(inventory.get("director_model", {}) or {})
+    policy = dict(inventory.get("policy", {}) or {})
 
     require(
         policy.get("allow_director_qwen") is True,
-        "model_inventory must explicitly allow the Director Qwen runtime.",
+        "model_paths.yaml must explicitly allow the Director Qwen runtime.",
     )
     require(
         director_inventory.get("runtime") == "vllm",
-        "model_inventory director runtime must be vllm.",
+        "model_paths.yaml director_model.runtime must be vllm.",
     )
     require(
         director_inventory.get("format") == "safetensors-awq",
-        "model_inventory director format must be safetensors-awq.",
+        "model_paths.yaml director_model.format must be safetensors-awq.",
     )
     require(
-        str(director_inventory.get("path", "")).strip() == str(director.get("model_path", "")).strip(),
-        "model_inventory Director path must match runtime_versions.yaml.",
+        str(director_inventory.get("path", "")).strip() == "/kaggle/input/qwen3-14b-awq",
+        "model_paths.yaml must identify the logical Qwen3-14B-AWQ Kaggle dataset path.",
+    )
+    require(
+        str((director_inventory.get("dataset", {}) or {}).get("owner", "")).strip()
+        and str((director_inventory.get("dataset", {}) or {}).get("slug", "")).strip(),
+        "model_paths.yaml must declare the Kaggle dataset owner and slug.",
+    )
+    require(
+        int(director_runtime.get("tensor_parallel_size", 0)) == 2,
+        "Director tensor_parallel_size must be 2 in runtime_versions.yaml.",
+    )
+    require(
+        float(director_runtime.get("gpu_memory_utilization", 0.0)) > 0.0,
+        "Director gpu_memory_utilization must be positive in runtime_versions.yaml.",
     )
 
     model_env = os.getenv("H3_DIRECTOR_MODEL_PATH", "").strip()
-    model_path = (
-        Path(model_env).expanduser().resolve()
-        if model_env
-        else Path(str(director.get("model_path", "")))
-    )
-
+    model_path = Path(model_env).expanduser().resolve() if model_env else Path(str(director_inventory["path"]))
+    checkpoint = dict(director_inventory.get("checkpoint", {}) or {})
+    index_name = str(checkpoint.get("index_file", "model.safetensors.index.json"))
+    required = tuple(checkpoint.get("required_files", ("config.json", "tokenizer.json"))) + (index_name,)
     if model_path.is_dir():
-        required = (
-            "config.json",
-            "model.safetensors.index.json",
-            "model-00001-of-00002.safetensors",
-            "model-00002-of-00002.safetensors",
-            "tokenizer.json",
-        )
-        missing = [
-            name
-            for name in required
-            if not (model_path / name).is_file()
-        ]
-        require(
-            not missing,
-            "Qwen3-14B-AWQ checkpoint is incomplete: "
-            + ", ".join(missing),
-        )
+        missing = [name for name in required if not (model_path / name).is_file()]
+        require(not missing, "Qwen3-14B-AWQ checkpoint is incomplete: " + ", ".join(missing))
+        if not missing:
+            import json as _json
+            index = _json.loads((model_path / index_name).read_text(encoding="utf-8"))
+            shards = sorted({str(name) for name in (index.get("weight_map", {}) or {}).values()})
+            require(bool(shards), "Qwen checkpoint index must reference safetensors shards.")
+            require(all((model_path / name).is_file() for name in shards), "Qwen checkpoint has missing index-referenced shards.")
 
     print("PASS Director vLLM/AWQ runtime manifest")
 

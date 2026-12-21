@@ -271,8 +271,10 @@ def main() -> None:
     runtime = (ROOT / "configs" / "runtime_versions.yaml").read_text(encoding="utf-8")
     runtime_config = yaml.safe_load(runtime)
     director_runtime = runtime_config["director"]
-    assert director_runtime["backend"] == "vllm"
-    assert director_runtime["model_path"] == "/kaggle/input/qwen3-14b-awq"
+    model_paths = yaml.safe_load((ROOT / "configs" / "model_paths.yaml").read_text(encoding="utf-8"))
+    director_model = model_paths["director_model"]
+    assert director_model["runtime"] == "vllm"
+    assert director_model["path"] == "/kaggle/input/qwen3-14b-awq"
     assert int(director_runtime["tensor_parallel_size"]) == 2
     assert float(director_runtime["gpu_memory_utilization"]) > 0
     assert "director_critic" not in runtime

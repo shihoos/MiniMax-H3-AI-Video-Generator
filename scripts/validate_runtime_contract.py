@@ -401,7 +401,7 @@ def _validate_model_policy_contract(model_inventory: dict) -> None:
     for key, value in expected.items():
         if policy.get(key) is not value:
             raise RuntimeError(
-                f"model_inventory.yaml policy.{key} must be {value!r}."
+                f"model_paths.yaml policy.{key} must be {value!r}."
             )
 
 
@@ -629,7 +629,7 @@ def _validate_kaggle_layout_planner_contract() -> None:
 def main() -> int:
     runtime_path = ROOT / "configs" / "runtime_versions.yaml"
     manifest_path = ROOT / "configs" / "custom_nodes.yaml"
-    model_path = ROOT / "configs" / "model_inventory.yaml"
+    model_path = ROOT / "configs" / "model_paths.yaml"
 
     for path in (runtime_path, manifest_path, model_path):
         if not path.is_file():
@@ -651,10 +651,14 @@ def main() -> int:
     _validate_bootstrap_restore_after_gpu_toggle()
     _validate_kaggle_layout_planner_contract()
     director = dict(runtime.get("director", {}) or {})
-    if str(director.get("backend", "") or "").strip().lower() != "vllm":
-        raise RuntimeError("Director backend must be vllm.")
-    if not str(director.get("model_path", "") or "").strip():
-        raise RuntimeError("Director model_path is required in runtime_versions.yaml.")
+    model_paths = yaml.safe_load((ROOT / "configs" / "model_paths.yaml").read_text(encoding="utf-8"))
+    director_model = dict(model_paths.get("director_model", {}) or {})
+    if str(director_model.get("runtime", "") or "").strip().lower() != "vllm":
+        raise RuntimeError("model_paths.yaml director_model.runtime must be vllm.")
+    if not str(director_model.get("path", "") or "").strip():
+        raise RuntimeError("model_paths.yaml director_model.path is required.")
+    if any(key in director for key in ("model_path", "backend", "format")):
+        raise RuntimeError("runtime_versions.yaml must not duplicate model asset path/backend/format metadata.")
     if not str(director.get("vllm_version", "") or "").strip():
         raise RuntimeError("Director vllm_version is required in runtime_versions.yaml.")
     if int(director.get("tensor_parallel_size", 0) or 0) <= 0:
