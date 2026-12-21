@@ -93,6 +93,28 @@ def test_production_schema_is_shared_and_provider_compatible():
     _assert(parsed.title == "Depot", "pasted production JSON must parse through the same schema")
 
 
+def test_qwen_client_availability_property():
+    from tempfile import TemporaryDirectory
+    from unittest import mock
+    from planner import qwen_director_runtime
+    from planner.qwen_director_runtime import LocalQwenClient
+
+    # Bypass __init__: this test must not resolve/download a checkpoint or start vLLM.
+    client = object.__new__(LocalQwenClient)
+    with TemporaryDirectory(prefix="h3_qwen_available_") as model_dir:
+        client._model_path = Path(model_dir)
+        with mock.patch.object(qwen_director_runtime, "director_enabled", return_value=True):
+            _assert(client.available, "enabled Qwen with an existing checkpoint directory must be available")
+        with mock.patch.object(qwen_director_runtime, "director_enabled", return_value=False):
+            _assert(not client.available, "disabled local Qwen must not be available")
+        client._model_path = Path(model_dir) / "missing-checkpoint"
+        with mock.patch.object(qwen_director_runtime, "director_enabled", return_value=True):
+            _assert(not client.available, "missing checkpoint directory must not be available")
+    client._model_path = None
+    with mock.patch.object(qwen_director_runtime, "director_enabled", return_value=True):
+        _assert(not client.available, "an unset checkpoint path must not be available")
+
+
 def test_qwen_conversion_uses_four_calls_and_no_repair_agent():
     backend = FakeDirectorBackend()
     plan = StoryDirector(backend=backend).convert_story("Mara crosses a storm-lit depot.")
@@ -352,6 +374,7 @@ def test_examples_match_the_canonical_schema():
 
 def main():
     tests = [test_production_schema_is_shared_and_provider_compatible,
+             test_qwen_client_availability_property,
              test_qwen_conversion_uses_four_calls_and_no_repair_agent,
              test_production_compiler_produces_runtime_plan,
              test_runtime_contracts_accept_action_subset_and_remote_dialogue,

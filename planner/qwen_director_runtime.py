@@ -2673,6 +2673,24 @@ class LocalQwenClient(QwenDirectorRuntimeMixin):
     workflow.
     """
 
+    @property
+    def available(self) -> bool:
+        """Whether local Qwen is enabled and its resolved checkpoint is present.
+
+        This is evaluated dynamically because the Kaggle bootstrap may stage or
+        attach model files before the client is constructed. The property is
+        used by both ``load()`` and the optional bootstrap prewarm path.
+        """
+        if not director_enabled():
+            return False
+        model_path = getattr(self, "_model_path", None)
+        if model_path is None:
+            return False
+        try:
+            return Path(model_path).is_dir()
+        except (TypeError, OSError, ValueError):
+            return False
+
     def __init__(self, project_root: Path):
         self.project_root = Path(project_root).resolve()
         self._vllm_session = None
