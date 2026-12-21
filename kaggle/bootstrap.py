@@ -94,6 +94,28 @@ def _prepare_persistent_runtime_workspace() -> None:
         COMFY_LINK.symlink_to(COMFY, target_is_directory=True)
 
 
+def _ensure_bootstrap_disk_space(
+    stage: str, runtime: dict, *, purge_caches: bool = False, minimum_free_gib: float | None = None
+) -> None:
+    storage = dict(runtime.get("storage", {}) or {})
+    free = shutil.disk_usage(RUNTIME_CACHE_ROOT).free / (1024 ** 3)
+    if purge_caches and free < float(storage.get("trim_package_caches_below_gib", 5.0)):
+        for name in ("pip-cache", "uv-cache"):
+            cache = RUNTIME_CACHE_ROOT / name
+            shutil.rmtree(cache, ignore_errors=True)
+            cache.mkdir(parents=True, exist_ok=True)
+        free = shutil.disk_usage(RUNTIME_CACHE_ROOT).free / (1024 ** 3)
+    print(f"[BOOTSTRAP DISK] {stage}: {free:.2f} GiB free", flush=True)
+    minimum = float(
+        minimum_free_gib if minimum_free_gib is not None else storage.get("minimum_free_gib", 2.5)
+    )
+    if free < minimum:
+        raise RuntimeError(
+            f"Only {free:.2f} GiB is free before {stage}; at least {minimum:.2f} GiB is required. "
+            "Remove unrelated files from /kaggle/working or attach the verified SageAttention wheel."
+        )
+
+
 def run(
     *args,
     env=None,
@@ -315,11 +337,9 @@ def _sha256_file(path: Path) -> str:
 
 
 def _torch_wheelhouse_dir(runtime: dict) -> Path | None:
-    configured = os.getenv("H3_TORCH_WHEELHOUSE", "").strip()
+    configured = str((runtime.get("pytorch", {}) or {}).get("wheelhouse_dir", "") or "").strip()
     if not configured:
-        configured = str((runtime.get("pytorch", {}) or {}).get("wheelhouse_dir", "") or "").strip()
-    if not configured:
-        configured = "/kaggle/input/h3-torch-wheelhouse"
+        return None
     path = Path(configured).expanduser()
     return path if path.is_dir() else None
 
@@ -433,9 +453,7 @@ def _torch_wheelhouse_args(runtime: dict, packages: tuple[str, ...] = ("torch", 
     """Return offline pip/uv arguments when a complete verified local wheelhouse exists."""
     directory = _torch_wheelhouse_dir(runtime)
     if directory is None:
-        configured = os.getenv("H3_TORCH_WHEELHOUSE", "").strip() or str(
-            (runtime.get("pytorch", {}) or {}).get("wheelhouse_dir", "") or ""
-        ).strip()
+        configured = str((runtime.get("pytorch", {}) or {}).get("wheelhouse_dir", "") or "").strip()
         if configured:
             print(f"[WHEELHOUSE] configured Torch wheelhouse is not mounted: {configured}; using the locked package index.", flush=True)
         return []
@@ -457,32 +475,14 @@ def _torch_wheelhouse_args(runtime: dict, packages: tuple[str, ...] = ("torch", 
 
 
 def _sage_prebuilt_candidate_dirs(runtime: dict) -> list[Path]:
-    cfg = dict(runtime.get("sage_attention", {}) or {})
-    configured = os.getenv("H3_SAGEATTENTION_WHEEL_DIR", "").strip()
+    """Use only the wheel directory declared in runtime_versions.yaml."""
+    configured = str((runtime.get("sage_attention", {}) or {}).get("prebuilt_wheel_dir", "") or "").strip()
     if not configured:
-        configured = str(cfg.get("prebuilt_wheel_dir", "") or "").strip()
-    candidates: list[Path] = []
-    if configured:
-        candidates.append(Path(configured).expanduser())
-    candidates.append(Path("/kaggle/input/sageattention-sm75-wheel"))
-    if Path("/kaggle/input").is_dir():
-        try:
-            candidates.extend(p for p in Path("/kaggle/input").rglob("sageattention_sm75_wheel.json") if p.is_file())
-        except OSError:
-            pass
-    seen = set()
-    result = []
-    for candidate in candidates:
-        path = candidate.parent if candidate.is_file() else candidate
-        try:
-            path = path.resolve()
-        except OSError:
-            continue
-        if str(path) in seen:
-            continue
-        seen.add(str(path))
-        result.append(path)
-    return result
+        return []
+    directory = Path(configured).expanduser()
+    if not directory.is_dir():
+        return []
+    return [directory.resolve()]
 
 
 def _validate_sage_prebuilt_manifest(
@@ -799,13 +799,23 @@ def _probe_director_venv(runtime: dict, env_dir: Path) -> bool:
     cuda_tag = str(director.get("vllm_cuda", "") or "").strip().lower()
     tp_size = int(director.get("tensor_parallel_size", 0) or 0)
     python = env_dir / "bin" / "python"
-    if not all((python.is_file(), vllm_version, wrapt_version, torch_version, re.fullmatch(r"cu\d{3}", cuda_tag), tp_size > 0)):
+    pyvenv_cfg = env_dir / "pyvenv.cfg"
+    if not all((python.is_file(), pyvenv_cfg.is_file(), vllm_version, wrapt_version, torch_version, re.fullmatch(r"cu\d{3}", cuda_tag), tp_size > 0)):
+        return False
+    try:
+        venv_config = pyvenv_cfg.read_text(encoding="utf-8").lower()
+    except OSError:
+        return False
+    if "include-system-site-packages = true" not in venv_config:
         return False
     expected_torch = f"{torch_version}+{cuda_tag}"
     torchvision_pin = str(dict(runtime.get("pytorch", {}) or {}).get("torchvision_version", "") or "").strip()
     code = (
-        "import sys, inspect, vllm, torch, torchvision, wrapt, transformers, tokenizers; "
+        "import sys, inspect, vllm, torch, torchvision, torchaudio, wrapt, transformers, tokenizers; "
+        "from pathlib import Path; "
+        f"assert not Path(torch.__file__).resolve().is_relative_to(Path({str(env_dir)!r}).resolve()), 'Director copied a second Torch into its venv'; "
         f"assert torchvision.__version__ == {torchvision_pin!r}, torchvision.__version__; "
+        f"assert torchaudio.__version__ == {str(dict(runtime.get('pytorch', {}) or {}).get('torchaudio_version', '') or '').strip()!r}, torchaudio.__version__; "
         "from transformers import Qwen3Config; "
         "from vllm.config.load import LoadConfig; "
         "from vllm.config import SpeculativeConfig; "
@@ -1104,10 +1114,29 @@ def install_locked_cuda_toolkit(runtime: dict) -> Path | None:
     """
     try:
         mm = _cuda_major_minor(runtime)
-        root = Path(f"/usr/local/cuda-{mm}")
-        if (root / "bin" / "nvcc").is_file() and _nvcc_release(root / "bin" / "nvcc") == mm:
-            print(f"[CUDA TOOLKIT] {root} already provides nvcc {mm}", flush=True)
-            return root
+        candidates = [Path(f"/usr/local/cuda-{mm}"), Path("/usr/local/cuda")]
+        system_nvcc = shutil.which("nvcc")
+        if system_nvcc:
+            candidates.append(Path(system_nvcc).resolve().parent.parent)
+        seen_candidates = set()
+        for candidate in candidates:
+            try:
+                candidate = candidate.resolve()
+            except OSError:
+                continue
+            if str(candidate) in seen_candidates:
+                continue
+            seen_candidates.add(str(candidate))
+            nvcc = candidate / "bin" / "nvcc"
+            include_dirs = (candidate / "include", candidate / "targets" / "x86_64-linux" / "include")
+            missing_headers = [
+                header for header in _LOCKED_CUDA_REQUIRED_HEADERS
+                if not any((directory / header).is_file() for directory in include_dirs)
+            ]
+            has_cudart = any((candidate / lib / "libcudart.so").exists() for lib in ("lib64", "targets/x86_64-linux/lib"))
+            if nvcc.is_file() and _nvcc_release(nvcc) == mm and has_cudart and not missing_headers:
+                print(f"[CUDA TOOLKIT] reusing existing nvcc {mm} and development headers at {candidate}; apt install skipped", flush=True)
+                return candidate
         global _SYSTEM_CUDA_HOME_BEFORE_APT
         try:
             _SYSTEM_CUDA_HOME_BEFORE_APT = str(Path("/usr/local/cuda").resolve()) if Path("/usr/local/cuda").exists() else ""
@@ -1612,7 +1641,7 @@ def install_pytorch_runtime(runtime: dict) -> None:
         source_args = ["--index-url", index]
     args = [
         sys.executable, "-m", "pip", "install", "-q",
-        "--disable-pip-version-check", "--upgrade", *source_args,
+        "--disable-pip-version-check", "--no-cache-dir", "--upgrade", *source_args,
         f"torch=={base_version}",
         f"torchvision=={torchvision_version}",
         f"torchaudio=={torchaudio_version}",
@@ -1839,7 +1868,7 @@ def _director_isolated_environment() -> dict[str, str]:
     isolated = os.environ.copy()
     for key in ("PYTHONPATH", "PYTHONHOME", "VIRTUAL_ENV", "CONDA_PREFIX", "UV_SYSTEM_PYTHON", "UV_TORCH_BACKEND"):
         isolated.pop(key, None)
-    isolated["UV_LINK_MODE"] = os.getenv("H3_DIRECTOR_UV_LINK_MODE", "copy").strip() or "copy"
+    isolated["UV_LINK_MODE"] = os.getenv("H3_DIRECTOR_UV_LINK_MODE", "hardlink").strip() or "hardlink"
     # Share one uv cache across bootstrap processes when a writable local directory is available.
     if not isolated.get("UV_CACHE_DIR"):
         shared_cache = Path(
@@ -1958,6 +1987,8 @@ def install_director_runtime(
     loader_strategy = str(director.get("safetensors_load_strategy", "lazy") or "lazy").strip().lower()
     if not vllm_version:
         raise RuntimeError("runtime_versions.yaml director.vllm_version is required.")
+    if director.get("system_site_packages") is not True:
+        raise RuntimeError("runtime_versions.yaml director.system_site_packages must be true to share the project Torch stack.")
     if not torch_version:
         raise RuntimeError("runtime_versions.yaml director.vllm_torch_version is required.")
     expected_director_cuda = _cuda_runtime_from_tag(cuda_tag)
@@ -1971,8 +2002,6 @@ def install_director_runtime(
     tokenizers_version = _exact_requirement_pin("tokenizers")
     env_dir_value = str(director.get("vllm_env_dir", "") or "").strip()
     tensor_parallel_size = int(director.get("tensor_parallel_size", 0) or 0)
-    if not vllm_version:
-        raise RuntimeError("runtime_versions.yaml director.vllm_version is required.")
     if not env_dir_value:
         raise RuntimeError("runtime_versions.yaml director.vllm_env_dir is required.")
     if tensor_parallel_size <= 0:
@@ -2000,9 +2029,13 @@ def install_director_runtime(
     if env_dir.exists():
         shutil.rmtree(env_dir)
     env_dir.parent.mkdir(parents=True, exist_ok=True)
-    venv_env = os.environ.copy()
-    venv_env.pop("UV_SYSTEM_PYTHON", None)
-    run(uv, "venv", str(env_dir), "--python", sys.executable, "--seed", "--link-mode", "copy", env=venv_env)
+    env = _director_isolated_environment()
+    uv_link_mode = str(env.get("UV_LINK_MODE", "hardlink") or "hardlink")
+    run(
+        uv, "venv", str(env_dir), "--python", sys.executable,
+        "--system-site-packages", "--link-mode", uv_link_mode,
+        env=env,
+    )
     venv_python = env_dir / "bin" / "python"
     if not venv_python.is_file() or not os.access(venv_python, os.X_OK):
         raise RuntimeError(f"Invalid executable Director Python: {venv_python}")
@@ -2027,34 +2060,34 @@ def install_director_runtime(
     if not (pytorch_index and torchvision_pin and torchaudio_pin):
         raise RuntimeError("runtime_versions.yaml pytorch.index/torchvision_version/torchaudio_version are required.")
     print("[DIRECTOR]", f"install_mode={install_mode} torch={expected_director_torch} (vLLM wheel built for {wheel_build_cuda})")
-    env = _director_isolated_environment()
-    # One clean install, no older torch at any point: (1) the project torch from the PyTorch index (explicit +cuNNN local
-    # versions exist only there, so uv may search both indexes); (2) the vLLM wheel (LibTorch Stable ABI) WITHOUT its
-    # dependency resolution, because its metadata pins an older torch; (3) vLLM's remaining requirements read from the
-    # installed metadata, torch family excluded and held by constraints so nothing can replace the project torch.
+    # ComfyUI owns the one project-wide Torch installation. This venv isolates
+    # vLLM and its Python dependencies but inherits that exact Torch stack via
+    # --system-site-packages; duplicating Torch here used several GiB and caused
+    # Kaggle working-disk exhaustion.
     index_args = (
         "--index-url", pytorch_index, "--extra-index-url", "https://pypi.org/simple",
         "--index-strategy", "unsafe-best-match",
     )
-    director_wheelhouse_args = _torch_wheelhouse_args(runtime)
-    director_torch_source_args = director_wheelhouse_args or list(index_args)
-    uv_link_mode = str(env.get("UV_LINK_MODE", "copy") or "copy")
-    _stage_started = time.perf_counter()
-    for requirement, extra in (
-        (f"torch=={torch_version}+{cuda_tag}", ()),
-        (f"torchvision=={torchvision_pin}", ("--no-deps",)),
-        (f"torchaudio=={torchaudio_pin}", ("--no-deps",)),
-    ):
-        step = subprocess.run(
-            [uv, "pip", "install", "-q", "--python", str(venv_python), "--link-mode", uv_link_mode, *director_torch_source_args, *extra, requirement],
-            env=env, check=False, text=True,
+    shared_torch_probe = subprocess.run(
+        [str(venv_python), "-c", (
+            "import torch, torchvision, torchaudio; "
+            f"assert torch.__version__ == {expected_director_torch!r}; "
+            f"assert torchvision.__version__ == {torchvision_pin!r}; "
+            f"assert torchaudio.__version__ == {torchaudio_pin!r}; "
+            "print('Shared project Torch stack: PASS')"
+        )],
+        capture_output=True, text=True, check=False, env=env,
+    )
+    if shared_torch_probe.returncode != 0:
+        raise RuntimeError(
+            "The Director venv cannot see the locked project Torch stack. "
+            "Install/verify PyTorch before creating the vLLM runtime.\n"
+            + (shared_torch_probe.stdout or "") + (shared_torch_probe.stderr or "")
         )
-        if step.returncode != 0:
-            raise RuntimeError(f"Failed to install {requirement} into the Director environment.")
-        print(f"[DIRECTOR TIMING] {requirement}: {time.perf_counter() - _stage_started:.0f}s since torch install started", flush=True)
+    print(shared_torch_probe.stdout.strip(), flush=True)
     _stage_started = time.perf_counter()
     step = subprocess.run(
-        [uv, "pip", "install", "-q", "--python", str(venv_python), "--link-mode", "copy", "--no-deps", f"vllm=={vllm_version}"],
+        [uv, "pip", "install", "-q", "--python", str(venv_python), "--link-mode", uv_link_mode, "--no-deps", f"vllm=={vllm_version}"],
         env=env, check=False, text=True,
     )
     if step.returncode != 0:
@@ -2082,7 +2115,7 @@ def install_director_runtime(
         )
         step = subprocess.run(
             [
-                uv, "pip", "install", "-q", "--python", str(venv_python), "--link-mode", "copy", "--compile-bytecode",
+                uv, "pip", "install", "-q", "--python", str(venv_python), "--link-mode", uv_link_mode,
                 *index_args, "--constraints", str(constraints_path), "-r", str(requirements_path),
                 f"wrapt=={wrapt_version}", f"transformers=={transformers_version}", f"tokenizers=={tokenizers_version}",
             ],
@@ -2097,6 +2130,8 @@ def install_director_runtime(
             str(venv_python), "-c",
             (
                 "import sys, vllm, torch, inspect, wrapt, transformers, tokenizers; "
+                "from pathlib import Path; "
+                f"assert not Path(torch.__file__).resolve().is_relative_to(Path({str(env_dir)!r}).resolve()), 'Director copied a second Torch into its venv'; "
                 "from transformers import Qwen3Config; "
                 "from vllm.config import SpeculativeConfig; "
                 "from vllm.config.load import LoadConfig; "
@@ -2304,25 +2339,48 @@ def remove_legacy_context_ir_node() -> None:
     print("[NODE] retired external MiniMax H3 Context-IR bridge removed")
 
 def prepare_locked_h3_optimization_source(runtime: dict) -> None:
-    """Return the locked H3-Optimizations checkout to pristine source before patching."""
+    """Verify the pinned H3-Optimizations commit without rewriting a valid checkout."""
     node_dir = CUSTOM / "H3-Optimizations"
     expected_revision = str(runtime.get("h3_optimization", {}).get("revision", "")).strip()
     if not node_dir.is_dir():
         raise RuntimeError(f"H3-Optimizations runtime directory is missing: {node_dir}")
     if len(expected_revision) != 40:
         raise RuntimeError("runtime_versions.yaml contains no valid H3-Optimizations SHA")
-    run("git", "-C", node_dir, "reset", "--hard", expected_revision)
-    actual_revision = subprocess.check_output(
-        ["git", "-C", str(node_dir), "rev-parse", "HEAD"],
-        text=True,
-        stderr=subprocess.STDOUT,
-    ).strip()
+    actual_revision = _git_head(node_dir)
     if actual_revision != expected_revision:
-        raise RuntimeError(
-            "H3-Optimizations source reset did not reach the locked revision: "
-            f"expected={expected_revision}, actual={actual_revision}"
-        )
-    print("[H3 OPT] locked source reset: PASS")
+        _ensure_git_revision(node_dir, expected_revision)
+        run("git", "-C", node_dir, "reset", "--hard", expected_revision)
+        actual_revision = _git_head(node_dir)
+        if actual_revision != expected_revision:
+            raise RuntimeError(
+                "H3-Optimizations checkout did not reach the locked revision: "
+                f"expected={expected_revision}, actual={actual_revision}"
+            )
+        print("[H3 OPT] checkout repaired to the locked revision: PASS")
+        return
+
+    # The following four project-owned patches are idempotent and verify their
+    # own full source contracts. Preserve those exact overlays, but reset any
+    # unexpected worktree edits before the patch functions re-apply/verify them.
+    allowed_overlays = {
+        "h3_optimizations/qkv/providers.py",
+        "h3_optimizations/apply.py",
+        "h3_optimizations/qkv/bf16.py",
+        "h3_optimizations/attention_forward.py",
+    }
+    status = subprocess.run(
+        ["git", "-C", str(node_dir), "status", "--porcelain"],
+        capture_output=True, text=True, check=True,
+    ).stdout.splitlines()
+    unexpected = [
+        line[3:].strip() for line in status
+        if len(line) >= 4 and line[3:].strip() not in allowed_overlays
+    ]
+    if unexpected:
+        print("[H3 OPT] unexpected worktree changes; restoring pinned source: " + ", ".join(unexpected), flush=True)
+        run("git", "-C", node_dir, "reset", "--hard", expected_revision)
+    else:
+        print("[BOOTSTRAP WARM] H3-Optimizations commit locked; preserving project-owned source overlays")
 
 
 def patch_h3_bounded_qkv(runtime: dict) -> None:
@@ -3166,17 +3224,24 @@ def install_nodes() -> None:
                 "name"
             ]
         )
+        if destination.exists():
+            checkout_usable = (destination / ".git").is_dir() and not (destination / ".git" / "index.lock").exists()
+            if checkout_usable:
+                try:
+                    _git_head(destination)
+                except (OSError, subprocess.CalledProcessError):
+                    checkout_usable = False
+            if not checkout_usable:
+                # A previous out-of-disk clone can leave an unusable directory.
+                # Remove only that incomplete custom-node checkout, then retry cleanly.
+                shutil.rmtree(destination, ignore_errors=True)
         if not destination.exists():
             run(
-                "git",
-                "clone",
-                node[
-                    "repository"
-                ],
-                destination,
+                "git", "clone", "--filter=blob:none", "--no-checkout",
+                node["repository"], destination,
             )
             checkout_locked = False
-        elif not (destination / ".git").exists():
+        elif not (destination / ".git").is_dir():
             raise RuntimeError(
                 f"Custom-node path exists but is not a git checkout: {destination}"
             )
@@ -3534,11 +3599,18 @@ def install_sageattention_sm75(runtime: dict) -> None:
 
     prebuilt_sage = _find_prebuilt_sage_wheel(runtime)
     CUSTOM.mkdir(parents=True, exist_ok=True)
-    if install_dir.exists() and not (install_dir / ".git").is_dir():
-        if prebuilt_sage is None:
-            raise RuntimeError(f"SageAttention path exists but is not a git checkout: {install_dir}")
+    if install_dir.exists():
+        checkout_usable = (install_dir / ".git").is_dir() and not (install_dir / ".git" / "index.lock").exists()
+        if checkout_usable:
+            try:
+                _git_head(install_dir)
+            except (OSError, subprocess.CalledProcessError):
+                checkout_usable = False
+        if not checkout_usable:
+            # Recover a partial clone left when the previous run exhausted disk.
+            shutil.rmtree(install_dir, ignore_errors=True)
     if not install_dir.exists():
-        run("git", "clone", repository, install_dir)
+        run("git", "clone", "--filter=blob:none", "--no-checkout", repository, install_dir)
 
     _ensure_git_revision(install_dir, revision)
     run("git", "-C", install_dir, "reset", "--hard", revision)
@@ -4009,6 +4081,7 @@ def main():
             str(dict(runtime.get("director", {}) or {}).get("vllm_cache_root", RUNTIME_CACHE_ROOT / "vllm-cache")),
         )
         print(f"[BOOTSTRAP CACHE] persistent_runtime_root={RUNTIME_CACHE_ROOT}", flush=True)
+        _ensure_bootstrap_disk_space("bootstrap start", runtime, purge_caches=True)
 
         _timed_call("ensure_kaggle_startup_wrapt", ensure_kaggle_startup_wrapt, runtime)
         install_qwen_value = os.getenv("H3_INSTALL_LOCAL_QWEN", "1").strip().lower()
@@ -4058,27 +4131,9 @@ def main():
         else:
             print("[SAGE WHEEL] reusable compiled SM75 installation found; skipping CUDA compiler installation.", flush=True)
         director_future = None
-        director_ready = bool(qwen_available and _probe_director_venv(runtime, director_env))
+        director_ready = False
         if not qwen_available:
-            print("[DIRECTOR] local Qwen conversion is unavailable; skipping vLLM install/staging.")
-        elif director_ready:
-            _BOOTSTRAP_PHASES.append({
-                "phase": "reuse_director_vllm_environment",
-                "seconds": 0.0,
-                "status": "reused",
-            })
-            print(f"[BOOTSTRAP WARM] reusing Director vLLM environment={director_env}")
-        elif director_model is not None:
-            from concurrent.futures import ThreadPoolExecutor
-            director_executor = ThreadPoolExecutor(
-                max_workers=1, thread_name_prefix="h3-qwen-bootstrap"
-            )
-            director_future = director_executor.submit(
-                _timed_call, "install_director_runtime", install_director_runtime, runtime
-            )
-            print("[BOOTSTRAP PARALLEL] Director vLLM install started")
-        else:
-            director_future = None
+            print("[DIRECTOR] local Qwen conversion is unavailable; skipping vLLM install.")
 
         _timed_call("install_comfyui", install_comfyui, runtime)
         _timed_call("install_custom_nodes", install_nodes)
@@ -4088,6 +4143,29 @@ def main():
         _timed_call("install_pytorch_runtime", install_pytorch_runtime, runtime)
         _timed_call("verify_cuda_library_pins", verify_cuda_library_pins, runtime)
         _timed_call("install_and_verify_pillow_runtime", install_and_verify_pillow_runtime, runtime)
+
+        # PyTorch is now installed once in the project environment. The Director
+        # venv uses --system-site-packages and installs only vLLM + its non-Torch
+        # dependencies, avoiding a second 1.5+ GiB Torch/TorchVision/Audio stack.
+        _ensure_bootstrap_disk_space("before Director and SageAttention setup", runtime, purge_caches=True)
+        if qwen_available:
+            director_ready = _probe_director_venv(runtime, director_env)
+            if director_ready:
+                _BOOTSTRAP_PHASES.append({
+                    "phase": "reuse_director_vllm_environment",
+                    "seconds": 0.0,
+                    "status": "reused",
+                })
+                print(f"[BOOTSTRAP WARM] reusing shared-Torch Director environment={director_env}")
+            else:
+                from concurrent.futures import ThreadPoolExecutor
+                director_executor = ThreadPoolExecutor(
+                    max_workers=1, thread_name_prefix="h3-qwen-bootstrap"
+                )
+                director_future = director_executor.submit(
+                    _timed_call, "install_director_runtime", install_director_runtime, runtime
+                )
+                print("[BOOTSTRAP PARALLEL] shared-Torch Director setup started")
 
         sage_reusable = _sage_install_is_reusable(runtime, sage_dir) if sage_build_cached else False
         if sage_build_cached and not sage_reusable:
@@ -4109,6 +4187,12 @@ def main():
         else:
             print("[CUDA TOOLKIT] skipped: verified SageAttention wheel/build does not require nvcc.", flush=True)
 
+        source_build = not sage_reusable and prebuilt_sage is None
+        sage_reserve = dict(runtime.get("storage", {}) or {}).get("sage_source_build_minimum_free_gib") if source_build else None
+        _ensure_bootstrap_disk_space(
+            "before SageAttention build", runtime, purge_caches=False,
+            minimum_free_gib=float(sage_reserve) if sage_reserve is not None else None,
+        )
         if sage_reusable:
             _BOOTSTRAP_PHASES.append({
                 "phase": "reuse_sageattention_sm75_build",
@@ -4176,17 +4260,6 @@ def main():
                     flush=True,
                 )
                 qwen_available = False
-        if qwen_available and director_future is None and not director_ready:
-            try:
-                _timed_call("install_director_runtime", install_director_runtime, runtime)
-            except Exception as background_exc:
-                print(
-                    f"[DIRECTOR] optional local-Qwen install failed; Option 1 unavailable: "
-                    f"{type(background_exc).__name__}: {background_exc}",
-                    flush=True,
-                )
-                qwen_available = False
-
         _timed_call("verify_h3_optimization_runtime", verify_h3_optimization_runtime, runtime)
         _timed_call("install_models", install_models)
         _timed_call("verify_inventory", verify_inventory)
