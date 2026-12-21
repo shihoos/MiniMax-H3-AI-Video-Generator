@@ -1,8 +1,8 @@
 """Dependency-tolerant project-root .env loader.
 
-Used before optional packages such as python-dotenv or pydantic-settings are
-installed (for example during Kaggle bootstrap), and by application modules so
-``os.getenv()`` and Pydantic Settings observe the same environment values.
+Used before optional packages such as python-dotenv are installed (for
+example during Kaggle bootstrap), and by the central application configuration
+module so all ``os.getenv()`` readers observe the same environment values.
 """
 from __future__ import annotations
 
