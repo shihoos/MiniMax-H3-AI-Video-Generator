@@ -55,7 +55,7 @@ def _fixture():
                 "visual_prompt": f"Mara at depot marker {scene_number}-{shot_number} under cold light.",
                 "dialogue_events": [], "continuity_notes": "",
                 "continuity_start_state": {}, "continuity_end_state": {},
-                "duration_seconds": 5.875, "location": "depot",
+                "duration_seconds": 124 / 24, "location": "depot",
             })
     return {"title": "Depot", "story": "Mara crosses a storm-lit depot.", "characters": characters,
             "scenes": scenes, "shots": shots}

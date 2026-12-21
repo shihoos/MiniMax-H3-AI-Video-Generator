@@ -77,8 +77,8 @@ class DialogueTimeline:
         )
         requested_frames = seconds * cls.FPS
         # duration_seconds is a target, not a lower-bound requirement. Select the
-        # nearest legal H3 frame count so a 5.2 s target resolves to 124 frames
-        # (5.1667 s), instead of jumping to 141 frames (5.875 s). DialogueTimeline
+        # nearest legal H3 frame count; the configured 124-frame baseline resolves
+        # a 5.2 s target to 124 frames (5.1667 s). DialogueTimeline
         # separately uses _minimum_h3_duration_for_required_seconds() to round UP
         # when exact dialogue runtime must fit; that safety rule is unchanged.
         first_n = max(0, math.ceil((cls.MIN_FRAMES - 5) / 17.0))

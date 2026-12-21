@@ -122,7 +122,7 @@ class ProductionShot(ProductionModel):
     continuity_environment_refs: list[str] = Field(default_factory=list)
     continuity_start_state: dict[str, Any] = Field(default_factory=dict)
     continuity_end_state: dict[str, Any] = Field(default_factory=dict)
-    duration_seconds: float = Field(default=5.875, gt=0)
+    duration_seconds: float = Field(default=124 / 24, gt=0)
     time_of_day: str = ""
     weather: str = ""
     location: str = ""

@@ -1360,7 +1360,7 @@ class QwenDirectorRuntimeMixin:
                 # extensible KV cache with gpu_memory_utilization 1.0. Keep the 0.82 fraction's fixed KV sizing.
                 "--block-size",
                 "64",
-                "--no-enable-extensible-kv-cache",
+                "--disable-extensible-kv-cache",
             ]
             if DIRECTOR_VLLM_ENABLE_PREFIX_CACHING:
                 command.append("--enable-prefix-caching")

@@ -109,13 +109,27 @@ class StoryDirector:
     @staticmethod
     def _resolver(characters: list[ProductionCharacter]):
         table: dict[str, str] = {}
+        ambiguous: dict[str, set[str]] = {}
         for item in characters:
             for key in [item.character_id, item.name, *item.aliases]:
-                if str(key).strip():
-                    table.setdefault(str(key).strip().lower(), item.character_id)
+                raw = str(key).strip()
+                if not raw:
+                    continue
+                normalized = raw.lower()
+                existing = table.get(normalized)
+                if existing and existing != item.character_id:
+                    ambiguous.setdefault(normalized, {existing}).add(item.character_id)
+                else:
+                    table[normalized] = item.character_id
 
         def resolve(value: str) -> str:
-            return table.get(str(value).strip().lower(), str(value).strip())
+            normalized = str(value).strip().lower()
+            if normalized in ambiguous:
+                ids = sorted(ambiguous[normalized])
+                raise ValueError(
+                    f"Ambiguous character name/alias {value!r} maps to multiple characters: {ids}"
+                )
+            return table.get(normalized, str(value).strip())
 
         return resolve
 

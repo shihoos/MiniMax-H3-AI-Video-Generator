@@ -207,8 +207,8 @@ def verify_runtime_config() -> None:
         fail("H3 memory optimization must be enabled")
     if h3_opt.get("qkv_streaming_mode") != "Auto":
         fail("H3 qkv_streaming_mode must be Auto")
-    if config.get("generation", {}).get("frames_per_shot") != 141:
-        fail("The existing 141-frame production topology must be preserved")
+    if config.get("generation", {}).get("frames_per_shot") != 124:
+        fail("The 124-frame H3 production baseline must be preserved")
     production = config.get("production", {}) or {}
     groq_story = dict(config.get("groq", {}) or {}).get("story_generation", {}) or {}
     if production.get("scene_count") != 12 or production.get("shots_per_scene") != 3:

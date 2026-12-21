@@ -129,7 +129,7 @@ def main() -> None:
     ProductionTimeline(timing_plan).build()
     timing_shot = timing_plan["shots"][0]
     assert timing_shot["frames_per_shot"] == H3_FRAMES_PER_SHOT
-    assert timing_shot["h3_effective_duration_seconds"] == timing_shot["duration_seconds"]
+    assert abs(timing_shot["h3_effective_duration_seconds"] - timing_shot["duration_seconds"]) < 5e-5
 
     print("PRODUCTION CONTINUITY VALIDATION PASSED")
     print("P0/P1/P2 regression gates PASSED.")

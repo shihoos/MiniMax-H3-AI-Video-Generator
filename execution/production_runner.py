@@ -169,8 +169,8 @@ class ProductionRunner:
             f"{uuid.uuid4().hex}"
         )
 
-    @staticmethod
     def _validate_checkpoint_plan(
+        self,
         production_plan: dict[str, Any],
         checkpoint: dict | None,
     ) -> str:
@@ -188,6 +188,18 @@ class ProductionRunner:
                     "Production checkpoint plan fingerprint does not match the supplied plan. "
                     "Refusing to reuse completed shots from a different plan. "
                     f"checkpoint={existing_hash} supplied={plan_hash}"
+                )
+            expected_fingerprint = self._checkpoint_store().production_fingerprint(self.project_root)
+            stored_fingerprint = str(checkpoint.get("production_fingerprint", "") or "").strip()
+            if not stored_fingerprint:
+                raise RuntimeError(
+                    "Production checkpoint has no render-compatibility fingerprint; refusing unsafe resume."
+                )
+            if stored_fingerprint != expected_fingerprint:
+                raise RuntimeError(
+                    "Production checkpoint render-compatibility fingerprint does not match the current "
+                    "schema/compiler/Context-IR/H3 runtime. Refusing to reuse completed shots. "
+                    f"checkpoint={stored_fingerprint} current={expected_fingerprint}"
                 )
             return plan_hash
 

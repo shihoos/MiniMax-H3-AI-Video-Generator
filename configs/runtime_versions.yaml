@@ -14,7 +14,7 @@ generation:
   width: 1344
   height: 768
   fps: 24
-  frames_per_shot: 141
+  frames_per_shot: 124
   normal_steps: 20
   turbo_steps: 8
   ref2va_scheduler: beta

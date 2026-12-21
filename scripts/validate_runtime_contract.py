@@ -480,8 +480,8 @@ def _validate_runtime_configuration_contract(runtime: dict) -> None:
         raise RuntimeError("12 scenes x 3 shots production topology must be preserved.")
     if int(groq_story.get("minimum_words", 0) or 0) < 1400:
         raise RuntimeError("Groq story generation must keep the 1,400-word minimum.")
-    if runtime.get("generation", {}).get("frames_per_shot") != 141:
-        raise RuntimeError("Current 141-frame shot topology must be preserved; do not revert to 124.")
+    if runtime.get("generation", {}).get("frames_per_shot") != 124:
+        raise RuntimeError("The 124-frame H3 baseline must be preserved.")
 
 
 def _validate_director_runtime_source() -> None:
