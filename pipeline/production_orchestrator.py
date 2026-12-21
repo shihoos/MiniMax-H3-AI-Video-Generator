@@ -1039,6 +1039,7 @@ class ProductionOrchestrator:
                 self.project_root,
                 store,
             ),
+            "render_fingerprint_version": ProductionCheckpoint.RENDER_FINGERPRINT_VERSION,
             "provider_fingerprint": store.provider_fingerprint(
                 self.project_root,
                 str((production_plan or {}).get("input_mode") or mode),
@@ -1325,28 +1326,68 @@ class ProductionOrchestrator:
         workflow_mode: str = WORKFLOW_AUTO,
         profile: str = "turbo",
         progress_callback=None,
+        _compiled_plan: bool = False,
     ) -> dict:
-        """Run every input mode through the one shared H3 production finalizer."""
+        """Run every input mode through the one shared H3 production finalizer.
+
+        ``_compiled_plan`` is reserved for retrying a failed finalization from the
+        durable, already-compiled checkpoint base plan. It deliberately skips
+        the provider/compiler stage and preserves the original provider provenance.
+        """
         from planner.production_compiler import compile_production_plan
 
         def progress(stage: str, detail: str = "") -> None:
             if callable(progress_callback):
                 progress_callback(stage, detail)
 
-        progress("Preparing production", "compiling canonical JSON")
-        plan = compile_production_plan(production, input_mode=input_mode)
-        production_id = str(production_id or "").strip() or self._new_session_id()
+        if _compiled_plan:
+            if not isinstance(production, dict) or not isinstance(production.get("shots"), list) or not production.get("shots"):
+                raise RuntimeError("Failed finalization checkpoint has no reusable compiled base plan.")
+            plan = deepcopy(production)
+            input_mode = str(plan.get("input_mode") or input_mode or "imported_json")
+            progress("Retrying production finalization", "reusing the saved compiled production plan")
+        else:
+            progress("Preparing production", "compiling canonical JSON")
+            plan = compile_production_plan(production, input_mode=input_mode)
+
+        production_id = str(production_id or plan.get("production_id") or "").strip() or self._new_session_id()
         plan["production_id"] = production_id
         plan["input_mode"] = str(input_mode or "imported_json")
-        plan["provider"] = {"local_qwen": "local_qwen", "groq": "groq", "imported_json": "external"}.get(plan["input_mode"], "external")
-        if plan["provider"] == "groq":
-            from planner.settings import get_groq_settings
-            plan["provider_model"] = str(get_groq_settings().groq_model or "")
-        elif plan["provider"] == "local_qwen":
-            from planner.config import RUNTIME
-            plan["provider_model"] = str((RUNTIME.get("director", {}) or {}).get("model_path", ""))
-        else:
-            plan["provider_model"] = ""
+        if not _compiled_plan:
+            plan["provider"] = {"local_qwen": "local_qwen", "groq": "groq", "imported_json": "external"}.get(plan["input_mode"], "external")
+            plan["provider_model_revision"] = ""
+            plan["provider_model_fingerprint"] = ""
+            plan["provider_runtime_version"] = ""
+            plan["provider_model_fingerprint_source"] = ""
+            if plan["provider"] == "groq":
+                from planner.settings import get_groq_settings
+                plan["provider_model"] = str(get_groq_settings().groq_model or "")
+                plan["provider_runtime_version"] = "groq-chat-completions"
+                plan["provider_model_fingerprint_source"] = "provider_model_id"
+            elif plan["provider"] == "local_qwen":
+                from planner.config import RUNTIME
+                configured_path = str((RUNTIME.get("director", {}) or {}).get("model_path", ""))
+                try:
+                    from planner.qwen_director_runtime import last_qwen_model_identity
+                    identity = last_qwen_model_identity()
+                except Exception:
+                    identity = {}
+                if not identity.get("model_fingerprint"):
+                    raise RuntimeError(
+                        "Local-Qwen conversion completed without verified model provenance. "
+                        "Refusing to save a production plan with an unidentified model revision."
+                    )
+                plan["provider_model"] = str(identity.get("model_name") or Path(configured_path).name or configured_path)
+                plan["provider_model_path"] = configured_path
+                plan["provider_model_revision"] = str(identity.get("model_revision", ""))
+                plan["provider_model_fingerprint"] = str(identity.get("model_fingerprint", ""))
+                plan["provider_runtime_version"] = str(identity.get("vllm_version", ""))
+                plan["provider_model_fingerprint_source"] = "checkpoint_content_sha256"
+            else:
+                plan["provider_model"] = ""
+                plan["provider_model_fingerprint_source"] = "external_input"
+        elif not plan.get("provider"):
+            raise RuntimeError("Saved compiled plan is missing its original provider provenance.")
         plan["approval"] = dict(plan.get("approval", {}) or {})
         plan["approval"].setdefault("status", "draft")
         plan.setdefault("profile", profile)
@@ -1367,119 +1408,192 @@ class ProductionOrchestrator:
             production_plan={},
         )
 
-        characters = self._character_objects(plan.get("characters", []) or [])
-        dialogue_contract = self._snapshot_dialogue_contract(plan)
-        plan = self._enforce_production_contracts(plan, characters)
-        self._assert_dialogue_contract_preserved(dialogue_contract, plan)
-        ensure_plan_lineage(plan, production_id)
-        character_dicts = [character.to_dict() for character in characters]
-
-        previous_by_scene = {}
-        for shot in plan.get("shots", []):
-            scene_id = str(shot.get("scene_id", "")).strip()
-            previous = previous_by_scene.get(scene_id)
-            explicit_boundary = bool(shot.get("is_scene_boundary", False))
-            shot["is_scene_boundary"] = previous is None or explicit_boundary
-            if previous is not None:
-                shot["previous_shot"] = previous.get("shot_id")
-                previous["next_shot"] = shot.get("shot_id")
-            previous_by_scene[scene_id] = shot
-
-        storyboard = StoryboardReferenceBuilder(
-            self.project_root,
-            production_id,
-        ).build(plan, character_dicts)
-        plan["storyboard_reference"] = storyboard["path"]
-        plan["storyboard_reference_manifest"] = storyboard["manifest_path"]
-
-        def _bindings_from_roles(reference_roles: list[dict]) -> list[str]:
-            bindings = []
-            for index, role in enumerate(reference_roles, start=1):
-                kind = str(role.get("role", "")).strip().lower()
-                if kind == "storyboard":
-                    label = "Unified storyboard for sequencing, composition and blocking; not the canonical character identity source."
-                elif kind == "previous_shot_last_frame":
-                    label = "Previous shot final-frame continuity reference."
-                else:
-                    character = str(role.get("character_name", "")).strip()
-                    label = (
-                        f"Canonical visual identity reference for {character}; use for face, hair, body structure and stable identity only."
-                        if character else "Production visual reference."
-                    )
-                bindings.append(f"<Picture {index}> = {label}")
-            return bindings
-
-        for shot in plan.get("shots", []):
-            shot["storyboard_reference"] = storyboard["path"]
-            shot["reference_role_manifest"] = storyboard["manifest_path"]
-            shot["reference_bindings"] = _bindings_from_roles(
-                list(shot.get("reference_roles", []) or [])
-            )
-            with self._manifest_lock:
-                entry = StoryboardReferenceBuilder.update_manifest(
-                    storyboard["manifest_path"],
-                    str(shot.get("shot_id", "")),
-                    list(shot.get("reference_images", []) or []),
-                    list(shot.get("reference_roles", []) or []),
-                    list(shot.get("reference_bindings", []) or []),
-                    actual_runtime_order=False,
-                )
-                StoryboardReferenceBuilder.assert_manifest_invariant(
-                    entry,
-                    list(shot.get("reference_images", []) or []),
-                    list(shot.get("reference_bindings", []) or []),
-                )
-            self._refresh_shot_prompt(shot)
-
-        ProductionTimeline(plan).build()
-        ProductionTimeline.validate(plan)
-        self._finalize_plan_metadata(plan, characters)
-        plan["delivery_width"] = DELIVERY_WIDTH
-        plan["delivery_height"] = DELIVERY_HEIGHT
-        plan["delivery_fps"] = DELIVERY_FPS
-        plan["upscale_width"] = int(plan.get("upscale_width", UPSCALE_WIDTH))
-        plan["upscale_height"] = int(plan.get("upscale_height", UPSCALE_HEIGHT))
-
+        failure_stage = "character_binding"
         try:
-            diagnostics_path = (
-                self.project_root / "data" / "production" / production_id / "runtime_diagnostics.json"
-            )
-            plan["runtime_diagnostics"] = self.runtime_diagnostics.write(diagnostics_path)
-        except Exception as diagnostics_error:
-            plan["runtime_diagnostics_warning"] = str(diagnostics_error)
+            failure_stage = "character_binding"
+            characters = self._character_objects(plan.get("characters", []) or [])
+            dialogue_contract = self._snapshot_dialogue_contract(plan)
+            failure_stage = "production_contracts"
+            plan = self._enforce_production_contracts(plan, characters)
+            self._assert_dialogue_contract_preserved(dialogue_contract, plan)
+            failure_stage = "plan_lineage"
+            ensure_plan_lineage(plan, production_id)
+            character_dicts = [character.to_dict() for character in characters]
 
-        model_manifest = plan.get("model_manifest")
-        if not isinstance(model_manifest, dict):
-            model_manifest = self.manifest.default_model_manifest()
-        plan["model_manifest"] = deepcopy(model_manifest)
-        plan["production_manifest"] = self.manifest.build(plan)
-        plan["preview_ready"] = True
-        plan["created_at"] = datetime.now().isoformat()
-        plan["production_id"] = production_id
+            previous_by_scene = {}
+            for shot in plan.get("shots", []):
+                scene_id = str(shot.get("scene_id", "")).strip()
+                previous = previous_by_scene.get(scene_id)
+                explicit_boundary = bool(shot.get("is_scene_boundary", False))
+                shot["is_scene_boundary"] = previous is None or explicit_boundary
+                if previous is not None:
+                    shot["previous_shot"] = previous.get("shot_id")
+                    previous["next_shot"] = shot.get("shot_id")
+                previous_by_scene[scene_id] = shot
 
-        session_dir = checkpoint_store.session_dir(production_id)
-        plan_path = session_dir / "story_preview.json"
-        self._write_storyboard(plan_path, plan)
-        self.manifest.write(plan, session_dir / "production_manifest.json", require_context_ir_results=False)
-
-        try:
-            self._save_checkpoint(
+            failure_stage = "storyboard_references"
+            storyboard = StoryboardReferenceBuilder(
+                self.project_root,
                 production_id,
-                mode=str(input_mode or "imported_json"),
-                user_input=str(plan.get("story", "") or ""),
-                workflow_mode=workflow_mode,
-                profile=profile,
-                status="ready",
-                stage="production_plan",
-                base_plan=deepcopy(base_plan),
-                production_plan=deepcopy(plan),
-                completed_scene_ids=[],
-            )
+            ).build(plan, character_dicts)
+            plan["storyboard_reference"] = storyboard["path"]
+            plan["storyboard_reference_manifest"] = storyboard["manifest_path"]
+
+            def _bindings_from_roles(reference_roles: list[dict]) -> list[str]:
+                bindings = []
+                for index, role in enumerate(reference_roles, start=1):
+                    kind = str(role.get("role", "")).strip().lower()
+                    if kind == "storyboard":
+                        label = "Unified storyboard for sequencing, composition and blocking; not the canonical character identity source."
+                    elif kind == "previous_shot_last_frame":
+                        label = "Previous shot final-frame continuity reference."
+                    else:
+                        character = str(role.get("character_name", "")).strip()
+                        label = (
+                            f"Canonical visual identity reference for {character}; use for face, hair, body structure and stable identity only."
+                            if character else "Production visual reference."
+                        )
+                    bindings.append(f"<Picture {index}> = {label}")
+                return bindings
+
+            failure_stage = "reference_manifest"
+            for shot in plan.get("shots", []):
+                shot["storyboard_reference"] = storyboard["path"]
+                shot["reference_role_manifest"] = storyboard["manifest_path"]
+                shot["reference_bindings"] = _bindings_from_roles(
+                    list(shot.get("reference_roles", []) or [])
+                )
+                with self._manifest_lock:
+                    entry = StoryboardReferenceBuilder.update_manifest(
+                        storyboard["manifest_path"],
+                        str(shot.get("shot_id", "")),
+                        list(shot.get("reference_images", []) or []),
+                        list(shot.get("reference_roles", []) or []),
+                        list(shot.get("reference_bindings", []) or []),
+                        actual_runtime_order=False,
+                    )
+                    StoryboardReferenceBuilder.assert_manifest_invariant(
+                        entry,
+                        list(shot.get("reference_images", []) or []),
+                        list(shot.get("reference_bindings", []) or []),
+                    )
+                self._refresh_shot_prompt(shot)
+
+            failure_stage = "production_timeline"
+            ProductionTimeline(plan).build()
+            ProductionTimeline.validate(plan)
+            failure_stage = "plan_metadata"
+            self._finalize_plan_metadata(plan, characters)
+            plan["delivery_width"] = DELIVERY_WIDTH
+            plan["delivery_height"] = DELIVERY_HEIGHT
+            plan["delivery_fps"] = DELIVERY_FPS
+            plan["upscale_width"] = int(plan.get("upscale_width", UPSCALE_WIDTH))
+            plan["upscale_height"] = int(plan.get("upscale_height", UPSCALE_HEIGHT))
+
+            failure_stage = "runtime_diagnostics"
+            try:
+                diagnostics_path = (
+                    self.project_root / "data" / "production" / production_id / "runtime_diagnostics.json"
+                )
+                plan["runtime_diagnostics"] = self.runtime_diagnostics.write(diagnostics_path)
+            except Exception as diagnostics_error:
+                plan["runtime_diagnostics_warning"] = str(diagnostics_error)
+
+            model_manifest = plan.get("model_manifest")
+            if not isinstance(model_manifest, dict):
+                model_manifest = self.manifest.default_model_manifest()
+            plan["model_manifest"] = deepcopy(model_manifest)
+            failure_stage = "production_manifest"
+            plan["production_manifest"] = self.manifest.build(plan)
+            plan["preview_ready"] = True
+            plan["created_at"] = datetime.now().isoformat()
+            plan["production_id"] = production_id
+
+            session_dir = checkpoint_store.session_dir(production_id)
+            plan_path = session_dir / "story_preview.json"
+            failure_stage = "storyboard_write"
+            self._write_storyboard(plan_path, plan)
+            self.manifest.write(plan, session_dir / "production_manifest.json", require_context_ir_results=False)
+
+            failure_stage = "ready_checkpoint"
+            try:
+                self._save_checkpoint(
+                    production_id,
+                    mode=str(input_mode or "imported_json"),
+                    user_input=str(plan.get("story", "") or ""),
+                    workflow_mode=workflow_mode,
+                    profile=profile,
+                    status="ready",
+                    stage="production_plan",
+                    base_plan=deepcopy(base_plan),
+                    production_plan=deepcopy(plan),
+                    completed_scene_ids=[],
+                )
+            except Exception as exc:
+                raise RuntimeError("Production plan checkpoint could not be persisted: " + str(exc)) from exc
+
         except Exception as exc:
-            raise RuntimeError("Production plan checkpoint could not be persisted: " + str(exc)) from exc
+            error_text = f"{type(exc).__name__}: {exc}"
+            try:
+                failed_session_dir = checkpoint_store.session_dir(production_id)
+                # Remove only user-facing completion artifacts from a plan that never
+                # reached READY. Keep generated references/diagnostics for debugging.
+                for artifact_name in ("story_preview.json", "production_manifest.json"):
+                    (failed_session_dir / artifact_name).unlink(missing_ok=True)
+                self._save_checkpoint(
+                    production_id,
+                    mode=str(input_mode or "imported_json"),
+                    user_input=str(base_plan.get("story", "") or ""),
+                    workflow_mode=workflow_mode,
+                    profile=profile,
+                    status="failed",
+                    stage=f"finalization_failed:{failure_stage}",
+                    base_plan=deepcopy(base_plan),
+                    production_plan={},
+                    completed_scene_ids=[],
+                    error=error_text,
+                )
+            except Exception as checkpoint_error:
+                try:
+                    exc.add_note(
+                        "Additionally, persisting the failed-finalization checkpoint failed: "
+                        f"{type(checkpoint_error).__name__}: {checkpoint_error}"
+                    )
+                except Exception:
+                    pass
+            raise
 
         progress("Production ready", f"{len(plan.get('scenes', []))} scenes, {len(plan.get('shots', []))} shots")
         return plan
+
+    def retry_failed_finalization(self, production_id: str, progress_callback=None) -> dict:
+        """Retry only the shared finalizer from a durable failed-finalization checkpoint."""
+        session_id = str(production_id or "").strip()
+        if not session_id:
+            raise ValueError("A production ID is required to retry finalization.")
+        store = self._checkpoint_store()
+        state = store.load(session_id)
+        status = str(state.get("status", "")).strip().lower()
+        stage = str(state.get("stage", "")).strip()
+        if status != "failed" or not stage.startswith("finalization_failed:"):
+            raise RuntimeError(
+                f"Production {session_id!r} is not a failed-finalization checkpoint "
+                f"(status={status!r}, stage={stage!r})."
+            )
+        base_plan = state.get("base_plan")
+        if not isinstance(base_plan, dict) or not isinstance(base_plan.get("shots"), list) or not base_plan.get("shots"):
+            raise RuntimeError(
+                f"Production {session_id!r} has no durable compiled base plan; regenerate the storyboard instead."
+            )
+        return self.create_production_plan_from_json(
+            deepcopy(base_plan),
+            production_id=session_id,
+            input_mode=str(state.get("input_mode") or state.get("mode") or base_plan.get("input_mode") or "imported_json"),
+            workflow_mode=str(state.get("workflow_mode") or base_plan.get("workflow_mode") or WORKFLOW_AUTO),
+            profile=str(state.get("profile") or base_plan.get("profile") or "turbo"),
+            progress_callback=progress_callback,
+            _compiled_plan=True,
+        )
 
     def unload_models(
         self,
