@@ -296,7 +296,7 @@ def main():
 
     parser.add_argument(
         "--mode",
-        default="groq",
+        default="local_qwen",
         choices=[
             "groq",
             "local_qwen",
