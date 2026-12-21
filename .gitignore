@@ -200,3 +200,9 @@ data/production/*/retakes/*
 data/production/*/runtime_diagnostics.json
 data/production/*/production_manifest.json
 !data/production/*/.gitkeep
+
+# Local Qwen/vLLM process ownership and inter-process locks
+.qwen_vllm_owner.json
+.qwen_vllm_owner.json.*.tmp
+.qwen_vllm_startup.lock
+.vllm_cache/
