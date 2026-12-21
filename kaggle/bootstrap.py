@@ -3961,7 +3961,6 @@ def main():
             shutil.rmtree(legacy_runtime, ignore_errors=True)
 
         _timed_call("ensure_kaggle_startup_wrapt", ensure_kaggle_startup_wrapt, runtime)
-        director_config = dict(runtime.get("director", {}) or {})
         install_qwen_value = os.getenv("H3_INSTALL_LOCAL_QWEN", "1").strip().lower()
         if install_qwen_value in {"0", "false", "no", "off"}:
             qwen_enabled = False
