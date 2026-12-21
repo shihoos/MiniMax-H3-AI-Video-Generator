@@ -36,7 +36,7 @@
   },
   "notes": [
     "This is an example production-plan payload. The application does not load this file as a second runtime configuration source.",
-    "Runtime/model/node versions remain controlled by configs/runtime_versions.yaml, configs/model_inventory.yaml, and configs/custom_nodes.yaml.",
+    "Runtime/model/node versions remain controlled by configs/runtime_versions.yaml, configs/model_paths.yaml, and configs/custom_nodes.yaml.",
     "Kaggle GPU/model installation is performed by kaggle/bootstrap.py from the runtime manifests."
   ],
   "features": {
