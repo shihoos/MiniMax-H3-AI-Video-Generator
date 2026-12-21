@@ -26,9 +26,6 @@ except Exception:
         sys.path.insert(0, str(ROOT))
     from kaggle.env import load_project_env
 load_project_env(ROOT)
-COMFY = ROOT / "ComfyUI"
-CUSTOM = COMFY / "custom_nodes"
-MODELS = COMFY / "models"
 _configured_input_root = os.getenv("H3_INPUT_ROOT", "").strip()
 if _configured_input_root:
     KAGGLE_INPUT = Path(_configured_input_root).expanduser().resolve()
@@ -51,6 +48,52 @@ RUNTIME_MANIFEST = (
     / "configs"
     / "runtime_versions.yaml"
 )
+
+# Runtime artifacts must survive the notebook's common `rm -rf repo && git
+# clone` refresh pattern. Keep ComfyUI, custom nodes, vLLM environments and
+# compilation/pip caches in one persistent Kaggle working directory. A project
+# symlink preserves existing consumers that expect `<project>/ComfyUI`.
+_BOOTSTRAP_RUNTIME_CONFIG = yaml.safe_load(RUNTIME_MANIFEST.read_text(encoding="utf-8"))
+_BOOTSTRAP_STORAGE_CONFIG = dict((_BOOTSTRAP_RUNTIME_CONFIG or {}).get("storage", {}) or {})
+RUNTIME_CACHE_ROOT = Path(
+    os.getenv(
+        "H3_RUNTIME_CACHE_ROOT",
+        str(_BOOTSTRAP_STORAGE_CONFIG.get("runtime_cache_root", "/kaggle/working/.h3_runtime")),
+    )
+).expanduser().resolve()
+COMFY_LINK = ROOT / "ComfyUI"
+COMFY = RUNTIME_CACHE_ROOT / "ComfyUI"
+CUSTOM = COMFY / "custom_nodes"
+MODELS = COMFY / "models"
+
+
+def _prepare_persistent_runtime_workspace() -> None:
+    """Move/reuse ComfyUI outside the disposable checkout and expose a stable symlink."""
+    RUNTIME_CACHE_ROOT.mkdir(parents=True, exist_ok=True)
+    if COMFY_LINK.is_symlink():
+        try:
+            current_target = COMFY_LINK.resolve(strict=False)
+        except OSError:
+            current_target = None
+        if current_target != COMFY.resolve():
+            COMFY_LINK.unlink(missing_ok=True)
+    elif COMFY_LINK.exists():
+        if not COMFY.exists():
+            COMFY.parent.mkdir(parents=True, exist_ok=True)
+            os.replace(COMFY_LINK, COMFY)
+            print(f"[BOOTSTRAP CACHE] preserved existing ComfyUI checkout at {COMFY}", flush=True)
+        else:
+            # A persistent checkout already exists; the disposable in-repo copy
+            # is stale and must not shadow it on subsequent source refreshes.
+            shutil.rmtree(COMFY_LINK, ignore_errors=True)
+    COMFY.parent.mkdir(parents=True, exist_ok=True)
+    if not COMFY_LINK.exists() and not COMFY_LINK.is_symlink():
+        COMFY_LINK.symlink_to(COMFY, target_is_directory=True)
+    elif COMFY_LINK.is_symlink() and COMFY_LINK.resolve(strict=False) != COMFY.resolve():
+        COMFY_LINK.unlink(missing_ok=True)
+        COMFY_LINK.symlink_to(COMFY, target_is_directory=True)
+
+
 def run(
     *args,
     env=None,
@@ -390,6 +433,11 @@ def _torch_wheelhouse_args(runtime: dict, packages: tuple[str, ...] = ("torch", 
     """Return offline pip/uv arguments when a complete verified local wheelhouse exists."""
     directory = _torch_wheelhouse_dir(runtime)
     if directory is None:
+        configured = os.getenv("H3_TORCH_WHEELHOUSE", "").strip() or str(
+            (runtime.get("pytorch", {}) or {}).get("wheelhouse_dir", "") or ""
+        ).strip()
+        if configured:
+            print(f"[WHEELHOUSE] configured Torch wheelhouse is not mounted: {configured}; using the locked package index.", flush=True)
         return []
     issues = _torch_wheelhouse_manifest_issues(runtime, directory)
     if issues:
@@ -480,8 +528,10 @@ def _validate_sage_prebuilt_manifest(
         actual_hash = _sha256_file(wheel_path)
         if not expected_hash or expected_hash != actual_hash:
             issues.append("wheel_sha256 mismatch")
-        filename = wheel_path.name
-        if str(sage.get("version", "") or "") not in filename:
+        filename = wheel_path.name.lower()
+        expected_wheel_version = str(sage.get("version", "") or "").strip().lower()
+        normalized_wheel_version = re.sub(r"[-+.]+", "_", expected_wheel_version)
+        if expected_wheel_version not in filename and normalized_wheel_version not in filename:
             issues.append("wheel filename does not contain configured sage_attention.version")
         if expected_python not in filename:
             issues.append(f"wheel filename does not contain {expected_python}")
@@ -530,7 +580,7 @@ def _install_prebuilt_sage_wheel(install_dir: Path, wheel_path: Path, manifest: 
     _run_logged_build(
         [
             sys.executable, "-m", "pip", "install", "-q",
-            "--disable-pip-version-check", "--no-deps", "--force-reinstall",
+            "--disable-pip-version-check", "--no-deps", "--force-reinstall", "--upgrade",
             "--target", str(install_dir), str(wheel_path),
         ],
         env=env,
@@ -844,7 +894,8 @@ def _sage_build_stamp(runtime: dict, install_dir: Path | None = None) -> dict:
     }
 
 
-def _sage_install_is_reusable(runtime: dict, install_dir: Path) -> bool:
+def _sage_build_artifacts_match(runtime: dict, install_dir: Path) -> bool:
+    """Cheaply detect a complete pinned SM75 build without importing Torch/CUDA yet."""
     if not install_dir.is_dir() or not (install_dir / ".git").is_dir():
         return False
     stamp_path = _sage_build_stamp_path(install_dir)
@@ -872,6 +923,13 @@ def _sage_install_is_reusable(runtime: dict, install_dir: Path) -> bool:
     if "constexpr int WARP_K_SM75 = 16;" in source:
         return False
     if not any(package_dir.rglob("*.so")):
+        return False
+    return True
+
+
+def _sage_install_is_reusable(runtime: dict, install_dir: Path) -> bool:
+    """Verify that a matching cached build imports and executes on the installed Torch runtime."""
+    if not _sage_build_artifacts_match(runtime, install_dir):
         return False
     expected_version = str(runtime.get("sage_attention", {}).get("version", "") or "").strip()
     library_dirs = _cuda_library_dirs(runtime)
@@ -1421,31 +1479,6 @@ def _check_minimum_nvidia_driver(runtime: dict) -> None:
     print(f"[NVIDIA DRIVER] minimum={minimum} observed={','.join(versions)}: PASS")
 
 
-def _prestage_director_checkpoints() -> bool:
-    """Best-effort: copy the Director checkpoints to local scratch while the installs run.
-
-    The runtime stages on demand if this is skipped or fails, so it can never fail the bootstrap.
-    """
-    started = time.time()
-    code = (
-        "import sys; sys.path.insert(0, sys.argv[1]); "
-        "from planner.qwen_director_runtime import prestage_director_checkpoints; "
-        "prestage_director_checkpoints()"
-    )
-    try:
-        result = subprocess.run(
-            [sys.executable, "-c", code, str(ROOT)], cwd=str(ROOT), check=False, timeout=1800
-        )
-    except Exception as exc:
-        print(f"[DIRECTOR] checkpoint pre-staging skipped: {type(exc).__name__}: {exc}", flush=True)
-        return False
-    if result.returncode != 0:
-        print("[DIRECTOR] checkpoint pre-staging did not finish; the Director will stage at startup", flush=True)
-        return False
-    print(f"[DIRECTOR] checkpoints staged locally in {time.time() - started:.0f}s", flush=True)
-    return True
-
-
 def _director_prewarm_enabled(runtime: dict) -> bool:
     override = os.getenv("H3_DIRECTOR_PREWARM", "").strip().lower()
     if override:
@@ -1809,7 +1842,9 @@ def _director_isolated_environment() -> dict[str, str]:
     isolated["UV_LINK_MODE"] = os.getenv("H3_DIRECTOR_UV_LINK_MODE", "copy").strip() or "copy"
     # Share one uv cache across bootstrap processes when a writable local directory is available.
     if not isolated.get("UV_CACHE_DIR"):
-        shared_cache = Path(os.getenv("H3_UV_CACHE_DIR", "/tmp/h3_uv_cache")).expanduser()
+        shared_cache = Path(
+            os.getenv("H3_UV_CACHE_DIR", str(RUNTIME_CACHE_ROOT / "uv-cache"))
+        ).expanduser()
         try:
             shared_cache.mkdir(parents=True, exist_ok=True)
             isolated["UV_CACHE_DIR"] = str(shared_cache)
@@ -3558,6 +3593,11 @@ def install_sageattention_sm75(runtime: dict) -> None:
         else:
             print(f"[SAGE WHEEL] using verified prebuilt SM75 wheel: {prebuilt_wheel.name}", flush=True)
 
+    if prebuilt_sage is None and not _LOCKED_CUDA_TOOLKIT_ACTIVE:
+        print("[SAGE WHEEL] source build selected; ensuring the locked CUDA compiler is available.", flush=True)
+        toolkit_root = install_locked_cuda_toolkit(runtime)
+        activate_locked_cuda_toolkit(runtime, toolkit_root)
+
     for relative in ("build", "dist", "sageattention.egg-info"):
         path = install_dir / relative
         if path.is_dir():
@@ -3955,10 +3995,20 @@ def main():
         _enforce_no_restart()
         _warn_if_torch_already_imported()
         runtime = load_yaml(RUNTIME_MANIFEST)
-        pytorch_cuda = str(runtime["pytorch"]["cuda"])
-        legacy_runtime = ROOT / f".h3_runtime_{pytorch_cuda}"
-        if legacy_runtime.exists():
-            shutil.rmtree(legacy_runtime, ignore_errors=True)
+        _prepare_persistent_runtime_workspace()
+        RUNTIME_CACHE_ROOT.mkdir(parents=True, exist_ok=True)
+        pip_cache = RUNTIME_CACHE_ROOT / "pip-cache"
+        uv_cache = RUNTIME_CACHE_ROOT / "uv-cache"
+        pip_cache.mkdir(parents=True, exist_ok=True)
+        uv_cache.mkdir(parents=True, exist_ok=True)
+        os.environ.setdefault("PIP_CACHE_DIR", str(pip_cache))
+        os.environ.setdefault("UV_CACHE_DIR", str(uv_cache))
+        os.environ.setdefault("H3_UV_CACHE_DIR", str(uv_cache))
+        os.environ.setdefault(
+            "H3_DIRECTOR_VLLM_CACHE_ROOT",
+            str(dict(runtime.get("director", {}) or {}).get("vllm_cache_root", RUNTIME_CACHE_ROOT / "vllm-cache")),
+        )
+        print(f"[BOOTSTRAP CACHE] persistent_runtime_root={RUNTIME_CACHE_ROOT}", flush=True)
 
         _timed_call("ensure_kaggle_startup_wrapt", ensure_kaggle_startup_wrapt, runtime)
         install_qwen_value = os.getenv("H3_INSTALL_LOCAL_QWEN", "1").strip().lower()
@@ -3988,9 +4038,25 @@ def main():
                 str(runtime.get("director", {}).get("vllm_env_dir", "")),
             )
         ).expanduser().resolve()
-        from concurrent.futures import ThreadPoolExecutor as _ToolkitExecutor
-        toolkit_executor = _ToolkitExecutor(max_workers=1, thread_name_prefix="h3-cuda-toolkit")
-        toolkit_future = toolkit_executor.submit(_timed_call, "install_locked_cuda_toolkit", install_locked_cuda_toolkit, runtime)
+        sage_dir = CUSTOM / str(runtime.get("sage_attention", {}).get("directory", "") or "")
+        sage_build_cached = _sage_build_artifacts_match(runtime, sage_dir)
+        prebuilt_sage = None if sage_build_cached else _find_prebuilt_sage_wheel(runtime)
+        toolkit_executor = None
+        toolkit_future = None
+        if not sage_build_cached and prebuilt_sage is None:
+            from concurrent.futures import ThreadPoolExecutor as _ToolkitExecutor
+            toolkit_executor = _ToolkitExecutor(max_workers=1, thread_name_prefix="h3-cuda-toolkit")
+            toolkit_future = toolkit_executor.submit(
+                _timed_call, "install_locked_cuda_toolkit", install_locked_cuda_toolkit, runtime
+            )
+            print("[CUDA TOOLKIT] source-build fallback selected; installing nvcc in parallel.", flush=True)
+        elif prebuilt_sage is not None:
+            print(
+                f"[SAGE WHEEL] verified prebuilt wheel selected; skipping CUDA compiler installation: {prebuilt_sage[0].name}",
+                flush=True,
+            )
+        else:
+            print("[SAGE WHEEL] reusable compiled SM75 installation found; skipping CUDA compiler installation.", flush=True)
         director_future = None
         director_ready = bool(qwen_available and _probe_director_venv(runtime, director_env))
         if not qwen_available:
@@ -4014,17 +4080,6 @@ def main():
         else:
             director_future = None
 
-        sage_dir = CUSTOM / str(runtime.get("sage_attention", {}).get("directory", "") or "")
-
-        stage_future = None
-        if qwen_available:
-            try:
-                from concurrent.futures import ThreadPoolExecutor
-                stage_executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="h3-stage-bootstrap")
-                stage_future = stage_executor.submit(_prestage_director_checkpoints)
-            except Exception as exc:
-                print(f"[DIRECTOR] checkpoint pre-staging not started: {exc}")
-
         _timed_call("install_comfyui", install_comfyui, runtime)
         _timed_call("install_custom_nodes", install_nodes)
         _timed_call("remove_legacy_context_ir_node", remove_legacy_context_ir_node)
@@ -4034,10 +4089,27 @@ def main():
         _timed_call("verify_cuda_library_pins", verify_cuda_library_pins, runtime)
         _timed_call("install_and_verify_pillow_runtime", install_and_verify_pillow_runtime, runtime)
 
-        _timed_call("activate_locked_cuda_toolkit", activate_locked_cuda_toolkit, runtime, toolkit_future.result())
-        toolkit_executor.shutdown(wait=True)
+        sage_reusable = _sage_install_is_reusable(runtime, sage_dir) if sage_build_cached else False
+        if sage_build_cached and not sage_reusable:
+            # The cached binary stamp matched but the just-installed Torch
+            # runtime could not import/execute it. Fail closed into the source
+            # build path, installing nvcc now because it was intentionally
+            # skipped during the fast cached path.
+            print("[SAGE CACHE] cached binary failed live verification; rebuilding against the locked runtime.", flush=True)
+            if toolkit_future is None and prebuilt_sage is None:
+                from concurrent.futures import ThreadPoolExecutor as _ToolkitExecutor
+                toolkit_executor = _ToolkitExecutor(max_workers=1, thread_name_prefix="h3-cuda-toolkit")
+                toolkit_future = toolkit_executor.submit(
+                    _timed_call, "install_locked_cuda_toolkit", install_locked_cuda_toolkit, runtime
+                )
 
-        if _sage_install_is_reusable(runtime, sage_dir):
+        if toolkit_future is not None:
+            _timed_call("activate_locked_cuda_toolkit", activate_locked_cuda_toolkit, runtime, toolkit_future.result())
+            toolkit_executor.shutdown(wait=True)
+        else:
+            print("[CUDA TOOLKIT] skipped: verified SageAttention wheel/build does not require nvcc.", flush=True)
+
+        if sage_reusable:
             _BOOTSTRAP_PHASES.append({
                 "phase": "reuse_sageattention_sm75_build",
                 "seconds": 0.0,
@@ -4046,6 +4118,12 @@ def main():
             print(f"[BOOTSTRAP WARM] reusing SageAttention SM75 build={sage_dir}")
             sage_future = None
         else:
+            if prebuilt_sage is None:
+                print(
+                    "[SAGE WHEEL] no compatible verified wheel is mounted; compiling the pinned SM75 source. "
+                    "Build and attach configs.sage_attention.prebuilt_wheel_dir to avoid this on future sessions.",
+                    flush=True,
+                )
             from concurrent.futures import ThreadPoolExecutor
             sage_executor = ThreadPoolExecutor(
                 max_workers=1, thread_name_prefix="h3-sage-bootstrap"
@@ -4063,14 +4141,12 @@ def main():
         _timed_call("patch_h3_embedding_memory_compatibility", patch_h3_embedding_memory_compatibility, runtime)
 
         if qwen_available and (director_future is not None or director_ready):
-            # The Director venv and the staged checkpoints are both needed before its server can start. This wait comes
-            # AFTER the Sage build has been submitted: a slow Director install must never delay the Sage compile.
+            # The Director venv must be ready before the server starts. Model
+            # weights are always read directly from the authoritative Kaggle path.
             if _director_prewarm_enabled(runtime):
                 try:
                     if director_future is not None:
                         director_future.result()
-                    if stage_future is not None:
-                        stage_future.result()
                     _start_director_server_early()
                 except Exception as exc:
                     print(f"[DIRECTOR] early start skipped: {type(exc).__name__}: {exc}", flush=True)
@@ -4111,11 +4187,6 @@ def main():
                 )
                 qwen_available = False
 
-        if stage_future is not None:
-            try:
-                stage_future.result()
-            except Exception as exc:
-                print(f"[DIRECTOR] checkpoint pre-staging failed: {exc}")
         _timed_call("verify_h3_optimization_runtime", verify_h3_optimization_runtime, runtime)
         _timed_call("install_models", install_models)
         _timed_call("verify_inventory", verify_inventory)
