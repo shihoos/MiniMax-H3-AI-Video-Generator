@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import atexit
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import contextmanager
 from copy import deepcopy
 import faulthandler
 import gc
@@ -27,10 +28,6 @@ from planner.config import (
     DIRECTOR_MODEL_PATH,
     DIRECTOR_TEMPERATURE,
     DIRECTOR_TOP_P,
-    DIRECTOR_STORY_THINKING_TEMPERATURE,
-    DIRECTOR_STORY_THINKING_TOP_P,
-    DIRECTOR_STORY_THINKING_TOP_K,
-    DIRECTOR_STORY_THINKING_MIN_P,
     DIRECTOR_CONVERSION_TOP_K,
     DIRECTOR_CONVERSION_MIN_P,
     DIRECTOR_CONVERSION_PRESENCE_PENALTY,
@@ -129,8 +126,33 @@ def _should_stage_local(source_path: Path) -> bool:
     return fs_type == "" or fs_type.startswith(("nfs", "lustre", "s3fs", "gcsfuse", "fuse"))
 
 
-def _parallel_copy_file(src, dst, workers: int = 64, chunk_bytes: int = 32 * 1024 * 1024, progress=None) -> None:
-    """Copy one large file with many concurrent ranged reads (pread/pwrite are thread-safe)."""
+def _chunked_file_sha256(path: Path, chunk_bytes: int = 32 * 1024 * 1024) -> str:
+    """Compute a deterministic chunk-tree fingerprint without holding a model shard in memory."""
+    path = Path(path)
+    size = path.stat().st_size
+    digest = hashlib.sha256()
+    with path.open("rb") as handle:
+        offset = 0
+        while offset < size:
+            chunk = handle.read(min(chunk_bytes, size - offset))
+            if not chunk:
+                raise IOError(f"short read while hashing {path} at byte {offset}")
+            chunk_hash = hashlib.sha256(chunk).digest()
+            digest.update(offset.to_bytes(8, "big"))
+            digest.update(len(chunk).to_bytes(8, "big"))
+            digest.update(chunk_hash)
+            offset += len(chunk)
+    return digest.hexdigest()
+
+
+def _parallel_copy_file(
+    src,
+    dst,
+    workers: int = 64,
+    chunk_bytes: int = 32 * 1024 * 1024,
+    progress=None,
+) -> str:
+    """Copy a large file using concurrent pread/pwrite and verify destination bytes."""
     src, dst = str(src), str(dst)
     size = os.path.getsize(src)
     with open(dst, "wb") as handle:
@@ -142,27 +164,42 @@ def _parallel_copy_file(src, dst, workers: int = 64, chunk_bytes: int = 32 * 102
         offset, length = item
         fd_src = os.open(src, os.O_RDONLY)
         fd_dst = os.open(dst, os.O_WRONLY)
+        chunk_digest = hashlib.sha256()
         try:
             done = 0
             while done < length:
                 buf = os.pread(fd_src, min(io_block, length - done), offset + done)
                 if not buf:
                     raise IOError(f"short read at byte {offset + done} of {src}")
+                chunk_digest.update(buf)
                 written = 0
                 while written < len(buf):
-                    written += os.pwrite(fd_dst, buf[written:], offset + done + written)
+                    count = os.pwrite(fd_dst, buf[written:], offset + done + written)
+                    if count <= 0:
+                        raise IOError(f"short write at byte {offset + done + written} of {dst}")
+                    written += count
                 done += len(buf)
                 if progress is not None:
                     progress(len(buf))
+            return offset, length, chunk_digest.digest()
         finally:
             os.close(fd_src)
             os.close(fd_dst)
 
     with ThreadPoolExecutor(max_workers=max(1, int(workers)), thread_name_prefix="h3-stage-copy") as pool:
-        for _ in pool.map(copy_range, ranges):
-            pass
+        chunk_hashes = list(pool.map(copy_range, ranges))
     if os.path.getsize(dst) != size:
         raise IOError(f"size mismatch after copy: {dst}")
+    digest = hashlib.sha256()
+    for offset, length, chunk_hash in chunk_hashes:
+        digest.update(int(offset).to_bytes(8, "big"))
+        digest.update(int(length).to_bytes(8, "big"))
+        digest.update(chunk_hash)
+    expected = digest.hexdigest()
+    actual = _chunked_file_sha256(Path(dst), chunk_bytes=chunk_bytes)
+    if actual != expected:
+        raise IOError(f"content hash mismatch after copy: {src} -> {dst}")
+    return expected
 
 
 _STAGE_SPACE_LOCK = threading.Lock()
@@ -187,10 +224,6 @@ class OutputTruncatedError(QwenDirectorError):
     def __init__(self, message: str, partial: str = ""):
         super().__init__(message)
         self.partial = partial
-
-
-class StoryTruncated(OutputTruncatedError):
-    """Raised when a text pass stops on the token cap; carries the partial text."""
 
 
 class QwenJsonTruncated(OutputTruncatedError):
@@ -248,24 +281,18 @@ os.environ.setdefault("H3_DIRECTOR_VLLM_KEEP_ALIVE", "1")
 
 def _shutdown_shared_vllm_at_exit() -> None:
     global _SHARED_VLLM_PROCESS, _SHARED_VLLM_LOG_HANDLE, _SHARED_VLLM_TOKENIZER
-    if os.getenv("H3_DIRECTOR_VLLM_KEEP_ALIVE", "0").strip().lower() in {"1", "true", "yes", "on"}:
-        # Leave the server running so the next cell/process attaches in seconds.
-        # Free the GPUs before rendering: pkill -f vllm.entrypoints
-        _SHARED_VLLM_PROCESS = None
-        return
-    process = _SHARED_VLLM_PROCESS
-    _SHARED_VLLM_PROCESS = None
-    if process is not None:
+    keep_alive = os.getenv("H3_DIRECTOR_VLLM_KEEP_ALIVE", "0").strip().lower() in {
+        "1", "true", "yes", "on"
+    }
+    if not keep_alive:
         try:
-            if process.poll() is None:
-                process.terminate()
-                try:
-                    process.wait(timeout=15)
-                except subprocess.TimeoutExpired:
-                    process.kill()
-                    process.wait(timeout=5)
-        except Exception:
-            pass
+            shutdown_qwen_before_render(project_root=_SHARED_VLLM_PROJECT_ROOT)
+        except Exception as exc:
+            print(f"[QWEN] owned vLLM shutdown at exit failed: {exc}", flush=True)
+    else:
+        # The child inherited its own log descriptor. Close only the parent's
+        # descriptor while preserving the ownership lease for the next process.
+        _SHARED_VLLM_PROCESS = None
     handle = _SHARED_VLLM_LOG_HANDLE
     _SHARED_VLLM_LOG_HANDLE = None
     if handle is not None:
@@ -273,7 +300,8 @@ def _shutdown_shared_vllm_at_exit() -> None:
             handle.close()
         except Exception:
             pass
-    _SHARED_VLLM_TOKENIZER = None
+    if not keep_alive:
+        _SHARED_VLLM_TOKENIZER = None
 
 
 atexit.register(_shutdown_shared_vllm_at_exit)
@@ -304,105 +332,384 @@ def _with_faulthandler_watchdog(func):
     return wrapped
 
 
-# H3_V51_STRAY_VLLM_V1
+# Managed vLLM process ownership
+#
+# Only terminate a server that this application actually started. A small lease
+# file survives notebook/app process restarts, while PID start-time and process
+# group checks prevent PID reuse or unrelated process groups from being killed.
+_SHARED_VLLM_PROJECT_ROOT: Path | None = None
+_SHARED_VLLM_LEASE_OWNER: str | None = None
+_LAST_QWEN_MODEL_IDENTITY: dict[str, str] = {}
+
+
+@contextmanager
+def _h3_vllm_startup_lock(project_root: Path | str):
+    """Serialize vLLM startup/reuse across notebook prewarm and Gradio processes."""
+    lock_path = Path(project_root).resolve() / ".qwen_vllm_startup.lock"
+    lock_path.parent.mkdir(parents=True, exist_ok=True)
+    with lock_path.open("a+") as handle:
+        try:
+            import fcntl
+            fcntl.flock(handle.fileno(), fcntl.LOCK_EX)
+        except ImportError:  # pragma: no cover - Kaggle/Linux always has fcntl
+            pass
+        try:
+            yield
+        finally:
+            try:
+                import fcntl
+                fcntl.flock(handle.fileno(), fcntl.LOCK_UN)
+            except ImportError:  # pragma: no cover
+                pass
+
+
+@contextmanager
+def _h3_model_stage_lock(scratch_root: Path | str):
+    """Serialize pre-stage and runtime-stage operations targeting the same scratch directory."""
+    lock_path = Path(scratch_root).resolve() / ".h3_qwen_model_stage.lock"
+    lock_path.parent.mkdir(parents=True, exist_ok=True)
+    with lock_path.open("a+b") as handle:
+        try:
+            import fcntl
+            fcntl.flock(handle.fileno(), fcntl.LOCK_EX)
+        except ImportError:  # pragma: no cover - Kaggle/Linux always has fcntl
+            pass
+        try:
+            yield
+        finally:
+            try:
+                import fcntl
+                fcntl.flock(handle.fileno(), fcntl.LOCK_UN)
+            except ImportError:  # pragma: no cover
+                pass
+
+
 def _h3_pid_alive(pid: int) -> bool:
     try:
-        stat = Path(f"/proc/{int(pid)}/stat").read_text()
-    except Exception:
+        stat = Path(f"/proc/{int(pid)}/stat").read_text(encoding="utf-8")
+    except (OSError, ValueError):
         return False
     return stat.rsplit(")", 1)[-1].strip()[:1] not in {"Z", "X", ""}
 
 
-def _h3_find_vllm_pids() -> list:
-    """PIDs of a Director vLLM server (same cmdline identity check as shutdown_qwen_before_render), whichever process started it."""
-    found = []
-    need_port = f"--port {int(DIRECTOR_VLLM_PORT)}"
+def _h3_process_group_alive(pgid: int) -> bool:
+    """Return whether a process group has live members (zombies do not hold GPUs).
+
+    ``killpg(pgid, 0)`` also reports zombie-only groups as present. That can make
+    a cleanly terminated vLLM leader look like an active GPU process. Inspect
+    Linux /proc first; fall back to killpg only when /proc cannot establish the
+    group state. This helper never signals a process.
+    """
+    target = int(pgid)
+    proc_root = Path("/proc")
+    saw_group_member = False
     try:
-        names = os.listdir("/proc")
-    except Exception:
-        return found
-    for name in names:
-        if not name.isdigit() or int(name) == os.getpid():
-            continue
-        try:
-            cmd = Path(f"/proc/{name}/cmdline").read_bytes().replace(b"\x00", b" ").decode("utf-8", "replace")
-        except Exception:
-            continue
-        if ("vllm.entrypoints.cli.main" in cmd and " serve" in cmd
-                and "qwen3-14b-awq" in cmd and need_port in cmd and _h3_pid_alive(int(name))):
-            found.append(int(name))
-    return found
-
-
-def _h3_kill_stray_vllm(reason: str = "", grace: float = 30.0) -> int:
-    """SIGTERM (then SIGKILL) every Director vLLM server and wait until the port is free. Returns how many were found."""
-    import signal as _sig
-    pids = _h3_find_vllm_pids()
-    if not pids:
-        return 0
-    print(f"[QWEN] stopping vLLM Director pid(s) {pids} ({reason})", flush=True)
-    for pid in pids:
-        try:
-            os.kill(pid, _sig.SIGTERM)
-        except Exception:
-            pass
-    end = time.monotonic() + float(grace)
-    while time.monotonic() < end and any(_h3_pid_alive(p) for p in pids):
-        time.sleep(0.25)
-    for pid in pids:
-        if _h3_pid_alive(pid):
+        for stat_path in proc_root.glob("[0-9]*/stat"):
             try:
-                os.killpg(os.getpgid(pid), _sig.SIGKILL)
-            except Exception:
-                try:
-                    os.kill(pid, _sig.SIGKILL)
-                except Exception:
-                    pass
-    end = time.monotonic() + 20.0
-    while time.monotonic() < end and (_h3_probe_host(DIRECTOR_VLLM_HOST, DIRECTOR_VLLM_PORT) or any(_h3_pid_alive(p) for p in pids)):
-        time.sleep(0.25)
-    return len(pids)
+                fields = stat_path.read_text(encoding="utf-8").rsplit(")", 1)[1].strip().split()
+                state = fields[0]
+                process_group = int(fields[2])
+            except (OSError, IndexError, TypeError, ValueError):
+                continue
+            if process_group != target:
+                continue
+            saw_group_member = True
+            if state not in {"Z", "X"}:
+                return True
+        if saw_group_member:
+            return False
+    except OSError:
+        pass
+    try:
+        os.killpg(target, 0)
+        return True
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        # A process group that exists but cannot be signalled is still alive.
+        return True
 
 
-# H3_AUTOFIX_SHUTDOWN_BEFORE_RENDER_V1
-def shutdown_qwen_before_render(director=None) -> None:
-    """SIGTERM the shared vLLM process only after verifying cmdline identity."""
-    import signal as _h3_signal
-    proc = _SHARED_VLLM_PROCESS
-    if proc is None:
-        # H3_V51: a server kept alive from an earlier run is not our child, but it still holds the GPUs the renderer needs.
-        _h3_kill_stray_vllm("freeing the GPUs before render")
-        return
-    pid = proc.pid
+def _h3_proc_start_ticks(pid: int) -> int | None:
+    """Return Linux /proc starttime (field 22), used to detect PID reuse."""
     try:
-        raw = Path(f"/proc/{pid}/cmdline").read_bytes()
-    except FileNotFoundError:
-        return
-    except Exception as _exc:
-        print(f"[QWEN] shutdown_qwen_before_render: cannot read cmdline: {_exc}", flush=True)
-        return
-    cmdline = raw.replace(b"\x00", b" ").decode("utf-8", "replace")
-    need_port = f"--port {int(DIRECTOR_VLLM_PORT)}"
-    if not ("vllm.entrypoints.cli.main" in cmdline
-            and " serve" in cmdline
-            and "qwen3-14b-awq" in cmdline
-            and need_port in cmdline):
-        print(
-            f"[QWEN] shutdown_qwen_before_render: refusing SIGTERM pid {pid}; "
-            f"cmdline mismatch (tail={cmdline[:300]!r})",
-            flush=True,
-        )
-        return
-    print(f"[QWEN] shutdown_qwen_before_render: SIGTERM pid {pid}", flush=True)
+        stat = Path(f"/proc/{int(pid)}/stat").read_text(encoding="utf-8")
+        fields_after_comm = stat.rsplit(")", 1)[1].strip().split()
+        return int(fields_after_comm[19])
+    except (OSError, IndexError, TypeError, ValueError):
+        return None
+
+
+def _h3_lease_path(project_root: Path | str | None = None) -> Path:
+    if project_root is None:
+        project_root = _SHARED_VLLM_PROJECT_ROOT or Path(__file__).resolve().parents[1]
+    configured = os.getenv("H3_DIRECTOR_VLLM_LEASE_PATH", "").strip()
+    if configured:
+        return Path(configured).expanduser().resolve()
+    return Path(project_root).resolve() / ".qwen_vllm_owner.json"
+
+
+def _h3_read_managed_vllm_lease(project_root: Path | str | None = None) -> dict | None:
+    """Read and verify a lease written only after this application spawns vLLM."""
+    path = _h3_lease_path(project_root)
     try:
-        proc.send_signal(_h3_signal.SIGTERM)
-        proc.wait(timeout=15)
-    except Exception:
+        lease = json.loads(path.read_text(encoding="utf-8"))
+        pid = int(lease["pid"])
+        pgid = int(lease["pgid"])
+        start_ticks = int(lease["pid_start_ticks"])
+        expected_model = str(lease["model_name"])
+        expected_port = int(lease["port"])
+        current_start_ticks = _h3_proc_start_ticks(pid)
+        if current_start_ticks is None or current_start_ticks != start_ticks:
+            return None
+        if not _h3_pid_alive(pid):
+            return None
+        # Popen(start_new_session=True) gives the server a unique session and
+        # process group whose leader PID equals the PID. Never kill arbitrary groups.
+        if pgid != pid or os.getpgid(pid) != pgid:
+            return None
+        cmd_args = Path(f"/proc/{pid}/cmdline").read_bytes().decode("utf-8", "replace").split("\0")
+        if not any("vllm.entrypoints.cli.main" in arg for arg in cmd_args):
+            return None
+        if "serve" not in cmd_args or expected_model not in cmd_args:
+            return None
         try:
-            proc.kill()
-            proc.wait(timeout=5)
+            port_index = cmd_args.index("--port")
+            actual_port = int(cmd_args[port_index + 1])
+        except (ValueError, IndexError, TypeError):
+            return None
+        if actual_port != expected_port:
+            return None
+        return lease
+    except (OSError, ValueError, KeyError, TypeError, ProcessLookupError):
+        return None
+
+
+def _h3_write_managed_vllm_lease(
+    process: subprocess.Popen,
+    *,
+    project_root: Path | str,
+    model_name: str,
+    port: int,
+    log_path: Path,
+) -> dict:
+    pid = int(process.pid)
+    pgid = int(os.getpgid(pid))
+    if pgid != pid:
+        raise RuntimeError(
+            "Refusing to manage vLLM because its process group is not isolated; "
+            "the server must be started with start_new_session=True."
+        )
+    start_ticks = _h3_proc_start_ticks(pid)
+    if start_ticks is None:
+        raise RuntimeError("Unable to read vLLM process start time; process ownership cannot be verified.")
+    lease = {
+        "version": 1,
+        "owner_id": hashlib.sha256(
+            f"{pid}:{start_ticks}:{model_name}:{port}:{time.time_ns()}".encode("utf-8")
+        ).hexdigest(),
+        "pid": pid,
+        "pgid": pgid,
+        "pid_start_ticks": start_ticks,
+        "model_name": str(model_name),
+        "port": int(port),
+        "log_path": str(Path(log_path).resolve()),
+        "project_root": str(Path(project_root).resolve()),
+        "created_at": time.time(),
+    }
+    path = _h3_lease_path(project_root)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    temporary = path.with_name(f".{path.name}.{os.getpid()}.tmp")
+    temporary.write_text(json.dumps(lease, sort_keys=True), encoding="utf-8")
+    os.chmod(temporary, 0o600)
+    os.replace(temporary, path)
+    return lease
+
+
+def _h3_remove_managed_vllm_lease(
+    project_root: Path | str | None = None,
+    *,
+    owner_id: str | None = None,
+) -> None:
+    """Remove only the exact lease created by the caller; never wildcard-delete ownership."""
+    if not owner_id:
+        return
+    path = _h3_lease_path(project_root)
+    try:
+        current = json.loads(path.read_text(encoding="utf-8"))
+        if current.get("owner_id") == owner_id:
+            path.unlink(missing_ok=True)
+    except (OSError, json.JSONDecodeError):
+        pass
+
+
+def _h3_find_vllm_pids(project_root: Path | str | None = None) -> list[int]:
+    """Return only the PID recorded in a valid application-owned vLLM lease.
+
+    Deliberately do not scan /proc for arbitrary matching vLLM processes: an
+    external server or another user's process must never be treated as ours.
+    """
+    lease = _h3_read_managed_vllm_lease(project_root)
+    return [int(lease["pid"])] if lease else []
+
+
+def _h3_kill_stray_vllm(
+    reason: str = "",
+    grace: float = 30.0,
+    project_root: Path | str | None = None,
+) -> int:
+    """Stop only a lease-verified, application-owned isolated vLLM process group.
+
+    Escalation is allowed only while the original process-group leader is still
+    alive and its PID/start-time/PGID lease can be revalidated. If the leader exits
+    while descendants remain, leave them untouched and report the orphan rather
+    than risk signalling a subsequently reused process-group ID.
+    """
+    global _SHARED_VLLM_PROCESS, _SHARED_VLLM_LOG_HANDLE, _SHARED_VLLM_TOKENIZER, _SHARED_VLLM_LEASE_OWNER
+    import signal as _sig
+
+    lease = _h3_read_managed_vllm_lease(project_root)
+    if lease is None:
+        return 0
+    pid = int(lease["pid"])
+    pgid = int(lease["pgid"])
+    owner_id = str(lease.get("owner_id", ""))
+    if not owner_id or pgid != pid:
+        raise RuntimeError("Refusing to stop vLLM without a valid isolated ownership lease.")
+
+    print(f"[QWEN] stopping app-owned vLLM pid={pid} pgid={pgid} ({reason})", flush=True)
+    try:
+        os.killpg(pgid, _sig.SIGTERM)
+    except ProcessLookupError:
+        _h3_remove_managed_vllm_lease(project_root, owner_id=owner_id)
+        return 1
+    except PermissionError as exc:
+        raise RuntimeError(f"Cannot stop app-owned vLLM process group {pgid}: {exc}") from exc
+
+    deadline = time.monotonic() + max(1.0, float(grace))
+    while time.monotonic() < deadline and _h3_process_group_alive(pgid):
+        if not _h3_pid_alive(pid):
+            raise RuntimeError(
+                f"The vLLM leader process {pid} exited, but process group {pgid} still has members. "
+                "The remaining processes were not signalled because ownership can no longer be safely "
+                "revalidated. Inspect the vLLM process group manually before starting H3 rendering."
+            )
+        time.sleep(0.25)
+
+    if _h3_process_group_alive(pgid):
+        current = _h3_read_managed_vllm_lease(project_root)
+        if not current or current.get("owner_id") != owner_id:
+            raise RuntimeError(
+                "vLLM did not exit after SIGTERM and its ownership lease could not be revalidated; "
+                "refusing SIGKILL escalation."
+            )
+        try:
+            os.killpg(pgid, _sig.SIGKILL)
+        except ProcessLookupError:
+            pass
+        deadline = time.monotonic() + 20.0
+        while time.monotonic() < deadline and _h3_process_group_alive(pgid):
+            if not _h3_pid_alive(pid):
+                raise RuntimeError(
+                    f"The vLLM leader {pid} exited during shutdown but process group {pgid} remains; "
+                    "the remaining members were left untouched for safety."
+                )
+            time.sleep(0.25)
+
+    if _h3_process_group_alive(pgid):
+        raise RuntimeError(f"App-owned vLLM process group {pgid} did not exit after SIGKILL.")
+
+    process = _SHARED_VLLM_PROCESS
+    if process is not None and int(process.pid) == pid:
+        try:
+            process.wait(timeout=1)
         except Exception:
             pass
+
+    _h3_remove_managed_vllm_lease(project_root, owner_id=owner_id)
+    if _SHARED_VLLM_PROCESS is not None and int(_SHARED_VLLM_PROCESS.pid) == pid:
+        _SHARED_VLLM_PROCESS = None
+        handle = _SHARED_VLLM_LOG_HANDLE
+        _SHARED_VLLM_LOG_HANDLE = None
+        if handle is not None:
+            try:
+                handle.close()
+            except Exception:
+                pass
+        _SHARED_VLLM_TOKENIZER = None
+        _SHARED_VLLM_LEASE_OWNER = None
+    return 1
+
+
+def shutdown_qwen_before_render(director=None, project_root: Path | str | None = None) -> None:
+    """Release only app-owned Qwen resources before H3 takes over the GPUs.
+
+    Externally managed servers are never killed. If one is reachable, render
+    handoff fails with instructions to stop it explicitly outside this app.
+    A dead Popen leader with a zombie-only process group is already stopped; a
+    leader that exited while live descendants remain is reported and left alone.
+    """
+    global _SHARED_VLLM_PROCESS, _SHARED_VLLM_LOG_HANDLE, _SHARED_VLLM_TOKENIZER, _SHARED_VLLM_LEASE_OWNER
+    root = Path(project_root or getattr(director, "project_root", None) or _SHARED_VLLM_PROJECT_ROOT or Path(__file__).resolve().parents[1])
+    external_server = os.getenv("H3_DIRECTOR_VLLM_EXTERNAL", "0").strip().lower() in {"1", "true", "yes", "on"}
+    process = _SHARED_VLLM_PROCESS
+
+    if process is not None and process.poll() is not None:
+        pid = int(process.pid)
+        if _h3_process_group_alive(pid):
+            raise RuntimeError(
+                f"The app-owned vLLM leader {pid} has exited but live processes remain in its isolated group. "
+                "They were not signalled after the leader exited; inspect the vLLM group before H3 rendering."
+            )
+        if _SHARED_VLLM_LEASE_OWNER:
+            _h3_remove_managed_vllm_lease(root, owner_id=_SHARED_VLLM_LEASE_OWNER)
+        _SHARED_VLLM_PROCESS = None
+        _SHARED_VLLM_LEASE_OWNER = None
+        handle = _SHARED_VLLM_LOG_HANDLE
+        _SHARED_VLLM_LOG_HANDLE = None
+        if handle is not None:
+            try:
+                handle.close()
+            except Exception:
+                pass
+        _SHARED_VLLM_TOKENIZER = None
+        return
+
+    if process is None:
+        stopped = _h3_kill_stray_vllm("freeing GPUs before H3 rendering", project_root=root)
+        if stopped:
+            _SHARED_VLLM_TOKENIZER = None
+            return
+        base_url = QwenDirectorRuntimeMixin._vllm_base_url().rsplit("/v1", 1)[0]
+        try:
+            response = requests.get(base_url + "/health", timeout=1.5)
+        except requests.RequestException:
+            response = None
+        if response is not None and response.status_code == 200:
+            source = "externally managed" if external_server else "unowned"
+            raise RuntimeError(
+                f"H3 rendering cannot take over the GPUs while an {source} vLLM server is active. "
+                "Stop that server manually or restart Qwen through this application. "
+                "The application will not terminate a process without a valid ownership lease."
+            )
+        return
+
+    lease = _h3_read_managed_vllm_lease(root)
+    if lease is None or int(lease.get("pid", -1)) != int(process.pid):
+        raise RuntimeError(
+            "Refusing GPU handoff: the active vLLM process is not backed by a valid application ownership lease. "
+            "Stop it explicitly and restart the application."
+        )
+    _h3_kill_stray_vllm("freeing GPUs before H3 rendering", project_root=root)
+    _SHARED_VLLM_PROCESS = None
+    handle = _SHARED_VLLM_LOG_HANDLE
+    _SHARED_VLLM_LOG_HANDLE = None
+    if handle is not None:
+        try:
+            handle.close()
+        except Exception:
+            pass
+    _SHARED_VLLM_TOKENIZER = None
 
 
 class QwenDirectorRuntimeMixin:
@@ -506,12 +813,14 @@ class QwenDirectorRuntimeMixin:
 
     @staticmethod
     def _stage_to_local_scratch(source_path: Path, label: str) -> Path:
-        """Return a local copy of a /kaggle/input checkpoint (copied once with parallel ranged reads and reused).
+        """Serialize checkpoint staging across bootstrap pre-stage and UI runtime startup."""
+        scratch = Path("/kaggle/tmp") if Path("/kaggle/tmp").is_dir() else Path("/tmp")
+        with _h3_model_stage_lock(scratch):
+            return QwenDirectorRuntimeMixin._stage_to_local_scratch_unlocked(source_path, label)
 
-        Falls back to the original path when staging is off, not needed, impossible (space), or fails.
-        Auto is the default (stage once on network-backed Kaggle input, then reuse);
-        H3_DIRECTOR_STAGE_LOCAL=0 disables staging, =1 forces it. Scratch is /kaggle/tmp or /tmp.
-        """
+    @staticmethod
+    def _stage_to_local_scratch_unlocked(source_path: Path, label: str) -> Path:
+        """Stage an immutable model mount once, recording content identity as it is copied."""
         global _STAGE_RESERVED_BYTES
         source_path = Path(source_path).expanduser()
         if not source_path.is_dir():
@@ -524,24 +833,45 @@ class QwenDirectorRuntimeMixin:
         scratch = Path("/kaggle/tmp") if Path("/kaggle/tmp").is_dir() else Path("/tmp")
         target_dir = scratch / "staged_models" / resolved.name
         manifest_name = ".h3_stage_manifest.json"
-        files = sorted(p for p in resolved.rglob("*") if p.is_file())
-        fingerprint = {
-            "schema": 3,
-            "source_root": str(resolved),
-            "source_device": str(resolved.stat().st_dev),
-            "files": {str(p.relative_to(resolved)): int(p.stat().st_size) for p in files},
+        files = sorted(path for path in resolved.rglob("*") if path.is_file())
+        source_files = {
+            str(path.relative_to(resolved)): {
+                "size": int(path.stat().st_size),
+                "mtime_ns": int(path.stat().st_mtime_ns),
+                "inode": int(getattr(path.stat(), "st_ino", 0)),
+            }
+            for path in files
         }
-        total = sum(fingerprint["files"].values())
+        source_fingerprint = {
+            "schema": 4,
+            "source_root": str(resolved),
+            "source_device": int(resolved.stat().st_dev),
+            "source_files": source_files,
+        }
+        total = sum(item["size"] for item in source_files.values())
 
         def valid(directory: Path) -> bool:
             try:
                 manifest = json.loads((directory / manifest_name).read_text(encoding="utf-8"))
-                if manifest != fingerprint:
+                if manifest.get("source_fingerprint") != source_fingerprint:
                     return False
-                return all(
-                    (directory / name).is_file() and (directory / name).stat().st_size == size
-                    for name, size in fingerprint["files"].items()
-                ) and (directory / "config.json").is_file()
+                content_hashes = manifest.get("content_sha256")
+                if not isinstance(content_hashes, dict) or set(content_hashes) != set(source_files):
+                    return False
+                for relative, metadata in source_files.items():
+                    staged = directory / relative
+                    if not staged.is_file() or staged.stat().st_size != metadata["size"]:
+                        return False
+                    expected = content_hashes.get(relative)
+                    if not isinstance(expected, str) or len(expected) != 64:
+                        return False
+                    # Verify every staged byte before reuse. Size-only validation
+                    # can silently accept a same-size corrupted or replaced shard.
+                    if _chunked_file_sha256(staged) != expected:
+                        return False
+                if not (directory / "config.json").is_file():
+                    return False
+                return True
             except Exception:
                 return False
 
@@ -552,11 +882,12 @@ class QwenDirectorRuntimeMixin:
 
         reservation = total + 2 * (1024 ** 3)
         try:
-            avail = os.statvfs(scratch).f_bavail * os.statvfs(scratch).f_frsize
+            stats = os.statvfs(scratch)
+            available = stats.f_bavail * stats.f_frsize
             with _STAGE_SPACE_LOCK:
-                if avail - _STAGE_RESERVED_BYTES < reservation:
+                if available - _STAGE_RESERVED_BYTES < reservation:
                     print(
-                        f"[QWEN] staging_skipped label={label!r}: {(avail - _STAGE_RESERVED_BYTES) / 2**30:.1f} GiB free, "
+                        f"[QWEN] staging_skipped label={label!r}: {(available - _STAGE_RESERVED_BYTES) / 2**30:.1f} GiB free, "
                         f"{reservation / 2**30:.1f} GiB needed; loading directly",
                         flush=True,
                     )
@@ -567,7 +898,6 @@ class QwenDirectorRuntimeMixin:
             return source_path
 
         try:
-            # Measured on Kaggle GCSFUSE: 1 reader 68 MiB/s, 16 -> 463, 64 -> 813 MiB/s (still rising).
             workers = max(1, int(os.getenv("H3_DIRECTOR_STAGE_WORKERS", "64")))
         except ValueError:
             workers = 64
@@ -576,6 +906,7 @@ class QwenDirectorRuntimeMixin:
         copied = [0]
         last_print = [started]
         lock = threading.Lock()
+        content_hashes: dict[str, str] = {}
 
         def note(count: int) -> None:
             with lock:
@@ -602,16 +933,26 @@ class QwenDirectorRuntimeMixin:
                 shutil.rmtree(tmp_target, ignore_errors=True)
             for path in files:
                 relative = path.relative_to(resolved)
+                relative_name = str(relative)
                 destination = tmp_target / relative
                 destination.parent.mkdir(parents=True, exist_ok=True)
                 if path.stat().st_size >= 64 * 1024 * 1024:
-                    _parallel_copy_file(path, destination, workers=workers, progress=note)
+                    content_hashes[relative_name] = _parallel_copy_file(
+                        path, destination, workers=workers, progress=note
+                    )
                 else:
                     shutil.copyfile(path, destination)
+                    content_hashes[relative_name] = _chunked_file_sha256(destination)
                     note(path.stat().st_size)
-            (tmp_target / manifest_name).write_text(json.dumps(fingerprint, sort_keys=True), encoding="utf-8")
+            manifest = {
+                "source_fingerprint": source_fingerprint,
+                "content_sha256": content_hashes,
+            }
+            (tmp_target / manifest_name).write_text(
+                json.dumps(manifest, sort_keys=True), encoding="utf-8"
+            )
             if not valid(tmp_target):
-                raise RuntimeError("staged checkpoint failed post-copy validation")
+                raise RuntimeError("staged checkpoint failed post-copy identity/content validation")
             if target_dir.exists():
                 shutil.rmtree(target_dir, ignore_errors=True)
             tmp_target.rename(target_dir)
@@ -622,8 +963,6 @@ class QwenDirectorRuntimeMixin:
         finally:
             with _STAGE_SPACE_LOCK:
                 _STAGE_RESERVED_BYTES = max(0, _STAGE_RESERVED_BYTES - reservation)
-        # A fresh 12 GiB copy leaves dirty page-cache pages that cannot be reclaimed until written out. Flush them in the
-        # background while vLLM boots, so loading never competes with them for memory.
         threading.Thread(target=os.sync, name="h3-stage-sync", daemon=True).start()
         elapsed = time.perf_counter() - started
         if _verbose():
@@ -651,7 +990,6 @@ class QwenDirectorRuntimeMixin:
         cache_hit: bool = False,
         error: str = "",
         thinking_enabled: bool = False,
-        thinking_token_budget: int | None = None,
         reasoning_tokens: int = 0,
         completion_candidates: int = 1,
     ) -> None:
@@ -683,11 +1021,6 @@ class QwenDirectorRuntimeMixin:
             "temperature": temperature,
             "top_p": top_p,
             "thinking_enabled": bool(thinking_enabled),
-            "thinking_token_budget": (
-                int(thinking_token_budget)
-                if thinking_token_budget is not None
-                else None
-            ),
             "reasoning_tokens": reasoning_tokens,
             "response_format": (
                 "json_schema"
@@ -922,8 +1255,8 @@ class QwenDirectorRuntimeMixin:
         max_tokens: int,
         json_mode: bool,
         disable_thinking: bool,
-        thinking_token_budget: int | None = None,
         seed: int | None = None,
+        creative: bool = False,
     ) -> str:
         try:
             model_name = self._vllm_model_name()
@@ -938,16 +1271,17 @@ class QwenDirectorRuntimeMixin:
                 "schema": response_schema,
                 "model": model_name,
                 "model_path": str(self._model_path) if getattr(self, "_model_path", None) else "",
+                "model_artifact_fingerprint": self._model_artifact_fingerprint(),
+                "vllm_version": DIRECTOR_VLLM_VERSION,
                 "temperature": float(temperature),
                 "top_p": float(top_p),
                 "max_tokens": int(max_tokens),
                 "json_mode": bool(json_mode),
                 "disable_thinking": bool(disable_thinking),
-                "thinking_token_budget": (
-                    int(thinking_token_budget)
-                    if thinking_token_budget is not None
-                    else None
-                ),
+                "creative_sampling": bool(creative),
+                "conversion_top_k": int(DIRECTOR_CONVERSION_TOP_K) if creative else None,
+                "conversion_min_p": float(DIRECTOR_CONVERSION_MIN_P) if creative else None,
+                "conversion_presence_penalty": float(DIRECTOR_CONVERSION_PRESENCE_PENALTY) if creative else None,
                 "generation_config": str(DIRECTOR_VLLM_GENERATION_CONFIG),
                 "tensor_parallel": int(DIRECTOR_VLLM_TENSOR_PARALLEL_SIZE),
                 "max_model_len": int(DIRECTOR_VLLM_MAX_MODEL_LEN),
@@ -964,19 +1298,53 @@ class QwenDirectorRuntimeMixin:
     def _cache_read(
         self,
         key: str,
+        *,
+        call_name: str,
+        system_prompt: str,
+        user_prompt: str,
+        response_schema: dict | None,
     ) -> dict | None:
+        """Read only cache entries matching this exact request and valid schema.
+
+        Cache entries are an optimization, never a validation boundary. Older,
+        truncated, manually modified or mismatched entries are discarded and the
+        request proceeds to vLLM normally.
+        """
         if self._cache_dir is None:
             return None
         path = self._cache_dir / f"{key}.json"
         if not path.is_file():
             return None
         try:
-            payload = json.loads(
-                path.read_text(encoding="utf-8")
-            )
+            payload = json.loads(path.read_text(encoding="utf-8"))
+            if not isinstance(payload, dict):
+                raise ValueError("cache payload is not an object")
+            if payload.get("namespace") != self._cache_namespace:
+                raise ValueError("cache namespace mismatch")
+            if payload.get("call_name") != call_name:
+                raise ValueError("cache call-name mismatch")
+            if payload.get("system_prompt") != system_prompt:
+                raise ValueError("cache system prompt mismatch")
+            if payload.get("user_prompt") != user_prompt:
+                raise ValueError("cache user prompt mismatch")
+            expected_schema_hash = hashlib.sha256(
+                json.dumps(response_schema, sort_keys=True, separators=(",", ":")).encode("utf-8")
+            ).hexdigest() if response_schema is not None else ""
+            if payload.get("response_schema_sha256", "") != expected_schema_hash:
+                raise ValueError("cache response-schema mismatch")
             result = payload.get("parsed")
-            return result if isinstance(result, dict) else None
-        except Exception:
+            if not isinstance(result, dict):
+                raise ValueError("cached parsed result is not an object")
+            if response_schema is not None:
+                self._validate_json_schema(result, response_schema)
+            return result
+        except Exception as exc:
+            try:
+                path.unlink(missing_ok=True)
+            except OSError:
+                pass
+            if _verbose():
+                print(f"[QWEN] cache_entry_ignored call={call_name}: {type(exc).__name__}: {exc}", flush=True)
             return None
 
     def _cache_write(
@@ -989,6 +1357,7 @@ class QwenDirectorRuntimeMixin:
         user_prompt: str,
         elapsed: float,
         raw_content: str,
+        response_schema: dict | None,
     ) -> None:
         if self._cache_dir is None:
             return
@@ -996,18 +1365,30 @@ class QwenDirectorRuntimeMixin:
         payload = {
             "namespace": self._cache_namespace,
             "call_name": call_name,
+            "response_schema_sha256": hashlib.sha256(
+                json.dumps(response_schema, sort_keys=True, separators=(",", ":")).encode("utf-8")
+            ).hexdigest() if response_schema is not None else "",
             "system_prompt": system_prompt,
             "user_prompt": user_prompt,
             "elapsed_seconds": elapsed,
             "raw_content": raw_content,
             "parsed": parsed,
         }
+        temporary = path.with_name(
+            f".{path.name}.{os.getpid()}.{threading.get_ident()}.tmp"
+        )
         try:
-            path.write_text(
-                json.dumps(payload, indent=2, ensure_ascii=False),
-                encoding="utf-8",
-            )
+            encoded = json.dumps(payload, indent=2, ensure_ascii=False)
+            with temporary.open("w", encoding="utf-8") as handle:
+                handle.write(encoded)
+                handle.flush()
+                os.fsync(handle.fileno())
+            os.replace(temporary, path)
         except Exception as exc:
+            try:
+                temporary.unlink(missing_ok=True)
+            except OSError:
+                pass
             print(
                 "[QWEN]",
                 "cache_write_failed",
@@ -1016,65 +1397,177 @@ class QwenDirectorRuntimeMixin:
                 flush=True,
             )
 
-    def _find_model(
-        self,
-    ) -> Path:
-        """Resolve the directory containing the sharded AWQ Director checkpoint."""
+    @staticmethod
+    def _checkpoint_shard_paths(qwen_path: Path) -> list[Path]:
+        """Resolve every safetensors shard named by the checkpoint index."""
+        index_path = Path(qwen_path) / "model.safetensors.index.json"
+        try:
+            payload = json.loads(index_path.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError) as exc:
+            raise FileNotFoundError(f"Invalid or missing Qwen safetensors index: {index_path}") from exc
+        weight_map = payload.get("weight_map") if isinstance(payload, dict) else None
+        if not isinstance(weight_map, dict) or not weight_map:
+            raise RuntimeError(f"Qwen safetensors index has no non-empty weight_map: {index_path}")
+        shard_names = sorted({str(name).strip() for name in weight_map.values() if str(name).strip()})
+        if not shard_names:
+            raise RuntimeError(f"Qwen safetensors index contains no shard filenames: {index_path}")
+        root = Path(qwen_path).resolve()
+        shards: list[Path] = []
+        for name in shard_names:
+            relative = Path(name)
+            if relative.is_absolute() or len(relative.parts) != 1 or relative.name != name or not name.endswith(".safetensors"):
+                raise RuntimeError(f"Unsafe or invalid shard name in Qwen index: {name!r}")
+            shard = (root / relative).resolve()
+            if shard.parent != root or not shard.is_file():
+                raise FileNotFoundError(f"Qwen checkpoint shard referenced by index is missing: {shard}")
+            shards.append(shard)
+        return shards
+
+    @classmethod
+    def _checkpoint_shard_summary(cls, qwen_path: Path) -> dict[str, int]:
+        shards = cls._checkpoint_shard_paths(qwen_path)
+        sizes = [int(path.stat().st_size) for path in shards]
+        return {
+            "shard_count": len(shards),
+            "total_shard_bytes": sum(sizes),
+            "largest_shard_bytes": max(sizes, default=0),
+        }
+
+    def _model_artifact_fingerprint(self) -> str:
+        """Return a content identity for the exact local Qwen checkpoint and runtime.
+
+        Staged checkpoints reuse the SHA-256 values produced while copying only
+        after the staging validator has re-hashed every staged file. Direct mounts
+        are hashed on first use. The instance cache prevents repeated full-shard
+        reads during the four-call conversion.
+        """
+        cached = getattr(self, "_artifact_fingerprint_cache", None)
+        if cached:
+            return str(cached)
+        root = Path(self._model_path).resolve()
+        identity_names = (
+            "config.json",
+            "model.safetensors.index.json",
+            "tokenizer.json",
+            "tokenizer_config.json",
+            "special_tokens_map.json",
+            "added_tokens.json",
+            "generation_config.json",
+        )
+        file_hashes: dict[str, str] = {}
+        for relative in identity_names:
+            path = root / relative
+            if path.is_file():
+                file_hashes[relative] = _chunked_file_sha256(path)
+
+        shard_paths = self._checkpoint_shard_paths(root)
+        stage_manifest_path = root / ".h3_stage_manifest.json"
+        staged_hashes: dict[str, str] = {}
+        if stage_manifest_path.is_file():
+            try:
+                manifest = json.loads(stage_manifest_path.read_text(encoding="utf-8"))
+                hashes = manifest.get("content_sha256", {})
+                if isinstance(hashes, dict):
+                    staged_hashes = {
+                        str(k): str(v)
+                        for k, v in hashes.items()
+                        if isinstance(v, str) and len(v) == 64
+                    }
+            except (OSError, ValueError, TypeError):
+                staged_hashes = {}
+
+        shard_hashes: dict[str, str] = {}
+        for path in shard_paths:
+            relative = path.relative_to(root).as_posix()
+            digest = staged_hashes.get(relative)
+            if digest is None:
+                digest = _chunked_file_sha256(path)
+            shard_hashes[relative] = digest
+
+        try:
+            config_data = json.loads((root / "config.json").read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError):
+            config_data = {}
+        revision = str(
+            config_data.get("_commit_hash")
+            or config_data.get("transformers_version")
+            or "content-addressed"
+        ) if isinstance(config_data, dict) else "content-addressed"
+
+        payload = {
+            "model_name": self._vllm_model_name(),
+            "model_revision": revision,
+            "vllm_version": DIRECTOR_VLLM_VERSION,
+            "context": int(DIRECTOR_VLLM_MAX_MODEL_LEN),
+            "identity_files_sha256": file_hashes,
+            "weight_shards_sha256": shard_hashes,
+        }
+        fingerprint = hashlib.sha256(
+            json.dumps(payload, sort_keys=True, separators=(",", ":")).encode("utf-8")
+        ).hexdigest()
+        self._artifact_fingerprint_cache = fingerprint
+        self._model_identity = {
+            "model_name": str(payload["model_name"]),
+            "model_revision": str(revision),
+            "model_fingerprint": fingerprint,
+            "vllm_version": str(DIRECTOR_VLLM_VERSION),
+            "context_length": str(DIRECTOR_VLLM_MAX_MODEL_LEN),
+        }
+        return fingerprint
+
+    @staticmethod
+    def _find_model() -> Path:
+        """Resolve and validate a complete sharded AWQ checkpoint from its index."""
         explicit = os.getenv(DIRECTOR_MODEL_ENV, "").strip()
         candidates: list[Path] = []
-
         if explicit:
             candidates.append(Path(explicit).expanduser())
-
         candidates.append(Path(DIRECTOR_MODEL_PATH))
-
         if DIRECTOR_KAGGLE_INPUT_ROOT.is_dir():
             try:
                 candidates.extend(
-                    p
-                    for p in DIRECTOR_KAGGLE_INPUT_ROOT.rglob(
-                        Path(DIRECTOR_MODEL_PATH).name
-                    )
-                    if p.is_dir()
+                    path
+                    for path in DIRECTOR_KAGGLE_INPUT_ROOT.rglob(Path(DIRECTOR_MODEL_PATH).name)
+                    if path.is_dir()
                 )
             except OSError:
                 pass
 
         unique: list[Path] = []
         seen: set[str] = set()
-
         for candidate in candidates:
-            candidate = Path(candidate)
             try:
-                key = str(candidate.resolve())
+                resolved = Path(candidate).expanduser().resolve()
             except OSError:
-                key = str(candidate)
-            if key in seen:
-                continue
-            seen.add(key)
-            unique.append(candidate)
+                resolved = Path(candidate).expanduser()
+            key = str(resolved)
+            if key not in seen:
+                seen.add(key)
+                unique.append(resolved)
 
-        required = (
-            "config.json",
-            "model.safetensors.index.json",
-            "model-00001-of-00002.safetensors",
-            "model-00002-of-00002.safetensors",
-            "tokenizer.json",
-        )
-
+        failures: list[str] = []
         for path in unique:
             if not path.is_dir():
                 continue
-            if all((path / item).is_file() for item in required):
+            try:
+                for required in ("config.json", "model.safetensors.index.json", "tokenizer.json"):
+                    if not (path / required).is_file():
+                        raise FileNotFoundError(f"missing {required}")
+                shards = QwenDirectorRuntimeMixin._checkpoint_shard_paths(path)
+                if not shards:
+                    raise FileNotFoundError("index does not reference any safetensors shards")
                 return path
+            except (OSError, RuntimeError) as exc:
+                failures.append(f"{path}: {exc}")
 
+        detail = "\n".join(failures)
         raise FileNotFoundError(
-            "Qwen3-14B-AWQ director model was not found as a complete "
-            "sharded checkpoint.\n"
+            "Qwen3-14B-AWQ Director checkpoint was not found as a complete indexed safetensors model.\n"
             f"Expected directory: {DIRECTOR_MODEL_PATH}\n"
-            f"Required files: {', '.join(required)}\n"
-            "Attach the Kaggle qwen3-14b-awq dataset or set "
-            f"{DIRECTOR_MODEL_ENV} to its directory."
+            "Required files: config.json, model.safetensors.index.json, tokenizer.json, "
+            "and every shard referenced by weight_map.\n"
+            f"Candidate errors: {detail or 'no candidate directory exists'}\n"
+            f"Attach the Kaggle qwen3-14b-awq dataset or set {DIRECTOR_MODEL_ENV} to its directory."
         )
 
     @classmethod
@@ -1093,9 +1586,7 @@ class QwenDirectorRuntimeMixin:
             print("[QWEN] safetensors_load_strategy=lazy (checkpoints are on local disk; eager would only add RAM pressure)", flush=True)
             return "lazy"
         try:
-            shard = max(
-                cls._checkpoint_shard_summary(qwen_path)["largest_shard_bytes"],
-            )
+            shard = int(cls._checkpoint_shard_summary(qwen_path)["largest_shard_bytes"])
             director = __import__("planner.config", fromlist=["RUNTIME"]).RUNTIME["director"]
             factor = float(director.get("eager_ram_safety_factor", 1.25))
             reserve = float(director.get("eager_ram_warning_reserve_gib", 4.0)) * (1024 ** 3)
@@ -1113,22 +1604,118 @@ class QwenDirectorRuntimeMixin:
             return "lazy"
         return "eager"
 
-    def _wait_for_vllm(self, session: requests.Session, process: subprocess.Popen | None) -> None:
-        health_url = self._vllm_base_url().rsplit("/v1", 1)[0] + "/health"
+    def _validate_model_context(self, model_data: list[dict], *, external_server: bool) -> int:
+        """Validate the served model context, requiring an explicit assertion for external servers."""
+        model_name = self._vllm_model_name()
+        entry = next(
+            (item for item in model_data if str(item.get("id", "")) == model_name),
+            None,
+        )
+        if not isinstance(entry, dict):
+            raise RuntimeError(f"vLLM does not advertise the expected served model {model_name!r}.")
+        observed = entry.get("max_model_len")
+        if observed is not None:
+            try:
+                observed_context = int(observed)
+            except (TypeError, ValueError) as exc:
+                raise RuntimeError(f"vLLM returned an invalid max_model_len: {observed!r}.") from exc
+        elif external_server:
+            configured = os.getenv("H3_DIRECTOR_VLLM_EXTERNAL_MAX_MODEL_LEN", "").strip()
+            if not configured:
+                raise RuntimeError(
+                    "The external vLLM /v1/models response does not expose max_model_len. "
+                    "Set H3_DIRECTOR_VLLM_EXTERNAL_MAX_MODEL_LEN to the context configured on that server."
+                )
+            try:
+                observed_context = int(configured)
+            except ValueError as exc:
+                raise RuntimeError("H3_DIRECTOR_VLLM_EXTERNAL_MAX_MODEL_LEN must be a positive integer.") from exc
+        else:
+            # vLLM's OpenAI model response may omit this non-standard field for an owned
+            # server. We launched it ourselves with the exact configured --max-model-len.
+            observed_context = int(DIRECTOR_VLLM_MAX_MODEL_LEN)
+        expected = int(DIRECTOR_VLLM_MAX_MODEL_LEN)
+        if observed_context != expected:
+            raise RuntimeError(
+                f"vLLM context mismatch for {model_name!r}: server={observed_context}, configured={expected}."
+            )
+        return observed_context
+
+    def _structured_output_smoke_test(self, session: requests.Session) -> None:
+        """Verify the live engine can perform one small JSON-schema constrained completion."""
+        schema = {
+            "type": "object",
+            "properties": {"ok": {"type": "boolean"}},
+            "required": ["ok"],
+            "additionalProperties": False,
+        }
+        response_format = {
+            "type": "json_schema",
+            "json_schema": {
+                "name": "h3_director_startup_smoke",
+                "schema": schema,
+                "strict": False,
+            },
+        }
+        payload = {
+            "model": self._vllm_model_name(),
+            "messages": [
+                {"role": "system", "content": "Return only the requested JSON object."},
+                {"role": "user", "content": "Return exactly {\"ok\":true}."},
+            ],
+            "temperature": 0,
+            "top_p": 1,
+            "max_tokens": 12,
+            "seed": int(DIRECTOR_VLLM_SEED),
+            "chat_template_kwargs": {"enable_thinking": False},
+            "response_format": response_format,
+        }
+        try:
+            response = session.post(
+                self._vllm_base_url() + "/chat/completions",
+                json=payload,
+                timeout=float(os.getenv("H3_DIRECTOR_VLLM_SMOKE_TIMEOUT", "60")),
+            )
+            response.raise_for_status()
+            body = response.json()
+            content = str(body["choices"][0]["message"].get("content", ""))
+            parsed = json.loads(content)
+            if parsed != {"ok": True}:
+                raise RuntimeError(f"Unexpected structured-output smoke result: {parsed!r}.")
+        except Exception as exc:
+            raise RuntimeError(
+                "vLLM passed liveness/readiness checks but failed the structured JSON output smoke test: "
+                f"{type(exc).__name__}: {exc}"
+            ) from exc
+
+    def _wait_for_vllm(
+        self,
+        session: requests.Session,
+        process: subprocess.Popen | None,
+        *,
+        external_server: bool = False,
+    ) -> None:
+        base_url = self._vllm_base_url().rsplit("/v1", 1)[0]
+        health_url = base_url + "/health"
+        generation_ready_url = base_url + "/health_generate?timeout_s=20"
         models_url = self._vllm_base_url() + "/models"
-        version_url = self._vllm_base_url().rsplit("/v1", 1)[0] + "/version"
+        version_url = base_url + "/version"
         deadline = time.monotonic() + float(
             os.getenv("H3_DIRECTOR_VLLM_STARTUP_TIMEOUT", "900")
         )
 
         last_error = ""
         health_ok = False
+        generation_ready_ok = False
         model_ok = False
         version_ok = False
+        context_ok = False
         while time.monotonic() < deadline:
             health_ok = False
+            generation_ready_ok = False
             model_ok = False
             version_ok = False
+            context_ok = False
             if process is not None and process.poll() is not None:
                 log_path = Path(getattr(self, "_vllm_log_path", ""))
                 log_tail = ""
@@ -1140,17 +1727,17 @@ class QwenDirectorRuntimeMixin:
                         log_tail = "<unable to read vLLM startup log>"
                 raise RuntimeError(
                     "vLLM Director server exited during startup "
-                    f"with code {process.returncode}. "
-                    f"See {log_path or 'vLLM log'}.\n"
+                    f"with code {process.returncode}. See {log_path or 'vLLM log'}.\n"
                     "Last vLLM log lines:\n"
                     f"{log_tail}"
                 )
             try:
                 response = session.get(health_url, timeout=5)
                 health_ok = response.status_code == 200
+                if not health_ok:
+                    last_error = f"health HTTP {response.status_code}: {response.text[:500]}"
             except Exception as exc:
                 last_error = f"health {type(exc).__name__}: {exc}"
-                health_ok = False
             try:
                 response = session.get(models_url, timeout=5)
                 if response.status_code == 200:
@@ -1158,9 +1745,16 @@ class QwenDirectorRuntimeMixin:
                     model_ok = bool(data) and self._vllm_model_name() in {
                         str(item.get("id", "")) for item in data
                     }
+                    if model_ok:
+                        try:
+                            self._validate_model_context(data, external_server=external_server)
+                            context_ok = True
+                        except RuntimeError as exc:
+                            last_error = str(exc)
+                else:
+                    last_error = f"models HTTP {response.status_code}: {response.text[:500]}"
             except Exception as exc:
                 last_error = f"models {type(exc).__name__}: {exc}"
-                model_ok = False
             try:
                 response = session.get(version_url, timeout=5)
                 if response.status_code == 200:
@@ -1169,17 +1763,33 @@ class QwenDirectorRuntimeMixin:
                     version_ok = observed_version == DIRECTOR_VLLM_VERSION
                     if not version_ok:
                         last_error = f"vLLM version mismatch: observed={observed_version!r}, expected={DIRECTOR_VLLM_VERSION!r}"
+                else:
+                    last_error = f"version HTTP {response.status_code}: {response.text[:500]}"
             except Exception as exc:
                 last_error = f"version {type(exc).__name__}: {exc}"
-                version_ok = False
-            if health_ok and model_ok and version_ok:
-                return
-            time.sleep(0.5)
+
+            if health_ok and model_ok and context_ok and version_ok:
+                try:
+                    # vLLM 0.35's readiness endpoint checks every engine rank,
+                    # unlike /health which only proves process liveness.
+                    ready_response = session.get(generation_ready_url, timeout=30)
+                    generation_ready_ok = ready_response.status_code == 200
+                    if not generation_ready_ok:
+                        last_error = (
+                            f"generation readiness HTTP {ready_response.status_code}: "
+                            f"{ready_response.text[:1000]}"
+                        )
+                except Exception as exc:
+                    last_error = f"generation readiness {type(exc).__name__}: {exc}"
+                if generation_ready_ok:
+                    return
+            time.sleep(1.0)
 
         raise RuntimeError(
             "Timed out waiting for the Qwen3-14B-AWQ vLLM server. "
-            f"health_ok={health_ok}, model_ok={model_ok}, version_ok={version_ok}, last_error={last_error}. "
-            f"Log: {getattr(self, '_vllm_log_path', 'unknown')}"
+            f"health_ok={health_ok}, generation_ready_ok={generation_ready_ok}, "
+            f"model_ok={model_ok}, context_ok={context_ok}, version_ok={version_ok}, "
+            f"last_error={last_error}. Log: {getattr(self, '_vllm_log_path', 'unknown')}"
         )
 
     def _vllm_server_log_path(self) -> Path:
@@ -1194,15 +1804,18 @@ class QwenDirectorRuntimeMixin:
         self,
     ) -> None:
         global _SHARED_VLLM_PROCESS, _SHARED_VLLM_LOG_HANDLE, _SHARED_VLLM_LOG_PATH
-        global _SHARED_VLLM_TOKENIZER
+        global _SHARED_VLLM_TOKENIZER, _SHARED_VLLM_PROJECT_ROOT, _SHARED_VLLM_LEASE_OWNER
+        global _LAST_QWEN_MODEL_IDENTITY
 
+        _SHARED_VLLM_PROJECT_ROOT = self.project_root
         if not self.available:
             return
 
         if self._vllm_session is not None:
             return
 
-        with _SHARED_VLLM_LOCK:
+        _LAST_QWEN_MODEL_IDENTITY = {}
+        with _SHARED_VLLM_LOCK, _h3_vllm_startup_lock(self.project_root):
             session = requests.Session()
             model_name = self._vllm_model_name()
 
@@ -1220,24 +1833,34 @@ class QwenDirectorRuntimeMixin:
             external_server = os.getenv("H3_DIRECTOR_VLLM_EXTERNAL", "0").strip().lower() in {
                 "1", "true", "yes", "on"
             }
-            if not external_server and not self._vllm_server_log_path().exists() and _h3_find_vllm_pids():
+            base_url_override = os.getenv("H3_DIRECTOR_VLLM_BASE_URL", "").strip()
+            if base_url_override and not external_server:
+                session.close()
+                raise RuntimeError(
+                    "H3_DIRECTOR_VLLM_BASE_URL is only valid with H3_DIRECTOR_VLLM_EXTERNAL=1. "
+                    "An application-owned vLLM server binds to DIRECTOR_VLLM_HOST/DIRECTOR_VLLM_PORT."
+                )
+            if not external_server and not self._vllm_server_log_path().exists() and _h3_find_vllm_pids(self.project_root):
                 # The project folder (and the server log inside it) was deleted and re-created while a server from
                 # the earlier run kept running. That server writes to a deleted file, so no log would ever appear.
                 # Restart it: a fresh server logs into the new project folder, exactly like a first run.
                 print("[QWEN] Director server from an earlier run has lost its log file; restarting it so the log is written", flush=True)
-                _h3_kill_stray_vllm("its log file was deleted with the previous project folder")
+                _h3_kill_stray_vllm("its log file was deleted with the previous project folder", project_root=self.project_root)
             shared_process_alive = (
                 _SHARED_VLLM_PROCESS is not None
                 and _SHARED_VLLM_PROCESS.poll() is None
             )
             reuse_deadline = time.monotonic() + reuse_timeout
             last_error = ""
-            # H3_AUTOFIX_FAST_PORT_PROBE_V1: skip reuse loop entirely if port closed
-            _h3_port_open_initial = _h3_probe_host(DIRECTOR_VLLM_HOST, DIRECTOR_VLLM_PORT)
+            # External endpoints may be remote; never probe the local bind port
+            # when attachment mode is explicitly selected.
+            _h3_port_open_initial = (
+                False if external_server else _h3_probe_host(DIRECTOR_VLLM_HOST, DIRECTOR_VLLM_PORT)
+            )
             # H3_AUTOFIX_UNCONDITIONAL_PREFLIGHT_V1
             # H3_V51: a server left from an aborted or finished run may still be loading (its port opens only at the end); wait for it instead of failing or starting a second one.
             _h3_waiting_stray = False
-            if not external_server and _h3_find_vllm_pids():
+            if not external_server and _h3_find_vllm_pids(self.project_root):
                 try:
                     _h3_healthy = session.get(health_url, timeout=1.5).status_code == 200
                 except Exception:
@@ -1270,32 +1893,61 @@ class QwenDirectorRuntimeMixin:
                                         f"expected={DIRECTOR_VLLM_VERSION!r}"
                                     )
                                     if not external_server:
-                                        _h3_kill_stray_vllm("stale vLLM version")
+                                        _h3_kill_stray_vllm("stale vLLM version", project_root=self.project_root)
                                         _h3_port_open_initial = False
                                         break
                                     raise RuntimeError(last_error)
                                 try:
-                                    _h3_ml = int(next((item.get("max_model_len") or 0 for item in data if str(item.get("id", "")) == model_name), 0))
-                                except Exception:
-                                    _h3_ml = 0
-                                if (not external_server) and _h3_ml and _h3_ml != int(DIRECTOR_VLLM_MAX_MODEL_LEN):
-                                    print(f"[QWEN] running vLLM has context={_h3_ml} but {int(DIRECTOR_VLLM_MAX_MODEL_LEN)} is configured; restarting it", flush=True)
-                                    _h3_kill_stray_vllm("stale context")
-                                    _h3_waiting_stray = False
-                                    break
-                                self._vllm_session = session
-                                self._vllm_process = _SHARED_VLLM_PROCESS
-                                self._vllm_log_handle = None
-                                self._vllm_log_path = _SHARED_VLLM_LOG_PATH
-                                if _SHARED_VLLM_TOKENIZER is None:
+                                    self._validate_model_context(data, external_server=external_server)
+                                except RuntimeError as exc:
+                                    last_error = str(exc)
+                                    if not external_server:
+                                        _h3_kill_stray_vllm("stale vLLM context", project_root=self.project_root)
+                                        _h3_waiting_stray = False
+                                        break
+                                    raise
+                                # Do not trust a fast /health + /models reuse alone.
+                                ready = session.get(
+                                    self._vllm_base_url().rsplit("/v1", 1)[0] + "/health_generate?timeout_s=20",
+                                    timeout=30,
+                                )
+                                if ready.status_code != 200:
+                                    last_error = f"generation readiness HTTP {ready.status_code}: {ready.text[:1000]}"
+                                    if external_server:
+                                        raise RuntimeError(last_error)
+                                    time.sleep(0.5)
+                                    continue
+                                managed_lease = _h3_read_managed_vllm_lease(self.project_root)
+                                if (
+                                    _SHARED_VLLM_PROCESS is None
+                                    and managed_lease is None
+                                    and not external_server
+                                ):
+                                    raise RuntimeError(
+                                        "Found a healthy vLLM server that is not owned by this application. "
+                                        "Set H3_DIRECTOR_VLLM_EXTERNAL=1 to attach explicitly, and set "
+                                        "H3_DIRECTOR_VLLM_EXTERNAL_MAX_MODEL_LEN if /v1/models omits the context length."
+                                    )
+                                self._structured_output_smoke_test(session)
+                                tokenizer = _SHARED_VLLM_TOKENIZER
+                                if tokenizer is None:
                                     from transformers import AutoTokenizer
-                                    _SHARED_VLLM_TOKENIZER = AutoTokenizer.from_pretrained(
+                                    tokenizer = AutoTokenizer.from_pretrained(
                                         str(self._model_path),
                                         local_files_only=True,
                                         trust_remote_code=True,
                                         use_fast=True,
                                     )
-                                self._tokenizer = _SHARED_VLLM_TOKENIZER
+                                # A reused keep-alive server is still a successful model load;
+                                # capture the exact local checkpoint identity before exposing it.
+                                self._model_artifact_fingerprint()
+                                _LAST_QWEN_MODEL_IDENTITY = dict(self._model_identity)
+                                _SHARED_VLLM_TOKENIZER = tokenizer
+                                self._tokenizer = tokenizer
+                                self._vllm_session = session
+                                self._vllm_process = _SHARED_VLLM_PROCESS
+                                self._vllm_log_handle = None
+                                self._vllm_log_path = _SHARED_VLLM_LOG_PATH
                                 print(
                                     "[QWEN] vLLM Director reused",
                                     f"model={model_name}",
@@ -1306,7 +1958,7 @@ class QwenDirectorRuntimeMixin:
                                 return
                 except Exception as exc:
                     last_error = f"{type(exc).__name__}: {exc}"
-                if _h3_waiting_stray and not _h3_find_vllm_pids():
+                if _h3_waiting_stray and not _h3_find_vllm_pids(self.project_root):
                     print("[QWEN] the earlier vLLM server exited; starting a fresh one", flush=True)
                     _h3_waiting_stray = False
                     break
@@ -1314,20 +1966,30 @@ class QwenDirectorRuntimeMixin:
 
             if external_server:
                 try:
-                    self._wait_for_vllm(session, None)
+                    self._wait_for_vllm(session, None, external_server=True)
+                    self._structured_output_smoke_test(session)
+                    tokenizer = _SHARED_VLLM_TOKENIZER
+                    if tokenizer is None:
+                        from transformers import AutoTokenizer
+                        tokenizer = AutoTokenizer.from_pretrained(
+                            str(self._model_path),
+                            local_files_only=True,
+                            trust_remote_code=True,
+                            use_fast=True,
+                        )
+                    _SHARED_VLLM_TOKENIZER = tokenizer
+                    self._tokenizer = tokenizer
+                    self._model_artifact_fingerprint()
+                    _LAST_QWEN_MODEL_IDENTITY = dict(self._model_identity)
+                    self._vllm_session = session
+                    self._vllm_process = None
+                    self._vllm_log_handle = None
+                    self._vllm_log_path = None
                 except Exception:
                     session.close()
+                    self._vllm_session = None
+                    self._tokenizer = None
                     raise
-                self._vllm_session = session
-                if _SHARED_VLLM_TOKENIZER is None:
-                    from transformers import AutoTokenizer
-                    _SHARED_VLLM_TOKENIZER = AutoTokenizer.from_pretrained(
-                        str(self._model_path),
-                        local_files_only=True,
-                        trust_remote_code=True,
-                        use_fast=True,
-                    )
-                self._tokenizer = _SHARED_VLLM_TOKENIZER
                 print(
                     "[QWEN] vLLM Director attached to external server",
                     f"model={model_name}",
@@ -1335,9 +1997,9 @@ class QwenDirectorRuntimeMixin:
                 )
                 return
 
-            if _h3_waiting_stray and _h3_find_vllm_pids():
+            if _h3_waiting_stray and _h3_find_vllm_pids(self.project_root):
                 print("[QWEN] the earlier vLLM server never became ready; stopping it and starting fresh", flush=True)
-                _h3_kill_stray_vllm("startup wait expired")
+                _h3_kill_stray_vllm("startup wait expired", project_root=self.project_root)
             # H3_AUTOFIX_PORT_GUARD_V1: refuse to spawn on occupied-but-unhealthy port
             if _h3_probe_host(DIRECTOR_VLLM_HOST, DIRECTOR_VLLM_PORT):
                 raise RuntimeError(
@@ -1420,10 +2082,7 @@ class QwenDirectorRuntimeMixin:
                 "--reasoning-config",
                 json.dumps({
                     "reasoning_start_str": "<think>",
-                    "reasoning_end_str": (
-                        "Considering the limited time by the user, I have to give "
-                        "the solution based on the thinking directly now.</think>"
-                    ),
+                    "reasoning_end_str": "</think>",
                 }, ensure_ascii=False, separators=(",", ":")),
                 "--trust-remote-code",
                 "--disable-custom-all-reduce",
@@ -1580,6 +2239,7 @@ class QwenDirectorRuntimeMixin:
                 raise
 
             process = None
+            owned_lease_owner = None
             # Record the log path before starting the process.
             self._vllm_log_path = log_path
             self._vllm_process = None
@@ -1591,6 +2251,15 @@ class QwenDirectorRuntimeMixin:
                     env=child_env,
                     start_new_session=True,
                 )
+                lease = _h3_write_managed_vllm_lease(
+                    process,
+                    project_root=self.project_root,
+                    model_name=model_name,
+                    port=port,
+                    log_path=log_path,
+                )
+                owned_lease_owner = str(lease["owner_id"])
+                _SHARED_VLLM_LEASE_OWNER = owned_lease_owner
                 _SHARED_VLLM_PROCESS = process
                 _SHARED_VLLM_LOG_HANDLE = log_handle
                 _SHARED_VLLM_LOG_PATH = log_path
@@ -1603,46 +2272,32 @@ class QwenDirectorRuntimeMixin:
                 self._wait_for_vllm(
                     session,
                     process,
+                    external_server=False,
                 )
+                self._structured_output_smoke_test(session)
 
-                # H3_AUTOFIX_TWO_MODE_WARMUP_V1: exercise both sampler paths so
-                # _thinking_budget_kernel and _topp_sb_* JIT once at startup.
-                # Warn, do not raise, on failure.
+                # Warm only the non-thinking structured-conversion sampler used by
+                # StoryDirector. The removed local-Qwen prose/story-writing path had
+                # a separate thinking sampler that is no longer part of this product.
                 if warmup_sampler_jit:
                     warmup_url = self._vllm_base_url() + "/chat/completions"
-                    _h3_thinking = {
+                    conversion_warmup = {
                         "model": model_name,
-                        "messages": [{"role": "user", "content": "Say OK."}],
-                        "max_tokens": 5,
-                        "temperature": DIRECTOR_STORY_THINKING_TEMPERATURE,
-                        "top_p": DIRECTOR_STORY_THINKING_TOP_P,
-                        "top_k": DIRECTOR_STORY_THINKING_TOP_K,
-                        "min_p": DIRECTOR_STORY_THINKING_MIN_P,
-                        "chat_template_kwargs": {"enable_thinking": True},
-                    }
-                    try:
-                        _r = session.post(warmup_url, json=_h3_thinking, timeout=60)
-                        _r.raise_for_status()
-                        print("[QWEN] sampler-JIT warmup completed mode=thinking", flush=True)
-                    except Exception as _h3_exc:
-                        print(f"[QWEN] sampler-JIT warmup warning mode=thinking: {_h3_exc}", flush=True)
-                    _h3_creative = {
-                        "model": model_name,
-                        "messages": [{"role": "user", "content": "Say OK."}],
-                        "max_tokens": 5,
-                        "temperature": DIRECTOR_STORY_THINKING_TEMPERATURE,
-                        "top_p": DIRECTOR_STORY_THINKING_TOP_P,
-                        "top_k": DIRECTOR_CONVERSION_TOP_K,
-                        "min_p": DIRECTOR_CONVERSION_MIN_P,
-                        "presence_penalty": DIRECTOR_CONVERSION_PRESENCE_PENALTY,
+                        "messages": [{"role": "user", "content": "Return the JSON object {\"ok\":true}."}],
+                        "max_tokens": 16,
+                        "temperature": float(DIRECTOR_SHOT_TEMPERATURE),
+                        "top_p": float(DIRECTOR_SHOT_TOP_P),
+                        "top_k": int(DIRECTOR_CONVERSION_TOP_K),
+                        "min_p": float(DIRECTOR_CONVERSION_MIN_P),
+                        "presence_penalty": float(DIRECTOR_CONVERSION_PRESENCE_PENALTY),
                         "chat_template_kwargs": {"enable_thinking": False},
                     }
                     try:
-                        _r = session.post(warmup_url, json=_h3_creative, timeout=60)
+                        _r = session.post(warmup_url, json=conversion_warmup, timeout=60)
                         _r.raise_for_status()
-                        print("[QWEN] sampler-JIT warmup completed mode=creative", flush=True)
+                        print("[QWEN] sampler-JIT warmup completed mode=structured_conversion", flush=True)
                     except Exception as _h3_exc:
-                        print(f"[QWEN] sampler-JIT warmup warning mode=creative: {_h3_exc}", flush=True)
+                        print(f"[QWEN] sampler-JIT warmup warning mode=structured_conversion: {_h3_exc}", flush=True)
 
                 if _SHARED_VLLM_TOKENIZER is None:
                     from transformers import AutoTokenizer
@@ -1653,6 +2308,8 @@ class QwenDirectorRuntimeMixin:
                         use_fast=True,
                     )
                 self._tokenizer = _SHARED_VLLM_TOKENIZER
+                self._model_artifact_fingerprint()
+                _LAST_QWEN_MODEL_IDENTITY = dict(self._model_identity)
 
                 print(
                     "[QWEN] vLLM Director ready",
@@ -1669,17 +2326,34 @@ class QwenDirectorRuntimeMixin:
                     _SHARED_VLLM_PROCESS = None
                     _SHARED_VLLM_LOG_HANDLE = None
                     _SHARED_VLLM_LOG_PATH = None
-                if process is not None:
+                if process is not None and process.poll() is None:
                     try:
-                        if process.poll() is None:
+                        pid = int(process.pid)
+                        if os.getpgid(pid) == pid:
+                            import signal as _sig
+                            os.killpg(pid, _sig.SIGTERM)
+                            try:
+                                process.wait(timeout=15)
+                            except subprocess.TimeoutExpired:
+                                # Escalate only while the Popen leader is still
+                                # alive and still heads the isolated group.
+                                if process.poll() is None and os.getpgid(pid) == pid:
+                                    os.killpg(pid, _sig.SIGKILL)
+                                    process.wait(timeout=10)
+                        else:
                             process.terminate()
                             process.wait(timeout=15)
                     except Exception:
-                        try:
-                            process.kill()
-                            process.wait(timeout=5)
-                        except Exception:
-                            pass
+                        # Never send a second group signal after losing the
+                        # original leader identity; report the original error.
+                        pass
+                if owned_lease_owner:
+                    _h3_remove_managed_vllm_lease(
+                        self.project_root,
+                        owner_id=owned_lease_owner,
+                    )
+                    if _SHARED_VLLM_LEASE_OWNER == owned_lease_owner:
+                        _SHARED_VLLM_LEASE_OWNER = None
                 try:
                     log_handle.close()
                 except Exception:
@@ -1691,6 +2365,7 @@ class QwenDirectorRuntimeMixin:
                 self._vllm_process = None
                 self._vllm_log_handle = None
                 self._vllm_session = None
+                self._tokenizer = None
                 raise RuntimeError(
                     "Failed to initialize Qwen3-14B-AWQ vLLM director. "
                     f"Model: {self._model_path}\nError: {exc}"
@@ -1826,26 +2501,6 @@ class QwenDirectorRuntimeMixin:
                 ),
                 available,
             ),
-        )
-
-    @staticmethod
-    def _limit_text(
-        text: str,
-        max_chars: int,
-    ) -> str:
-        value = str(
-            text or ""
-        ).strip()
-
-        if len(value) <= max_chars:
-            return value
-
-        return (
-            value[
-                :max_chars
-            ]
-            .rstrip()
-            + "…"
         )
 
     @staticmethod
@@ -2040,7 +2695,6 @@ class QwenDirectorRuntimeMixin:
         seed: int | None = None,
         creative: bool = False,
         enable_thinking: bool = False,
-        thinking_token_budget: int | None = None,
         n_samples: int = 1,
     ) -> dict:
         if self._vllm_session is None:
@@ -2083,22 +2737,14 @@ class QwenDirectorRuntimeMixin:
             "seed": int(DIRECTOR_VLLM_SEED if seed is None else seed),
             "chat_template_kwargs": {"enable_thinking": bool(enable_thinking)},
         }
-        if enable_thinking:
-            # Qwen3 documented thinking-mode sampler; keep these extras explicit.
-            payload["top_k"] = int(DIRECTOR_STORY_THINKING_TOP_K)
-            payload["min_p"] = float(DIRECTOR_STORY_THINKING_MIN_P)
-        elif creative:
-            # Separate Qwen3 non-thinking writing sampler for clean prose output.
+        if creative:
+            # Apply the configured Qwen conversion sampler to the actual structured
+            # story-to-production-JSON calls (not only to startup warm-up).
             payload["top_k"] = int(DIRECTOR_CONVERSION_TOP_K)
             payload["min_p"] = float(DIRECTOR_CONVERSION_MIN_P)
-        if creative:
-            # Qwen recommends 1.5 for quantized checkpoints but notes a language-mixing
-            # tradeoff at higher values. Keep the model-card default configurable and
             payload["presence_penalty"] = float(DIRECTOR_CONVERSION_PRESENCE_PENALTY)
         if int(min_tokens or 0) > 0:
             payload["min_tokens"] = int(min_tokens)
-        if thinking_token_budget is not None:
-            payload["thinking_token_budget"] = int(thinking_token_budget)
         if response_format is not None:
             payload["response_format"] = response_format
         if int(n_samples or 1) > 1:
@@ -2211,7 +2857,7 @@ class QwenDirectorRuntimeMixin:
         disable_thinking: bool = True,
         response_schema: dict | None = None,
         seed: int | None = None,
-        thinking_token_budget: int | None = None,
+        creative: bool = False,
     ) -> dict:
         if self._vllm_session is None:
             raise RuntimeError(
@@ -2292,8 +2938,15 @@ class QwenDirectorRuntimeMixin:
                 json_mode=json_mode,
                 disable_thinking=disable_thinking,
                 seed=effective_seed,
+                creative=creative,
             )
-            cached = self._cache_read(cache_key)
+            cached = self._cache_read(
+                cache_key,
+                call_name=call_name,
+                system_prompt=system_prompt,
+                user_prompt=user_prompt,
+                response_schema=raw_response_schema,
+            )
             if cached is not None:
                 self._record_qwen_call(
                     call_name=call_name,
@@ -2342,7 +2995,7 @@ class QwenDirectorRuntimeMixin:
                 response_format=kwargs.get("response_format"),
                 enable_thinking=not disable_thinking,
                 seed=effective_seed,
-                thinking_token_budget=thinking_token_budget,
+                creative=creative,
             )
         except Exception as exc:
             error_text = (
@@ -2473,230 +3126,10 @@ class QwenDirectorRuntimeMixin:
                 user_prompt=user_prompt,
                 elapsed=elapsed,
                 raw_content=content,
+                response_schema=raw_response_schema,
             )
 
         return parsed
-
-    def _chat_text(
-        self,
-        system_prompt: str,
-        user_prompt: str,
-        minimum_completion: int = 256,
-        temperature: float | None = None,
-        top_p: float | None = None,
-        call_name: str = "unknown",
-        max_completion: int | None = None,
-        disable_thinking: bool = True,
-        minimum_output_tokens: int = 0,
-        seed: int | None = None,
-        creative: bool = False,
-        thinking_token_budget: int | None = None,
-        response_format: dict | None = None,
-    ) -> str:
-        if self._vllm_session is None:
-            raise RuntimeError(
-                "Qwen director model is not loaded."
-            )
-
-        if temperature is None:
-            temperature = DIRECTOR_TEMPERATURE
-
-        if top_p is None:
-            top_p = DIRECTOR_TOP_P
-
-        if disable_thinking:
-            user_prompt = user_prompt.rstrip() + NO_THINK_SUFFIX
-
-        prompt_tokens, max_tokens = self._available_output_tokens(
-            system_prompt,
-            user_prompt,
-            minimum_completion=minimum_completion,
-            enable_thinking=not disable_thinking,
-        )
-        preflight_prompt_tokens = prompt_tokens
-
-        if max_completion is not None:
-            max_tokens = min(
-                max_tokens,
-                int(max_completion),
-            )
-
-        print(
-            f"[QWEN] token_budget call={call_name} context={int(DIRECTOR_VLLM_MAX_MODEL_LEN)} "
-            f"prompt_tokens={prompt_tokens} configured_completion_cap="
-            f"{int(max_completion) if max_completion is not None else int(DIRECTOR_MAX_TOKENS)} "
-            f"effective_completion={max_tokens} safety_tokens=128 thinking={not disable_thinking}",
-            flush=True,
-        )
-        minimum_output_tokens = max(0, int(minimum_output_tokens or 0))
-        if minimum_output_tokens > max_tokens:
-            raise RuntimeError(
-                f"Minimum output token floor {minimum_output_tokens} exceeds the available "
-                f"completion budget {max_tokens} for {call_name}."
-            )
-
-        messages = [
-            {
-                "role": "system",
-                "content": system_prompt,
-            },
-            {
-                "role": "user",
-                "content": user_prompt,
-            },
-        ]
-
-        started = time.perf_counter()
-        response = None
-        error_text = ""
-
-        # One completion per call: no candidate fan-out or ranking.
-        _h3_n = 1
-
-        print(f"[QWEN] START {call_name}", flush=True)
-
-        try:
-            response = self._post_chat(
-                messages=messages,
-                temperature=temperature,
-                top_p=top_p,
-                max_tokens=max_tokens,
-                min_tokens=minimum_output_tokens,
-                seed=seed,
-                creative=creative,
-                enable_thinking=not disable_thinking,
-                thinking_token_budget=thinking_token_budget,
-                response_format=response_format,
-                n_samples=_h3_n,
-            )
-        except Exception as exc:
-            error_text = f"{type(exc).__name__}: {exc}"
-            raise
-        finally:
-            elapsed = (
-                time.perf_counter()
-                - started
-            )
-
-            usage = (
-                response.get(
-                    "usage",
-                    {},
-                )
-                if isinstance(
-                    response,
-                    dict,
-                )
-                else {}
-            )
-
-            prompt_tokens = int(usage.get("prompt_tokens", 0) or 0)
-            if prompt_tokens and prompt_tokens != preflight_prompt_tokens:
-                print(
-                    f"[QWEN] token_budget_warning call={call_name} "
-                    f"preflight_prompt_tokens={preflight_prompt_tokens} server_prompt_tokens={prompt_tokens} "
-                    "(chat-template/tokenizer mismatch; inspect tokenizer and server model revision)",
-                    flush=True,
-                )
-            completion_tokens = int(usage.get("completion_tokens", 0) or 0)
-            completion_details = usage.get("completion_tokens_details", {}) or {}
-            reasoning_tokens = int(
-                completion_details.get("reasoning_tokens", 0)
-                or completion_details.get("reasoning", 0)
-                or usage.get("reasoning_tokens", 0)
-                or 0
-            )
-            finish_reason = ""
-            stop_reason = None
-            if isinstance(response, dict):
-                try:
-                    choice = response["choices"][0]
-                    finish_reason = str(choice.get("finish_reason", "") or "")
-                    stop_reason = choice.get("stop_reason")
-                except (KeyError, IndexError, TypeError, AttributeError):
-                    finish_reason = ""
-                    stop_reason = None
-            self._record_qwen_call(
-                call_name=call_name,
-                elapsed=elapsed,
-                prompt_tokens=prompt_tokens,
-                completion_tokens=completion_tokens,
-                max_tokens=max_tokens,
-                min_tokens=minimum_output_tokens,
-                temperature=temperature,
-                top_p=top_p,
-                response_format=response_format,
-                finish_reason=finish_reason,
-                stop_reason=stop_reason,
-                thinking_enabled=not disable_thinking,
-                thinking_token_budget=thinking_token_budget,
-                reasoning_tokens=reasoning_tokens,
-                completion_candidates=(
-                    len(response.get("choices", []))
-                    if isinstance(response, dict) and isinstance(response.get("choices"), list)
-                    else _h3_n
-                ),
-                error=error_text,
-            )
-
-            self._trace_call(
-                call_name,
-                system_prompt,
-                user_prompt,
-                response,
-                elapsed,
-                error_text,
-                response_format,
-            )
-
-        try:
-            content = (
-                response[
-                    "choices"
-                ][0][
-                    "message"
-                ][
-                    "content"
-                ]
-            )
-        except (
-            KeyError,
-            IndexError,
-            TypeError,
-        ) as exc:
-            raise InvalidModelJsonError(
-                "Qwen director returned an "
-                "unexpected completion structure."
-            ) from exc
-
-        if finish_reason == "length":
-            partial_content = str(content or "")
-            raise StoryTruncated(
-                f"Qwen text generation hit the completion limit for {call_name} "
-                f"(finish_reason=length; completion_limit={max_tokens} tokens; "
-                f"output_chars={len(partial_content)}) before producing a complete response.",
-                partial=partial_content,
-            )
-
-        content = str(
-            content or ""
-        ).strip()
-
-        content = re.sub(
-            r"<think>.*?</think>",
-            "",
-            content,
-            flags=re.IGNORECASE | re.DOTALL,
-        ).strip()
-        if re.search(r"<think>", content, flags=re.IGNORECASE):
-            content = re.split(r"<think>", content, maxsplit=1, flags=re.IGNORECASE)[0].strip()
-
-        if not content:
-            raise OutputSchemaInvalidError(
-                "Qwen returned an empty text response."
-            )
-
-        return content
 
 
 def prestage_director_checkpoints() -> None:
@@ -2709,7 +3142,7 @@ def prestage_director_checkpoints() -> None:
     """
     try:
         mixin = QwenDirectorRuntimeMixin
-        qwen_path = mixin._find_model(None)
+        qwen_path = mixin._find_model()
         with ThreadPoolExecutor(max_workers=1, thread_name_prefix="h3-prestage") as pool:
             pool.submit(mixin._stage_to_local_scratch, qwen_path, "Qwen3-14B-AWQ").result()
         # Flush the freshly written pages now so the Director's weight loading never competes with writeback.
@@ -2735,6 +3168,11 @@ def prewarm_director_server(project_root: str) -> None:
     except BaseException as exc:
         print(f"[QWEN] early Director start skipped: {type(exc).__name__}: {exc}", flush=True)
         raise SystemExit(1)
+
+
+def last_qwen_model_identity() -> dict[str, str]:
+    """Return the verified model identity from the most recent successful local-Qwen load."""
+    return dict(_LAST_QWEN_MODEL_IDENTITY)
 
 
 class LocalQwenClient(QwenDirectorRuntimeMixin):
@@ -2772,7 +3210,7 @@ class LocalQwenClient(QwenDirectorRuntimeMixin):
         self._vllm_log_handle = None
         self._vllm_log_path = None
         self._cache_dir = self._optional_directory_env("H3_DIRECTOR_CACHE_DIR")
-        self._cache_namespace = "minimax-h3-qwen-production-json-v1"
+        self._cache_namespace = "minimax-h3-qwen-production-json-v2"
         self._trace_dir = self._optional_directory_env("H3_DIRECTOR_TRACE_DIR")
         self._progress_callback = None
         self._run_seed = 0
