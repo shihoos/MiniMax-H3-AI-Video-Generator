@@ -500,8 +500,12 @@ jobs:
           )
           assert "refresh_live_preview.click(" in gradio
           assert "live_preview_timer.tick(" in gradio
-          assert "Live H3 Sampling Preview" in gradio
-          assert "Refresh Live Preview" in gradio
+          # Verify the live-preview UI by its actual component contract,
+          # not exact presentation copy that may change during UI redesigns.
+          assert re.search(r"live_preview\s*=\s*gr\.Image\(", gradio)
+          assert re.search(r"refresh_live_preview\s*=\s*gr\.Button\(", gradio)
+          assert re.search(r"live h3 sampling", gradio, flags=re.IGNORECASE)
+          assert re.search(r"refresh live preview", gradio, flags=re.IGNORECASE)
 
           # H3 continuity state is prose-formatted, not direct JSON dumps.
           assert "_state_summary(" in shot
