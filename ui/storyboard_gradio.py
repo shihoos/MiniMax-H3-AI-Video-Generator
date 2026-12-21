@@ -619,6 +619,46 @@ class ProductionController:
         return (summary, character_text, scene_text, shot_text, status, final_video, stored_path,
                 self._draft_choices(), {})
 
+    def retry_finalization(self, production_id: str):
+        """Retry a failed production-plan finalization without rerunning Qwen/Groq."""
+        production_id = str(production_id or "").strip()
+        if not production_id:
+            raise RuntimeError("Enter the Production ID whose finalization failed.")
+        if not self._lock.acquire(blocking=False):
+            return (
+                "### BUSY\nAnother production operation is running.",
+                "", "", "", "", None, "", self._draft_choices(), {},
+            )
+        try:
+            from pipeline.production_orchestrator import ProductionOrchestrator
+            from pipeline.production_checkpoint import ProductionCheckpoint
+
+            orchestrator = ProductionOrchestrator()
+            plan = orchestrator.retry_failed_finalization(
+                production_id,
+                progress_callback=lambda stage, detail="": print(
+                    f"[FINALIZATION RETRY] {stage} {detail}".strip(), flush=True
+                ),
+            )
+            store = ProductionCheckpoint(ROOT)
+            plan_path = store.session_dir(production_id) / "story_preview.json"
+            summary, character_text, scene_text, shot_text, status, final_video, stored_path = (
+                self._render_plan(plan, plan_path)
+            )
+            return (
+                summary, character_text, scene_text, shot_text, status, final_video, stored_path,
+                self._draft_choices(), plan.get("_qwen_story_metrics", {}) or {},
+            )
+        except Exception as exc:
+            details = f"{type(exc).__name__}: {exc}\n\n{traceback.format_exc()}"
+            visible = str(exc).replace("\n", " ").strip()[:360]
+            return (
+                f"### FINALIZATION RETRY FAILED\n\n**{type(exc).__name__}:** {visible}",
+                "", "", "", f"```text\n{details}\n```", None, "", self._draft_choices(), {},
+            )
+        finally:
+            self._lock.release()
+
     def generate_storyboard(
         self,
         story: str,
@@ -632,7 +672,7 @@ class ProductionController:
         story = str(
             story or ""
         ).strip()
-        mode = str(mode or "groq").strip()
+        mode = str(mode or "local_qwen").strip()
         instruction = str(instruction or "").strip()
         production_json = str(production_json or "").strip()
 
@@ -1947,6 +1987,7 @@ def build_app(
                         )
                         with gr.Row(elem_classes=["h3-actions"]):
                             resume_button = gr.Button("Resume saved production", variant="secondary", elem_classes=["h3-secondary"])
+                            retry_finalization_button = gr.Button("Retry failed finalization", variant="secondary", elem_classes=["h3-secondary"])
                             refresh = gr.Button("Refresh saved drafts", variant="secondary", elem_classes=["h3-secondary"])
                             preview = gr.Button("Preview selected", variant="secondary", elem_classes=["h3-secondary"])
                             latest = gr.Button("Preview latest for mode", variant="secondary", elem_classes=["h3-secondary"])
@@ -2054,6 +2095,7 @@ def build_app(
             generate.click(fn=generate_storyboard_ui, inputs=[story, mode, instruction, production_json, groq_api_key], outputs=generation_outputs)
             regenerate.click(fn=regenerate_storyboard_ui, inputs=[story, mode, instruction, production_json, groq_api_key], outputs=generation_outputs)
             resume_button.click(fn=controller.resume_production, inputs=[resume_id], outputs=generation_outputs)
+            retry_finalization_button.click(fn=controller.retry_finalization, inputs=[resume_id], outputs=generation_outputs)
             preview.click(fn=controller.preview_saved, inputs=[saved_draft], outputs=[status, characters, scenes, shots, result_status, final_video, session_plan_path])
             latest.click(fn=preview_latest_ui, inputs=[mode], outputs=[saved_draft, status, characters, scenes, shots, result_status, final_video, session_plan_path])
             refresh.click(fn=refresh_saved_drafts_ui, inputs=[saved_draft], outputs=[saved_draft])
@@ -2079,10 +2121,10 @@ def build_app(
                     report = RuntimeDiagnostics(ROOT).collect()
                     runtime_text, vlm_text = runtime_status_cards(report)
                     server_key = bool((report.get("providers", {}) or {}).get("groq", {}).get("configured"))
-                    session_key = bool(str(session_groq_key or "").strip())
+                    session_key_provided = bool(str(session_groq_key or "").strip())
                     runtime_text += (
-                        f" · Groq key: session={'yes' if session_key else 'no'}, "
-                        f"server={'yes' if server_key else 'no'}"
+                        f" · Groq key: session={'provided (not yet validated)' if session_key_provided else 'not provided'}, "
+                        f"server={'configured' if server_key else 'not configured'}"
                     )
                     return runtime_text, vlm_text
                 except Exception as exc:
@@ -2115,12 +2157,31 @@ def serve_storyboard_gradio(
         initial_mode=initial_mode,
     )
 
+    auth_user = os.getenv("H3_GRADIO_USERNAME", "").strip()
+    auth_password = os.getenv("H3_GRADIO_PASSWORD", "")
+    if bool(auth_user) != bool(auth_password):
+        raise RuntimeError(
+            "Configure both H3_GRADIO_USERNAME and H3_GRADIO_PASSWORD, or leave both empty. "
+            "A half-configured Gradio authentication pair is not allowed."
+        )
+    launch_options = {k: v for k, v in getattr(demo, "h3_launch_options", {}).items() if v}
+    if auth_user and auth_password:
+        launch_options["auth"] = (auth_user, auth_password)
+
+    try:
+        concurrency_limit = int(os.getenv("H3_GRADIO_CONCURRENCY_LIMIT", "1"))
+    except ValueError as exc:
+        raise RuntimeError("H3_GRADIO_CONCURRENCY_LIMIT must be a positive integer.") from exc
+    if not 1 <= concurrency_limit <= 8:
+        raise RuntimeError("H3_GRADIO_CONCURRENCY_LIMIT must be between 1 and 8.")
+    demo.queue(default_concurrency_limit=concurrency_limit)
+
     demo.launch(
         server_name=STORYBOARD_HOST,
         server_port=STORYBOARD_PORT,
         share=storyboard_share_enabled(),
         show_error=True,
-        **{k: v for k, v in getattr(demo, "h3_launch_options", {}).items() if v},
+        **launch_options,
     )
 
 def main():
