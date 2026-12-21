@@ -3,7 +3,6 @@ from __future__ import annotations
 import base64
 import json
 import logging
-import os
 import re
 import hashlib
 from pathlib import Path
@@ -14,8 +13,15 @@ from urllib.error import HTTPError, URLError
 from urllib.parse import urlsplit
 from urllib.request import Request, urlopen
 
-from planner.config import H3_VLM_ENABLED
-from planner.settings import get_vlm_settings
+from planner.config import (
+    H3_VLM_API_KEY,
+    H3_VLM_CACHE_DIR,
+    H3_VLM_ENABLED,
+    H3_VLM_ENDPOINT,
+    H3_VLM_MAX_IMAGE_BYTES,
+    H3_VLM_MODEL,
+    H3_VLM_TIMEOUT_SECONDS,
+)
 
 
 LOGGER = logging.getLogger(__name__)
@@ -30,15 +36,16 @@ class VLMAnalyzer:
     """
 
     def __init__(self):
-        settings = get_vlm_settings()
-        self.enabled = self._bool(os.getenv("H3_VLM_ENABLED", "1" if H3_VLM_ENABLED else "0"))
-        self.endpoint = settings.h3_vlm_endpoint.strip().rstrip("/")
-        self.model = settings.h3_vlm_model.strip()
-        api_key = settings.h3_vlm_api_key
-        self.api_key = api_key.get_secret_value() if hasattr(api_key, "get_secret_value") else str(api_key or "")
-        self.timeout = settings.effective_timeout
-        self.max_image_bytes = max(1_000_000, int(settings.h3_vlm_max_image_bytes))
-        cache_value = settings.h3_vlm_cache_dir.strip()
+        self.enabled = bool(H3_VLM_ENABLED)
+        self.endpoint = H3_VLM_ENDPOINT.rstrip("/")
+        self.model = H3_VLM_MODEL
+        self.api_key = (
+            H3_VLM_API_KEY.get_secret_value()
+            if H3_VLM_API_KEY is not None else ""
+        )
+        self.timeout = float(H3_VLM_TIMEOUT_SECONDS)
+        self.max_image_bytes = int(H3_VLM_MAX_IMAGE_BYTES)
+        cache_value = H3_VLM_CACHE_DIR
         self.cache_dir = Path(cache_value).expanduser().resolve() if cache_value else None
         if self.cache_dir is not None:
             self.cache_dir.mkdir(parents=True, exist_ok=True)
@@ -66,10 +73,6 @@ class VLMAnalyzer:
                 self.configuration_warning,
                 self.endpoint,
             )
-
-    @staticmethod
-    def _bool(value: Any) -> bool:
-        return str(value).strip().lower() in {"1", "true", "yes", "on"}
 
     @staticmethod
     def _looks_like_http_endpoint(value: str) -> bool:
