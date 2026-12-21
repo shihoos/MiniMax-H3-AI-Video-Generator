@@ -41,9 +41,6 @@ groq:
     max_completion_tokens: 5400
     temperature: 0.2
 director:
-  model_path: /kaggle/input/qwen3-14b-awq
-  format: safetensors-awq
-  backend: vllm
   vllm_version: 0.35.0
   # One torch for the whole project: the Director venv runs the same torch/CUDA build as ComfyUI (pytorch.* below),
   # installed once and never replaced. The vLLM 0.35.0 wheel is a LibTorch Stable-ABI build (built for torch 2.14, same pattern as 0.33.0), so it is installed with
