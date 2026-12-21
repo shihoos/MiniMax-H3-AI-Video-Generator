@@ -464,6 +464,13 @@ def _validate_runtime_configuration_contract(runtime: dict) -> None:
         )
     if comfy.get("h3_vae_decoder_dtype_patch") is not True:
         raise RuntimeError("The H3 VAE dtype guard must remain enabled.")
+    if director.get("system_site_packages") is not True:
+        raise RuntimeError("The vLLM venv must share the project's single locked Torch stack.")
+    storage = dict(runtime.get("storage", {}) or {})
+    if float(storage.get("minimum_free_gib", 0) or 0) < 2.0:
+        raise RuntimeError("Bootstrap must reserve working-disk space before large installs/builds.")
+    if float(storage.get("sage_source_build_minimum_free_gib", 0) or 0) < 3.0:
+        raise RuntimeError("SageAttention source builds must reserve additional working-disk space.")
     # Versions live ONLY in runtime_versions.yaml + requirements.txt. Check that those agree with each
     # other (torch/torchvision/torchaudio CUDA build, index URL, gradio, Pillow, env-dir name, loader
     # strategy) and that no source file re-pins them, instead of repeating literals in this validator.
@@ -583,6 +590,17 @@ def _validate_bootstrap_upgrade_source() -> None:
         raise RuntimeError("Bootstrap must not use the nvidia-cuda-nvcc pip wheel as the CUDA compiler.")
     if "--torch-backend" in source:
         raise RuntimeError("Bootstrap must not install an older torch backend for vLLM and swap it afterwards.")
+    director_start = source.index("def install_director_runtime(")
+    director_end = source.index("\ndef install_storyboard_runtime(", director_start)
+    director_install = source[director_start:director_end]
+    if "--system-site-packages" not in director_install:
+        raise RuntimeError("Director venv must reuse the project's installed Torch/TorchVision/TorchAudio.")
+    if "--seed" in director_install or "--compile-bytecode" in director_install:
+        raise RuntimeError("Director installation must not seed pip or precompile bytecode unnecessarily.")
+    if "H3_TORCH_WHEELHOUSE" in source or "H3_SAGEATTENTION_WHEEL_DIR" in source:
+        raise RuntimeError("Wheelhouse and Sage wheel locations must come only from runtime_versions.yaml.")
+    if "H3_DIRECTOR_STAGE_LOCAL" in (ROOT / ".env.example").read_text(encoding="utf-8"):
+        raise RuntimeError("The retired Director checkpoint-staging switch must not remain in .env.example.")
     for marker in (
         "stable_abi_no_deps",
         "_read_installed_vllm_requirements",
