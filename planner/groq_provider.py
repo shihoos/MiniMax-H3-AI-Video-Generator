@@ -121,10 +121,6 @@ class GroqProvider:
     ) -> str:
         if not str(instruction or "").strip():
             raise ValueError("A non-empty Groq story instruction is required.")
-        if not str(instruction or "").strip():
-            raise ValueError("A non-empty Groq story instruction is required.")
-        if not str(instruction or "").strip():
-            raise ValueError("A non-empty Groq story instruction is required.")
         if callable(progress_callback):
             progress_callback("Groq story", "generating complete story")
         system = (
@@ -151,7 +147,7 @@ class GroqProvider:
         *,
         response_schema: dict[str, Any] | None = None,
         call_name: str = "groq_json",
-        max_completion: int = 5400,
+        max_completion: int | None = None,
         **kwargs: Any,
     ) -> dict[str, Any]:
         schema_text = ""
@@ -173,14 +169,18 @@ class GroqProvider:
                     "schema": response_schema,
                 },
             }
+        completion_budget = int(
+            max_completion if max_completion is not None else GROQ_CONVERSION_MAX_COMPLETION_TOKENS
+        )
+        if completion_budget < 1:
+            raise ValueError(f"Groq JSON completion budget must be positive, got {completion_budget}.")
         try:
             content = self._post(
                 messages,
                 response_format=response_format,
-                # Groq owns its conversion budget and sampling config. The
-                # StoryDirector also serves local Qwen, so its Qwen budget must
-                # not leak into Groq requests.
-                max_completion_tokens=int(GROQ_CONVERSION_MAX_COMPLETION_TOKENS),
+                # StoryDirector owns a separate cap for the compact overview
+                # and each four-scene shot batch. Honor that explicit stage cap.
+                max_completion_tokens=completion_budget,
                 temperature=float(GROQ_CONVERSION_TEMPERATURE),
             ).strip()
         except GroqAPIError as exc:
@@ -216,7 +216,7 @@ class GroqProvider:
             content = self._post(
                 messages,
                 response_format=response_format,
-                max_completion_tokens=int(GROQ_CONVERSION_MAX_COMPLETION_TOKENS),
+                max_completion_tokens=completion_budget,
                 temperature=float(GROQ_CONVERSION_TEMPERATURE),
             ).strip()
         content = re.sub(r"^```(?:json)?\s*", "", content, flags=re.IGNORECASE)

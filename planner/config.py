@@ -266,11 +266,47 @@ def groq_public_config() -> dict[str, Any]:
         "api_key_configured": bool(GROQ_API_KEY and GROQ_API_KEY.get_secret_value()),
     }
 
-# Local Qwen conversion budgets/sampling. These are inference settings, not a
-# second story-writing workflow.
-DIRECTOR_CONVERSION_MAX_TOKENS = int(_conversion.get("max_completion", 5400))
+# Local Qwen conversion budgets/sampling. These are hard upper bounds, not
+# target lengths: Qwen should emit only the compact production JSON required
+# by the next pipeline stage. Separate caps prevent an overview from consuming
+# the shot-direction budget (or vice versa).
+DIRECTOR_OVERVIEW_MAX_TOKENS = int(_conversion.get("overview_max_completion", 6000))
+DIRECTOR_SHOT_BATCH_MAX_TOKENS = int(_conversion.get("shot_batch_max_completion", 4200))
+# Compatibility alias for older diagnostics. New callers must use the
+# stage-specific constants above.
+DIRECTOR_CONVERSION_MAX_TOKENS = max(
+    DIRECTOR_OVERVIEW_MAX_TOKENS,
+    DIRECTOR_SHOT_BATCH_MAX_TOKENS,
+)
 DIRECTOR_SHOT_TEMPERATURE = float(_conversion.get("temperature", 0.2))
 DIRECTOR_SHOT_TOP_P = float(_conversion.get("top_p", 0.85))
+
+_storage_config = dict(RUNTIME.get("storage", {}) or {})
+DIRECTOR_RUNTIME_CACHE_ROOT = Path(
+    os.getenv(
+        "H3_RUNTIME_CACHE_ROOT",
+        str(_storage_config.get("runtime_cache_root", "/kaggle/working/.h3_runtime")),
+    )
+).expanduser()
+_director_runtime_config = dict(RUNTIME.get("director", {}) or {})
+DIRECTOR_VLLM_CACHE_ROOT = Path(
+    os.getenv(
+        "H3_DIRECTOR_VLLM_CACHE_ROOT",
+        str(_director_runtime_config.get("vllm_cache_root", DIRECTOR_RUNTIME_CACHE_ROOT / "vllm-cache")),
+    )
+).expanduser()
+DIRECTOR_VLLM_LOG_PATH = Path(
+    os.getenv(
+        "H3_DIRECTOR_VLLM_LOG",
+        str(_director_runtime_config.get("vllm_log_path", DIRECTOR_RUNTIME_CACHE_ROOT / "qwen3_vllm_server.log")),
+    )
+).expanduser()
+DIRECTOR_VLLM_LEASE_PATH = Path(
+    os.getenv(
+        "H3_DIRECTOR_VLLM_LEASE_PATH",
+        str(_director_runtime_config.get("vllm_lease_path", DIRECTOR_RUNTIME_CACHE_ROOT / "qwen_vllm_owner.json")),
+    )
+).expanduser()
 
 if DIRECTOR_STORY_SCENES != 12 or DIRECTOR_SHOTS_PER_SCENE != 3:
     raise RuntimeError("Production topology must remain exactly 12 scenes x 3 shots.")

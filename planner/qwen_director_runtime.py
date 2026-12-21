@@ -1,7 +1,6 @@
 from __future__ import annotations
 
 import atexit
-from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
 from copy import deepcopy
 import faulthandler
@@ -10,7 +9,6 @@ import hashlib
 import json
 import os
 import re
-import shutil
 import subprocess
 import sys
 import threading
@@ -44,6 +42,9 @@ from planner.config import (
     DIRECTOR_VLLM_ENFORCE_EAGER,
     DIRECTOR_VLLM_JIT_WARMUP,
     DIRECTOR_VLLM_VERSION,
+    DIRECTOR_VLLM_CACHE_ROOT,
+    DIRECTOR_VLLM_LOG_PATH,
+    DIRECTOR_VLLM_LEASE_PATH,
     director_enabled,
 )
 
@@ -82,49 +83,6 @@ def _h3_probe_host(host: str, port: int, timeout: float = 0.25) -> bool:
         return False
 
 
-# One-time checkpoint staging is the default startup policy: when Kaggle's input is
-# network-backed, copy each checkpoint once with parallel ranged reads, validate the
-# manifest, and reuse the local copy. H3_DIRECTOR_STAGE_LOCAL=0 explicitly disables
-# staging (direct mount loading); =1 forces staging even on local storage.
-def _stage_mode() -> str:
-    value = os.getenv("H3_DIRECTOR_STAGE_LOCAL", "auto").strip().lower()
-    if value in {"1", "true", "yes", "on"}:
-        return "on"
-    if value in {"0", "false", "no", "off"}:
-        return "off"
-    if value in {"auto", "default", ""}:
-        return "auto"
-    raise RuntimeError("H3_DIRECTOR_STAGE_LOCAL must be one of: auto, 0, 1.")
-
-
-def _filesystem_type(path: Path) -> str:
-    try:
-        result = subprocess.run(
-            ["stat", "-f", "-c", "%T", str(path)],
-            check=True, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True, timeout=5,
-        )
-        return result.stdout.strip().lower()
-    except Exception:
-        return ""
-
-
-def _should_stage_local(source_path: Path) -> bool:
-    """Stage only checkpoints on Kaggle's network-backed input mount (or when forced)."""
-    mode = _stage_mode()
-    if mode == "off":
-        return False
-    try:
-        resolved = source_path.resolve()
-    except OSError:
-        resolved = source_path
-    if not str(resolved).startswith("/kaggle/input/"):
-        return False
-    if mode == "on":
-        return True
-    fs_type = _filesystem_type(resolved)
-    # An unreadable filesystem type under /kaggle/input is treated as network storage: copying is the safe choice.
-    return fs_type == "" or fs_type.startswith(("nfs", "lustre", "s3fs", "gcsfuse", "fuse"))
-
 
 def _chunked_file_sha256(path: Path, chunk_bytes: int = 32 * 1024 * 1024) -> str:
     """Compute a deterministic chunk-tree fingerprint without holding a model shard in memory."""
@@ -145,65 +103,8 @@ def _chunked_file_sha256(path: Path, chunk_bytes: int = 32 * 1024 * 1024) -> str
     return digest.hexdigest()
 
 
-def _parallel_copy_file(
-    src,
-    dst,
-    workers: int = 64,
-    chunk_bytes: int = 32 * 1024 * 1024,
-    progress=None,
-) -> str:
-    """Copy a large file using concurrent pread/pwrite and verify destination bytes."""
-    src, dst = str(src), str(dst)
-    size = os.path.getsize(src)
-    with open(dst, "wb") as handle:
-        handle.truncate(size)
-    ranges = [(offset, min(chunk_bytes, size - offset)) for offset in range(0, size, chunk_bytes)]
-    io_block = 8 * 1024 * 1024
-
-    def copy_range(item):
-        offset, length = item
-        fd_src = os.open(src, os.O_RDONLY)
-        fd_dst = os.open(dst, os.O_WRONLY)
-        chunk_digest = hashlib.sha256()
-        try:
-            done = 0
-            while done < length:
-                buf = os.pread(fd_src, min(io_block, length - done), offset + done)
-                if not buf:
-                    raise IOError(f"short read at byte {offset + done} of {src}")
-                chunk_digest.update(buf)
-                written = 0
-                while written < len(buf):
-                    count = os.pwrite(fd_dst, buf[written:], offset + done + written)
-                    if count <= 0:
-                        raise IOError(f"short write at byte {offset + done + written} of {dst}")
-                    written += count
-                done += len(buf)
-                if progress is not None:
-                    progress(len(buf))
-            return offset, length, chunk_digest.digest()
-        finally:
-            os.close(fd_src)
-            os.close(fd_dst)
-
-    with ThreadPoolExecutor(max_workers=max(1, int(workers)), thread_name_prefix="h3-stage-copy") as pool:
-        chunk_hashes = list(pool.map(copy_range, ranges))
-    if os.path.getsize(dst) != size:
-        raise IOError(f"size mismatch after copy: {dst}")
-    digest = hashlib.sha256()
-    for offset, length, chunk_hash in chunk_hashes:
-        digest.update(int(offset).to_bytes(8, "big"))
-        digest.update(int(length).to_bytes(8, "big"))
-        digest.update(chunk_hash)
-    expected = digest.hexdigest()
-    actual = _chunked_file_sha256(Path(dst), chunk_bytes=chunk_bytes)
-    if actual != expected:
-        raise IOError(f"content hash mismatch after copy: {src} -> {dst}")
-    return expected
 
 
-_STAGE_SPACE_LOCK = threading.Lock()
-_STAGE_RESERVED_BYTES = 0
 
 
 class QwenDirectorError(RuntimeError):
@@ -364,24 +265,6 @@ def _h3_vllm_startup_lock(project_root: Path | str):
 
 
 @contextmanager
-def _h3_model_stage_lock(scratch_root: Path | str):
-    """Serialize pre-stage and runtime-stage operations targeting the same scratch directory."""
-    lock_path = Path(scratch_root).resolve() / ".h3_qwen_model_stage.lock"
-    lock_path.parent.mkdir(parents=True, exist_ok=True)
-    with lock_path.open("a+b") as handle:
-        try:
-            import fcntl
-            fcntl.flock(handle.fileno(), fcntl.LOCK_EX)
-        except ImportError:  # pragma: no cover - Kaggle/Linux always has fcntl
-            pass
-        try:
-            yield
-        finally:
-            try:
-                import fcntl
-                fcntl.flock(handle.fileno(), fcntl.LOCK_UN)
-            except ImportError:  # pragma: no cover
-                pass
 
 
 def _h3_pid_alive(pid: int) -> bool:
@@ -446,7 +329,7 @@ def _h3_lease_path(project_root: Path | str | None = None) -> Path:
     configured = os.getenv("H3_DIRECTOR_VLLM_LEASE_PATH", "").strip()
     if configured:
         return Path(configured).expanduser().resolve()
-    return Path(project_root).resolve() / ".qwen_vllm_owner.json"
+    return Path(DIRECTOR_VLLM_LEASE_PATH).expanduser().resolve()
 
 
 def _h3_read_managed_vllm_lease(project_root: Path | str | None = None) -> dict | None:
@@ -812,166 +695,8 @@ class QwenDirectorRuntimeMixin:
         return value
 
     @staticmethod
-    def _stage_to_local_scratch(source_path: Path, label: str) -> Path:
-        """Serialize checkpoint staging across bootstrap pre-stage and UI runtime startup."""
-        scratch = Path("/kaggle/tmp") if Path("/kaggle/tmp").is_dir() else Path("/tmp")
-        with _h3_model_stage_lock(scratch):
-            return QwenDirectorRuntimeMixin._stage_to_local_scratch_unlocked(source_path, label)
 
     @staticmethod
-    def _stage_to_local_scratch_unlocked(source_path: Path, label: str) -> Path:
-        """Stage an immutable model mount once, recording content identity as it is copied."""
-        global _STAGE_RESERVED_BYTES
-        source_path = Path(source_path).expanduser()
-        if not source_path.is_dir():
-            raise FileNotFoundError(f"{label} checkpoint directory is missing: {source_path}")
-        if not _should_stage_local(source_path):
-            if _verbose():
-                print(f"[QWEN] checkpoint_source label={label!r} path={source_path} staging=off", flush=True)
-            return source_path
-        resolved = source_path.resolve()
-        scratch = Path("/kaggle/tmp") if Path("/kaggle/tmp").is_dir() else Path("/tmp")
-        target_dir = scratch / "staged_models" / resolved.name
-        manifest_name = ".h3_stage_manifest.json"
-        files = sorted(path for path in resolved.rglob("*") if path.is_file())
-        source_files = {
-            str(path.relative_to(resolved)): {
-                "size": int(path.stat().st_size),
-                "mtime_ns": int(path.stat().st_mtime_ns),
-                "inode": int(getattr(path.stat(), "st_ino", 0)),
-            }
-            for path in files
-        }
-        source_fingerprint = {
-            "schema": 4,
-            "source_root": str(resolved),
-            "source_device": int(resolved.stat().st_dev),
-            "source_files": source_files,
-        }
-        total = sum(item["size"] for item in source_files.values())
-
-        def valid(directory: Path) -> bool:
-            try:
-                manifest = json.loads((directory / manifest_name).read_text(encoding="utf-8"))
-                if manifest.get("source_fingerprint") != source_fingerprint:
-                    return False
-                content_hashes = manifest.get("content_sha256")
-                if not isinstance(content_hashes, dict) or set(content_hashes) != set(source_files):
-                    return False
-                for relative, metadata in source_files.items():
-                    staged = directory / relative
-                    if not staged.is_file() or staged.stat().st_size != metadata["size"]:
-                        return False
-                    expected = content_hashes.get(relative)
-                    if not isinstance(expected, str) or len(expected) != 64:
-                        return False
-                    # Verify every staged byte before reuse. Size-only validation
-                    # can silently accept a same-size corrupted or replaced shard.
-                    if _chunked_file_sha256(staged) != expected:
-                        return False
-                if not (directory / "config.json").is_file():
-                    return False
-                return True
-            except Exception:
-                return False
-
-        if target_dir.is_dir() and valid(target_dir):
-            if _verbose():
-                print(f"[QWEN] staged_checkpoint=reused label={label!r} path={target_dir}", flush=True)
-            return target_dir
-
-        reservation = total + 2 * (1024 ** 3)
-        try:
-            stats = os.statvfs(scratch)
-            available = stats.f_bavail * stats.f_frsize
-            with _STAGE_SPACE_LOCK:
-                if available - _STAGE_RESERVED_BYTES < reservation:
-                    print(
-                        f"[QWEN] staging_skipped label={label!r}: {(available - _STAGE_RESERVED_BYTES) / 2**30:.1f} GiB free, "
-                        f"{reservation / 2**30:.1f} GiB needed; loading directly",
-                        flush=True,
-                    )
-                    return source_path
-                _STAGE_RESERVED_BYTES += reservation
-        except Exception:
-            print(f"[QWEN] staging_skipped label={label!r}: cannot verify scratch space; loading directly", flush=True)
-            return source_path
-
-        try:
-            workers = max(1, int(os.getenv("H3_DIRECTOR_STAGE_WORKERS", "64")))
-        except ValueError:
-            workers = 64
-        started = time.perf_counter()
-        tmp_target = target_dir.with_name(f"{target_dir.name}.tmp_{os.getpid()}")
-        copied = [0]
-        last_print = [started]
-        lock = threading.Lock()
-        content_hashes: dict[str, str] = {}
-
-        def note(count: int) -> None:
-            with lock:
-                copied[0] += count
-                now = time.perf_counter()
-                if _verbose() and now - last_print[0] >= 10.0:
-                    last_print[0] = now
-                    rate = copied[0] / max(now - started, 1e-6) / (1024 ** 2)
-                    eta = (total - copied[0]) / max(rate * (1024 ** 2), 1.0)
-                    print(
-                        f"[QWEN] staging {label}: {copied[0] / 2**30:.2f}/{total / 2**30:.2f} GiB "
-                        f"{rate:.0f} MiB/s eta={eta:.0f}s",
-                        flush=True,
-                    )
-
-        if _verbose():
-            print(
-                f"[QWEN] staging_start label={label!r} size={total / 2**30:.2f} GiB workers={workers} "
-                f"source={resolved} target={target_dir}",
-                flush=True,
-            )
-        try:
-            if tmp_target.exists():
-                shutil.rmtree(tmp_target, ignore_errors=True)
-            for path in files:
-                relative = path.relative_to(resolved)
-                relative_name = str(relative)
-                destination = tmp_target / relative
-                destination.parent.mkdir(parents=True, exist_ok=True)
-                if path.stat().st_size >= 64 * 1024 * 1024:
-                    content_hashes[relative_name] = _parallel_copy_file(
-                        path, destination, workers=workers, progress=note
-                    )
-                else:
-                    shutil.copyfile(path, destination)
-                    content_hashes[relative_name] = _chunked_file_sha256(destination)
-                    note(path.stat().st_size)
-            manifest = {
-                "source_fingerprint": source_fingerprint,
-                "content_sha256": content_hashes,
-            }
-            (tmp_target / manifest_name).write_text(
-                json.dumps(manifest, sort_keys=True), encoding="utf-8"
-            )
-            if not valid(tmp_target):
-                raise RuntimeError("staged checkpoint failed post-copy identity/content validation")
-            if target_dir.exists():
-                shutil.rmtree(target_dir, ignore_errors=True)
-            tmp_target.rename(target_dir)
-        except Exception as exc:
-            shutil.rmtree(tmp_target, ignore_errors=True)
-            print(f"[QWEN] staging_failed label={label!r}: {exc}; loading directly from the dataset mount", flush=True)
-            return source_path
-        finally:
-            with _STAGE_SPACE_LOCK:
-                _STAGE_RESERVED_BYTES = max(0, _STAGE_RESERVED_BYTES - reservation)
-        threading.Thread(target=os.sync, name="h3-stage-sync", daemon=True).start()
-        elapsed = time.perf_counter() - started
-        if _verbose():
-            print(
-                f"[QWEN] staging_done label={label!r} {total / 2**30:.2f} GiB in {elapsed:.0f}s "
-                f"({total / max(elapsed, 1e-6) / 2**20:.0f} MiB/s)",
-                flush=True,
-            )
-        return target_dir
 
     def _record_qwen_call(
         self,
@@ -1436,10 +1161,11 @@ class QwenDirectorRuntimeMixin:
     def _model_artifact_fingerprint(self) -> str:
         """Return a content identity for the exact local Qwen checkpoint and runtime.
 
-        Staged checkpoints reuse the SHA-256 values produced while copying only
-        after the staging validator has re-hashed every staged file. Direct mounts
-        are hashed on first use. The instance cache prevents repeated full-shard
-        reads during the four-call conversion.
+        Kaggle input datasets are immutable during a notebook run. Hash the small
+        identity/configuration files, and fingerprint the large immutable weight
+        shards by stable filesystem metadata. This avoids rereading ~9.3 GiB of
+        checkpoint weights merely to create a request-cache key. Non-Kaggle paths
+        retain full content hashing because they may be mutable.
         """
         cached = getattr(self, "_artifact_fingerprint_cache", None)
         if cached:
@@ -1461,28 +1187,21 @@ class QwenDirectorRuntimeMixin:
                 file_hashes[relative] = _chunked_file_sha256(path)
 
         shard_paths = self._checkpoint_shard_paths(root)
-        stage_manifest_path = root / ".h3_stage_manifest.json"
-        staged_hashes: dict[str, str] = {}
-        if stage_manifest_path.is_file():
-            try:
-                manifest = json.loads(stage_manifest_path.read_text(encoding="utf-8"))
-                hashes = manifest.get("content_sha256", {})
-                if isinstance(hashes, dict):
-                    staged_hashes = {
-                        str(k): str(v)
-                        for k, v in hashes.items()
-                        if isinstance(v, str) and len(v) == 64
-                    }
-            except (OSError, ValueError, TypeError):
-                staged_hashes = {}
-
-        shard_hashes: dict[str, str] = {}
-        for path in shard_paths:
-            relative = path.relative_to(root).as_posix()
-            digest = staged_hashes.get(relative)
-            if digest is None:
-                digest = _chunked_file_sha256(path)
-            shard_hashes[relative] = digest
+        if str(root).startswith("/kaggle/input/"):
+            shard_identity = {}
+            for path in shard_paths:
+                stat = path.stat()
+                shard_identity[path.relative_to(root).as_posix()] = {
+                    "size": int(stat.st_size),
+                    "mtime_ns": int(stat.st_mtime_ns),
+                    "inode": int(getattr(stat, "st_ino", 0)),
+                    "device": int(stat.st_dev),
+                }
+        else:
+            shard_identity = {
+                path.relative_to(root).as_posix(): _chunked_file_sha256(path)
+                for path in shard_paths
+            }
 
         try:
             config_data = json.loads((root / "config.json").read_text(encoding="utf-8"))
@@ -1500,7 +1219,7 @@ class QwenDirectorRuntimeMixin:
             "vllm_version": DIRECTOR_VLLM_VERSION,
             "context": int(DIRECTOR_VLLM_MAX_MODEL_LEN),
             "identity_files_sha256": file_hashes,
-            "weight_shards_sha256": shard_hashes,
+            "weight_shards_identity": shard_identity,
         }
         fingerprint = hashlib.sha256(
             json.dumps(payload, sort_keys=True, separators=(",", ":")).encode("utf-8")
@@ -1539,16 +1258,17 @@ class QwenDirectorRuntimeMixin:
     def _resolve_safetensors_strategy(cls, qwen_path: Path) -> str:
         """Pick the safetensors loader.
 
-        - Local disk (the staged copy): always lazy (mmap). Eager makes each tensor-parallel worker pull its whole shard into
-          RAM (~tensor_parallel x 4.65 GiB) with no benefit on local disk; it exhausted memory and killed the notebook.
-        - Network mount (direct loading): eager only if the container has the RAM headroom, otherwise lazy.
+        - The configured Kaggle input checkpoint is read directly; lazy mmap is the
+          production default because eager loading multiplies host-RAM pressure by TP.
+        - An explicit eager override is allowed only when the container has measured
+          RAM headroom; otherwise it safely resolves to lazy.
         An explicit H3_DIRECTOR_VLLM_SAFETENSORS_LOAD_STRATEGY is always honoured.
         """
         configured = DIRECTOR_VLLM_SAFETENSORS_LOAD_STRATEGY
         if configured != "eager" or os.getenv("H3_DIRECTOR_VLLM_SAFETENSORS_LOAD_STRATEGY", "").strip():
             return configured
         if not str(qwen_path).startswith("/kaggle/input/"):
-            print("[QWEN] safetensors_load_strategy=lazy (checkpoints are on local disk; eager would only add RAM pressure)", flush=True)
+            print("[QWEN] safetensors_load_strategy=lazy (checkpoint is on the immutable Kaggle input mount; eager would only add RAM pressure)", flush=True)
             return "lazy"
         try:
             shard = int(cls._checkpoint_shard_summary(qwen_path)["largest_shard_bytes"])
@@ -1758,12 +1478,8 @@ class QwenDirectorRuntimeMixin:
         )
 
     def _vllm_server_log_path(self) -> Path:
-        return Path(
-            os.getenv(
-                "H3_DIRECTOR_VLLM_LOG",
-                str(self.project_root / "qwen3_vllm_server.log"),
-            )
-        )
+        configured = os.getenv("H3_DIRECTOR_VLLM_LOG", "").strip()
+        return Path(configured).expanduser() if configured else Path(DIRECTOR_VLLM_LOG_PATH).expanduser()
 
     def load(
         self,
@@ -2003,16 +1719,15 @@ class QwenDirectorRuntimeMixin:
                     f"{vllm_python}. Run kaggle/bootstrap.py first."
                 )
 
-            try:
-                # Stage the local Qwen checkpoint once on network-backed Kaggle input.
-                with ThreadPoolExecutor(max_workers=1, thread_name_prefix="h3-stage") as _stage_pool:
-                    _qwen_future = _stage_pool.submit(
-                        self._stage_to_local_scratch, self._model_path, "Qwen3-14B-AWQ"
-                    )
-                    self._model_path = _qwen_future.result()
-            except Exception:
+            # Model inventory is authoritative: read the immutable Kaggle dataset
+            # directly. Never copy the 9+ GiB checkpoint into /tmp or another path.
+            self._model_path = Path(DIRECTOR_MODEL_PATH).expanduser().resolve()
+            if not self._model_path.is_dir():
                 session.close()
-                raise
+                raise FileNotFoundError(
+                    f"Configured Qwen checkpoint does not exist: {self._model_path}"
+                )
+            print(f"[QWEN] checkpoint_source={self._model_path} staging=disabled", flush=True)
 
             max_batched_tokens = os.getenv("H3_DIRECTOR_VLLM_MAX_NUM_BATCHED_TOKENS", "10240").strip()
 
@@ -2134,18 +1849,9 @@ class QwenDirectorRuntimeMixin:
             # H3_AUTOFIX_FORCE_AOT_LOAD_OFF_V1
             child_env["VLLM_FORCE_AOT_LOAD"] = "0"
 
-            # H3_PERSISTENT_VLLM_CACHE_ROOT_V1
-            # Keep compiled artifacts inside the existing repository cache.
-            # Full model checkpoints remain in Kaggle Input.
-            configured_cache_root = os.getenv(
-                "H3_DIRECTOR_VLLM_CACHE_ROOT", ""
-            ).strip()
-
-            cache_path = (
-                Path(configured_cache_root).expanduser()
-                if configured_cache_root
-                else Path(self.project_root) / ".vllm_cache"
-            ).resolve()
+            # Persistent caches live outside the source checkout so re-cloning
+            # the project does not discard CUDA/Triton/vLLM compilation artifacts.
+            cache_path = Path(DIRECTOR_VLLM_CACHE_ROOT).expanduser().resolve()
 
             try:
                 cache_path.mkdir(parents=True, exist_ok=True)
@@ -2153,7 +1859,17 @@ class QwenDirectorRuntimeMixin:
                 session.close()
                 raise
 
-            child_env["VLLM_CACHE_ROOT"] = str(cache_path)
+            child_env["VLLM_CACHE_ROOT"] = str(cache_path / "vllm")
+            child_env["TORCHINDUCTOR_CACHE_DIR"] = str(cache_path / "torchinductor")
+            child_env["TRITON_CACHE_DIR"] = str(cache_path / "triton")
+            child_env["CUDA_CACHE_PATH"] = str(cache_path / "cuda")
+            for cache_dir in (
+                cache_path / "vllm",
+                cache_path / "torchinductor",
+                cache_path / "triton",
+                cache_path / "cuda",
+            ):
+                cache_dir.mkdir(parents=True, exist_ok=True)
 
             startup_plan_value = os.getenv(
                 "H3_DIRECTOR_VLLM_ENABLE_STARTUP_PLAN",
@@ -3097,24 +2813,6 @@ class QwenDirectorRuntimeMixin:
         return parsed
 
 
-def prestage_director_checkpoints() -> None:
-    """Copy both Director checkpoints off the network-backed /kaggle/input mount into local scratch.
-
-    kaggle/bootstrap.py runs this in the background while the install phases are busy, so the first
-    Director start finds the checkpoints already staged and skips the copy. Staging is the same
-    function the runtime uses (identical target and validation), so a missing or failed pre-stage
-    only means the runtime stages at startup as before.
-    """
-    try:
-        mixin = QwenDirectorRuntimeMixin
-        qwen_path = mixin._find_model()
-        with ThreadPoolExecutor(max_workers=1, thread_name_prefix="h3-prestage") as pool:
-            pool.submit(mixin._stage_to_local_scratch, qwen_path, "Qwen3-14B-AWQ").result()
-        # Flush the freshly written pages now so the Director's weight loading never competes with writeback.
-        os.sync()
-    except Exception as exc:
-        print(f"[QWEN] checkpoint pre-staging skipped: {type(exc).__name__}: {exc}", flush=True)
-        raise SystemExit(1)
 
 
 def prewarm_director_server(project_root: str) -> None:
@@ -3152,9 +2850,9 @@ class LocalQwenClient(QwenDirectorRuntimeMixin):
     def available(self) -> bool:
         """Whether local Qwen is enabled and its resolved checkpoint is present.
 
-        This is evaluated dynamically because the Kaggle bootstrap may stage or
-        attach model files before the client is constructed. The property is
-        used by both ``load()`` and the optional bootstrap prewarm path.
+        The model path is read only from the central inventory. Kaggle mounts
+        the configured dataset before the client is constructed; no staging or
+        alternate-path discovery is performed.
         """
         if not director_enabled():
             return False
