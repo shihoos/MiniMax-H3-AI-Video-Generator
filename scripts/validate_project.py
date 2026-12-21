@@ -100,6 +100,7 @@ REQUIRED_FILES = [
     "kaggle/verify_live_runtime.py",
     "kaggle/verify_kaggle_layout.py",
     "scripts/validate_runtime_contract.py",
+    "scripts/validate_qwen_runtime_lifecycle.py",
 
     # --------------------------------------------------------
     # UI / SCRIPTS
