@@ -10,7 +10,7 @@ from pathlib import Path
 from typing import Any
 
 from pipeline.vram_profile import resolve_vram_profile
-from planner.config import RUNTIME
+from planner.config import RUNTIME, GROQ_MODEL, groq_public_config, vlm_public_config
 
 
 class RuntimeDiagnostics:
@@ -43,12 +43,8 @@ class RuntimeDiagnostics:
 
     @staticmethod
     def _groq_status() -> dict[str, Any]:
-        try:
-            from planner.settings import get_groq_settings
-            settings = get_groq_settings()
-            return {"configured": bool(settings.available), "model": str(settings.groq_model or "")}
-        except Exception as exc:
-            return {"configured": False, "error": str(exc)}
+        config = groq_public_config()
+        return {"configured": bool(config["available"]), "model": GROQ_MODEL}
 
     @classmethod
     def _safe_environment(cls) -> dict[str, str]:
@@ -116,15 +112,7 @@ class RuntimeDiagnostics:
             gpu_id = None
         profile = resolve_vram_profile(runtime_vram, gpu_id=gpu_id)
         features = dict(RUNTIME.get("features", {}) or {})
-        from planner.settings import get_vlm_settings
-        vlm_settings_public = get_vlm_settings().public_dict()
-        if "H3_VLM_ENABLED" not in os.environ:
-            vlm_settings_public["enabled"] = bool(features.get("vlm_enabled", True))
-            vlm_settings_public["available"] = bool(
-                vlm_settings_public["enabled"]
-                and vlm_settings_public.get("endpoint_configured")
-                and vlm_settings_public.get("model_configured")
-            )
+        vlm_settings_public = vlm_public_config()
         report: dict[str, Any] = {
             "python": platform.python_version(),
             "features": {
