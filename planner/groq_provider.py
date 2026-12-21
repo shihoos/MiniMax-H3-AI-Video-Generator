@@ -8,9 +8,12 @@ from typing import Any, Callable
 import requests
 
 from planner.production_schema import ProductionPlan
-from planner.settings import get_groq_settings
 from planner.config import (
+    GROQ_API_KEY,
+    GROQ_BASE_URL,
     GROQ_CONVERSION_MAX_COMPLETION_TOKENS,
+    GROQ_MODEL,
+    GROQ_TIMEOUT,
     GROQ_CONVERSION_TEMPERATURE,
     GROQ_STORY_MAX_TOKENS,
     GROQ_STORY_TEMPERATURE,
@@ -34,18 +37,17 @@ class GroqProvider:
     """OpenAI-compatible Groq client; no separate planning architecture."""
 
     def __init__(self, api_key: str | None = None) -> None:
-        settings = get_groq_settings()
         self.api_key = (
             str(api_key).strip()
             if api_key is not None and str(api_key).strip()
             else (
-                settings.groq_api_key.get_secret_value()
-                if settings.groq_api_key is not None else ""
+                GROQ_API_KEY.get_secret_value()
+                if GROQ_API_KEY is not None else ""
             )
         )
-        self.model = str(settings.groq_model or "").strip()
-        self.base_url = str(settings.groq_base_url or "").strip().rstrip("/")
-        self.timeout = float(settings.groq_timeout)
+        self.model = GROQ_MODEL
+        self.base_url = GROQ_BASE_URL
+        self.timeout = float(GROQ_TIMEOUT)
         self.configuration_warning = ""
         if not self.api_key:
             self.configuration_warning = "GROQ_API_KEY is not configured; Groq story generation and conversion are unavailable."
