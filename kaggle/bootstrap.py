@@ -1848,54 +1848,51 @@ print("H3_VLLM_REQUIREMENTS=" + json.dumps(out))
     return [str(item) for item in requirements]
 
 
-def _resolve_director_checkpoint(configured: str) -> Path:
-    """Resolve the logical Qwen path against direct and nested Kaggle mounts."""
-    configured_value = str(configured or "").strip()
+def _resolve_director_checkpoint() -> Path:
+    """Validate the exact Director checkpoint directory declared in model_paths.yaml."""
+    model_config = dict(load_yaml(MODEL_MANIFEST).get("director_model", {}) or {})
+    configured_value = str(model_config.get("path", "") or "").strip()
     if not configured_value:
         raise FileNotFoundError("model_paths.yaml director_model.path is empty.")
+
     configured_path = Path(configured_value).expanduser()
-    model_config = dict(load_yaml(MODEL_MANIFEST).get("director_model", {}) or {})
+    if not configured_path.is_absolute():
+        raise RuntimeError("model_paths.yaml director_model.path must be an absolute path.")
+    model_path = configured_path.resolve()
+    if not model_path.is_dir():
+        raise FileNotFoundError(
+            "The Director checkpoint directory configured in model_paths.yaml does not exist: "
+            f"{model_path}. No alternate-path search or environment override is performed."
+        )
+
     checkpoint = dict(model_config.get("checkpoint", {}) or {})
     index_name = str(checkpoint.get("index_file", "model.safetensors.index.json"))
     required = tuple(str(name) for name in checkpoint.get("required_files", ("config.json", "tokenizer.json"))) + (index_name,)
-    dataset = dict(model_config.get("dataset", {}) or {})
-    owner = str(dataset.get("owner", "") or "").strip()
-    slug = str(dataset.get("slug", "") or "").strip()
-    candidates = [configured_path, KAGGLE_INPUT / configured_path.name]
-    if owner and slug:
-        candidates.append(KAGGLE_INPUT / "datasets" / owner / slug)
-    if KAGGLE_INPUT.is_dir():
-        try:
-            candidates.extend(
-                path for path in KAGGLE_INPUT.rglob(configured_path.name) if path.is_dir()
-            )
-        except OSError:
-            pass
-    seen: set[str] = set()
-    for candidate in candidates:
-        try:
-            resolved = candidate.resolve()
-        except OSError:
-            continue
-        if str(resolved) in seen or not resolved.is_dir():
-            continue
-        seen.add(str(resolved))
-        if not all((resolved / name).is_file() for name in required):
-            continue
-        try:
-            index_data = json.loads((resolved / index_name).read_text(encoding="utf-8"))
-            weight_map = index_data.get("weight_map", {})
-            shards = sorted({str(name) for name in weight_map.values()})
-        except (OSError, ValueError, TypeError) as exc:
-            raise FileNotFoundError(f"Invalid checkpoint index {resolved / index_name}: {exc}") from exc
-        if not shards:
-            continue
-        if all((resolved / shard).is_file() for shard in shards):
-            return resolved
-    raise FileNotFoundError(
-        f"Complete Qwen3-14B-AWQ checkpoint was not found at {configured_path} "
-        f"or under {KAGGLE_INPUT}. Required files: {', '.join(required)} and all index-referenced shards."
-    )
+    missing = [name for name in required if not (model_path / name).is_file()]
+    if missing:
+        raise FileNotFoundError(
+            f"Configured Qwen3-14B-AWQ checkpoint is incomplete at {model_path}: missing {', '.join(missing)}."
+        )
+
+    try:
+        index_data = json.loads((model_path / index_name).read_text(encoding="utf-8"))
+    except (OSError, ValueError, TypeError) as exc:
+        raise FileNotFoundError(f"Invalid checkpoint index {model_path / index_name}: {exc}") from exc
+    weight_map = index_data.get("weight_map") if isinstance(index_data, dict) else None
+    if not isinstance(weight_map, dict) or not weight_map:
+        raise FileNotFoundError(f"Checkpoint index has no non-empty weight_map: {model_path / index_name}")
+
+    shards = sorted({str(name).strip() for name in weight_map.values() if str(name).strip()})
+    if not shards:
+        raise FileNotFoundError(f"Checkpoint index contains no shard filenames: {model_path / index_name}")
+    for shard_name in shards:
+        shard_path = Path(shard_name)
+        if shard_path.is_absolute() or len(shard_path.parts) != 1 or shard_path.name != shard_name:
+            raise RuntimeError(f"Unsafe shard filename in Qwen checkpoint index: {shard_name!r}")
+        if not (model_path / shard_path).is_file():
+            raise FileNotFoundError(f"Qwen checkpoint shard referenced by index is missing: {model_path / shard_name}")
+
+    return model_path
 
 
 def install_director_runtime(
@@ -1912,10 +1909,7 @@ def install_director_runtime(
     model_config = dict(inventory.get("director_model", {}) or {})
     if str(model_config.get("runtime", "") or "").strip().lower() != "vllm":
         raise RuntimeError("model_paths.yaml director_model.runtime must be 'vllm'.")
-    configured_model_path = os.getenv("H3_DIRECTOR_MODEL_PATH", "").strip() or str(
-        model_config.get("path", "") or ""
-    ).strip()
-    model_path = _resolve_director_checkpoint(configured_model_path)
+    model_path = _resolve_director_checkpoint()
     vllm_version = str(director.get("vllm_version", "") or "").strip()
     wrapt_version = str(runtime["python"]["wrapt_version"]).strip()
     director_python = tuple(int(value) for value in str(runtime.get("python", {}).get("kaggle", "3.12")).split(".")[:2])
@@ -3968,9 +3962,6 @@ def main():
 
         _timed_call("ensure_kaggle_startup_wrapt", ensure_kaggle_startup_wrapt, runtime)
         director_config = dict(runtime.get("director", {}) or {})
-        configured_model_path = os.getenv("H3_DIRECTOR_MODEL_PATH", "").strip() or str(
-            (load_yaml(MODEL_MANIFEST).get("director_model", {}) or {}).get("path", "") or ""
-        ).strip()
         install_qwen_value = os.getenv("H3_INSTALL_LOCAL_QWEN", "1").strip().lower()
         if install_qwen_value in {"0", "false", "no", "off"}:
             qwen_enabled = False
@@ -3983,9 +3974,9 @@ def main():
         qwen_available = False
         if qwen_enabled:
             try:
-                director_model = _resolve_director_checkpoint(configured_model_path)
+                director_model = _resolve_director_checkpoint()
                 qwen_available = True
-                print(f"[DIRECTOR MODEL] resolved={director_model} configured={configured_model_path}")
+                print(f"[DIRECTOR MODEL] resolved={director_model}")
             except (OSError, RuntimeError) as exc:
                 print(f"[DIRECTOR MODEL] unavailable: {exc}")
                 print("[DIRECTOR] local Qwen conversion is unavailable; Groq and imported-JSON modes remain active.")

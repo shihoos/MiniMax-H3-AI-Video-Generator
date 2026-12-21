@@ -181,10 +181,12 @@ def check_director_vllm() -> None:
         f"http://{director.get('host', '127.0.0.1')}:{int(director.get('port', 8000))}/v1",
     ).rstrip("/")
     root = configured_base[:-3] if configured_base.endswith("/v1") else configured_base
-    model_name = os.getenv(
-        "H3_DIRECTOR_VLLM_MODEL_NAME",
-        Path(str((yaml.safe_load((ROOT / "configs" / "model_paths.yaml").read_text(encoding="utf-8")).get("director_model", {}) or {}).get("path", "Qwen3-14B-AWQ"))).name,
-    )
+    model_paths = yaml.safe_load((ROOT / "configs" / "model_paths.yaml").read_text(encoding="utf-8")) or {}
+    director_model = dict(model_paths.get("director_model", {}) or {})
+    configured_model_path = str(director_model.get("path", "") or "").strip()
+    if not configured_model_path:
+        raise RuntimeError("model_paths.yaml director_model.path is required for the live vLLM check.")
+    model_name = os.getenv("H3_DIRECTOR_VLLM_MODEL_NAME", Path(configured_model_path).name)
     timeout = max(5, int(os.getenv("H3_DIRECTOR_VLLM_SMOKE_TIMEOUT", "180")))
 
     health_url = root + "/health"

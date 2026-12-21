@@ -27,14 +27,6 @@ except Exception:
     from kaggle.env import load_project_env
 load_project_env(ROOT)
 
-_configured_input_root = os.getenv("H3_INPUT_ROOT", "").strip()
-if _configured_input_root:
-    KAGGLE_INPUT = Path(_configured_input_root).expanduser().resolve()
-elif Path("/kaggle/input").is_dir():
-    KAGGLE_INPUT = Path("/kaggle/input").resolve()
-else:
-    KAGGLE_INPUT = (ROOT / "input").resolve()
-
 MODEL_MANIFEST = (
     ROOT
     / "configs"
@@ -192,57 +184,47 @@ def check_main_pytorch() -> None:
 # DIRECTOR
 # ============================================================
 
-def _resolve_kaggle_asset(configured: str) -> Path:
-    """Resolve a logical Kaggle input path, including nested dataset mounts."""
-    configured_path = Path(str(configured or "").strip()).expanduser()
-    candidates = [configured_path, KAGGLE_INPUT / configured_path.name]
-    if KAGGLE_INPUT.is_dir():
-        try:
-            candidates.extend(p for p in KAGGLE_INPUT.rglob(configured_path.name) if p.is_dir())
-        except OSError:
-            pass
-    seen = set()
-    for candidate in candidates:
-        try:
-            candidate = candidate.resolve()
-        except OSError:
-            continue
-        if str(candidate) in seen or not candidate.is_dir():
-            continue
-        seen.add(str(candidate))
-        return candidate
-    raise FileNotFoundError(f"Kaggle asset directory was not found: {configured}")
-
 def find_director_model() -> Path:
+    """Validate the exact Director checkpoint directory declared in model_paths.yaml."""
     model_paths = load_yaml(MODEL_MANIFEST)
     director = dict(model_paths.get("director_model", {}) or {})
     if str(director.get("runtime", "") or "").strip().lower() != "vllm":
         raise RuntimeError("model_paths.yaml director_model.runtime must be vllm.")
+
     configured = str(director.get("path", "") or "").strip()
     if not configured:
         raise RuntimeError("model_paths.yaml director_model.path is empty.")
-    dataset = dict(director.get("dataset", {}) or {})
-    owner = str(dataset.get("owner", "") or "").strip()
-    slug = str(dataset.get("slug", "") or "").strip()
-    candidates = [configured]
-    if owner and slug:
-        candidates.insert(0, str(KAGGLE_INPUT / "datasets" / owner / slug))
-    candidate = None
-    for candidate_path in candidates:
-        try:
-            candidate = _resolve_kaggle_asset(candidate_path)
-            break
-        except FileNotFoundError:
-            candidate = None
+    model_path = Path(configured).expanduser()
+    if not model_path.is_absolute():
+        raise RuntimeError("model_paths.yaml director_model.path must be an absolute path.")
+    model_path = model_path.resolve()
+    if not model_path.is_dir():
+        raise FileNotFoundError(
+            "The Director checkpoint directory configured in model_paths.yaml does not exist: "
+            f"{model_path}. No alternate-path search or environment override is performed."
+        )
+
     checkpoint = dict(director.get("checkpoint", {}) or {})
     index_name = str(checkpoint.get("index_file", "model.safetensors.index.json"))
     required = tuple(str(name) for name in checkpoint.get("required_files", ("config.json", "tokenizer.json"))) + (index_name,)
-    if candidate is not None and all((candidate / name).is_file() for name in required):
-        index = json.loads((candidate / index_name).read_text(encoding="utf-8"))
-        shards = sorted({str(name) for name in (index.get("weight_map", {}) or {}).values()})
-        if shards and all((candidate / shard).is_file() for shard in shards):
-            return candidate
-    raise RuntimeError("Complete Qwen3-14B-AWQ checkpoint was not found at " + configured)
+    missing = [name for name in required if not (model_path / name).is_file()]
+    if missing:
+        raise RuntimeError(f"Configured Qwen3-14B-AWQ checkpoint is incomplete: {', '.join(missing)}")
+
+    index = json.loads((model_path / index_name).read_text(encoding="utf-8"))
+    weight_map = index.get("weight_map") if isinstance(index, dict) else None
+    if not isinstance(weight_map, dict) or not weight_map:
+        raise RuntimeError(f"Qwen checkpoint index has no non-empty weight_map: {model_path / index_name}")
+    shards = sorted({str(name).strip() for name in weight_map.values() if str(name).strip()})
+    if not shards:
+        raise RuntimeError("Qwen checkpoint index must reference safetensors shards.")
+    for name in shards:
+        shard = Path(name)
+        if shard.is_absolute() or len(shard.parts) != 1 or shard.name != name or not name.endswith(".safetensors"):
+            raise RuntimeError(f"Unsafe or invalid shard name in Qwen index: {name!r}")
+        if not (model_path / shard).is_file():
+            raise RuntimeError(f"Qwen checkpoint has a missing index-referenced shard: {name}")
+    return model_path
 
 
 def _exact_requirement_pin(package_name: str) -> str:
