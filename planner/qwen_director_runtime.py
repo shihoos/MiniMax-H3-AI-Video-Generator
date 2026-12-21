@@ -16,6 +16,7 @@ import threading
 import time
 from functools import wraps
 from pathlib import Path
+from urllib.parse import urlsplit, urlunsplit
 
 import requests
 
@@ -405,6 +406,77 @@ def shutdown_qwen_before_render(director=None) -> None:
 
 
 class QwenDirectorRuntimeMixin:
+    @staticmethod
+    def _vllm_base_url() -> str:
+        """Return the normalized OpenAI-compatible vLLM base URL.
+
+        Keep this in one place so startup health checks, model discovery,
+        warm-up requests and chat completions all target the same server.
+        H3_DIRECTOR_VLLM_BASE_URL may override the host/port from the runtime
+        manifest; both ``http://host:port`` and ``http://host:port/v1`` are
+        accepted.
+        """
+        override = os.getenv("H3_DIRECTOR_VLLM_BASE_URL", "").strip()
+        if override:
+            parsed = urlsplit(override)
+            if parsed.scheme not in {"http", "https"} or not parsed.netloc:
+                raise RuntimeError(
+                    "H3_DIRECTOR_VLLM_BASE_URL must be an absolute http(s) URL."
+                )
+            if parsed.username or parsed.password or parsed.query or parsed.fragment:
+                raise RuntimeError(
+                    "H3_DIRECTOR_VLLM_BASE_URL must not contain credentials, query parameters or a fragment."
+                )
+            path = parsed.path.rstrip("/")
+            if not path:
+                path = "/v1"
+            elif not path.endswith("/v1"):
+                path = f"{path}/v1"
+            return urlunsplit((parsed.scheme, parsed.netloc, path, "", "")).rstrip("/")
+
+        host = str(DIRECTOR_VLLM_HOST or "127.0.0.1").strip()
+        if not host:
+            raise RuntimeError("DIRECTOR_VLLM_HOST must not be empty.")
+        # urlsplit requires IPv6 literals in a URL authority to be bracketed.
+        authority_host = (
+            f"[{host}]" if ":" in host and not host.startswith("[") else host
+        )
+        port = int(DIRECTOR_VLLM_PORT)
+        if not 1 <= port <= 65535:
+            raise RuntimeError(f"DIRECTOR_VLLM_PORT is outside the valid TCP range: {port}.")
+        return f"http://{authority_host}:{port}/v1"
+
+    def _vllm_model_name(self) -> str:
+        """Return the exact model ID passed to vLLM's ``--served-model-name``."""
+        configured = os.getenv("H3_DIRECTOR_VLLM_MODEL_NAME", "").strip()
+        if configured:
+            return configured
+        model_path = getattr(self, "_model_path", None) or DIRECTOR_MODEL_PATH
+        model_name = Path(model_path).name.strip()
+        if not model_name:
+            raise RuntimeError(
+                "Unable to determine the vLLM served model name from the configured Qwen checkpoint path."
+            )
+        return model_name
+
+    @staticmethod
+    def _character_extraction_json_schema() -> dict:
+        """Build the optional character-extraction schema from the canonical model."""
+        from planner.production_schema import ProductionCharacter, clean_provider_schema
+
+        character_schema = ProductionCharacter.json_schema_for_vllm()
+        return clean_provider_schema({
+            "type": "object",
+            "properties": {
+                "characters": {
+                    "type": "array",
+                    "items": character_schema,
+                }
+            },
+            "required": ["characters"],
+            "additionalProperties": False,
+        })
+
     @staticmethod
     def _optional_directory_env(name: str) -> Path | None:
         value = os.getenv(name, "").strip()
