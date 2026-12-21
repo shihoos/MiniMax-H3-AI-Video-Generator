@@ -162,6 +162,15 @@ class ProductionCheckpoint:
         "pipeline/continuity_ledger.py",
         "pipeline/context_ir.py",
         "execution/h3_workflow_builder.py",
+        "execution/production_runner.py",
+        "execution/shot_executor.py",
+        "execution/retake_executor.py",
+        "execution/assembly_manager.py",
+        "execution/h3_runtime.py",
+        "execution/h3_upscaled_workflow_builder.py",
+        "execution/execution_policy.py",
+        "pipeline/seed_lineage.py",
+        "workflows/**/*.json",
         "schemas/character.py",
         "schemas/scene.py",
         "schemas/shot.py",
@@ -172,8 +181,18 @@ class ProductionCheckpoint:
     def production_fingerprint(cls, project_root: Path) -> str:
         """Stable provider-independent production fingerprint."""
         root = Path(project_root).resolve()
+        entries: list[str] = []
+        for pattern in cls.PRODUCTION_FINGERPRINT_FILES:
+            if any(ch in pattern for ch in "*?["):
+                entries.extend(
+                    path.relative_to(root).as_posix()
+                    for path in sorted(root.glob(pattern))
+                    if path.is_file()
+                )
+            else:
+                entries.append(pattern)
         material = "".join(
-            f"{name}:{cls.digest_file(root / name)}\n" for name in cls.PRODUCTION_FINGERPRINT_FILES
+            f"{name}:{cls.digest_file(root / name)}\n" for name in entries
         )
         from planner.config import (
             DIRECTOR_STORY_SCENES,

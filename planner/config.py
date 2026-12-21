@@ -171,7 +171,6 @@ GROQ_CONVERSION_TEMPERATURE = float(_groq_conversion.get("temperature", 0.2))
 # Local Qwen conversion budgets/sampling. These are inference settings, not a
 # second story-writing workflow.
 DIRECTOR_CONVERSION_MAX_TOKENS = int(_conversion.get("max_completion", 5400))
-DIRECTOR_CONVERSION_THINKING_BUDGET = int(_conversion.get("thinking_token_budget", 1280))
 DIRECTOR_SHOT_TEMPERATURE = float(_conversion.get("temperature", 0.2))
 DIRECTOR_SHOT_TOP_P = float(_conversion.get("top_p", 0.85))
 DIRECTOR_STORY_THINKING_TEMPERATURE = 0.6

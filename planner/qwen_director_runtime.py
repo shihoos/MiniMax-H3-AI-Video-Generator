@@ -20,7 +20,6 @@ from pathlib import Path
 import requests
 
 from planner.config import (
-    DIRECTOR_CONVERSION_THINKING_BUDGET,
     DIRECTOR_KAGGLE_INPUT_ROOT,
     DIRECTOR_MAX_TOKENS,
     DIRECTOR_MODEL_ENV,
@@ -1543,7 +1542,6 @@ class QwenDirectorRuntimeMixin:
                         "model": model_name,
                         "messages": [{"role": "user", "content": "Say OK."}],
                         "max_tokens": 5,
-                        "thinking_token_budget": int(DIRECTOR_CONVERSION_THINKING_BUDGET),
                         "temperature": DIRECTOR_STORY_THINKING_TEMPERATURE,
                         "top_p": DIRECTOR_STORY_THINKING_TOP_P,
                         "top_k": DIRECTOR_STORY_THINKING_TOP_K,

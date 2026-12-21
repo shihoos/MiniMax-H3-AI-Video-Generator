@@ -99,8 +99,8 @@ class StoryDirector:
             "scene order, dialogue and continuity. Use stable character_ids from the supplied roster. "
             "action_character_ids must be a subset of character_ids and may be empty when nobody acts; "
             "use [] for a truly character-free environment/object shot. Camera direction is allowed; do not "
-            "invent plot events. Keep every spoken line verbatim and short enough for one 5.9 second shot "
-            "(about 30 words at most); split a longer line across consecutive shots and set "
+            "invent plot events. Keep every spoken line verbatim and short enough for one 5.17 second shot "
+            "(about 10 words at most for one event); split a longer line across consecutive shots and set "
             "continues_to_next_shot / continues_from_previous_shot. Every shot must fill camera_shot, "
             "camera_movement, lens_and_depth_of_field, lighting and mood. Only name a speaker who is a "
             "registered character_id unless the line is voice_over, remote or recorded. Return JSON matching the schema."
@@ -207,7 +207,7 @@ class StoryDirector:
             ]
             payload = {
                 "story": story,
-                "dialogue_limit": "about 30 words per shot",
+                "dialogue_limit": "about 10 words per dialogue event (124-frame / 5.17s baseline)",
                 "characters": [item.model_dump(mode="python") for item in overview.characters],
                 "scenes": scenes,
             }
