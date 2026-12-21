@@ -12,11 +12,15 @@ import yaml
 ROOT = Path(__file__).resolve().parents[1]
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
-COMFY = ROOT / "ComfyUI"
+RUNTIME = ROOT / "configs" / "runtime_versions.yaml"
+_RUNTIME_DATA = yaml.safe_load(RUNTIME.read_text(encoding="utf-8")) or {}
+_STORAGE_DATA = dict(_RUNTIME_DATA.get("storage", {}) or {})
+COMFY = Path(
+    _STORAGE_DATA.get("runtime_cache_root", "/kaggle/working/.h3_runtime")
+).expanduser() / "ComfyUI"
 sys.path.insert(0, str(ROOT / "scripts"))
 import validate_runtime_contract as _vrc  # noqa: E402  (shared manifest checks)
 
-RUNTIME = ROOT / "configs" / "runtime_versions.yaml"
 CUSTOM = ROOT / "configs" / "custom_nodes.yaml"
 BOOTSTRAP = ROOT / "kaggle" / "bootstrap.py"
 
@@ -229,16 +233,23 @@ def verify_director_runtime_source() -> None:
         "--safetensors-load-strategy",
         "DIRECTOR_VLLM_VERSION",
         '"/version"',
-        "def _stage_to_local_scratch(",
-        "def _parallel_copy_file(",
         "def _resolve_safetensors_strategy(",
         "apply_chat_template(",
     )
     for marker in required:
         if marker not in source:
             fail(f"Director runtime source is missing required contract: {marker}")
-    if 'os.getenv("H3_DIRECTOR_STAGE_LOCAL", "auto")' not in source:
-        fail("Checkpoint staging must default to auto (stage once on network-backed Kaggle input; H3_DIRECTOR_STAGE_LOCAL=0 disables it)")
+    for forbidden in (
+        "_stage_to_local_scratch",
+        "_parallel_copy_file",
+        "prestage_director_checkpoints",
+        "H3_DIRECTOR_STAGE_LOCAL",
+        "/tmp/staged_models",
+    ):
+        if forbidden in source:
+            fail(f"Director checkpoint staging is forbidden; stale code remains: {forbidden}")
+    if "DIRECTOR_MODEL_PATH" not in source or "staging=disabled" not in source:
+        fail("Director runtime must use the exact configured model inventory path directly")
     print("[PASS] Director runtime source")
 
 
@@ -293,8 +304,7 @@ def verify_sage_attention_patch_recipe() -> None:
         return
 
     sage_kernel = (
-        ROOT
-        / "ComfyUI"
+        COMFY
         / "custom_nodes"
         / directory
         / "csrc"
