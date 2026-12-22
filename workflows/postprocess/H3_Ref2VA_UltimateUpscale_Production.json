@@ -1,7 +1,7 @@
 {
   "id": "e3f2b845-8f2c-4b5a-9caf-eac1029d3e7e",
   "revision": 0,
-  "last_node_id": 152,
+  "last_node_id": 153,
   "last_link_id": 309,
   "nodes": [
     {
@@ -397,8 +397,7 @@
           "name": "SIGMAS",
           "type": "SIGMAS",
           "links": [
-            256,
-            297
+            256
           ]
         }
       ],
@@ -1430,6 +1429,39 @@
         "embedding_memory_mode": "Auto",
         "kitchen_v_memory_mode": "Lower VRAM (slower)"
       }
+    },
+    {
+      "id": 153,
+      "type": "ManualSigmas",
+      "pos": [
+        1430,
+        4930
+      ],
+      "size": [
+        320,
+        80
+      ],
+      "flags": {},
+      "order": 22,
+      "mode": 0,
+      "inputs": [],
+      "outputs": [
+        {
+          "name": "SIGMAS",
+          "type": "SIGMAS",
+          "links": [
+            297
+          ]
+        }
+      ],
+      "title": "Upscale refine sigmas",
+      "properties": {
+        "cnr_id": "comfy-core",
+        "Node name for S&R": "ManualSigmas"
+      },
+      "widgets_values": [
+        "0.9035, 0.6316, 0.3158, 0.0"
+      ]
     }
   ],
   "links": [
@@ -1611,7 +1643,7 @@
     ],
     [
       297,
-      124,
+      153,
       0,
       150,
       5,
