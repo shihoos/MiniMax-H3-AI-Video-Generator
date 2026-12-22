@@ -16,6 +16,7 @@ from planner.config import (
     H3_WIDTH,
     TURBO_STEPS,
     UPSCALE_HEIGHT,
+    UPSCALE_REFINE_SIGMAS,
     UPSCALE_WIDTH,
 )
 
@@ -29,6 +30,7 @@ class H3UpscaledWorkflowBuilder(
         "MMH3TemporalSplitParams",
         "MMH3SpatialSplitParams",
         "MMH3UltimateUpscale",
+        "ManualSigmas",
     }
 
     def _disconnect_target(
@@ -229,6 +231,7 @@ class H3UpscaledWorkflowBuilder(
             "MMH3TemporalSplitParams",
             "MMH3SpatialSplitParams",
             "MMH3UltimateUpscale",
+            "ManualSigmas",
         ):
 
             node = copy.deepcopy(
@@ -325,6 +328,13 @@ class H3UpscaledWorkflowBuilder(
             widgets[2] = int(
                 UPSCALE_HEIGHT
             )
+
+        refine = next(
+            node
+            for node in self._nodes(workflow)
+            if self._node_id(node) == cloned["ManualSigmas"]
+        )
+        self._widgets(refine)[0] = UPSCALE_REFINE_SIGMAS
 
         return cloned
 
@@ -656,9 +666,8 @@ class H3UpscaledWorkflowBuilder(
             "LATENT",
         )
 
-        # Reuse the same noise/sampler/sigma schedule so the
-        # upscale refinement remains tied to the original H3
-        # generation configuration.
+        # Reuse the same noise and sampler so the upscale
+        # refinement remains tied to the original H3 generation.
         self._connect_graph(
             workflow,
             self._node_id(
@@ -685,13 +694,11 @@ class H3UpscaledWorkflowBuilder(
             "SAMPLER",
         )
 
+        # The upscaler gets its own low-noise schedule. The generation schedule
+        # starts at sigma 1.0, which would discard the upscaled latent.
         self._connect_graph(
             workflow,
-            self._node_id(
-                generation_nodes[
-                    "BasicScheduler"
-                ]
-            ),
+            cloned["ManualSigmas"],
             0,
             ultimate_id,
             "sigmas",
@@ -849,6 +856,23 @@ class H3UpscaledWorkflowBuilder(
             raise RuntimeError(
                 "Upscale postcondition failed: MMH3UltimateUpscale is not using the "
                 "canonical generation sampler source."
+            )
+
+        sigmas_link = next(
+            item.get("link")
+            for node in self._nodes(workflow)
+            if self._node_id(node) == int(ultimate_id)
+            for item in node.get("inputs", [])
+            if item.get("name") == "sigmas"
+        )
+        sigmas_edge = next(
+            (row for row in workflow.get("links", []) if row[0] == sigmas_link),
+            None,
+        )
+        if not sigmas_edge or int(sigmas_edge[1]) != cloned["ManualSigmas"]:
+            raise RuntimeError(
+                "Upscale postcondition failed: MMH3UltimateUpscale is not using the "
+                "low-noise refine schedule."
             )
 
         # Store explicit metadata for the runtime and UI.
