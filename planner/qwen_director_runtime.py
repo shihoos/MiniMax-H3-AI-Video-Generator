@@ -22,6 +22,7 @@ import requests
 from planner.config import (
     DIRECTOR_MAX_TOKENS,
     DIRECTOR_MODEL_PATH,
+    KAGGLE_INPUT_ROOT,
     DIRECTOR_TEMPERATURE,
     DIRECTOR_TOP_P,
     DIRECTOR_CONVERSION_TOP_K,
@@ -319,11 +320,8 @@ def _h3_proc_start_ticks(pid: int) -> int | None:
 
 
 def _h3_lease_path(project_root: Path | str | None = None) -> Path:
-    if project_root is None:
-        project_root = _SHARED_VLLM_PROJECT_ROOT or Path(__file__).resolve().parents[1]
-    configured = os.getenv("H3_DIRECTOR_VLLM_LEASE_PATH", "").strip()
-    if configured:
-        return Path(configured).expanduser().resolve()
+    # The lease path is owned by model_paths.yaml; do not allow a second
+    # environment-variable path source to drift from bootstrap/preflight.
     return Path(DIRECTOR_VLLM_LEASE_PATH).expanduser().resolve()
 
 
@@ -1072,7 +1070,7 @@ class QwenDirectorRuntimeMixin:
                 file_hashes[relative] = _chunked_file_sha256(path)
 
         shard_paths = self._checkpoint_shard_paths(root)
-        if str(root).startswith("/kaggle/input/"):
+        if root.is_relative_to(KAGGLE_INPUT_ROOT):
             shard_identity = {}
             for path in shard_paths:
                 stat = path.stat()
@@ -1152,7 +1150,7 @@ class QwenDirectorRuntimeMixin:
         configured = DIRECTOR_VLLM_SAFETENSORS_LOAD_STRATEGY
         if configured != "eager" or os.getenv("H3_DIRECTOR_VLLM_SAFETENSORS_LOAD_STRATEGY", "").strip():
             return configured
-        if not str(qwen_path).startswith("/kaggle/input/"):
+        if not qwen_path.resolve().is_relative_to(KAGGLE_INPUT_ROOT):
             print("[QWEN] safetensors_load_strategy=lazy (checkpoint is on the immutable Kaggle input mount; eager would only add RAM pressure)", flush=True)
             return "lazy"
         try:
@@ -1363,8 +1361,7 @@ class QwenDirectorRuntimeMixin:
         )
 
     def _vllm_server_log_path(self) -> Path:
-        configured = os.getenv("H3_DIRECTOR_VLLM_LOG", "").strip()
-        return Path(configured).expanduser() if configured else Path(DIRECTOR_VLLM_LOG_PATH).expanduser()
+        return Path(DIRECTOR_VLLM_LOG_PATH).expanduser()
 
     def load(
         self,

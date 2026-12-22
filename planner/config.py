@@ -281,29 +281,29 @@ DIRECTOR_CONVERSION_MAX_TOKENS = max(
 DIRECTOR_SHOT_TEMPERATURE = float(_conversion.get("temperature", 0.2))
 DIRECTOR_SHOT_TOP_P = float(_conversion.get("top_p", 0.85))
 
-_storage_config = dict(RUNTIME.get("storage", {}) or {})
-DIRECTOR_RUNTIME_CACHE_ROOT = Path(
-    str(_storage_config.get("runtime_cache_root", "/kaggle/working/.h3_runtime"))
-).expanduser()
-_director_runtime_config = dict(RUNTIME.get("director", {}) or {})
-DIRECTOR_VLLM_CACHE_ROOT = Path(
-    os.getenv(
-        "H3_DIRECTOR_VLLM_CACHE_ROOT",
-        str(_director_runtime_config.get("vllm_cache_root", DIRECTOR_RUNTIME_CACHE_ROOT / "vllm-cache")),
-    )
-).expanduser()
-DIRECTOR_VLLM_LOG_PATH = Path(
-    os.getenv(
-        "H3_DIRECTOR_VLLM_LOG",
-        str(_director_runtime_config.get("vllm_log_path", DIRECTOR_RUNTIME_CACHE_ROOT / "qwen3_vllm_server.log")),
-    )
-).expanduser()
-DIRECTOR_VLLM_LEASE_PATH = Path(
-    os.getenv(
-        "H3_DIRECTOR_VLLM_LEASE_PATH",
-        str(_director_runtime_config.get("vllm_lease_path", DIRECTOR_RUNTIME_CACHE_ROOT / "qwen_vllm_owner.json")),
-    )
-).expanduser()
+_configured_runtime_paths = dict(MODEL_PATHS.get("runtime_paths", {}) or {})
+_configured_dataset_roots = dict(MODEL_PATHS.get("dataset_roots", {}) or {})
+
+_kaggle_input_root_value = str(_configured_dataset_roots.get("kaggle_input", "") or "").strip()
+if not _kaggle_input_root_value or not Path(_kaggle_input_root_value).is_absolute():
+    raise RuntimeError("model_paths.yaml dataset_roots.kaggle_input must be an absolute path.")
+KAGGLE_INPUT_ROOT = Path(_kaggle_input_root_value).expanduser().resolve()
+
+
+def _required_model_path_config(key: str) -> Path:
+    value = str(_configured_runtime_paths.get(key, "") or "").strip()
+    if not value:
+        raise RuntimeError(f"model_paths.yaml runtime_paths.{key} is required.")
+    path = Path(value).expanduser()
+    if not path.is_absolute():
+        raise RuntimeError(f"model_paths.yaml runtime_paths.{key} must be an absolute path.")
+    return path
+
+
+DIRECTOR_RUNTIME_CACHE_ROOT = _required_model_path_config("runtime_cache_root")
+DIRECTOR_VLLM_CACHE_ROOT = _required_model_path_config("director_vllm_cache_root")
+DIRECTOR_VLLM_LOG_PATH = _required_model_path_config("director_vllm_log_path")
+DIRECTOR_VLLM_LEASE_PATH = _required_model_path_config("director_vllm_lease_path")
 
 if DIRECTOR_STORY_SCENES != 12 or DIRECTOR_SHOTS_PER_SCENE != 3:
     raise RuntimeError("Production topology must remain exactly 12 scenes x 3 shots.")
@@ -387,12 +387,7 @@ DIRECTOR_VLLM_PORT = int(
     )
 )
 
-_director_vllm_env_dir = str(RUNTIME["director"].get("vllm_env_dir", "") or "").strip()
-if not _director_vllm_env_dir:
-    raise RuntimeError("runtime_versions.yaml director.vllm_env_dir is required.")
-DIRECTOR_VLLM_ENV_DIR = Path(
-    os.getenv("H3_DIRECTOR_VLLM_ENV_DIR", _director_vllm_env_dir)
-).expanduser()
+DIRECTOR_VLLM_ENV_DIR = _required_model_path_config("director_vllm_env_dir")
 
 DIRECTOR_VLLM_MAX_NUM_SEQS = int(
     os.getenv(
