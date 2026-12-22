@@ -200,7 +200,7 @@ def main() -> None:
             description="test",
             personality="test",
         )
-        manager.resolve_characters([alice])
+        alice.reference_paths = manager.resolve_character("alice")["reference_paths"]
         assert len(alice.reference_paths) == 10, "ReferenceManager silently truncated discovered images."
         try:
             manager.validate([alice])
@@ -217,7 +217,7 @@ def main() -> None:
             description="test",
             personality="test",
         )
-        manager.resolve_characters([bob])
+        bob.reference_paths = manager.resolve_character("bob")["reference_paths"]
         try:
             manager.validate([bob])
         except RuntimeError as exc:

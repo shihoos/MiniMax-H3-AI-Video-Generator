@@ -181,7 +181,7 @@ def _lock_manifest_literals(root: Path, runtime: dict | None = None) -> dict[str
         str(storyboard.get("gradio_version", "")): "storyboard.gradio_version",
         str(storyboard.get("pillow_version", "")): "storyboard.pillow_version",
     }
-    for name in ("transformers", "tokenizers", "psutil", "pydantic", "pydantic-settings", "python-dotenv"):
+    for name in ("transformers", "tokenizers", "psutil", "pydantic", "python-dotenv"):
         if pins.get(name):
             found[pins[name]] = f"requirements.txt {name}"
     return {value: origin for value, origin in found.items() if value}
@@ -365,7 +365,7 @@ def _validate_control_plane_requirements() -> None:
 
     # requirements.txt owns these versions; they only have to be exact pins here.
     # _lock_require_consistent() checks them against runtime_versions.yaml.
-    for name in ("transformers", "tokenizers", "psutil", "pydantic", "pydantic-settings", "python-dotenv"):
+    for name in ("transformers", "tokenizers", "psutil", "pydantic", "python-dotenv"):
         if not _LOCK_SEMVER.fullmatch(requirements.get(name, "")):
             raise RuntimeError(f"requirements.txt must contain one exact {name}==X.Y.Z pin; got {requirements.get(name)!r}.")
 

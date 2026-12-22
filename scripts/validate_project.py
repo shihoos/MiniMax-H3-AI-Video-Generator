@@ -369,10 +369,6 @@ def validate_dependency_manifests() -> None:
         "requirements.txt must pin Gradio.",
     )
 
-    require(
-        re.search(r"(?m)^pydantic-settings==\d+\.\d+\.\d+\s*(?:#.*)?$", base_text) is not None,
-        "requirements.txt must pin pydantic-settings because CI imports pydantic_settings.",
-    )
 
     # Pillow is installed last by kaggle/bootstrap.py (Gradio 6.x metadata caps Pillow<13),
     # so the pin lives in configs/runtime_versions.yaml storyboard.pillow_version.

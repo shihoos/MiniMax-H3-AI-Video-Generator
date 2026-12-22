@@ -329,19 +329,19 @@ def main() -> None:
 
         manager = ReferenceManager(root)
 
-        video_source = manager.get_character_source(
+        video_source = manager.resolve_character(
             "video_only"
         )
-        audio_source = manager.get_character_source(
+        audio_source = manager.resolve_character(
             "audio_only"
         )
 
-        if video_source["mode"] != "provided":
+        if not video_source["reference_video_paths"]:
             raise RuntimeError(
                 "Video-only character references were not classified as provided."
             )
 
-        if audio_source["mode"] != "provided":
+        if not audio_source["reference_audio_paths"]:
             raise RuntimeError(
                 "Audio-only character references were not classified as provided."
             )
