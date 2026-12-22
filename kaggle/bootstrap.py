@@ -310,28 +310,6 @@ def _sha256_file(path: Path) -> str:
     return digest.hexdigest()
 
 
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
 def _remote_tag_revision(repository: str, tag: str) -> str:
     result = subprocess.run(
         ["git", "ls-remote", "--tags", repository, f"refs/tags/{tag}"],
@@ -560,19 +538,6 @@ def _probe_director_venv(runtime: dict, env_dir: Path) -> bool:
     if result.returncode != 0 and os.getenv("H3_DIRECTOR_VERBOSE", "0").strip().lower() in {"1", "true", "yes", "on"}:
         print("[DIRECTOR WARM PROBE]", result.stdout, result.stderr)
     return result.returncode == 0
-
-
-
-
-
-
-
-
-
-
-
-
-
 
 
 def _register_sage_checkout(install_dir: Path, site_dir: Path | None = None) -> Path | None:
@@ -829,8 +794,6 @@ def apply_embedded_h3_runtime_overlay() -> None:
     print("[H3 COMFY PATCH] v0.47.5 native forward + T4 dtype/memory/VAE overlay verified")
 
 
-
-
 def verify_inventory() -> None:
     manifest = load_yaml(MODEL_MANIFEST)
     policy = dict(manifest.get("policy", {}) or {})
@@ -952,10 +915,6 @@ def _check_minimum_nvidia_driver(runtime: dict) -> None:
             "Upgrade/select a compatible Kaggle GPU image before installing PyTorch."
         )
     print(f"[NVIDIA DRIVER] minimum={minimum} observed={','.join(versions)}: PASS")
-
-
-
-
 
 
 def verify_cuda_library_pins(runtime: dict) -> None:
@@ -1490,7 +1449,16 @@ def install_director_runtime(
     with tempfile.TemporaryDirectory(prefix="h3_director_requirements_") as requirements_dir:
         requirements_path = Path(requirements_dir) / "vllm-requirements.txt"
         constraints_path = Path(requirements_dir) / "constraints.txt"
+        overrides_path = Path(requirements_dir) / "overrides.txt"
         requirements_path.write_text("\n".join(vllm_requirements) + "\n", encoding="utf-8")
+        # uv does NOT treat packages in --system-site-packages as installed, so any vLLM dependency
+        # that itself requires torch (compressed-tensors, torchao, ...) would pull a second multi-GiB
+        # Torch into this venv. An always-false marker override removes the torch family from the
+        # resolution entirely; the venv then imports the single project Torch from system site-packages.
+        overrides_path.write_text(
+            "\n".join(f"{name}; sys_platform == 'never'" for name in ("torch", "torchvision", "torchaudio")) + "\n",
+            encoding="utf-8",
+        )
         constraints_path.write_text(
             "\n".join(
                 (
@@ -1508,7 +1476,8 @@ def install_director_runtime(
         step = subprocess.run(
             [
                 uv, "pip", "install", "-q", "--python", str(venv_python), "--link-mode", uv_link_mode,
-                *index_args, "--constraints", str(constraints_path), "-r", str(requirements_path),
+                *index_args, "--constraints", str(constraints_path), "--override", str(overrides_path),
+                "-r", str(requirements_path),
                 f"wrapt=={wrapt_version}", f"transformers=={transformers_version}", f"tokenizers=={tokenizers_version}",
             ],
             env=env, check=False, text=True,
@@ -1756,7 +1725,6 @@ def prepare_locked_h3_optimization_source(runtime: dict) -> None:
             f"expected={expected_revision}, actual={actual_revision}"
         )
     print("[H3 OPT] locked source reset: PASS")
-
 
 
 def patch_h3_bounded_qkv(runtime: dict) -> None:
@@ -2293,8 +2261,6 @@ def patch_h3_embedding_memory_compatibility(runtime: dict) -> None:
     print("[H3 OPT MEMORY] ComfyUI releases embedding temporaries before block 0 (_embed_and_pack); no plugin patch required")
 
 
-
-
 def verify_h3_optimization_runtime(runtime: dict) -> None:
     """Validate H3 optimization in a fresh Python process.
     Kaggle notebooks may already have imported a different Torch/CUDA build in
@@ -2671,11 +2637,6 @@ def install_nodes() -> None:
 # artifact or checksum bookkeeping is required.
 
 
-
-
-
-
-
 def _sage_attention_probe(runtime: dict, install_dir: Path) -> bool:
     sage = dict(runtime.get("sage_attention", {}) or {})
     expected = str(sage.get("version", "") or "").strip()
@@ -2729,20 +2690,12 @@ print('SageAttention SM75 runtime: PASS on both T4 GPUs')"""
     return True
 
 
-def install_sageattention_sm75(runtime: dict) -> None:
-    """Install the prebuilt, pinned SM75 wheel. Compilation belongs in the one-time builder script."""
+def _locate_sage_wheel(runtime: dict) -> tuple[Path, str]:
+    """Find the single prebuilt SM75 wheel and verify its SHA-256 sidecar (no compilation happens in bootstrap)."""
     cfg = dict(runtime.get("sage_attention", {}) or {})
-    expected = str(cfg.get("version", "") or "").strip()
-    directory = str(cfg.get("directory", "") or "").strip()
     wheel_dir_value = str(cfg.get("wheel_dir", "") or "").strip()
-    if not all((expected, directory, wheel_dir_value)):
-        raise RuntimeError("runtime_versions.yaml sage_attention.version/directory/wheel_dir are required.")
-    install_dir = CUSTOM / directory
-    install_dir.mkdir(parents=True, exist_ok=True)
-    if _sage_attention_probe(runtime, install_dir):
-        print(f"[BOOTSTRAP WARM] reusing SageAttention SM75={expected}", flush=True)
-        return
-
+    if not wheel_dir_value:
+        raise RuntimeError("runtime_versions.yaml sage_attention.wheel_dir is required.")
     wheel_dir = Path(wheel_dir_value).expanduser()
     wheels = sorted(wheel_dir.glob("sageattention-*.whl")) if wheel_dir.is_dir() else []
     if len(wheels) != 1:
@@ -2760,6 +2713,23 @@ def install_sageattention_sm75(runtime: dict) -> None:
         raise RuntimeError(f"SageAttention wheel SHA-256 verification failed: {wheel}")
     if "cp312" not in wheel.name or "linux_x86_64" not in wheel.name:
         raise RuntimeError(f"SageAttention wheel must target CPython 3.12/Linux x86_64: {wheel.name}")
+    return wheel, expected_hash
+
+
+def install_sageattention_sm75(runtime: dict) -> None:
+    """Install the prebuilt, pinned SM75 wheel. Compilation belongs in the one-time builder script."""
+    cfg = dict(runtime.get("sage_attention", {}) or {})
+    expected = str(cfg.get("version", "") or "").strip()
+    directory = str(cfg.get("directory", "") or "").strip()
+    if not all((expected, directory, str(cfg.get("wheel_dir", "") or "").strip())):
+        raise RuntimeError("runtime_versions.yaml sage_attention.version/directory/wheel_dir are required.")
+    install_dir = CUSTOM / directory
+    install_dir.mkdir(parents=True, exist_ok=True)
+    if _sage_attention_probe(runtime, install_dir):
+        print(f"[BOOTSTRAP WARM] reusing SageAttention SM75={expected}", flush=True)
+        return
+
+    wheel, expected_hash = _locate_sage_wheel(runtime)
 
     # Remove only the previous Python package payload; leave the directory itself and any unrelated files untouched.
     for path in list(install_dir.glob("sageattention")) + list(install_dir.glob("sageattention-*.dist-info")):
@@ -2776,7 +2746,6 @@ def install_sageattention_sm75(runtime: dict) -> None:
     if not _sage_attention_probe(runtime, install_dir):
         raise RuntimeError("Installed SageAttention wheel failed its SM75 import/kernel smoke test on the two T4 GPUs.")
     print(f"[SAGE] installed verified wheel {wheel.name}", flush=True)
-
 
 
 def install_models() -> None:
@@ -2858,17 +2827,18 @@ def main():
         else:
             print("[DIRECTOR] local Qwen disabled; Groq and JSON modes remain active.", flush=True)
 
-        # Fresh sessions install these components. Warm sessions check their exact lock and do nothing.
-        _timed_call("install_comfyui", install_comfyui, runtime)
-        _timed_call("install_custom_nodes", install_nodes)
-        _timed_call("remove_legacy_context_ir_node", remove_legacy_context_ir_node)
-        _timed_call("install_base_requirements", install_base_requirements)
-        _timed_call("install_storyboard_runtime", install_storyboard_runtime, runtime)
+        # Fail in seconds, not after ~9 minutes of installs, when the prebuilt Sage wheel is not attached.
+        sage_dir = CUSTOM / str((runtime.get("sage_attention", {}) or {}).get("directory", "") or "")
+        if not (sage_dir / "sageattention" / "__init__.py").is_file():
+            wheel_path, _ = _locate_sage_wheel(runtime)
+            print(f"[SAGE] prebuilt wheel verified up front: {wheel_path.name}", flush=True)
+
+        # Torch is the root of the dependency graph (Director venv, SageAttention and ComfyUI all use it), so it
+        # goes first. The Director venv shares this one Torch, which lets the vLLM install overlap the slow
+        # ComfyUI/base-requirement pip installs instead of running after them.
         _timed_call("install_pytorch_runtime", install_pytorch_runtime, runtime)
         _timed_call("verify_cuda_library_pins", verify_cuda_library_pins, runtime)
-        _timed_call("install_and_verify_pillow_runtime", install_and_verify_pillow_runtime, runtime)
 
-        # Torch is installed once in the project environment. The Director venv shares it.
         director = dict(runtime.get("director", {}) or {})
         director_env = Path(str(director.get("vllm_env_dir", ""))).expanduser()
         director_future = None
@@ -2881,8 +2851,16 @@ def main():
             director_future = director_executor.submit(
                 _timed_call, "install_director_runtime", install_director_runtime, runtime
             )
-        else:
-            director_future = None
+            print("[BOOTSTRAP PARALLEL] Director vLLM install started", flush=True)
+
+        _timed_call("install_comfyui", install_comfyui, runtime)
+        _timed_call("install_custom_nodes", install_nodes)
+        _timed_call("remove_legacy_context_ir_node", remove_legacy_context_ir_node)
+        _timed_call("install_base_requirements", install_base_requirements)
+        _timed_call("install_storyboard_runtime", install_storyboard_runtime, runtime)
+        # No-op when still locked (one short probe); repairs any Torch drift caused by the requirement installs above.
+        _timed_call("recheck_pytorch_runtime", install_pytorch_runtime, runtime)
+        _timed_call("install_and_verify_pillow_runtime", install_and_verify_pillow_runtime, runtime)
 
         _timed_call("install_sageattention_sm75", install_sageattention_sm75, runtime)
         _timed_call("prepare_h3_optimization_source", prepare_locked_h3_optimization_source, runtime)
