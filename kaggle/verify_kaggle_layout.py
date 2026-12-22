@@ -277,100 +277,97 @@ def verify_director_runtime_source() -> None:
 
 
 def verify_sage_attention_patch_recipe() -> None:
-    """Verify the one-time builder owns SageAttention patches and bootstrap only installs its wheel."""
-    source = BOOTSTRAP.read_text(encoding="utf-8")
-    builder_path = ROOT / "scripts" / "build_sageattention_sm75_wheel.py"
-    builder_source = builder_path.read_text(encoding="utf-8")
+    """Verify the inline pinned SM75 source recipe and its installed source-built checkout."""
+    bootstrap_source = BOOTSTRAP.read_text(encoding="utf-8")
     try:
-        ast.parse(source, filename=str(BOOTSTRAP))
-        ast.parse(builder_source, filename=str(builder_path))
+        ast.parse(bootstrap_source, filename=str(BOOTSTRAP))
     except SyntaxError as exc:
         fail(
-            f"SageAttention bootstrap/builder source has invalid Python syntax: "
+            f"SageAttention bootstrap source has invalid Python syntax: "
             f"line={exc.lineno}, offset={exc.offset}, error={exc.msg}"
         )
         return
 
-    for forbidden in (
-        "_apply_sage_sm75_source_corrections",
-        "_patch_sage_cxx_standard",
-        "git apply --check",
-        "patch_sha256",
-    ):
-        if forbidden in source:
-            fail(f"Normal bootstrap contains one-time SageAttention build machinery: {forbidden}")
-
     required_recipe = (
-        '_apply_sage_sm75_source_corrections',
+        "def _apply_sage_sm75_source_corrections(",
+        "def _patch_sage_cxx_standard(",
+        "def install_locked_cuda_toolkit(",
+        "def install_sageattention_sm75(",
+        "def _sage_build_stamp_path(",
+        "def _sage_install_is_reusable(",
         'legacy = "constexpr int WARP_K_SM75 = 16;"',
         'fixed = "constexpr int WARP_K_SM75 = 64;"',
-        'legacy_count = source.count(legacy)',
-        'fixed_count = source.count(fixed)',
-        'marker_count = source.count("H3-T4-SM75-KERNEL-FIX")',
         'legacy_count == 2 and fixed_count == 0 and marker_count == 0',
-        'H3-T4-SM75-KERNEL-FIX',
-        'H3-T4-SM75-PV-FRAGMENT-FIX',
-        'SM75 PV renormalization correction',
-        'SM75 final normalization correction',
-        'SM75 staged-output fragment mapping correction',
-        'SM75 direct-output fragment mapping correction',
-        'SM75 WARP_K dual-declaration correction',
-        'source.count(old)',
-        'if count != 1:',
-        'float o_scale_top = math::ptx_exp2(m_old[0] - m_i[0]);',
-        'float o_scale_bottom = math::ptx_exp2(m_old[1] - m_i[1]);',
-        'float l_rcp_top = (l_i[0] > 0.0f) ? math::ptx_rcp(l_i[0]) : 0.0f;',
-        'float l_rcp_bottom = (l_i[1] > 0.0f) ? math::ptx_rcp(l_i[1]) : 0.0f;',
-        'uint32_t thread_row1 = thread_row0 + 8;',
-        'uint32_t thread_row0 = o_start_row_warp + (lane_id / 4);',
+        "H3-T4-SM75-KERNEL-FIX",
+        "H3-T4-SM75-PV-FRAGMENT-FIX",
+        "SM75 PV renormalization correction",
+        "SM75 final normalization correction",
+        "SM75 staged-output fragment mapping correction",
+        "SM75 direct-output fragment mapping correction",
+        "SM75 WARP_K dual-declaration correction",
+        '"MAX_JOBS"] = "1"',
+        '"TORCH_CUDA_ARCH_LIST"] = "7.5"',
+        "CUDA_KEYRING_SHA256",
     )
-    missing = [needle for needle in required_recipe if needle not in builder_source]
+    missing = [needle for needle in required_recipe if needle not in bootstrap_source]
     if missing:
-        fail(
-            "scripts/build_sageattention_sm75_wheel.py SageAttention source-replacement recipe is incomplete:\n"
-            + "\n".join(missing)
-        )
+        fail("kaggle/bootstrap.py inline SageAttention source-build recipe is incomplete:\n" + "\n".join(missing))
 
     runtime = yaml.safe_load(RUNTIME.read_text(encoding="utf-8")) or {}
     sage = runtime.get("sage_attention") or {}
-    if "patch_sha256" in sage:
-        fail("runtime_versions.yaml contains the retired sage_attention.patch_sha256 field")
-    if "wheel_dir" in sage:
-        fail("runtime_versions.yaml must not contain the SageAttention wheel mount path; move it to model_paths.yaml")
-    wheel_asset = dict((_MODEL_PATHS_DATA.get("runtime_assets", {}) or {}).get("sageattention_sm75_wheel", {}) or {})
-    directory = str(wheel_asset.get("install_directory", "") or "").strip()
-    if not directory:
-        fail("model_paths.yaml runtime_assets.sageattention_sm75_wheel.install_directory is required")
-        return
-    wheel_path = str(wheel_asset.get("path", "") or "").strip()
-    if not wheel_path or not Path(wheel_path).is_absolute():
-        fail("model_paths.yaml runtime_assets.sageattention_sm75_wheel.path must be an absolute path")
-    if wheel_asset.get("wheel_glob") != "sageattention-*.whl":
-        fail("model_paths.yaml SageAttention wheel_glob must be sageattention-*.whl")
-    if wheel_asset.get("checksum_suffix") != ".sha256":
-        fail("model_paths.yaml SageAttention checksum_suffix must be .sha256")
+    if "patch_sha256" in sage or "wheel_dir" in sage or "directory" in sage:
+        fail("runtime_versions.yaml must contain SageAttention version/revision/settings only, not paths or patch hashes")
 
-    # Normal bootstrap installs the prebuilt wheel with `pip install --target`;
-    # there is no C++ source checkout under custom_nodes. Verify the installed
-    # wheel payload here; the fresh-process GPU kernel probe belongs to
-    # bootstrap/preflight (verify_h3_optimization_runtime/_sage_attention_probe).
-    install_dir = COMFY / "custom_nodes" / directory
-    if not install_dir.is_dir():
-        fail(f"Installed SageAttention wheel directory is missing: {install_dir}")
-    package_dir = install_dir / "sageattention"
-    if not (package_dir / "__init__.py").is_file():
-        fail(f"Installed SageAttention package is missing: {package_dir / '__init__.py'}")
-    if not list(install_dir.glob("sageattention-*.dist-info")):
-        fail(f"Installed SageAttention wheel metadata is missing under {install_dir}")
-    compiled_extensions = sorted(
-        path for path in package_dir.rglob("*.so") if path.is_file()
+    runtime_paths = dict(_MODEL_PATHS_DATA.get("runtime_paths", {}) or {})
+    install_value = str(runtime_paths.get("sageattention_install_dir", "") or "").strip()
+    install_path = Path(install_value)
+    if not install_value or install_path.is_absolute():
+        fail("model_paths.yaml runtime_paths.sageattention_install_dir must be a repository-relative path")
+    expected_parent = Path(str(runtime_paths.get("comfyui_directory", ""))) / "custom_nodes"
+    if install_path.parent != expected_parent or install_path.name != "SageAttention-T4":
+        fail("model_paths.yaml sageattention_install_dir must be ComfyUI/custom_nodes/SageAttention-T4")
+
+    install_dir = COMFY / "custom_nodes" / install_path.name
+    if not install_dir.is_dir() or not (install_dir / ".git").is_dir():
+        fail(f"Pinned SageAttention source checkout is missing: {install_dir}")
+    kernel = install_dir / "csrc" / "qattn" / "attn_cuda_sm75.h"
+    if not kernel.is_file():
+        fail(f"Pinned SageAttention SM75 source header is missing: {kernel}")
+    kernel_source = kernel.read_text(encoding="utf-8")
+    required_kernel = (
+        "H3-T4-SM75-KERNEL-FIX",
+        "H3-T4-SM75-PV-FRAGMENT-FIX",
+        "constexpr int WARP_K_SM75 = 64;",
+        "float o_scale_top = math::ptx_exp2(m_old[0] - m_i[0]);",
+        "float o_scale_bottom = math::ptx_exp2(m_old[1] - m_i[1]);",
+        "float l_rcp_top = (l_i[0] > 0.0f) ? math::ptx_rcp(l_i[0]) : 0.0f;",
+        "float l_rcp_bottom = (l_i[1] > 0.0f) ? math::ptx_rcp(l_i[1]) : 0.0f;",
+        "uint32_t thread_row1 = thread_row0 + 8;",
     )
-    if not compiled_extensions:
-        fail(
-            f"Installed SageAttention package contains no compiled SM75 extension under {package_dir}"
-        )
+    missing_kernel = [needle for needle in required_kernel if needle not in kernel_source]
+    if missing_kernel or "constexpr int WARP_K_SM75 = 16;" in kernel_source:
+        fail("Installed SageAttention SM75 source corrections are incomplete: " + ", ".join(missing_kernel or ["legacy WARP_K_SM75=16 remains"]))
 
-    print("[PASS] SageAttention one-time builder recipe + installed wheel package")
+    setup_source = (install_dir / "setup.py").read_text(encoding="utf-8")
+    if setup_source.count('"-std=c++20"') != 2 or '"-std=c++17"' in setup_source:
+        fail("Installed SageAttention setup.py must use C++20 for both host and CUDA compilation")
+    package = install_dir / "sageattention"
+    if not (package / "__init__.py").is_file():
+        fail(f"Installed SageAttention package is missing: {package / '__init__.py'}")
+    if not list(package.rglob("*.so")):
+        fail(f"Installed SageAttention package contains no compiled extension: {package}")
+    stamp_path = install_dir / ".h3_t4_build_stamp.json"
+    if not stamp_path.is_file():
+        fail(f"SageAttention source-build stamp is missing: {stamp_path}")
+    try:
+        stamp = json.loads(stamp_path.read_text(encoding="utf-8"))
+    except (OSError, ValueError) as exc:
+        fail(f"SageAttention source-build stamp is invalid: {exc}")
+    expected_revision = str(sage.get("revision", "") or "").strip()
+    actual_revision = subprocess.check_output(["git", "-C", str(install_dir), "rev-parse", "HEAD"], text=True).strip()
+    if actual_revision != expected_revision or stamp.get("sage_revision") != expected_revision or stamp.get("build_mode") != "source":
+        fail(f"SageAttention source-build revision/stamp mismatch: expected={expected_revision}, actual={actual_revision}")
+    print("[PASS] SageAttention inline source-build recipe + installed compiled SM75 checkout")
 
 def verify_h3_optimization_source() -> None:
     """Verify the project-owned H3-Optimizations patches before checking ComfyUI overlays."""
