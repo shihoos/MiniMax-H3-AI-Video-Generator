@@ -29,6 +29,52 @@ def check(condition: bool, message: str) -> None:
         raise AssertionError(message)
 
 
+def test_qwen_telemetry_instance_binding_and_startup_stage() -> None:
+    from planner.qwen_director_runtime import LocalQwenClient
+    from planner.story_director import StoryDirector
+
+    # Bypass model discovery/startup while retaining a real LocalQwenClient
+    # instance: telemetry itself must not need CUDA or an initialized server.
+    client = LocalQwenClient.__new__(LocalQwenClient)
+    client._qwen_telemetry = {
+        "calls": [],
+        "total_elapsed_seconds": 0.0,
+        "prompt_tokens": 0,
+        "completion_tokens": 0,
+        "retries": 0,
+        "cache_hits": 0,
+    }
+    client._record_qwen_call(
+        call_name="telemetry_regression",
+        elapsed=1.25,
+        prompt_tokens=12,
+        completion_tokens=34,
+    )
+    telemetry = client._qwen_telemetry
+    check(len(telemetry["calls"]) == 1, "Qwen telemetry method must append a call record")
+    check(telemetry["calls"][0]["call_name"] == "telemetry_regression", "Qwen telemetry call name was not recorded")
+    check(telemetry["total_elapsed_seconds"] == 1.25, "Qwen telemetry elapsed time was not accumulated")
+    check(telemetry["prompt_tokens"] == 12 and telemetry["completion_tokens"] == 34, "Qwen telemetry token counts were not accumulated")
+
+    events = []
+
+    class FakeBackend:
+        _vllm_session = None
+
+        def load(self):
+            events.append("backend.load")
+            self._vllm_session = object()
+
+    backend = FakeBackend()
+    StoryDirector._ensure_backend_ready(
+        backend, lambda stage, detail="": events.append((stage, detail)),
+    )
+    check(events[0][0] == "Loading local Qwen", "UI must announce model loading before backend.load")
+    check(events[1] == "backend.load", "Qwen backend.load must occur after the loading stage is reported")
+    check(backend._vllm_session is not None, "Qwen backend should be ready after startup helper returns")
+    print("PASS: Qwen telemetry instance binding and truthful model-startup progress")
+
+
 def test_bootstrap_sage_path() -> None:
     bootstrap_source = (ROOT / "kaggle" / "bootstrap.py").read_text(encoding="utf-8")
     check(
@@ -608,7 +654,12 @@ def test_ui_groq_visibility_wiring() -> None:
         "groq_credentials_heading, groq_credentials_note," in source,
         "Groq credential labels are missing from mode.change outputs",
     )
-    print("PASS: Groq UI visibility wiring")
+    check("_progress_panel_html" in source and "h3-spinner" in source, "story operations need a visible animated progress indicator")
+    check('gr.update(value="Processing…", interactive=False)' in source, "conversion buttons must disable during storyboard generation")
+    check("_stream_groq_story_ui" in source and "progress_callback=progress_callback" in source, "Groq story generation must show progress while the provider request runs")
+    check("job_status_timer.tick(" in source and "ProductionCheckpoint(ROOT).load(production_id)" in source, "render status must auto-poll persisted checkpoint shot counts")
+    check("story.input(" in source and "story_word_count" in source, "story editor must update its word counter while typing")
+    print("PASS: Groq UI visibility, busy states, word count and render monitoring")
 
 
 def test_hardware_lock_sha_single_source() -> None:
@@ -1071,6 +1122,7 @@ def test_sageattention_inline_source_build_and_reuse() -> None:
 
 
 def main() -> None:
+    test_qwen_telemetry_instance_binding_and_startup_stage()
     test_bootstrap_sage_path()
     test_single_worker_executes_all_batched_scenes()
     test_retake_result_json_safe_and_reference_budget()

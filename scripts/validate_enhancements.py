@@ -318,8 +318,10 @@ def main() -> None:
     print("PASS: quality/VLM degradation policy")
 
     ui_source = (ROOT / "ui" / "storyboard_gradio.py").read_text(encoding="utf-8")
-    assert "outputs=[result_status, final_video, session_plan_path]" in ui_source
-    print("PASS: Gradio refresh callback arity")
+    expected_job_outputs = "outputs=[result_status, final_video, session_plan_path, job_monitor, job_status_timer]"
+    assert expected_job_outputs in ui_source
+    assert "job_status_timer.tick(" in ui_source
+    print("PASS: Gradio render-status callback arity and automatic polling")
 
     print("Enhancement validation PASSED.")
 
