@@ -587,14 +587,6 @@ class ProductionCheckpoint:
         with self._process_lock(session_id):
             return self._load_unlocked(session_id)
 
-    def delete(self, session_id: str) -> None:
-        with self._process_lock(session_id):
-            path = self.path(session_id)
-            try:
-                path.unlink()
-            except FileNotFoundError:
-                pass
-
     def update(self, session_id: str, updates: dict[str, Any]) -> dict[str, Any]:
         if not isinstance(updates, dict):
             raise TypeError("Checkpoint updates must be a dictionary.")

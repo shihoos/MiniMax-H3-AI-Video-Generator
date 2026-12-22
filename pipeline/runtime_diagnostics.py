@@ -26,13 +26,6 @@ class RuntimeDiagnostics:
     """Collect a machine-readable runtime health/fingerprint without mutating the environment."""
 
     SAFE_PREFIXES = ("H3_", "QWEN_", "COMFY_", "MINIMAX_", "CUDA_")
-    SAFE_H3_ENV_KEYS = {
-        "H3_VLLM_HOST", "H3_VLLM_PORT", "H3_VLLM_MODEL",
-        "H3_VLLM_SPECULATIVE_MODEL", "H3_VLLM_NUM_SPECULATIVE_TOKENS",
-        "H3_VLM_ENDPOINT", "H3_VLM_MODEL", "H3_VLM_TIMEOUT", "H3_VLM_TIMEOUT_SECONDS",
-        "H3_PROFILE",
-    }
-
     SECRET_SUFFIXES = ("_API_KEY", "_TOKEN", "_SECRET", "_PASSWORD", "_PASSWD", "_CREDENTIAL")
 
     @classmethod

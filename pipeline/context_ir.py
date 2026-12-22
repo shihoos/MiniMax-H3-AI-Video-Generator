@@ -60,8 +60,6 @@ class H3ContextIRCompiler:
     }
     REF_PATTERN = re.compile(r"^<(Picture|Video|Audio)\s+(\d+)>$")
     REF_TOKEN_PATTERN = re.compile(r"<(?:Picture|Video|Audio)\s+\d+>")
-    SPEAKER_TOKEN_PATTERN = re.compile(r"\(S\d+\)")
-
     @staticmethod
     def _clean(value: Any) -> str:
         return re.sub(r"\s+", " ", str(value or "").strip())
@@ -1090,4 +1088,3 @@ class H3ContextIRCompiler:
             },
         }
         self.validate(result); return result
-

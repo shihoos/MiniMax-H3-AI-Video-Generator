@@ -33,8 +33,6 @@ class ContinuityLedger:
     canonical character identity survives the cut.
     """
 
-    SPATIAL_KEYS = ("character_spatial_bboxes", "character_spatial_regions")
-
     @staticmethod
     def _ordered_shots(plan: dict) -> list[dict]:
         scene_order = {
