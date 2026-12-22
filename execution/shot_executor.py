@@ -16,6 +16,8 @@ from planner.config import (
     H3_MAX_REFERENCE_FILES,
     H3_MAX_REFERENCE_IMAGES,
     H3_MAX_REFERENCE_VIDEOS,
+    H3_REF_IMAGE_SIZE,
+    H3_STEPS,
     H3_WIDTH,
     TURBO_STEPS,
 )
@@ -296,6 +298,11 @@ class ShotExecutor:
         explicit = str(shot.get("ref_image_size", "") or "").strip().lower()
         if explicit in {"match", "max"}:
             return explicit
+        # Runtime configuration owns the production default; the camera
+        # heuristic is only a fallback for an invalid/absent configuration.
+        configured = str(H3_REF_IMAGE_SIZE or "").strip().lower()
+        if configured in {"match", "max"}:
+            return configured
         camera = " ".join(
             str(shot.get(key, "") or "")
             for key in ("camera_shot", "shot_type", "framing")
@@ -583,6 +590,7 @@ class ShotExecutor:
                     prompt=prompt,
                     seed=seed,
                     turbo_steps=TURBO_STEPS,
+                    steps=(TURBO_STEPS if workflow_mode == "turbo_ref2va" else H3_STEPS),
                     reference_images=images,
                     reference_videos=videos,
                     reference_audio=audio,
@@ -601,6 +609,7 @@ class ShotExecutor:
                 prompt=prompt,
                 seed=seed,
                 turbo_steps=TURBO_STEPS,
+                steps=(TURBO_STEPS if workflow_mode == "turbo_ref2va" else H3_STEPS),
                 reference_images=images,
                 reference_videos=videos,
                 reference_audio=audio,

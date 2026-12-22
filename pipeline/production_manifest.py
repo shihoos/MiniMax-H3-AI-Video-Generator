@@ -112,9 +112,10 @@ class ProductionManifest:
             if not isinstance(shot, dict):
                 continue
             sid = str(shot.get("shot_id", "")).strip()
-            ctx = shot.get("h3_context_ir") or {}
-            if require_context_ir_results and not isinstance(ctx, dict):
+            raw_ctx = shot.get("h3_context_ir")
+            if require_context_ir_results and not isinstance(raw_ctx, dict):
                 raise RuntimeError(f"Shot {sid} has no production Context-IR record.")
+            ctx = raw_ctx if isinstance(raw_ctx, dict) else {}
             provenance = ctx.get("context_ir_provenance") if isinstance(ctx, dict) else None
             if isinstance(provenance, dict):
                 artifact = {

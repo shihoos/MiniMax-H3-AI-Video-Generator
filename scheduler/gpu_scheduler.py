@@ -32,7 +32,8 @@ class GPUScheduler:
                 except Exception as error:
                     with result_lock:
                         failures.append((gpu_id, index, job, error, time.monotonic() - started))
-                    return
+                    # Keep executing the remaining independent jobs on this
+                    # worker; every failure is reported below.
 
         threads = [
             threading.Thread(

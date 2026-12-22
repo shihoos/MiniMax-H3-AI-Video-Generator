@@ -4,7 +4,7 @@ from typing import Any
 
 from pipeline.quality_gate import ProductionQualityGate
 from pipeline.vlm_analyzer import VLMAnalyzer
-from planner.config import H3_QA_ENABLED, H3_VLM_QA_REQUIRED, H3_VLM_VISUAL_QA
+from planner.config import H3_QA_ENABLED, H3_VLM_ENABLED, H3_VLM_QA_REQUIRED, H3_VLM_VISUAL_QA
 
 
 class VisualFeedbackEngine:
@@ -27,7 +27,7 @@ class VisualFeedbackEngine:
         expected_state: dict[str, Any] | None = None,
         review_frames: list[Any] | None = None,
     ) -> dict[str, Any]:
-        policy_required = bool(H3_QA_ENABLED and H3_VLM_VISUAL_QA and H3_VLM_QA_REQUIRED)
+        policy_required = bool(H3_QA_ENABLED and H3_VLM_VISUAL_QA and H3_VLM_QA_REQUIRED and H3_VLM_ENABLED)
         qa_policy = "required" if policy_required else "optional_technical_only"
         observed: dict[str, Any] = {}
         try:
@@ -47,7 +47,13 @@ class VisualFeedbackEngine:
         if observed.get("observation_failed"):
             feedback["observation_failed"] = True
             feedback["warning"] = str(observed.get("observer_warning", "Visual observer failed."))
-        vlm_requested = bool(H3_QA_ENABLED and H3_VLM_VISUAL_QA)
+        vlm_requested = bool(H3_QA_ENABLED and H3_VLM_VISUAL_QA and H3_VLM_ENABLED)
+        if H3_QA_ENABLED and H3_VLM_VISUAL_QA and not H3_VLM_ENABLED:
+            feedback["vision_warning"] = (
+                "VLM visual QA is enabled by features but H3_VLM_ENABLED=0; "
+                "semantic QA degraded to technical-only observation."
+            )
+            feedback["semantic_qa_available"] = False
         if vlm_requested and self.vision_analyzer.available:
             try:
                 candidates = [frame_path] + list(review_frames or [])

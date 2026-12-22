@@ -333,9 +333,6 @@ class RetakeManager:
                 "-movflags", "+faststart",
                 str(destination),
             ])
-            if start is not None and not has_audio:
-                # No source-audio seek is needed when the second input is silence.
-                pass
             self._run(command)
         finally:
             try:

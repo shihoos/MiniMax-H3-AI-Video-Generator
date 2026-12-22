@@ -10,7 +10,11 @@ from planner.config import (
     DELIVERY_HEIGHT,
     DELIVERY_WIDTH,
     H3_HEIGHT,
+    H3_REF2VA_SCHEDULER,
+    H3_STEPS,
+    H3_TURBO_SCHEDULER,
     H3_WIDTH,
+    TURBO_STEPS,
     UPSCALE_HEIGHT,
     UPSCALE_WIDTH,
 )
@@ -403,7 +407,9 @@ class H3UpscaledWorkflowBuilder(
         generation_mode: str,
         prompt: str,
         seed: int,
-        turbo_steps: int = 8,
+        turbo_steps: int = TURBO_STEPS,
+        steps: int | None = None,
+        scheduler: str | None = None,
         reference_images: list[str] | None = None,
         reference_videos: list[str] | None = None,
         reference_audio: list[str] | None = None,
@@ -435,11 +441,11 @@ class H3UpscaledWorkflowBuilder(
         if context_ir is not None:
             from pipeline.context_ir import H3ContextIRCompiler
             H3ContextIRCompiler.validate(context_ir)
-            from planner.config import H3_CONTEXT_IR_VERSION
-            if int(context_ir.get("version", 0) or 0) != int(H3_CONTEXT_IR_VERSION):
+            expected_context_version = H3ContextIRCompiler.configured_version()
+            if int(context_ir.get("version", 0) or 0) != expected_context_version:
                 raise ValueError(
                     f"Context-IR version mismatch: got {context_ir.get('version')}, "
-                    f"configured {H3_CONTEXT_IR_VERSION}."
+                    f"configured {expected_context_version}."
                 )
             if str(context_ir.get("mode", "")).strip().lower() != "ref2va":
                 raise ValueError("This production inventory is Ref2VA-only; Context-IR mode must be ref2va.")
@@ -448,11 +454,22 @@ class H3UpscaledWorkflowBuilder(
         if (
             generation_mode
             == "turbo_ref2va"
-            and int(turbo_steps) != 8
+            and int(turbo_steps) != int(TURBO_STEPS)
         ):
             raise ValueError(
-                "Turbo is locked to 8 steps."
+                f"Turbo is locked to {int(TURBO_STEPS)} steps."
             )
+        if generation_mode == "turbo_ref2va":
+            effective_steps = int(TURBO_STEPS)
+            effective_scheduler = str(scheduler or H3_TURBO_SCHEDULER)
+        else:
+            effective_steps = int(H3_STEPS if steps is None else steps)
+            effective_scheduler = str(scheduler or H3_REF2VA_SCHEDULER)
+        self._set_scheduler_steps(
+            workflow,
+            effective_scheduler,
+            effective_steps,
+        )
 
         reference_images = list(
             reference_images or []

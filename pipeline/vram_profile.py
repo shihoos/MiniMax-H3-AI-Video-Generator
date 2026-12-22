@@ -63,6 +63,14 @@ def _gpu_vram_gib(gpu_id: int | None = None) -> float:
         return 0.0
 
 
+def vram_config_from_runtime(runtime: dict[str, Any] | None) -> dict[str, Any]:
+    """Build the single VRAM-profile input shared by policy, diagnostics and workers."""
+    runtime_cfg = dict((runtime or {}).get("runtime", {}) or {})
+    config = dict(runtime_cfg.get("vram", {}) or {})
+    config["cpu_vae"] = runtime_cfg.get("cpu_vae", "auto")
+    return config
+
+
 def resolve_vram_profile(config: dict[str, Any] | None = None, *, gpu_id: int | None = None) -> VRAMProfile:
     cfg = dict(config or {})
     requested = str(os.getenv("H3_VRAM_PROFILE", cfg.get("profile", "auto")) or "auto").strip().lower()

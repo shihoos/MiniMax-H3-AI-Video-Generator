@@ -1318,8 +1318,14 @@ def validate_director_runtime_manifest() -> None:
         and install_directory not in {".", ".."},
         "model_paths.yaml SageAttention install_directory must be one safe directory name.",
     )
+    comfyui_directory = str(runtime_paths.get("comfyui_directory", "") or "").strip()
+    require(
+        bool(comfyui_directory)
+        and not Path(comfyui_directory).is_absolute()
+        and Path(comfyui_directory).as_posix() == "ComfyUI",
+        "model_paths.yaml runtime_paths.comfyui_directory must be the repository-relative ComfyUI directory.",
+    )
     for key in (
-        "runtime_cache_root",
         "director_vllm_env_dir",
         "director_vllm_cache_root",
         "director_vllm_log_path",

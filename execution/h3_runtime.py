@@ -9,7 +9,7 @@ import time
 from pathlib import Path
 from typing import Any
 
-from pipeline.vram_profile import VRAMProfile, resolve_vram_profile
+from pipeline.vram_profile import VRAMProfile, resolve_vram_profile, vram_config_from_runtime
 from planner.config import RUNTIME, STORAGE_KEEP_WORKER_LOGS
 
 
@@ -159,13 +159,9 @@ class H3Runtime:
         # asynchronous weight offload enabled; it is a core H3 performance path.
         if vram_profile is None:
             try:
-                from planner.config import RUNTIME
-                runtime_vram = dict(RUNTIME.get("runtime", {}).get("vram", {}) or {})
-                configured_cpu_vae = RUNTIME.get("runtime", {}).get("cpu_vae", cpu_vae)
-                runtime_vram["cpu_vae"] = configured_cpu_vae
+                profile = resolve_vram_profile(vram_config_from_runtime(RUNTIME), gpu_id=gpu_id)
             except Exception:
-                runtime_vram = {"cpu_vae": cpu_vae}
-            profile = resolve_vram_profile(runtime_vram, gpu_id=gpu_id)
+                profile = resolve_vram_profile({"cpu_vae": cpu_vae}, gpu_id=gpu_id)
         else:
             profile = vram_profile
         if lowvram:
@@ -273,8 +269,7 @@ class H3Runtime:
             raise RuntimeError(f"Failed to validate locked PyTorch runtime: {exc}") from exc
 
         try:
-            vram_cfg = dict(runtime_cfg.get("vram", {}) or {})
-            vram_cfg["cpu_vae"] = cpu_vae_policy
+            vram_cfg = vram_config_from_runtime({"runtime": {"vram": runtime_cfg.get("vram", {}), "cpu_vae": cpu_vae_policy}})
         except Exception:
             vram_cfg = {"cpu_vae": cpu_vae_policy}
 
@@ -327,7 +322,7 @@ class H3Runtime:
                     )
                     cls.wait_http(
                         f"http://127.0.0.1:{port}/object_info",
-                        timeout=60,
+                        timeout=startup_timeout,
                         process=process,
                     )
                 except Exception:

@@ -44,7 +44,6 @@ from pipeline.continuity_ledger import ContinuityLedger, ContinuityViolation
 from pipeline.storyboard_reference_builder import StoryboardReferenceBuilder
 from pipeline.seed_lineage import ensure_plan_lineage
 from pipeline.timeline import ProductionTimeline
-from pipeline.vlm_analyzer import VLMAnalyzer
 from pipeline.runtime_diagnostics import RuntimeDiagnostics
 from pipeline.production_manifest import ProductionManifest
 from schemas.character import (
@@ -75,7 +74,6 @@ class ProductionOrchestrator:
             )
         )
 
-        self.vlm = VLMAnalyzer()
         self.runtime_diagnostics = RuntimeDiagnostics(self.project_root)
         self.manifest = ProductionManifest(self.project_root)
 
@@ -1189,82 +1187,6 @@ class ProductionOrchestrator:
         plan["shot_count"] = len(plan.get("shots", []) or [])
         plan["preview_ready"] = True
 
-    @staticmethod
-    def _snapshot_dialogue_contract(plan: dict) -> dict[tuple[str, str], int]:
-        """Snapshot normalized dialogue before deterministic production passes.
-
-        The provider has already performed semantic speaker normalization at this
-        point. Downstream timing/continuity code is allowed to change timing fields
-        but must not silently add, remove, or rewrite explicit dialogue text.
-        """
-        from collections import Counter
-
-        snapshot: Counter[tuple[str, str]] = Counter()
-        for shot in plan.get("shots", []) or []:
-            if not isinstance(shot, dict):
-                continue
-            shot_id = str(shot.get("shot_id", "") or "").strip()
-            events = shot.get("dialogue_events", [])
-            if not isinstance(events, list):
-                raise RuntimeError(
-                    f"Shot {shot_id} dialogue_events must be a list before production enforcement."
-                )
-            for event in events:
-                if not isinstance(event, dict):
-                    raise RuntimeError(
-                        f"Shot {shot_id} contains a non-object dialogue event before production enforcement."
-                    )
-                text = str(event.get("text", "") or "").strip()
-                speaker = str(
-                    event.get("speaker", "")
-                    or event.get("speaker_name", "")
-                    or event.get("speaker_id", "")
-                    or ""
-                ).strip()
-                if text:
-                    snapshot[(shot_id, text)] += 1
-                elif speaker:
-                    raise RuntimeError(
-                        f"Shot {shot_id} contains dialogue speaker {speaker!r} with empty text."
-                    )
-        return dict(snapshot)
-
-    @staticmethod
-    def _assert_dialogue_contract_preserved(
-        before: dict[tuple[str, str], int],
-        plan: dict,
-    ) -> None:
-        """Ensure deterministic downstream passes never lose or rewrite dialogue."""
-        from collections import Counter
-
-        after: Counter[tuple[str, str]] = Counter()
-        for shot in plan.get("shots", []) or []:
-            if not isinstance(shot, dict):
-                continue
-            shot_id = str(shot.get("shot_id", "") or "").strip()
-            events = shot.get("dialogue_events", [])
-            if not isinstance(events, list):
-                raise RuntimeError(
-                    f"Shot {shot_id} dialogue_events is not a list after production enforcement."
-                )
-            for event in events:
-                if not isinstance(event, dict):
-                    raise RuntimeError(
-                        f"Shot {shot_id} contains a non-object dialogue event after production enforcement."
-                    )
-                text = str(event.get("text", "") or "").strip()
-                if text:
-                    after[(shot_id, text)] += 1
-
-        before_counter = Counter(before)
-        if before_counter != after:
-            missing = before_counter - after
-            extra = after - before_counter
-            raise RuntimeError(
-                "Deterministic production passes changed explicit dialogue content: "
-                f"missing={dict(missing)!r} extra={dict(extra)!r}"
-            )
-
     def _enforce_production_contracts(
         self,
         plan: dict,
@@ -1412,10 +1334,11 @@ class ProductionOrchestrator:
         try:
             failure_stage = "character_binding"
             characters = self._character_objects(plan.get("characters", []) or [])
-            dialogue_contract = self._snapshot_dialogue_contract(plan)
             failure_stage = "production_contracts"
+            # _enforce_production_contracts snapshots and asserts the strict
+            # DialogueTimeline invariant internally; no second weaker
+            # contract implementation is run here.
             plan = self._enforce_production_contracts(plan, characters)
-            self._assert_dialogue_contract_preserved(dialogue_contract, plan)
             failure_stage = "plan_lineage"
             ensure_plan_lineage(plan, production_id)
             character_dicts = [character.to_dict() for character in characters]

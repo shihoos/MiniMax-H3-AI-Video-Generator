@@ -1609,6 +1609,8 @@ def build_app(
             gr.update(visible=is_groq, value="Credentials have not been tested. Use Test connection before generating a story."),  # connection result
             gr.update(visible=is_json),  # imported JSON
             gr.update(value=help_text, visible=True),
+            gr.update(visible=is_groq),  # Groq credentials heading
+            gr.update(visible=is_groq),  # Groq credentials note
         )
 
     def _stream_generation_ui(
@@ -2020,7 +2022,7 @@ def build_app(
                                 visible=initial_is_groq,
                                 elem_classes=["h3-field"],
                             )
-                            gr.Markdown(
+                            groq_credentials_heading = gr.Markdown(
                                 "GROQ CREDENTIALS · SESSION OVERRIDE",
                                 elem_classes=["h3-card-heading"],
                                 visible=initial_is_groq,
@@ -2050,7 +2052,7 @@ def build_app(
                                     elem_id="test-groq-connection",
                                     elem_classes=["h3-secondary"],
                                 )
-                            gr.Markdown(
+                            groq_credentials_note = gr.Markdown(
                                 "Leave blank to use `GROQ_API_KEY` from Kaggle Secrets or `.env`. A typed key is used only for this Gradio session/request and is never written to a production file.",
                                 elem_classes=["h3-muted-note"],
                                 visible=initial_is_groq,
@@ -2074,6 +2076,7 @@ def build_app(
                             story, instruction, groq_api_key, groq_key_toggle,
                             test_groq, generate_groq, groq_connection_status,
                             production_json, mode_help,
+                            groq_credentials_heading, groq_credentials_note,
                         ],
                     )
                     # Show/hide is a client-side presentation toggle only. The

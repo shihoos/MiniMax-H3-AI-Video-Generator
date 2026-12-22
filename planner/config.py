@@ -300,7 +300,6 @@ def _required_model_path_config(key: str) -> Path:
     return path
 
 
-DIRECTOR_RUNTIME_CACHE_ROOT = _required_model_path_config("runtime_cache_root")
 DIRECTOR_VLLM_CACHE_ROOT = _required_model_path_config("director_vllm_cache_root")
 DIRECTOR_VLLM_LOG_PATH = _required_model_path_config("director_vllm_log_path")
 DIRECTOR_VLLM_LEASE_PATH = _required_model_path_config("director_vllm_lease_path")
@@ -546,6 +545,16 @@ TURBO_STEPS = int(RUNTIME["generation"]["turbo_steps"])
 H3_REF_IMAGE_SIZE = str(
     RUNTIME["generation"]["ref_image_size"]
 ).strip()
+H3_REF2VA_SCHEDULER = str(
+    RUNTIME["generation"].get("ref2va_scheduler", "beta")
+).strip()
+H3_TURBO_SCHEDULER = str(
+    RUNTIME["generation"].get("turbo_scheduler", "simple")
+).strip()
+if H3_REF_IMAGE_SIZE not in {"match", "max"}:
+    raise RuntimeError("runtime_versions.yaml generation.ref_image_size must be 'match' or 'max'.")
+if not H3_REF2VA_SCHEDULER or not H3_TURBO_SCHEDULER:
+    raise RuntimeError("runtime_versions.yaml generation schedulers must be non-empty.")
 
 
 # ============================================================
@@ -640,6 +649,23 @@ H3_QA_ENABLED = feature_enabled("qa_enabled", True)
 H3_VLM_REFERENCE_ANALYSIS = feature_enabled("vlm_reference_analysis", True)
 H3_VLM_VISUAL_QA = feature_enabled("vlm_visual_qa", True)
 H3_VLM_QA_REQUIRED = feature_enabled("vlm_qa_required", False)
+# Resolved execution-policy flags. YAML plus H3_* environment overrides are
+# resolved exactly once here; ExecutionPolicy, ProductionRunner, visual QA and
+# runtime diagnostics must all consume these values instead of reading the
+# raw YAML mapping.
+H3_AUTO_RETAKE = feature_enabled("auto_retake", True)
+H3_SELECTIVE_RETAKE = feature_enabled("selective_retake", True)
+H3_PREVIEW_EXECUTION_MODE = feature_enabled("preview_execution_mode", True)
+H3_DIAGNOSTIC_EXECUTION_MODE = feature_enabled("diagnostic_execution_mode", True)
+H3_RETAKE_EXECUTION_MODE = feature_enabled("retake_execution_mode", True)
+H3_CONTEXT_IR_REQUIRED = feature_enabled("context_ir_required", True)
+try:
+    H3_MAX_AUTO_RETAKES_PER_SHOT = max(
+        0,
+        int(RUNTIME.get("features", {}).get("max_auto_retakes_per_shot", 1) or 0),
+    )
+except (TypeError, ValueError) as exc:
+    raise RuntimeError("runtime_versions.yaml features.max_auto_retakes_per_shot must be an integer.") from exc
 
 # Optional VLM endpoint settings are part of this same central configuration.
 # The feature-enabled flag is resolved above from H3_VLM_ENABLED first, then

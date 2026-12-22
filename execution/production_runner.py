@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import errno
+import json
 import os
 import threading
 import uuid
@@ -42,6 +43,7 @@ from planner.config import (
     DELIVERY_WIDTH,
     H3_MAX_REFERENCE_IMAGES,
     H3_QA_ENABLED,
+    H3_VLM_ENABLED,
     H3_VLM_QA_REQUIRED,
     H3_VLM_VISUAL_QA,
     PROFILE_BASE,
@@ -90,7 +92,9 @@ class ProductionRunner:
         self._manifest_lock = threading.RLock()
         self.visual_observer = VisualStateObserver(self.project_root)
         self.vlm_analyzer = VLMAnalyzer()
-        self.vlm_qa_required = bool(H3_QA_ENABLED and H3_VLM_VISUAL_QA and H3_VLM_QA_REQUIRED)
+        self.vlm_qa_required = bool(
+            H3_QA_ENABLED and H3_VLM_VISUAL_QA and H3_VLM_QA_REQUIRED and H3_VLM_ENABLED
+        )
         self.vlm_qa_policy = (
             "required" if self.vlm_qa_required else "optional_technical_only"
         )
@@ -281,13 +285,16 @@ class ProductionRunner:
         self,
         gpu_id: int,
         scene_id: str,
+        *,
+        turbo: bool,
+        upscale: bool,
     ):
 
         metrics_path = self.project_root / "data" / "production" / str(self.production_id) / "metrics.jsonl"
         policy = ExecutionPolicy.from_runtime(
             mode="production",
-            turbo=(self._active_profile == PROFILE_TURBO if hasattr(self, "_active_profile") else False),
-            upscale=False,
+            turbo=bool(turbo),
+            upscale=bool(upscale),
             gpu_id=gpu_id,
         )
         return ShotExecutor(
@@ -634,16 +641,23 @@ class ProductionRunner:
         shot_id: str,
         record: dict,
         production_id: str,
+        *,
+        expected_digest: str = "",
     ) -> Path | None:
         record_hash = str(record.get("plan_sha256", "") or "").strip()
-        if not record_hash:
+        record_digest = str(record.get("semantic_content_digest", "") or "").strip()
+        if not record_hash and not record_digest:
             raise RuntimeError(
                 f"Checkpoint record for {shot_id} has no plan fingerprint; refusing unsafe reuse."
             )
         if record_hash != self._active_plan_sha256:
-            raise RuntimeError(
-                f"Checkpoint record for {shot_id} belongs to a different plan."
-            )
+            # A global plan edit (timeline/retake metadata) changes the plan
+            # hash; the per-shot semantic digest is the authoritative reuse
+            # rule for an individual completed shot.
+            if not (record_digest and expected_digest and record_digest == expected_digest):
+                raise RuntimeError(
+                    f"Checkpoint record for {shot_id} belongs to a different plan."
+                )
         recorded_output = str(record.get("output", "") or "").strip()
         if not recorded_output:
             return None
@@ -779,6 +793,283 @@ class ProductionRunner:
             return False
         return not bool(shot.get("is_scene_boundary", False))
 
+    @staticmethod
+    def _retake_request_signature(shot: dict[str, Any]) -> str:
+        """Fingerprint one explicit manual retake request for resume safety."""
+        if not shot.get("retake_requested"):
+            return ""
+        return json.dumps(
+            {
+                "start": shot.get("retake_start_seconds"),
+                "end": shot.get("retake_end_seconds"),
+                "reason": str(shot.get("retake_reason", "") or ""),
+            },
+            sort_keys=True,
+            default=str,
+        )
+
+    @staticmethod
+    def _expected_state(shot: dict[str, Any], scene_id: str) -> dict[str, Any]:
+        """Build VLM QA expected state from the real Shot schema fields."""
+        identity_locks = list(shot.get("identity_locks", []) or [])
+        identity_fingerprints = dict(shot.get("identity_fingerprints", {}) or {})
+        anchors = list(identity_locks)
+        if not anchors and identity_fingerprints:
+            anchors = [
+                f"{key}: {value}"
+                for key, value in sorted(identity_fingerprints.items())
+            ]
+        camera = {
+            "shot": str(shot.get("camera_shot", "") or ""),
+            "angle": str(shot.get("camera_angle", "") or ""),
+            "movement": str(shot.get("camera_movement", "") or ""),
+            "lens_and_depth_of_field": str(shot.get("lens_and_depth_of_field", "") or ""),
+            "composition_notes": str(shot.get("composition_notes", "") or ""),
+        }
+        return {
+            "shot_id": str(shot.get("shot_id", "")),
+            "scene_id": str(scene_id),
+            "characters": shot.get("characters", []) or [],
+            "character_names": shot.get("character_names", []) or [],
+            "location": shot.get("location", ""),
+            "time_of_day": shot.get("time_of_day", ""),
+            "weather": shot.get("weather", ""),
+            "action": shot.get("action", shot.get("beat", "")),
+            "camera": camera,
+            "composition": str(shot.get("composition_notes", "") or ""),
+            "identity_anchors": anchors,
+            "identity_locks": identity_locks,
+            "identity_fingerprints": identity_fingerprints,
+            "continuity_start_state": shot.get("continuity_start_state", {}) or {},
+            "continuity_end_state": shot.get("continuity_end_state", {}) or {},
+            "h3_prompt": shot.get("h3_effective_prompt") or shot.get("h3_prompt", shot.get("prompt", "")),
+        }
+
+    def _assess_after_retake(
+        self,
+        *,
+        executor,
+        production_id: str,
+        result: Path,
+        anchor: Path,
+        shot: dict[str, Any],
+        shot_id: str,
+        expected_state: dict[str, Any],
+        attempt_number: int,
+    ) -> None:
+        if executor.execution_policy.visual_qa_enabled():
+            review_frames = []
+            if getattr(self.visual_feedback.vision_analyzer, "available", False):
+                review_dir = (
+                    self.project_root
+                    / "data"
+                    / "production"
+                    / production_id
+                    / "qa"
+                    / self._safe_name(shot_id)
+                    / f"retake_{attempt_number}"
+                )
+                review_frames = self.visual_observer.extract_review_frames(
+                    result,
+                    review_dir,
+                    count=3,
+                )
+            try:
+                feedback = self.visual_feedback.analyze(
+                    result,
+                    anchor,
+                    expected_state,
+                    review_frames=review_frames,
+                )
+            except Exception as analysis_error:
+                feedback = {
+                    "deterministic_observation": False,
+                    "qa_policy": self.vlm_qa_policy,
+                    "warning": f"Visual QA exception after retake: {analysis_error}",
+                    "observation_failed": True,
+                }
+            shot["visual_feedback_after_retake"] = feedback
+            gate = feedback.get("quality_gate") if isinstance(feedback, dict) else None
+            if not isinstance(gate, dict):
+                try:
+                    gate = self.quality_gate.evaluate(feedback, technical_ok=True)
+                except Exception as gate_error:
+                    gate = self.quality_gate.failure_result(
+                        f"Quality gate exception after retake: {gate_error}",
+                        technical_ok=False,
+                    )
+            shot["quality_gate_after_retake"] = gate
+            shot["quality_gate"] = gate
+        else:
+            shot["visual_feedback_after_retake"] = {
+                "enabled": False,
+                "policy_mode": executor.execution_policy.mode,
+            }
+            shot["quality_gate_after_retake"] = {
+                "status": "not_run",
+                "recommended_action": "accept",
+                "reason": "Visual QA disabled by authoritative ExecutionPolicy.",
+            }
+            shot["quality_gate"] = shot["quality_gate_after_retake"]
+        shot["retake_recommended"] = (
+            shot["quality_gate"].get("recommended_action") == "retake"
+        )
+
+    def _execute_retake_attempt(
+        self,
+        *,
+        executor,
+        production_id: str,
+        scene_id: str,
+        shot: dict[str, Any],
+        base_result: Path,
+        start_seconds: float,
+        end_seconds: float,
+        workflow_mode: str,
+        upscale: bool,
+        attempt_number: int,
+        max_attempts: int,
+        expected_state: dict[str, Any],
+        reason: str,
+        manual: bool = False,
+    ) -> tuple[Path, Path]:
+        shot_id = str(shot.get("shot_id", ""))
+        shot["retake_reason"] = str(reason or "Retake")
+        production_policy = executor.execution_policy
+        executor.execution_policy = production_policy.for_mode("retake")
+        try:
+            retake_result = self.retake_executor.execute(
+                production_id=production_id,
+                scene_id=scene_id,
+                shot=shot,
+                base_video=base_result,
+                start_seconds=start_seconds,
+                end_seconds=end_seconds,
+                shot_executor=executor,
+                workflow_mode=workflow_mode,
+                upscale=upscale,
+                production_plan=self._active_plan,
+            )
+        finally:
+            executor.execution_policy = production_policy
+
+        result = Path(retake_result["output"]).resolve()
+        shot["retake_executed"] = True
+        execution_record = dict(retake_result)
+        execution_record["attempt"] = int(attempt_number)
+        execution_record["max_attempts"] = int(max_attempts)
+        execution_record["manual"] = bool(manual)
+        if isinstance(retake_result.get("context_ir"), dict):
+            shot["h3_context_ir"] = dict(retake_result["context_ir"])
+        if retake_result.get("h3_effective_prompt"):
+            execution_record["h3_effective_prompt"] = str(
+                retake_result["h3_effective_prompt"]
+            )
+            shot["h3_effective_prompt"] = str(retake_result["h3_effective_prompt"])
+        shot["retake_execution"] = execution_record
+
+        anchor = self.continuity.prepare_next_shot(
+            result,
+            scene_id,
+            shot_id,
+        )
+        self._assess_after_retake(
+            executor=executor,
+            production_id=production_id,
+            result=result,
+            anchor=anchor,
+            shot=shot,
+            shot_id=shot_id,
+            expected_state=expected_state,
+            attempt_number=attempt_number,
+        )
+        return result, anchor
+
+    @staticmethod
+    def _merge_continuity_references(
+        identity: list[tuple[str, dict]],
+        storyboard: list[tuple[str, dict]],
+        last_frame: str,
+        last_frame_role: dict,
+        max_images: int = H3_MAX_REFERENCE_IMAGES,
+    ) -> list[tuple[str, dict]]:
+        """Truncate image references while protecting the continuity anchor."""
+        final_items = identity + storyboard + [(str(last_frame), last_frame_role)]
+        if len(final_items) > max_images:
+            final_items = (
+                final_items[: max_images - 1]
+                + [(str(last_frame), last_frame_role)]
+            )
+        return final_items
+
+    def _execute_scene_batches(
+        self,
+        batches: list[list[tuple[str, list[dict]]]],
+        *,
+        profile: str,
+        character_map: dict,
+        upscale_enabled: bool,
+        production_id: str,
+        completed_shots: dict[str, dict],
+    ) -> list[tuple[str, list]]:
+        """Execute every scene in every batch, in order.
+
+        Character-disjoint scenes in one batch run concurrently across multiple
+        workers. With a single worker (or a single-scene batch) all scenes are
+        executed sequentially so no scene is ever skipped.
+        """
+        scene_results = []
+        gpu_ids = sorted(self.clients)
+        scheduler = GPUScheduler(gpu_ids=gpu_ids)
+        sequential_index = 0
+        for batch_index, batch in enumerate(batches):
+            if len(batch) > 1 and len(self.clients) > 1:
+                batch_results = scheduler.run_independent(
+                    batch,
+                    lambda gpu_id, job: (
+                        job[0],
+                        self._run_scene(
+                            gpu_id,
+                            job[0],
+                            job[1],
+                            profile,
+                            character_map,
+                            upscale_enabled,
+                            production_id,
+                            completed_shots,
+                        ),
+                    ),
+                )
+                scene_results.extend(batch_results)
+                sequential_index += len(batch)
+            else:
+                for scene_id, scene_shots in batch:
+                    gpu_id = gpu_ids[sequential_index % len(gpu_ids)]
+                    sequential_index += 1
+                    scene_results.append(
+                        (
+                            scene_id,
+                            self._run_scene(
+                                gpu_id,
+                                scene_id,
+                                scene_shots,
+                                profile,
+                                character_map,
+                                upscale_enabled,
+                                production_id,
+                                completed_shots,
+                            ),
+                        )
+                    )
+            self._update_render_checkpoint(
+                production_id,
+                status="rendering",
+                stage="rendering",
+                current_scene_id="batch_%s" % batch_index,
+                completed_shot_ids=list(completed_shots.keys()),
+            )
+        return scene_results
+
     def _run_scene(
         self,
         gpu_id,
@@ -794,12 +1085,8 @@ class ProductionRunner:
         executor = self._executor(
             gpu_id,
             scene_id,
-        )
-        executor.execution_policy = ExecutionPolicy.from_runtime(
-            mode="production",
             turbo=(str(profile).strip().lower() == PROFILE_TURBO),
             upscale=bool(upscale_enabled),
-            gpu_id=gpu_id,
         )
 
         output_dir = (
@@ -857,6 +1144,26 @@ class ProductionRunner:
 
             existing = None
 
+            if isinstance(record, dict):
+                recorded_digest = str(record.get("semantic_content_digest", "") or "").strip()
+                current_digest = str(shot.get("semantic_content_digest", "") or "").strip()
+                if recorded_digest and current_digest and recorded_digest != current_digest:
+                    # Only this shot changed (for example after a timeline edit);
+                    # re-render it instead of rejecting the whole resume.
+                    print(
+                        "[H3 RESUME] shot semantic content changed; re-rendering",
+                        shot_id,
+                        flush=True,
+                    )
+                    record = None
+                else:
+                    current_request = self._retake_request_signature(shot)
+                    recorded_request = str(record.get("retake_request_signature", "") or "")
+                    if current_request and recorded_request != current_request:
+                        # A new manual retake request must run the retake flow
+                        # rather than silently reusing the previous render.
+                        record = None
+
             if isinstance(
                 record,
                 dict,
@@ -866,6 +1173,7 @@ class ProductionRunner:
                     shot_id,
                     record,
                     production_id,
+                    expected_digest=str(shot.get("semantic_content_digest", "") or "").strip(),
                 )
 
                 # Backward compatibility for older checkpoints that
@@ -909,23 +1217,7 @@ class ProductionRunner:
                     # state / Context-IR provenance remained trapped in the
                     # checkpoint, causing the next shot to lose continuity context.
                     if isinstance(record, dict):
-                        for key in (
-                            "observed_visual_state",
-                            "h3_context_ir",
-                            "h3_effective_prompt",
-                            "h3_prompt",
-                            "visual_feedback",
-                            "visual_feedback_after_retake",
-                            "quality_gate",
-                            "quality_gate_after_retake",
-                            "retake_recommended",
-                            "retake_executed",
-                            "retake_execution",
-                            "audio_duration_seconds",
-                            "audio_duration_source",
-                            "retake_attempts",
-                            "max_auto_retries",
-                        ):
+                        for key in ProductionCheckpoint.SHOT_RUNTIME_FIELDS:
                             if key in record:
                                 value = record[key]
                                 if isinstance(value, dict):
@@ -1048,8 +1340,13 @@ class ProductionRunner:
                     ),
                     "priority": 100,
                 }
-                final_items = identity + storyboard + [(str(last_frame), role)]
-                final_items = final_items[:H3_MAX_REFERENCE_IMAGES]
+                final_items = self._merge_continuity_references(
+                    identity,
+                    storyboard,
+                    str(last_frame),
+                    role,
+                    H3_MAX_REFERENCE_IMAGES,
+                )
             else:
                 # First shot of a scene or an explicit scene boundary: no
                 # previous-frame relay. Identity/storyboard references remain.
@@ -1157,52 +1454,45 @@ class ProductionRunner:
                 )
             )
 
+            expected_state = self._expected_state(shot, scene_id)
             try:
                 review_frames = []
                 if getattr(self.visual_feedback.vision_analyzer, "available", False):
                     review_dir = self.project_root / "data" / "production" / production_id / "qa" / self._safe_name(shot_id)
                     review_frames = self.visual_observer.extract_review_frames(result, review_dir, count=3)
-                expected_state = {
-                    "shot_id": str(shot.get("shot_id", "")),
-                    "scene_id": str(scene_id),
-                    "characters": shot.get("characters", []) or [],
-                    "character_names": shot.get("character_names", []) or [],
-                    "location": shot.get("location", ""),
-                    "time_of_day": shot.get("time_of_day", ""),
-                    "action": shot.get("action", shot.get("beat", "")),
-                    "camera": shot.get("camera", {}) or {},
-                    "composition": shot.get("composition", ""),
-                    "identity_anchors": shot.get("identity_anchors", []) or [],
-                    "continuity_start_state": shot.get("continuity_start_state", {}) or {},
-                    "continuity_end_state": shot.get("continuity_end_state", {}) or {},
-                    "h3_prompt": shot.get("h3_effective_prompt") or shot.get("h3_prompt", shot.get("prompt", "")),
-                }
                 policy = executor.execution_policy
                 if policy.visual_qa_enabled():
                     try:
-                        shot["visual_feedback"] = self.visual_feedback.analyze(
+                        feedback = self.visual_feedback.analyze(
                             result,
                             anchor_frame,
                             expected_state,
                             review_frames=review_frames,
                         )
                     except Exception as analysis_error:
-                        shot["visual_feedback"] = {
+                        feedback = {
                             "deterministic_observation": False,
                             "qa_policy": self.vlm_qa_policy,
                             "warning": f"Visual QA exception: {analysis_error}",
                             "observation_failed": True,
                         }
-                    try:
-                        shot["quality_gate"] = self.quality_gate.evaluate(
-                            shot["visual_feedback"],
-                            technical_ok=True,
-                        )
-                    except Exception as gate_error:
-                        shot["quality_gate"] = self.quality_gate.failure_result(
-                            f"Quality gate exception: {gate_error}", technical_ok=False,
-                        )
-                        shot["visual_feedback"]["quality_gate_exception"] = str(gate_error)
+                    shot["visual_feedback"] = feedback
+                    # VisualFeedbackEngine already evaluated the gate; reuse its
+                    # result (including its exception fallback) instead of
+                    # recomputing and overwriting it.
+                    gate = feedback.get("quality_gate") if isinstance(feedback, dict) else None
+                    if not isinstance(gate, dict):
+                        try:
+                            gate = self.quality_gate.evaluate(
+                                feedback,
+                                technical_ok=True,
+                            )
+                        except Exception as gate_error:
+                            gate = self.quality_gate.failure_result(
+                                f"Quality gate exception: {gate_error}", technical_ok=False,
+                            )
+                            feedback["quality_gate_exception"] = str(gate_error)
+                    shot["quality_gate"] = gate
                     shot["retake_recommended"] = shot["quality_gate"].get("recommended_action") == "retake"
                     shot["observed_visual_state"] = dict(
                         shot["visual_feedback"].get("observed_state", {}) or {}
@@ -1237,14 +1527,62 @@ class ProductionRunner:
             max_auto_retries = max(0, int(executor.execution_policy.max_auto_retries))
             shot["retake_attempts"] = 0
             shot["max_auto_retries"] = max_auto_retries
+            retake_degraded = False
+            base_result = result
+            current_anchor = anchor_frame
+
+            # Manual selective retake requested from the UI/plan. It runs once
+            # over the requested range and never consumes the automatic retry
+            # budget. A failed manual retake keeps the valid base render and
+            # records the error instead of aborting the production.
+            if shot.get("retake_requested"):
+                if not executor.execution_policy.allow_retake_mode:
+                    shot["retake_execution_warning"] = True
+                    shot["retake_execution_error"] = (
+                        "Retake execution mode is disabled by runtime configuration."
+                    )
+                else:
+                    try:
+                        manual_start = float(shot.get("retake_start_seconds", 0.0) or 0.0)
+                        manual_end = float(
+                            shot.get("retake_end_seconds", shot.get("duration_seconds", 5.2))
+                            or shot.get("duration_seconds", 5.2)
+                        )
+                        result, current_anchor = self._execute_retake_attempt(
+                            executor=executor,
+                            production_id=production_id,
+                            scene_id=scene_id,
+                            shot=shot,
+                            base_result=base_result,
+                            start_seconds=manual_start,
+                            end_seconds=manual_end,
+                            workflow_mode=workflow_mode,
+                            upscale=upscale_enabled,
+                            attempt_number=1,
+                            max_attempts=1,
+                            expected_state=expected_state,
+                            reason=str(shot.get("retake_reason") or "Manual retake request"),
+                            manual=True,
+                        )
+                        base_result = result
+                        anchor_frame = current_anchor
+                    except Exception as retake_error:
+                        shot["retake_execution_warning"] = True
+                        shot["retake_execution_error"] = f"{type(retake_error).__name__}: {retake_error}"
+                        print(
+                            "[H3 RETAKE] manual retake failed; keeping base render",
+                            shot_id,
+                            "->",
+                            shot["retake_execution_error"],
+                            flush=True,
+                        )
+
             if (
                 executor.execution_policy.visual_qa_enabled()
                 and executor.execution_policy.auto_retake
                 and max_auto_retries > 0
                 and shot.get("quality_gate", {}).get("recommended_action") == "retake"
             ):
-                base_result = result
-                current_anchor = anchor_frame
                 while (
                     auto_retake_count < max_auto_retries
                     and shot.get("quality_gate", {}).get("recommended_action") == "retake"
@@ -1259,121 +1597,54 @@ class ProductionRunner:
                             )
                             or shot.get("duration_seconds", 5.2)
                         )
-                        shot["retake_reason"] = "; ".join(
+                        retake_reason = "; ".join(
                             str(v)
                             for v in (
                                 shot.get("quality_gate", {}).get("findings", [])
                                 or []
                             )
                         ) or "Automatic quality-gate retake"
-
-                        production_policy = executor.execution_policy
-                        executor.execution_policy = production_policy.for_mode("retake")
-                        try:
-                            retake_result = self.retake_executor.execute(
-                                production_id=production_id,
-                                scene_id=scene_id,
-                                shot=shot,
-                                base_video=base_result,
-                                start_seconds=retake_start,
-                                end_seconds=retake_end,
-                                shot_executor=executor,
-                                workflow_mode=workflow_mode,
-                                upscale=upscale_enabled,
-                                production_plan=self._active_plan,
-                            )
-                        finally:
-                            executor.execution_policy = production_policy
-
-                        result = Path(retake_result["output"]).resolve()
+                        result, retake_anchor = self._execute_retake_attempt(
+                            executor=executor,
+                            production_id=production_id,
+                            scene_id=scene_id,
+                            shot=shot,
+                            base_result=base_result,
+                            start_seconds=retake_start,
+                            end_seconds=retake_end,
+                            workflow_mode=workflow_mode,
+                            upscale=upscale_enabled,
+                            attempt_number=attempt_number,
+                            max_attempts=max_auto_retries,
+                            expected_state=expected_state,
+                            reason=retake_reason,
+                        )
                         auto_retake_count += 1
                         shot["retake_attempts"] = auto_retake_count
-                        shot["retake_executed"] = True
-                        shot["retake_execution"] = dict(retake_result)
-                        shot["retake_execution"]["attempt"] = attempt_number
-                        shot["retake_execution"]["max_attempts"] = max_auto_retries
-
-                        if isinstance(retake_result.get("context_ir"), dict):
-                            shot["h3_context_ir"] = dict(retake_result["context_ir"])
-                        if retake_result.get("h3_effective_prompt"):
-                            shot["retake_execution"]["h3_effective_prompt"] = str(
-                                retake_result["h3_effective_prompt"]
-                            )
-                            shot["h3_effective_prompt"] = str(retake_result["h3_effective_prompt"])
-
-                        retake_anchor = self.continuity.prepare_next_shot(
-                            result,
-                            scene_id,
-                            shot_id,
-                        )
-                        review_frames = []
-                        if executor.execution_policy.visual_qa_enabled():
-                            if getattr(self.visual_feedback.vision_analyzer, "available", False):
-                                review_dir = (
-                                    self.project_root
-                                    / "data"
-                                    / "production"
-                                    / production_id
-                                    / "qa"
-                                    / self._safe_name(shot_id)
-                                    / f"retake_{attempt_number}"
-                                )
-                                review_frames = self.visual_observer.extract_review_frames(
-                                    result,
-                                    review_dir,
-                                    count=3,
-                                )
-
-                            try:
-                                shot["visual_feedback_after_retake"] = self.visual_feedback.analyze(
-                                    result,
-                                    retake_anchor,
-                                    expected_state,
-                                    review_frames=review_frames,
-                                )
-                            except Exception as analysis_error:
-                                shot["visual_feedback_after_retake"] = {
-                                    "deterministic_observation": False,
-                                    "qa_policy": self.vlm_qa_policy,
-                                    "warning": f"Visual QA exception after retake: {analysis_error}",
-                                    "observation_failed": True,
-                                }
-                            try:
-                                shot["quality_gate_after_retake"] = self.quality_gate.evaluate(
-                                    shot["visual_feedback_after_retake"],
-                                    technical_ok=True,
-                                )
-                            except Exception as gate_error:
-                                shot["quality_gate_after_retake"] = self.quality_gate.failure_result(
-                                    f"Quality gate exception after retake: {gate_error}", technical_ok=False,
-                                )
-                            shot["quality_gate"] = shot["quality_gate_after_retake"]
-                        else:
-                            shot["visual_feedback_after_retake"] = {
-                                "enabled": False,
-                                "policy_mode": executor.execution_policy.mode,
-                            }
-                            shot["quality_gate_after_retake"] = {
-                                "status": "not_run",
-                                "recommended_action": "accept",
-                                "reason": "Visual QA disabled by authoritative ExecutionPolicy.",
-                            }
-                            shot["quality_gate"] = shot["quality_gate_after_retake"]
-                        shot["retake_recommended"] = (
-                            shot["quality_gate"].get("recommended_action") == "retake"
-                        )
                         current_anchor = retake_anchor
                         base_result = result
-
+                        anchor_frame = current_anchor
                         if shot["quality_gate"].get("recommended_action") != "retake":
-                            anchor_frame = current_anchor
                             break
                     except Exception as retake_error:
+                        # Keep the last valid render; record the failure in the
+                        # durable record instead of discarding a good shot.
                         shot["retake_execution_warning"] = True
-                        shot["retake_execution_error"] = str(retake_error)
-                        raise
+                        shot["retake_execution_error"] = f"{type(retake_error).__name__}: {retake_error}"
+                        retake_degraded = True
+                        print(
+                            "[H3 RETAKE] automatic retake failed; keeping last valid render",
+                            shot_id,
+                            "->",
+                            shot["retake_execution_error"],
+                            flush=True,
+                        )
+                        break
 
-                if shot.get("quality_gate", {}).get("recommended_action") == "retake":
+                if (
+                    shot.get("quality_gate", {}).get("recommended_action") == "retake"
+                    and not retake_degraded
+                ):
                     raise RuntimeError(
                         f"Automatic retake budget exhausted for {shot_id}: "
                         f"{auto_retake_count}/{max_auto_retries} attempts failed the quality gate."
@@ -1391,30 +1662,22 @@ class ProductionRunner:
             previous_shot = shot
 
             with self._completed_shots_lock:
-                completed_shots[shot_id] = {
+                completed_record = {
                     "gpu_id": int(gpu_id),
                     "scene_id": str(scene_id),
                     "output": str(result),
                     "plan_sha256": self._active_plan_sha256,
                     "shot_uid": str(shot.get("shot_uid", "")),
                     "semantic_content_digest": str(shot.get("semantic_content_digest", "")),
-                    "observed_visual_state": dict(shot.get("observed_visual_state", {}) or {}),
-                    "visual_feedback": dict(shot.get("visual_feedback", {}) or {}),
-                    "quality_gate": dict(shot.get("quality_gate", {}) or {}),
-                    "retake_recommended": bool(shot.get("retake_recommended", False)),
-                    "retake_executed": bool(shot.get("retake_executed", False)),
-                    "retake_execution": dict(shot.get("retake_execution", {}) or {}),
-                    "audio_duration_seconds": shot.get("audio_duration_seconds"),
-                    "audio_duration_source": str(shot.get("audio_duration_source", "") or ""),
-                    "h3_context_ir": dict(shot.get("h3_context_ir", {}) or {}),
-                    "h3_effective_prompt": str(shot.get("h3_effective_prompt", "") or ""),
-                    "h3_prompt": str(shot.get("h3_prompt", "") or ""),
-                    "quality_gate_after_retake": dict(shot.get("quality_gate_after_retake", {}) or {}),
-                    "visual_feedback_after_retake": dict(shot.get("visual_feedback_after_retake", {}) or {}),
-                    "retake_attempts": int(shot.get("retake_attempts", 0) or 0),
-                    "max_auto_retries": int(shot.get("max_auto_retries", 0) or 0),
+                    "retake_request_signature": self._retake_request_signature(shot),
                 }
-                completed_record = dict(completed_shots[shot_id])
+                completed_record.update(
+                    ProductionCheckpoint.runtime_fields_for_record(shot)
+                )
+                completed_record["gpu_id"] = int(gpu_id)
+                completed_record["scene_id"] = str(scene_id)
+                completed_record["output"] = str(result)
+                completed_shots[shot_id] = completed_record
 
             self._update_render_checkpoint(
                 production_id,
@@ -1465,7 +1728,7 @@ class ProductionRunner:
         """Explicit VLM QA policy: required fails preflight; optional degrades explicitly."""
         if not self.vlm_qa_required:
             return
-        if not self.vlm_analyzer.available:
+        if not H3_VLM_ENABLED or not self.vlm_analyzer.available:
             raise RuntimeError(
                 "VLM visual QA is required by features.vlm_qa_required but H3_VLM_ENDPOINT/"
                 "H3_VLM_MODEL are not configured or VLM is disabled. Configure the VLM "
@@ -1490,8 +1753,6 @@ class ProductionRunner:
         self,
         production_plan: dict[str, Any],
     ):
-        self._validate_vlm_qa_policy_preflight()
-
         shots = list(
             production_plan.get(
                 "shots",
@@ -1714,62 +1975,20 @@ class ProductionRunner:
             scenes.items()
         )
 
-        scene_results = []
-
         try:
             # Hard handoff: release any remotely resident ComfyUI models and
             # clear local CUDA allocator state before concurrent H3 workers start.
             H3Runtime.vram_handoff(self.clients, unload_models=True)
 
-            scheduler = GPUScheduler(
-                gpu_ids=sorted(self.clients)
-            )
-
             batches = self._scene_batches(scene_jobs)
-            for batch_index, batch in enumerate(batches):
-                if len(batch) > 1 and len(self.clients) > 1:
-                    batch_results = scheduler.run_independent(
-                        batch,
-                        lambda gpu_id, job: (
-                            job[0],
-                            self._run_scene(
-                                gpu_id,
-                                job[0],
-                                job[1],
-                                profile,
-                                character_map,
-                                upscale_enabled,
-                                production_id,
-                                completed_shots,
-                            ),
-                        ),
-                    )
-                    scene_results.extend(batch_results)
-                else:
-                    gpu_id = sorted(self.clients)[batch_index % len(self.clients)]
-                    scene_id, scene_shots = batch[0]
-                    scene_results.append(
-                        (
-                            scene_id,
-                            self._run_scene(
-                                gpu_id,
-                                scene_id,
-                                scene_shots,
-                                profile,
-                                character_map,
-                                upscale_enabled,
-                                production_id,
-                                completed_shots,
-                            ),
-                        )
-                    )
-                self._update_render_checkpoint(
-                    production_id,
-                    status="rendering",
-                    stage="rendering",
-                    current_scene_id="batch_%s" % batch_index,
-                    completed_shot_ids=list(completed_shots.keys()),
-                )
+            self._execute_scene_batches(
+                batches,
+                profile=profile,
+                character_map=character_map,
+                upscale_enabled=upscale_enabled,
+                production_id=production_id,
+                completed_shots=completed_shots,
+            )
 
             # Re-read the checkpoint after all workers finish so the durable
             # merged state, rather than one worker's local dictionary, is
@@ -1862,21 +2081,7 @@ class ProductionRunner:
                 if isinstance(record, dict):
                     for key in (
                         "gpu_id",
-                        "observed_visual_state",
-                        "h3_context_ir",
-                        "h3_effective_prompt",
-                        "h3_prompt",
-                        "visual_feedback",
-                        "visual_feedback_after_retake",
-                        "quality_gate",
-                        "quality_gate_after_retake",
-                        "retake_recommended",
-                        "retake_executed",
-                        "retake_execution",
-                        "audio_duration_seconds",
-                        "audio_duration_source",
-                        "retake_attempts",
-                        "max_auto_retries",
+                        *ProductionCheckpoint.SHOT_RUNTIME_FIELDS,
                     ):
                         if key in record:
                             value = record[key]

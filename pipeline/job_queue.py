@@ -5,6 +5,7 @@ import sqlite3
 import threading
 import time
 import uuid
+from contextlib import contextmanager
 from pathlib import Path
 from typing import Any
 
@@ -17,7 +18,7 @@ class ProductionJobQueue:
         self.last_reconciliation_errors: list[str] = []
         self.db_path.parent.mkdir(parents=True, exist_ok=True)
         self._lock = threading.RLock()
-        with self._connect() as conn:
+        with self._session() as conn:
             conn.execute("""CREATE TABLE IF NOT EXISTS jobs (
                 job_id TEXT PRIMARY KEY, production_id TEXT NOT NULL, plan_path TEXT NOT NULL,
                 status TEXT NOT NULL, payload_json TEXT NOT NULL, result_json TEXT, error TEXT,
@@ -45,6 +46,15 @@ class ProductionJobQueue:
         conn.execute("PRAGMA busy_timeout=30000")
         return conn
 
+    @contextmanager
+    def _session(self):
+        """Open a short-lived connection and always close it."""
+        conn = self._connect()
+        try:
+            yield conn
+        finally:
+            conn.close()
+
     @staticmethod
     def _record_event(conn, job_id: str, event: str, status: str, *, worker_token: str | None = None, details: dict[str, Any] | None = None) -> None:
         conn.execute(
@@ -53,7 +63,7 @@ class ProductionJobQueue:
         )
 
     def list_events(self, job_id: str) -> list[dict[str, Any]]:
-        with self._connect() as conn:
+        with self._session() as conn:
             rows = conn.execute(
                 "SELECT event_id, job_id, event, status, created_at, worker_token, details_json FROM job_events WHERE job_id=? ORDER BY event_id",
                 (str(job_id),),
@@ -61,7 +71,7 @@ class ProductionJobQueue:
         return [dict(row) for row in rows]
 
     def list_jobs(self) -> list[dict[str, Any]]:
-        with self._connect() as conn:
+        with self._session() as conn:
             rows = conn.execute("SELECT * FROM jobs ORDER BY created_at").fetchall()
         return [dict(row) for row in rows]
 
@@ -74,7 +84,7 @@ class ProductionJobQueue:
         return job_id
 
     def get(self, job_id: str) -> dict[str, Any] | None:
-        with self._connect() as conn:
+        with self._session() as conn:
             row = conn.execute("SELECT * FROM jobs WHERE job_id = ?", (job_id,)).fetchone()
         return dict(row) if row else None
 
@@ -107,7 +117,7 @@ class ProductionJobQueue:
 
     def heartbeat(self, job_id: str, worker_token: str, lease_seconds: float = 21600.0) -> bool:
         now = time.time()
-        with self._connect() as conn:
+        with self._session() as conn:
             cur = conn.execute(
                 "UPDATE jobs SET updated_at=?, heartbeat_at=?, lease_expires_at=? WHERE job_id=? AND status='running' AND worker_token=?",
                 (now, now, now + float(lease_seconds), job_id, worker_token),
@@ -115,7 +125,7 @@ class ProductionJobQueue:
             return cur.rowcount == 1
 
     def complete(self, job_id: str, result: dict[str, Any], worker_token: str | None = None) -> None:
-        with self._connect() as conn:
+        with self._session() as conn:
             if worker_token:
                 cur = conn.execute(
                     "UPDATE jobs SET status='completed', result_json=?, updated_at=?, lease_expires_at=NULL, error=NULL WHERE job_id=? AND status='running' AND worker_token=?",
@@ -133,7 +143,7 @@ class ProductionJobQueue:
             self._record_event(conn, job_id, "completed", "completed", worker_token=worker_token)
 
     def fail(self, job_id: str, error: str, worker_token: str | None = None) -> None:
-        with self._connect() as conn:
+        with self._session() as conn:
             if worker_token:
                 cur = conn.execute(
                     "UPDATE jobs SET status='failed', error=?, updated_at=?, lease_expires_at=NULL WHERE job_id=? AND status='running' AND worker_token=?",
@@ -151,7 +161,7 @@ class ProductionJobQueue:
     def recover_stale(self, max_age_seconds: float = 21600.0) -> int:
         now = time.time()
         cutoff = now - float(max_age_seconds)
-        with self._connect() as conn:
+        with self._session() as conn:
             cur = conn.execute(
                 "UPDATE jobs SET status='queued', updated_at=?, worker_token=NULL, lease_expires_at=NULL, heartbeat_at=NULL, error=NULL, result_json=NULL "
                 "WHERE status='running' AND ((lease_expires_at IS NULL AND updated_at < ?) OR (lease_expires_at IS NOT NULL AND lease_expires_at < ?))",
@@ -173,7 +183,7 @@ class ProductionJobQueue:
         """
         changed = 0
         errors: list[str] = []
-        with self._connect() as conn:
+        with self._session() as conn:
             rows = [dict(row) for row in conn.execute("SELECT * FROM jobs ORDER BY created_at").fetchall()]
         for row in rows:
             plan_path = Path(row["plan_path"]).resolve()

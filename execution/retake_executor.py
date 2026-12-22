@@ -81,11 +81,14 @@ class RetakeExecutor:
         )
 
         try:
-            first_frame = self.continuity.extract_frame_at(
+            # Retake boundary frames belong to the production-scoped continuity
+            # directory, never the shared global one.
+            continuity = H3SceneContinuity(self.project_root, production_id=production_id)
+            first_frame = continuity.extract_frame_at(
                 base_video, start, scene_id=scene_id, shot_id=str(shot["shot_id"]), label="retake_start"
             )
             end_frame_time = min(max(0.0, end), max(0.0, base_duration - 1.0 / 24.0))
-            last_frame = self.continuity.extract_frame_at(
+            last_frame = continuity.extract_frame_at(
                 base_video, end_frame_time, scene_id=scene_id, shot_id=str(shot["shot_id"]), label="retake_end"
             )
 
@@ -124,7 +127,14 @@ class RetakeExecutor:
                     continue
                 remaining.append((p, dict(original_role_map.get(p, {"path": p, "role": "visual_reference", "priority": 50}))))
             ordered = boundary_items + remaining
-            ordered = ordered[:9]
+            # Respect the H3 total reference budget (images + videos + audio
+            # <= 12), not only the 9-image cap, while protecting the two
+            # boundary frames at the front of the list.
+            video_count = len(list(replacement.get("reference_videos", []) or []))
+            audio_paths = list(replacement.get("reference_audio_paths", []) or [])
+            audio_count = len(audio_paths) if audio_paths else (1 if replacement.get("reference_audio") else 0)
+            image_limit = max(1, min(9, 12 - video_count - audio_count))
+            ordered = ordered[:image_limit]
             replacement["reference_images"] = [p for p, _ in ordered]
             replacement["reference_roles"] = [r for _, r in ordered]
             replacement["reference_bindings"] = [
@@ -205,9 +215,11 @@ class RetakeExecutor:
                 preserve_audio=True,
             )
             self.retake_manager.mark_completed(request_path, stitched, replacement_video)
+            # Every value returned here is persisted in the production
+            # checkpoint (json.dumps), so filesystem paths must be strings.
             return {
-                "output": stitched.resolve(),
-                "replacement_video": replacement_video,
+                "output": str(stitched.resolve()),
+                "replacement_video": str(replacement_video),
                 "context_ir": deepcopy(replacement_context_ir),
                 "context_ir_provenance": dict(
                     replacement_context_ir.get("context_ir_provenance", {}) or {}
@@ -215,7 +227,7 @@ class RetakeExecutor:
                 "h3_effective_prompt": str(replacement.get("h3_effective_prompt", "") or ""),
                 "start_seconds": start,
                 "end_seconds": end,
-                "request_path": request_path,
+                "request_path": str(request_path),
             }
         except Exception as exc:
             try:

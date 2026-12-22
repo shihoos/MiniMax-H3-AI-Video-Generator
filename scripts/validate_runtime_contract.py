@@ -496,13 +496,10 @@ def _validate_runtime_configuration_contract(runtime: dict, model_paths: dict) -
         raise RuntimeError("Director four-scene shot-batch completion cap must be a bounded positive value below the model context.")
     if int((runtime.get("groq", {}).get("conversion", {}) or {}).get("max_completion_tokens", 0) or 0) < shot_batch_cap:
         raise RuntimeError("Groq fallback conversion cap must be at least the configured shot-batch cap.")
-    # All filesystem paths (mounted datasets, external runtime workspace,
-    # vLLM state and one-time wheel-builder directories) are in model_paths.yaml.
+    # Filesystem paths are centralized in model_paths.yaml.
     # The version/runtime manifest must not grow a second path inventory.
-    storage = dict(runtime.get("storage", {}) or {})
     sage = dict(runtime.get("sage_attention", {}) or {})
     path_fields = {
-        "storage.runtime_cache_root": "runtime_cache_root" in storage,
         "director.vllm_env_dir": "vllm_env_dir" in director,
         "director.vllm_cache_root": "vllm_cache_root" in director,
         "director.vllm_log_path": "vllm_log_path" in director,
@@ -532,8 +529,10 @@ def _validate_runtime_configuration_contract(runtime: dict, model_paths: dict) -
         raise RuntimeError("model_paths.yaml SageAttention install_directory must be one safe directory name.")
 
     runtime_paths = dict(model_paths.get("runtime_paths", {}) or {})
+    comfyui_directory = str(runtime_paths.get("comfyui_directory", "") or "").strip()
+    if not comfyui_directory or Path(comfyui_directory).is_absolute() or Path(comfyui_directory).as_posix() != "ComfyUI":
+        raise RuntimeError("model_paths.yaml runtime_paths.comfyui_directory must be the repository-relative ComfyUI directory.")
     required_path_keys = (
-        "runtime_cache_root",
         "director_vllm_env_dir",
         "director_vllm_cache_root",
         "director_vllm_log_path",

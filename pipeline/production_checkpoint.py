@@ -20,6 +20,19 @@ except ImportError:  # pragma: no cover - Windows fallback
     fcntl = None
 
 
+def json_safe(value: Any) -> Any:
+    """Recursively convert durable checkpoint values into JSON primitives."""
+    if value is None or isinstance(value, (str, int, float, bool)):
+        return value
+    if isinstance(value, Path):
+        return str(value)
+    if isinstance(value, dict):
+        return {str(key): json_safe(item) for key, item in value.items()}
+    if isinstance(value, (list, tuple, set)):
+        return [json_safe(item) for item in value]
+    return str(value)
+
+
 class ProductionCheckpoint:
     """Durable, atomic, cross-process-safe production state.
 
@@ -97,6 +110,29 @@ class ProductionCheckpoint:
         "audio_duration_source",
         "av_sync_validated",
     )
+
+    @classmethod
+    def runtime_fields_for_record(cls, shot: dict[str, Any]) -> dict[str, Any]:
+        """Return the single authoritative JSON-safe runtime-state snapshot for one shot."""
+        record: dict[str, Any] = {}
+        for key in cls.SHOT_RUNTIME_FIELDS:
+            if key not in shot:
+                continue
+            value = shot.get(key)
+            if key == "gpu_id" and value is not None:
+                try:
+                    value = int(value)
+                except (TypeError, ValueError):
+                    pass
+            elif key in {"retake_recommended", "retake_executed", "retake_execution_warning", "av_sync_validated"}:
+                value = bool(value)
+            elif key in {"retake_attempts", "max_auto_retries"}:
+                try:
+                    value = int(value or 0)
+                except (TypeError, ValueError):
+                    value = 0
+            record[key] = json_safe(value)
+        return record
 
     @classmethod
     def plan_digest(cls, plan: dict[str, Any]) -> str:
@@ -475,7 +511,7 @@ class ProductionCheckpoint:
         payload["updated_at"] = self._now()
 
         encoded = json.dumps(
-            payload,
+            json_safe(payload),
             ensure_ascii=False,
             indent=2,
             sort_keys=True,

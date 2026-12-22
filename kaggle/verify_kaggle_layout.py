@@ -17,9 +17,13 @@ MODEL_PATHS = ROOT / "configs" / "model_paths.yaml"
 _RUNTIME_DATA = yaml.safe_load(RUNTIME.read_text(encoding="utf-8")) or {}
 _MODEL_PATHS_DATA = yaml.safe_load(MODEL_PATHS.read_text(encoding="utf-8")) or {}
 _RUNTIME_PATHS_DATA = dict(_MODEL_PATHS_DATA.get("runtime_paths", {}) or {})
-COMFY = Path(
-    _RUNTIME_PATHS_DATA.get("runtime_cache_root", "")
-).expanduser() / "ComfyUI"
+_comfy_directory_value = str(_RUNTIME_PATHS_DATA.get("comfyui_directory", "ComfyUI") or "ComfyUI").strip()
+_comfy_directory = Path(_comfy_directory_value).expanduser()
+if _comfy_directory.is_absolute():
+    raise RuntimeError("model_paths.yaml runtime_paths.comfyui_directory must be repository-relative.")
+COMFY = (ROOT / _comfy_directory).resolve()
+if COMFY.parent != ROOT.resolve():
+    raise RuntimeError("model_paths.yaml runtime_paths.comfyui_directory must remain directly under the repository root.")
 sys.path.insert(0, str(ROOT / "scripts"))
 import validate_runtime_contract as _vrc  # noqa: E402  (shared manifest checks)
 
@@ -514,35 +518,61 @@ def verify_custom_nodes() -> None:
     config = yaml.safe_load(
         CUSTOM.read_text(encoding="utf-8")
     )
+    node_root = COMFY / "custom_nodes"
+    if not node_root.is_dir():
+        fail(f"ComfyUI custom_nodes directory is missing: {node_root}")
 
-    installed = {
-        node["name"]
+    manifest_nodes = {
+        node["name"]: node
         for group in config["custom_nodes"].values()
         for node in group
     }
+    installed_dirs = {
+        path.name
+        for path in node_root.iterdir()
+        if path.is_dir()
+    }
     forbidden = {"ComfyUI-MiniMaxH3FP16Safe", "ComfyUI-MiniMaxH3_FP16_T4"}
-    present_forbidden = forbidden & installed
+    present_forbidden = forbidden & (installed_dirs | set(manifest_nodes))
     if present_forbidden:
         fail(f"Forbidden experimental nodes present: {sorted(present_forbidden)}")
 
-    required = {
-        "Comfyui_Minimax_h3_latent_Upscaler",
-        "Comfyui-MMH3-UltimateUpscale",
-        "ComfyUI-MiniMax-H3-Turbo",
-        "ComfyUI-Workflow-To-API-Converter",
-        "H3-Optimizations",
-        "ComfyUI-VideoHelperSuite",
+    required_from_manifest = {
+        name
+        for name, node in manifest_nodes.items()
+        if node.get("required") is not False
     }
 
-    missing = required - installed
+    # Inspect the actual checkout on disk, not only the manifest text.
+    missing_dirs = sorted(name for name in required_from_manifest if name not in installed_dirs)
+    if missing_dirs:
+        fail(f"Required custom nodes are not installed under {node_root}: {missing_dirs}")
+    missing_init = sorted(
+        name
+        for name in required_from_manifest
+        if not (node_root / name / "__init__.py").is_file()
+    )
+    if missing_init:
+        fail(f"Required custom nodes have no __init__.py: {missing_init}")
 
-    if missing:
-        fail(
-            "Required custom nodes missing from manifest: "
-            f"{sorted(missing)}"
-        )
+    revision_mismatches = []
+    for name in sorted(required_from_manifest):
+        expected_revision = str(manifest_nodes[name].get("revision", "") or "").strip()
+        node_dir = node_root / name
+        if not expected_revision or not (node_dir / ".git").exists():
+            continue
+        head = subprocess.run(
+            ["git", "-C", str(node_dir), "rev-parse", "HEAD"],
+            capture_output=True,
+            text=True,
+            check=False,
+        ).stdout.strip()
+        if head != expected_revision:
+            revision_mismatches.append((name, expected_revision, head))
+    if revision_mismatches:
+        fail(f"Custom-node revisions do not match the manifest pins: {revision_mismatches}")
 
-    print("[PASS] Custom-node manifest")
+    print(f"[PASS] Custom-node checkout ({len(required_from_manifest)} required nodes verified on disk)")
 
 
 def verify_planner() -> None:
@@ -559,6 +589,10 @@ def verify_python() -> None:
     roots = [
         ROOT / "execution",
         ROOT / "planner",
+        ROOT / "pipeline",
+        ROOT / "scheduler",
+        ROOT / "schemas",
+        ROOT / "ui",
         ROOT / "scripts",
         ROOT / "kaggle",
     ]

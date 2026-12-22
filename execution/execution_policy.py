@@ -3,16 +3,9 @@ from __future__ import annotations
 from dataclasses import dataclass, replace
 from typing import Literal
 
-from pipeline.vram_profile import VRAMProfile, resolve_vram_profile
+from pipeline.vram_profile import VRAMProfile, resolve_vram_profile, vram_config_from_runtime
 
 ExecutionMode = Literal["production", "preview", "retake", "diagnostic"]
-
-
-def _feature(config: dict, name: str, default: bool) -> bool:
-    value = config.get(name, default)
-    if isinstance(value, bool):
-        return value
-    return str(value).strip().lower() in {"1", "true", "yes", "on"}
 
 
 @dataclass(frozen=True)
@@ -41,31 +34,47 @@ class ExecutionPolicy:
         upscale: bool = False,
         gpu_id: int | None = None,
     ) -> "ExecutionPolicy":
-        from planner.config import RUNTIME
-
-        features = dict(RUNTIME.get("features", {}) or {})
-        max_retries = max(0, int(features.get("max_auto_retakes_per_shot", 1) or 0))
-        auto_retake = (
-            _feature(features, "auto_retake", True)
-            and _feature(features, "selective_retake", True)
-            and _feature(features, "qa_enabled", True)
+        # Resolved once in planner.config: runtime_versions.yaml defaults plus
+        # explicit H3_* environment overrides. Never re-read the raw YAML here.
+        from planner.config import (
+            H3_AUTO_RETAKE,
+            H3_CONTEXT_IR_REQUIRED,
+            H3_DIAGNOSTIC_EXECUTION_MODE,
+            H3_LIVE_PREVIEW,
+            H3_MAX_AUTO_RETAKES_PER_SHOT,
+            H3_PREVIEW_EXECUTION_MODE,
+            H3_QA_ENABLED,
+            H3_RETAKE_EXECUTION_MODE,
+            H3_SELECTIVE_RETAKE,
+            H3_VLM_VISUAL_QA,
+            RUNTIME,
         )
-        runtime_vram = dict(RUNTIME.get("runtime", {}).get("vram", {}) or {})
-        runtime_vram["cpu_vae"] = RUNTIME.get("runtime", {}).get("cpu_vae", "auto")
-        vram_profile = resolve_vram_profile(runtime_vram, gpu_id=gpu_id)
+
+        max_retries = H3_MAX_AUTO_RETAKES_PER_SHOT
+        allow_retake = bool(H3_RETAKE_EXECUTION_MODE)
+        auto_retake = bool(
+            H3_AUTO_RETAKE
+            and H3_SELECTIVE_RETAKE
+            and H3_QA_ENABLED
+            and allow_retake
+        )
+        vram_profile = resolve_vram_profile(
+            vram_config_from_runtime(RUNTIME),
+            gpu_id=gpu_id,
+        )
         return cls(
             mode=mode,
             turbo=bool(turbo),
             upscale=bool(upscale),
-            live_preview=_feature(features, "live_preview", True),
-            require_context_ir=_feature(features, "context_ir_required", True),
-            run_visual_qa=_feature(features, "vlm_visual_qa", True) and _feature(features, "qa_enabled", True),
+            live_preview=bool(H3_LIVE_PREVIEW),
+            require_context_ir=bool(H3_CONTEXT_IR_REQUIRED),
+            run_visual_qa=bool(H3_VLM_VISUAL_QA and H3_QA_ENABLED),
             auto_retake=auto_retake,
             max_auto_retries=max_retries if auto_retake else 0,
             vram_profile=vram_profile,
-            allow_preview_mode=_feature(features, "preview_execution_mode", True),
-            allow_diagnostic_mode=_feature(features, "diagnostic_execution_mode", True),
-            allow_retake_mode=_feature(features, "retake_execution_mode", True),
+            allow_preview_mode=bool(H3_PREVIEW_EXECUTION_MODE),
+            allow_diagnostic_mode=bool(H3_DIAGNOSTIC_EXECUTION_MODE),
+            allow_retake_mode=allow_retake,
         ).for_mode(mode)
 
     def for_mode(self, mode: ExecutionMode) -> "ExecutionPolicy":

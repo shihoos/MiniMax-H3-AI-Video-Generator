@@ -52,16 +52,22 @@ runtime_assets:
     install_directory: "SageAttention-T4"
 
 runtime_paths:
-  # Persistent runtime state: these survive source repository re-clones.
-  runtime_cache_root: "/kaggle/working/.h3_runtime"
-  director_vllm_env_dir: "/kaggle/working/.h3_runtime/h3_qwen_vllm_035_torch215_tf525_tok0233"
-  director_vllm_cache_root: "/kaggle/working/.h3_runtime/vllm-cache"
-  director_vllm_log_path: "/kaggle/working/.h3_runtime/qwen3_vllm_server.log"
-  director_vllm_lease_path: "/kaggle/working/.h3_runtime/qwen_vllm_owner.json"
+  # ComfyUI stays in the repository, matching the previously successful Kaggle runs.
+  comfyui_directory: "ComfyUI"
 
-  # One-time SageAttention builder working/output directories. The output
-  # directory is uploaded as the Kaggle Dataset mounted at runtime_assets above.
-  sageattention_builder_work_dir: "/kaggle/working/.h3_runtime/sageattention-wheel-build"
+  # Keep the known-good, version-specific Director environment in /tmp.
+  # It is probed and reused on warm reruns in the same Kaggle session.
+  director_vllm_env_dir: "/tmp/h3_qwen_vllm_035_torch215_tf525_tok0233"
+
+  # Reuse vLLM/TorchInductor/Triton/CUDA compilation artifacts across repository re-clones
+  # within the same Kaggle working session. No separate runtime workspace is created.
+  director_vllm_cache_root: "/kaggle/working/vllm_cache"
+  director_vllm_log_path: "/kaggle/working/qwen3_vllm_server.log"
+  director_vllm_lease_path: "/kaggle/working/qwen_vllm_owner.json"
+
+  # The SageAttention wheel builder runs once; its output is published as the
+  # Kaggle Dataset configured under runtime_assets above.
+  sageattention_builder_work_dir: "/tmp/h3_sageattention_sm75_build"
   sageattention_builder_output_dir: "/kaggle/working/sageattention-sm75-wheel"
 
 director_model:

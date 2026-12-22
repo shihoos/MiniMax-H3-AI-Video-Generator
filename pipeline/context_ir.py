@@ -27,6 +27,16 @@ class H3ContextIRCompiler:
     """
 
     VERSION = 2
+
+    @classmethod
+    def configured_version(cls) -> int:
+        """Single source of truth for the active Context-IR schema version."""
+        try:
+            from planner.config import H3_CONTEXT_IR_VERSION
+            return int(H3_CONTEXT_IR_VERSION)
+        except Exception:
+            return int(cls.VERSION)
+
     REQUIRED_SECTIONS = (
         "subject_definitions",
         "summary",
@@ -945,8 +955,9 @@ class H3ContextIRCompiler:
         if not isinstance(context_ir, dict):
             raise TypeError("H3 Context-IR must be a mapping.")
         version=int(context_ir.get("version",0) or 0)
-        if version != cls.VERSION:
-            raise ValueError(f"Unsupported H3 Context-IR version: {version}; expected {cls.VERSION}.")
+        expected_version = cls.configured_version()
+        if version != expected_version:
+            raise ValueError(f"Unsupported H3 Context-IR version: {version}; expected {expected_version}.")
         if cls._clean(context_ir.get("mode")).lower() != "ref2va":
             raise ValueError("H3 Context-IR mode must be ref2va for this repository.")
         prompt=cls._clean(context_ir.get("context_ir_input"))
@@ -1051,8 +1062,9 @@ class H3ContextIRCompiler:
         if capture_root:
             safe_shot_id = re.sub(r"[^A-Za-z0-9._-]+", "_", self._clean(shot.get("shot_id"))) or "shot"
             capture_path = str((Path(capture_root).resolve() / f"{safe_shot_id}.json").resolve())
+        active_version = self.configured_version()
         result={
-            "version":self.VERSION,"mode":"ref2va","story":str(plan.get("story","") or ""),
+            "version":active_version,"mode":"ref2va","story":str(plan.get("story","") or ""),
             "subject_definitions":subject_definitions,
             "summary":summary,
             "retention_analysis":retention_analysis,
@@ -1067,7 +1079,7 @@ class H3ContextIRCompiler:
                 "backend": "local_compiler",
                 "status": "compiled",
                 "compiler": "H3ContextIRCompiler",
-                "compiler_version": self.VERSION,
+                "compiler_version": active_version,
                 "base_prompt_sha256": hashlib.sha256(
                     self._canonical_input_prompt(plan, shot, refs).encode("utf-8")
                 ).hexdigest(),

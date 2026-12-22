@@ -54,64 +54,46 @@ if not _kaggle_input_value or not Path(_kaggle_input_value).is_absolute():
     raise RuntimeError("model_paths.yaml dataset_roots.kaggle_input must be an absolute path.")
 KAGGLE_INPUT = Path(_kaggle_input_value).expanduser().resolve()
 
-# Runtime artifacts must survive the notebook's common `rm -rf repo && git
-# clone` refresh pattern. Paths are read only from model_paths.yaml.
-_runtime_cache_root_value = str(_BOOTSTRAP_RUNTIME_PATHS.get("runtime_cache_root", "") or "").strip()
-if not _runtime_cache_root_value or not Path(_runtime_cache_root_value).is_absolute():
-    raise RuntimeError("model_paths.yaml runtime_paths.runtime_cache_root must be an absolute path.")
-RUNTIME_CACHE_ROOT = Path(_runtime_cache_root_value).expanduser().resolve()
-COMFY_LINK = ROOT / "ComfyUI"
-COMFY = RUNTIME_CACHE_ROOT / "ComfyUI"
+# ComfyUI keeps the established repository-local layout. Only cache/venv/log
+# locations that benefit from reuse outside a repo re-clone are external.
+_comfy_directory_value = str(_BOOTSTRAP_RUNTIME_PATHS.get("comfyui_directory", "ComfyUI") or "ComfyUI").strip()
+_comfy_directory = Path(_comfy_directory_value).expanduser()
+if _comfy_directory.is_absolute():
+    raise RuntimeError("model_paths.yaml runtime_paths.comfyui_directory must be repository-relative.")
+_comfy_checkout = ROOT / _comfy_directory
+# One-time rollback for a symlink created by the previous patch: restore the
+# existing ComfyUI checkout into the repository instead of keeping that layout.
+if _comfy_checkout.is_symlink():
+    _previous_target = _comfy_checkout.resolve(strict=False)
+    _comfy_checkout.unlink(missing_ok=True)
+    if _previous_target.is_dir() and not _comfy_checkout.exists():
+        shutil.move(str(_previous_target), str(_comfy_checkout))
+COMFY = _comfy_checkout.resolve()
+if COMFY.parent != ROOT.resolve():
+    raise RuntimeError("model_paths.yaml runtime_paths.comfyui_directory must remain directly under the repository root.")
 CUSTOM = COMFY / "custom_nodes"
 MODELS = COMFY / "models"
-
-
-def _prepare_persistent_runtime_workspace() -> None:
-    """Move/reuse ComfyUI outside the disposable checkout and expose a stable symlink."""
-    RUNTIME_CACHE_ROOT.mkdir(parents=True, exist_ok=True)
-    if COMFY_LINK.is_symlink():
-        try:
-            current_target = COMFY_LINK.resolve(strict=False)
-        except OSError:
-            current_target = None
-        if current_target != COMFY.resolve():
-            COMFY_LINK.unlink(missing_ok=True)
-    elif COMFY_LINK.exists():
-        if not COMFY.exists():
-            COMFY.parent.mkdir(parents=True, exist_ok=True)
-            os.replace(COMFY_LINK, COMFY)
-            print(f"[BOOTSTRAP CACHE] preserved existing ComfyUI checkout at {COMFY}", flush=True)
-        else:
-            # A persistent checkout already exists; the disposable in-repo copy
-            # is stale and must not shadow it on subsequent source refreshes.
-            shutil.rmtree(COMFY_LINK, ignore_errors=True)
-    COMFY.parent.mkdir(parents=True, exist_ok=True)
-    if not COMFY_LINK.exists() and not COMFY_LINK.is_symlink():
-        COMFY_LINK.symlink_to(COMFY, target_is_directory=True)
-    elif COMFY_LINK.is_symlink() and COMFY_LINK.resolve(strict=False) != COMFY.resolve():
-        COMFY_LINK.unlink(missing_ok=True)
-        COMFY_LINK.symlink_to(COMFY, target_is_directory=True)
 
 
 def run(
     *args,
     env=None,
 ) -> None:
+    command = [str(value) for value in args]
     print(
         "+",
-        " ".join(
-            str(value)
-            for value in args
-        ),
+        " ".join(command),
     )
-    subprocess.run(
-        [
-            str(value)
-            for value in args
-        ],
-        check=True,
-        env=env,
-    )
+    try:
+        subprocess.run(
+            command,
+            check=True,
+            env=env,
+        )
+    except subprocess.CalledProcessError as exc:
+        raise RuntimeError(
+            f"Command failed with exit code {exc.returncode}: {' '.join(command)}"
+        ) from exc
 def load_yaml(
     path: Path,
 ) -> dict:
@@ -1315,7 +1297,7 @@ def _resolve_director_checkpoint() -> Path:
     return model_path
 
 
-def install_director_runtime(
+def _install_director_runtime_isolated(
     runtime: dict,
 ) -> None:
     """Install the isolated local-Qwen vLLM runtime without mutating H3 Torch."""
@@ -1588,6 +1570,59 @@ def install_director_runtime(
             f"observed={observed_gpu_count}, configured tensor_parallel_size={tensor_parallel_size}."
         )
     print("[DIRECTOR] standard Qwen decoding is active.")
+
+
+def install_director_runtime(
+    runtime: dict,
+) -> None:
+    """Build/probe a replacement Director env, then atomically switch to it.
+
+    A currently working environment is never deleted before its replacement
+    has been fully installed and verified: the new environment is created in
+    a staging directory, and an existing env is only swapped out after the
+    staged install succeeds.
+    """
+    env_dir_value = str(_BOOTSTRAP_RUNTIME_PATHS.get("director_vllm_env_dir", "") or "").strip()
+    if not env_dir_value:
+        raise RuntimeError("model_paths.yaml runtime_paths.director_vllm_env_dir is required.")
+    if not Path(env_dir_value).is_absolute():
+        raise RuntimeError("model_paths.yaml runtime_paths.director_vllm_env_dir must be absolute.")
+    env_dir = Path(env_dir_value).expanduser().resolve()
+    if env_dir.is_symlink():
+        raise RuntimeError(f"Refusing to rebuild a symlinked Director environment: {env_dir}")
+    staging = env_dir.with_name(f"{env_dir.name}.staging-{os.getpid()}")
+    backup = env_dir.with_name(f"{env_dir.name}.backup-{os.getpid()}")
+    for stale in (staging, backup):
+        if stale.exists():
+            shutil.rmtree(stale)
+    original_value = _BOOTSTRAP_RUNTIME_PATHS.get("director_vllm_env_dir")
+    try:
+        _BOOTSTRAP_RUNTIME_PATHS["director_vllm_env_dir"] = str(staging)
+        _install_director_runtime_isolated(runtime)
+    except Exception:
+        if staging.exists():
+            shutil.rmtree(staging, ignore_errors=True)
+        raise
+    finally:
+        if original_value is None:
+            _BOOTSTRAP_RUNTIME_PATHS.pop("director_vllm_env_dir", None)
+        else:
+            _BOOTSTRAP_RUNTIME_PATHS["director_vllm_env_dir"] = original_value
+    # Verified replacement ready: swap it into place, keeping the old env until
+    # the rename succeeds so a failure leaves the previous runtime usable.
+    had_existing = env_dir.is_dir()
+    if had_existing:
+        env_dir.rename(backup)
+    try:
+        staging.rename(env_dir)
+    except Exception:
+        if had_existing and backup.is_dir() and not env_dir.exists():
+            backup.rename(env_dir)
+        raise
+    if had_existing and backup.exists():
+        shutil.rmtree(backup, ignore_errors=True)
+    print(f"[DIRECTOR] isolated environment switched into place: {env_dir}", flush=True)
+
 
 def install_storyboard_runtime(
     runtime: dict,
@@ -2306,18 +2341,32 @@ def verify_h3_optimization_runtime(runtime: dict) -> None:
         raise RuntimeError(
             "Fresh H3 verification could not locate the installed CUDA runtime libraries."
         )
+    sage_cfg = dict(runtime.get("sage_attention", {}) or {})
+    sage_version = str(sage_cfg.get("version", "") or "").strip()
+    if not sage_version:
+        raise RuntimeError("runtime_versions.yaml sage_attention.version is missing.")
+    if "smooth_k" not in sage_cfg or not isinstance(sage_cfg["smooth_k"], bool):
+        raise RuntimeError("runtime_versions.yaml sage_attention.smooth_k must be a boolean.")
+    sage_qk_gran = str(sage_cfg.get("qk_quant_gran", "") or "").strip().lower()
+    if not sage_qk_gran:
+        raise RuntimeError("runtime_versions.yaml sage_attention.qk_quant_gran is missing.")
+    sage_install_directory = str(_BOOTSTRAP_SAGE_WHEEL_ASSET.get("install_directory", "") or "").strip()
+    if not sage_install_directory or Path(sage_install_directory).name != sage_install_directory or sage_install_directory in {".", ".."}:
+        raise RuntimeError(
+            "model_paths.yaml runtime_assets.sageattention_sm75_wheel.install_directory is required."
+        )
     environment = _configure_cuda_environment(library_dirs)
     environment.update({
         "H3_EXPECTED_TORCH": expected_torch,
         "H3_EXPECTED_CUDA": expected_cuda,
         "H3_EXPECTED_H3_REVISION": expected_revision,
         "H3_EXPECTED_H3_VERSION": expected_version,
-        "H3_EXPECTED_SAGE_VERSION": str(runtime["sage_attention"]["version"]).strip(),
-        "H3_EXPECTED_SAGE_SMOOTH_K": str(bool(runtime["sage_attention"]["smooth_k"])).lower(),
-        "H3_EXPECTED_SAGE_QK_GRAN": str(runtime["sage_attention"]["qk_quant_gran"]).strip().lower(),
+        "H3_EXPECTED_SAGE_VERSION": sage_version,
+        "H3_EXPECTED_SAGE_SMOOTH_K": "true" if sage_cfg["smooth_k"] else "false",
+        "H3_EXPECTED_SAGE_QK_GRAN": sage_qk_gran,
         "H3_COMFY_ROOT": str(COMFY),
         "H3_NODE_ROOT": str(node_dir),
-        "H3_SAGE_ROOT": str(CUSTOM / str(runtime["sage_attention"]["directory"])),
+        "H3_SAGE_ROOT": str(CUSTOM / sage_install_directory),
     })
     verify_script = """
 import os
@@ -2819,15 +2868,15 @@ def main():
     status = "failed"
     _BOOTSTRAP_PHASES.clear()
     director_executor = None
+    director_degraded = ""
     try:
         _enforce_no_restart()
         _warn_if_torch_already_imported()
         runtime = load_yaml(RUNTIME_MANIFEST)
-        _prepare_persistent_runtime_workspace()
-        RUNTIME_CACHE_ROOT.mkdir(parents=True, exist_ok=True)
         os.environ["PIP_NO_CACHE_DIR"] = "1"
         os.environ["UV_NO_CACHE"] = "1"
-        print(f"[BOOTSTRAP] runtime cache: {RUNTIME_CACHE_ROOT}", flush=True)
+        print(f"[BOOTSTRAP] ComfyUI directory: {COMFY}", flush=True)
+        print(f"[BOOTSTRAP] vLLM cache directory: {_BOOTSTRAP_RUNTIME_PATHS.get('director_vllm_cache_root')}", flush=True)
 
         _timed_call("ensure_kaggle_startup_wrapt", ensure_kaggle_startup_wrapt, runtime)
         qwen_enabled = str(os.getenv("H3_INSTALL_LOCAL_QWEN", "1")).strip().lower() not in {"0", "false", "no", "off"}
@@ -2888,13 +2937,21 @@ def main():
             try:
                 director_future.result()
             except Exception as exc:
-                print(f"[DIRECTOR] local Qwen install failed; Groq and JSON modes remain active: {type(exc).__name__}: {exc}", flush=True)
+                director_degraded = f"{type(exc).__name__}: {exc}"
+                print(f"[DIRECTOR] local Qwen install failed; Groq and JSON modes remain active: {director_degraded}", flush=True)
         _timed_call("verify_h3_optimization_runtime", verify_h3_optimization_runtime, runtime)
         _timed_call("install_models", install_models)
         _timed_call("verify_inventory", verify_inventory)
         _timed_call("verify_runtime_files", verify_runtime_files, runtime)
-        print("MiniMax H3 Kaggle bootstrap PASSED.", flush=True)
-        status = "passed"
+        if director_degraded:
+            print(
+                "MiniMax H3 Kaggle bootstrap PASSED with DEGRADED local Qwen "
+                f"(Groq/JSON modes remain active): {director_degraded}",
+                flush=True,
+            )
+        else:
+            print("MiniMax H3 Kaggle bootstrap PASSED.", flush=True)
+        status = "passed" if not director_degraded else "passed_degraded"
     finally:
         if director_executor is not None:
             director_executor.shutdown(wait=True, cancel_futures=False)

@@ -280,7 +280,30 @@ class ContinuityLedger:
             previous_by_scene[scene_id] = shot
 
         path = self.root / "continuity_ledger.json"
-        path.write_text(json.dumps({"production_id": self.production_id, "entries": self.entries}, indent=2, ensure_ascii=False), encoding="utf-8")
+        payload = json.dumps(
+            {"production_id": self.production_id, "entries": self.entries},
+            indent=2,
+            ensure_ascii=False,
+        ).encode("utf-8")
+        # Durable production state must be written atomically (temp + fsync + replace).
+        import os
+        import tempfile
+        path.parent.mkdir(parents=True, exist_ok=True)
+        fd, temp_name = tempfile.mkstemp(
+            prefix=f".{path.name}.", suffix=".tmp", dir=str(path.parent)
+        )
+        try:
+            with os.fdopen(fd, "wb") as handle:
+                handle.write(payload)
+                handle.flush()
+                os.fsync(handle.fileno())
+            os.replace(temp_name, path)
+        finally:
+            try:
+                if os.path.exists(temp_name):
+                    os.unlink(temp_name)
+            except OSError:
+                pass
         plan["continuity_ledger_path"] = str(path)
         return plan
 

@@ -59,7 +59,8 @@ class GroqProvider:
         return bool(self.api_key and self.model and self.base_url)
 
     def _post(self, messages: list[dict[str, str]], *, response_format: dict[str, Any] | None = None,
-              max_completion_tokens: int = 4096, temperature: float = 0.7) -> str:
+              max_completion_tokens: int = 4096, temperature: float = 0.7,
+              top_p: float | None = None) -> str:
         if not self.available:
             raise RuntimeError(self.configuration_warning or "Groq is not configured.")
         payload: dict[str, Any] = {
@@ -68,6 +69,8 @@ class GroqProvider:
             "temperature": float(temperature),
             "max_completion_tokens": int(max_completion_tokens),
         }
+        if top_p is not None:
+            payload["top_p"] = float(top_p)
         if response_format is not None:
             payload["response_format"] = response_format
         try:
@@ -148,8 +151,21 @@ class GroqProvider:
         response_schema: dict[str, Any] | None = None,
         call_name: str = "groq_json",
         max_completion: int | None = None,
+        temperature: float | None = None,
+        top_p: float | None = None,
+        json_mode: bool = True,
+        minimum_completion: int | None = None,
+        disable_thinking: bool | None = None,
+        creative: bool | None = None,
+        seed: int | None = None,
         **kwargs: Any,
     ) -> dict[str, Any]:
+        del disable_thinking, creative, seed, kwargs
+        if not json_mode:
+            raise ValueError("Groq _chat_json requires json_mode=True.")
+        effective_temperature = float(
+            GROQ_CONVERSION_TEMPERATURE if temperature is None else temperature
+        )
         schema_text = ""
         if response_schema is not None:
             schema_text = "\nReturn only a JSON object matching this schema:\n" + json.dumps(
@@ -161,10 +177,11 @@ class GroqProvider:
         ]
         response_format: dict[str, Any] = {"type": "json_object"}
         if response_schema is not None:
+            schema_name = re.sub(r"[^A-Za-z0-9_-]+", "_", str(call_name or "")).strip("_")[:64]
             response_format = {
                 "type": "json_schema",
                 "json_schema": {
-                    "name": "production_plan",
+                    "name": schema_name or "production_plan",
                     "strict": False,
                     "schema": response_schema,
                 },
@@ -174,6 +191,13 @@ class GroqProvider:
         )
         if completion_budget < 1:
             raise ValueError(f"Groq JSON completion budget must be positive, got {completion_budget}.")
+        if minimum_completion is not None:
+            required_completion = min(int(minimum_completion), completion_budget)
+            if completion_budget < required_completion:
+                raise ValueError(
+                    f"Groq JSON completion budget {completion_budget} is below the required minimum "
+                    f"{required_completion} for {call_name}."
+                )
         try:
             content = self._post(
                 messages,
@@ -181,7 +205,8 @@ class GroqProvider:
                 # StoryDirector owns a separate cap for the compact overview
                 # and each four-scene shot batch. Honor that explicit stage cap.
                 max_completion_tokens=completion_budget,
-                temperature=float(GROQ_CONVERSION_TEMPERATURE),
+                temperature=effective_temperature,
+                top_p=top_p,
             ).strip()
         except GroqAPIError as exc:
             # Fall back only when the API explicitly reports that this model
@@ -217,7 +242,8 @@ class GroqProvider:
                 messages,
                 response_format=response_format,
                 max_completion_tokens=completion_budget,
-                temperature=float(GROQ_CONVERSION_TEMPERATURE),
+                temperature=effective_temperature,
+                top_p=top_p,
             ).strip()
         content = re.sub(r"^```(?:json)?\s*", "", content, flags=re.IGNORECASE)
         content = re.sub(r"\s*```$", "", content).strip()

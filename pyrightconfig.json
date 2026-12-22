@@ -6,7 +6,6 @@
     "planner/production_compiler.py",
     "scripts/validate_story_modes.py",
     "kaggle/env.py",
-    "planner/settings.py",
     "execution/media_process.py",
     "ui/storyboard_services.py",
     "pipeline/production_orchestrator.py",

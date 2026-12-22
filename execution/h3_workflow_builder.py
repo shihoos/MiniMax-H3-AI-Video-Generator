@@ -15,8 +15,11 @@ from planner.config import (
     H3_MAX_REFERENCE_IMAGES,
     H3_MAX_REFERENCE_VIDEOS,
     H3_REF2VA_MODEL,
+    H3_REF2VA_SCHEDULER,
+    H3_STEPS,
     H3_TEXT_ENCODER,
     H3_TURBO_LORA,
+    H3_TURBO_SCHEDULER,
     H3_VIDEO_VAE,
     H3_LATENT_UPSCALER_2D,
     H3_UPSCALE_SHARPNESS,
@@ -1041,6 +1044,35 @@ class H3WorkflowBuilder:
             named[
                 "multiple"
             ] = 32
+
+    def _set_scheduler_steps(
+        self,
+        workflow: dict,
+        scheduler: str,
+        steps: int,
+    ) -> None:
+        """Apply the runtime-owned BasicScheduler sampler and step count."""
+        nodes = self._find(workflow, "BasicScheduler")
+        if len(nodes) != 1:
+            raise RuntimeError(
+                "Expected exactly one BasicScheduler."
+            )
+        scheduler_value = str(scheduler or "").strip().lower()
+        if not scheduler_value:
+            raise ValueError("BasicScheduler scheduler must be non-empty.")
+        steps_value = int(steps)
+        if steps_value <= 0:
+            raise ValueError("BasicScheduler steps must be positive.")
+        node = nodes[0]
+        widgets = self._widgets(node)
+        while len(widgets) < 3:
+            widgets.append(None)
+        widgets[0] = scheduler_value
+        widgets[1] = steps_value
+        named = node.get("widgets_values_named")
+        if isinstance(named, dict):
+            named["scheduler"] = scheduler_value
+            named["steps"] = steps_value
 
     # ============================================================
     # REFERENCE IMAGE SIZE POLICY
@@ -2126,6 +2158,8 @@ class H3WorkflowBuilder:
         prompt: str,
         seed: int,
         turbo_steps: int = TURBO_STEPS,
+        steps: int | None = None,
+        scheduler: str | None = None,
         reference_images: list[str] | None = None,
         reference_videos: list[str] | None = None,
         reference_audio: list[str] | None = None,
@@ -2181,10 +2215,21 @@ class H3WorkflowBuilder:
             raise ValueError(f"Unsupported production workflow mode: {mode}")
 
         if mode == "turbo_ref2va":
-            if int(turbo_steps) != 8:
+            if int(turbo_steps) != int(TURBO_STEPS):
                 raise ValueError(
-                    "Production Turbo is locked to 8 steps."
+                    f"Production Turbo is locked to {int(TURBO_STEPS)} steps."
                 )
+            effective_steps = int(TURBO_STEPS)
+            effective_scheduler = str(scheduler or H3_TURBO_SCHEDULER)
+        else:
+            effective_steps = int(H3_STEPS if steps is None else steps)
+            effective_scheduler = str(scheduler or H3_REF2VA_SCHEDULER)
+
+        self._set_scheduler_steps(
+            workflow,
+            effective_scheduler,
+            effective_steps,
+        )
 
         self._set_prompt(
             workflow,

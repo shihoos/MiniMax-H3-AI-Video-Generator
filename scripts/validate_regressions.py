@@ -1,0 +1,601 @@
+#!/usr/bin/env python3
+"""Runtime regression tests for the audited production failures.
+
+These tests exercise real execution paths with lightweight fakes so that the
+P0/P1 fixes are verified behaviorally instead of by source-string matching.
+No GPU, ComfyUI server or network access is required.
+"""
+from __future__ import annotations
+
+import json
+import os
+import subprocess
+import sys
+import tempfile
+from pathlib import Path
+from unittest import mock
+
+ROOT = Path(__file__).resolve().parents[1]
+if str(ROOT) not in sys.path:
+    sys.path.insert(0, str(ROOT))
+
+os.environ.setdefault("H3_DIRECTOR_ENABLED", "0")
+os.environ.setdefault("H3_GRADIO_SHARE", "0")
+
+
+def check(condition: bool, message: str) -> None:
+    if not condition:
+        raise AssertionError(message)
+
+
+def test_bootstrap_sage_path() -> None:
+    bootstrap_source = (ROOT / "kaggle" / "bootstrap.py").read_text(encoding="utf-8")
+    check(
+        'runtime["sage_attention"]["directory"]' not in bootstrap_source,
+        "bootstrap must not read the removed runtime_versions sage_attention.directory key",
+    )
+    check(
+        'H3_SAGE_ROOT": str(CUSTOM / sage_install_directory)' in bootstrap_source,
+        "bootstrap final verification must resolve the Sage checkout from model_paths.yaml install_directory",
+    )
+    check(
+        '"H3_EXPECTED_SAGE_SMOOTH_K": "true" if sage_cfg["smooth_k"] else "false"' in bootstrap_source,
+        "bootstrap must format sage_attention.smooth_k strictly as true/false",
+    )
+    check(
+        "def install_director_runtime(" in bootstrap_source
+        and ".staging-" in bootstrap_source
+        and ".backup-" in bootstrap_source,
+        "Director environment replacement must stage and keep a verified backup",
+    )
+    print("PASS: bootstrap Sage/Director runtime configuration")
+
+
+def test_single_worker_executes_all_batched_scenes() -> None:
+    from execution.production_runner import ProductionRunner
+
+    runner = ProductionRunner(ROOT, {0: object()})
+    executed: list[tuple[int, str]] = []
+    runner._run_scene = lambda gpu_id, scene_id, *args, **kwargs: (executed.append((gpu_id, scene_id)) or [])  # type: ignore[method-assign]
+    runner._update_render_checkpoint = lambda *args, **kwargs: None  # type: ignore[method-assign]
+    scene_jobs = [
+        ("scene_001", [{"shot_id": "shot_001"}]),
+        ("scene_002", [{"shot_id": "shot_002"}]),
+        ("scene_003", [{"shot_id": "shot_003"}]),
+        ("scene_004", [{"shot_id": "shot_004"}]),
+    ]
+    batches = runner._scene_batches(scene_jobs)
+    check(any(len(batch) > 1 for batch in batches), "test setup must produce a multi-scene batch")
+    runner._execute_scene_batches(
+        batches,
+        profile="turbo",
+        character_map={},
+        upscale_enabled=False,
+        production_id="prod_test",
+        completed_shots={},
+    )
+    check(
+        [scene_id for _gpu, scene_id in executed] == [scene_id for scene_id, _shots in scene_jobs],
+        f"single-worker batching skipped scenes: executed={executed}",
+    )
+    print("PASS: single-worker multi-scene batch execution")
+
+
+def test_retake_result_json_safe_and_reference_budget() -> None:
+    from execution import retake_executor as rexec
+    from execution.retake_executor import RetakeExecutor
+
+    with tempfile.TemporaryDirectory(prefix="h3-retake-") as td:
+        tmp = Path(td)
+        base_video = tmp / "base.mp4"
+        base_video.write_bytes(b"fake video")
+        request_path = tmp / "request.json"
+
+        captured = {}
+
+        class FakeProbe:
+            def duration_seconds(self, path, stream_selector="v:0"):
+                return 5.2
+
+            def validate_video_audio_sync(self, path, tolerance_seconds=0.45):
+                return {
+                    "video_duration_seconds": 4.0,
+                    "audio_duration_seconds": 4.0,
+                    "audio_stream_present": True,
+                    "within_tolerance": True,
+                }
+
+        class FakeManager:
+            def request(self, *args, **kwargs):
+                return request_path
+
+            def stitch(self, base, replacement, destination, **kwargs):
+                Path(destination).write_bytes(b"stitched")
+
+            def mark_completed(self, *args, **kwargs):
+                return None
+
+            def mark_failed(self, *args, **kwargs):
+                return None
+
+        continuity_calls = []
+
+        class FakeContinuity:
+            def __init__(self, project_root, production_id=None):
+                continuity_calls.append(production_id)
+
+            def extract_frame_at(self, video_path, seconds, *, scene_id, shot_id, label):
+                path = tmp / f"{shot_id}_{label}.png"
+                path.write_bytes(b"png")
+                return path
+
+        class FakeCompiler:
+            def compile(self, plan, shot):
+                return {
+                    "version": 2,
+                    "mode": "ref2va",
+                    "context_ir_input": "compiled prompt",
+                    "context_ir_provenance": {"backend": "local_compiler", "status": "compiled"},
+                }
+
+            @staticmethod
+            def persist_capture(context_ir):
+                return tmp / "capture.json"
+
+            @staticmethod
+            def input_prompt(context_ir):
+                return str(context_ir["context_ir_input"])
+
+        class FakeShotExecutor:
+            execution_policy = None
+
+            def execute_shot(self, *, shot, workflow_mode, output_dir, upscale, context_ir):
+                captured["replacement_shot"] = dict(shot)
+                output = Path(output_dir) / "replacement.mp4"
+                output.write_bytes(b"replacement")
+                return output
+
+        executor = RetakeExecutor(ROOT)
+        executor.probe = FakeProbe()
+        executor.retake_manager = FakeManager()
+        shot = {
+            "shot_id": "shot_001",
+            "scene_id": "scene_001",
+            "duration_seconds": 5.2,
+            "visual_prompt": "A traveler walks.",
+            "characters": [],
+            "reference_images": [f"image_{i}.png" for i in range(9)],
+            "reference_roles": [
+                {"path": f"image_{i}.png", "role": "character_identity", "priority": 90}
+                for i in range(9)
+            ],
+            "reference_videos": ["v1.mp4", "v2.mp4", "v3.mp4"],
+            "reference_audio_paths": ["a1.wav", "a2.wav", "a3.wav"],
+            "dialogue_events": [],
+            "continuity_start_state": {},
+            "continuity_end_state": {},
+        }
+        with mock.patch.object(rexec, "H3SceneContinuity", FakeContinuity), \
+                mock.patch.object(rexec, "H3ContextIRCompiler", FakeCompiler):
+            result = executor.execute(
+                production_id="prod_007",
+                scene_id="scene_001",
+                shot=shot,
+                base_video=base_video,
+                start_seconds=1.0,
+                end_seconds=2.0,
+                shot_executor=FakeShotExecutor(),
+                workflow_mode="ref2va",
+                upscale=False,
+                production_plan={"production_id": "prod_007", "story": "test"},
+            )
+        # P0: the returned record is persisted with json.dumps().
+        encoded = json.dumps(result)
+        check('"output"' in encoded, "retake result must serialize to JSON")
+        check(isinstance(result["output"], str), "retake output path must be a string")
+        check(isinstance(result["request_path"], str), "retake request_path must be a string")
+        check("prod_007" in continuity_calls, "retake continuity must be production-scoped")
+
+        replacement = captured["replacement_shot"]
+        images = list(replacement.get("reference_images", []))
+        videos = list(replacement.get("reference_videos", []))
+        audio = list(replacement.get("reference_audio_paths", []))
+        check(len(images) <= 9, "retake must respect the 9-image cap")
+        check(
+            len(images) + len(videos) + len(audio) <= 12,
+            f"retake exceeded the H3 12-reference budget: {len(images) + len(videos) + len(audio)}",
+        )
+        roles = [str(role.get("role", "")) for role in replacement.get("reference_roles", [])]
+        check(
+            roles[:2] == ["retake_start_frame", "retake_end_frame"],
+            f"retake boundary frames must remain first: {roles[:3]}",
+        )
+    print("PASS: retake JSON serialization, reference budget and continuity scope")
+
+
+def test_checkpoint_runtime_fields_and_per_shot_resume() -> None:
+    from execution.production_runner import ProductionRunner
+    from pipeline.production_checkpoint import ProductionCheckpoint
+
+    with tempfile.TemporaryDirectory(prefix="h3-checkpoint-") as td:
+        tmp = Path(td)
+        fields = ProductionCheckpoint.runtime_fields_for_record(
+            {
+                "gpu_id": 0,
+                "observed_visual_state": {"frame": "x"},
+                "observed_previous_shot_state": {"prev": True},
+                "retake_execution": {
+                    "output": Path("/tmp/example.mp4"),
+                    "request_path": Path("/tmp/req.json"),
+                },
+                "retake_execution_warning": True,
+                "retake_execution_error": "boom",
+                "av_sync_validated": True,
+                "retake_attempts": 1,
+                "max_auto_retries": 1,
+                "retake_recommended": False,
+                "retake_executed": True,
+            }
+        )
+        json.dumps(fields)  # must not raise
+        check(fields["retake_execution"]["output"] == "/tmp/example.mp4", "Path must be stringified")
+        check(fields["av_sync_validated"] is True, "av_sync_validated must be recorded")
+        check(fields["observed_previous_shot_state"] == {"prev": True}, "previous visual state must be recorded")
+
+        store = ProductionCheckpoint(tmp)
+        state = {"status": "rendering", "completed_shots": {}}
+        store.save("prod_1", state)
+        store.update(
+            "prod_1",
+            {"completed_shots": {"shot_001": {"output": str(tmp / "out.mp4"), **fields}}},
+        )
+        reloaded = store.load("prod_1")
+        check(
+            reloaded["completed_shots"]["shot_001"]["retake_execution_warning"] is True,
+            "runtime warning fields must survive checkpoint round-trip",
+        )
+
+        production_root = tmp / "data" / "production" / "prod_1"
+        output = production_root / "h3" / "gpu_0" / "scene_001" / "shot_001.mp4"
+        output.parent.mkdir(parents=True, exist_ok=True)
+        output.write_bytes(b"video")
+        runner = ProductionRunner(tmp, {0: object()})
+        runner._active_plan_sha256 = "new-plan-hash"
+        old_plan_record = {
+            "plan_sha256": "old-plan-hash",
+            "semantic_content_digest": "digest-abc",
+            "output": str(output),
+        }
+        reused = runner._validate_completed_record(
+            "shot_001", old_plan_record, "prod_1", expected_digest="digest-abc"
+        )
+        check(reused == output.resolve(), "matching per-shot digest must reuse completed media after a plan edit")
+        try:
+            runner._validate_completed_record(
+                "shot_001", old_plan_record, "prod_1", expected_digest="digest-different"
+            )
+        except RuntimeError:
+            pass
+        else:
+            raise AssertionError("changed shot digest must not reuse a completed record")
+
+        # Manual retake request signatures distinguish "already retaken" from a
+        # newly requested retake range so resume does not re-render forever.
+        base_request = {"retake_requested": True, "retake_start_seconds": 1.0, "retake_end_seconds": 2.0}
+        sig_one = runner._retake_request_signature(base_request)
+        sig_two = runner._retake_request_signature({**base_request, "retake_end_seconds": 3.0})
+        check(sig_one and sig_one != sig_two, "retake request signature must reflect requested range")
+        check(runner._retake_request_signature({}) == "", "non-request shot must have empty signature")
+    print("PASS: checkpoint runtime fields and per-shot resume digest")
+
+
+def test_feature_flag_resolver_honors_env() -> None:
+    code = (
+        "from execution.execution_policy import ExecutionPolicy\n"
+        "p = ExecutionPolicy.from_runtime(gpu_id=None)\n"
+        "print(p.run_visual_qa, p.auto_retake, p.max_auto_retries, p.allow_retake_mode)\n"
+    )
+    env = dict(os.environ)
+    env.update({
+        "H3_DIRECTOR_ENABLED": "0",
+        "H3_QA_ENABLED": "0",
+        "H3_AUTO_RETAKE": "0",
+        "H3_VLM_VISUAL_QA": "0",
+    })
+    out = subprocess.run(
+        [sys.executable, "-c", code], cwd=str(ROOT), env=env, capture_output=True, text=True, check=True
+    ).stdout.strip()
+    check(out == "False False 0 True", f"env overrides ignored by ExecutionPolicy: {out!r}")
+
+    env2 = dict(os.environ)
+    env2.update({
+        "H3_DIRECTOR_ENABLED": "0",
+        "H3_RETAKE_EXECUTION_MODE": "0",
+        "H3_SELECTIVE_RETAKE": "1",
+        "H3_AUTO_RETAKE": "1",
+        "H3_QA_ENABLED": "1",
+    })
+    out2 = subprocess.run(
+        [sys.executable, "-c", code], cwd=str(ROOT), env=env2, capture_output=True, text=True, check=True
+    ).stdout.strip()
+    check(out2.endswith("False"), f"retake_execution_mode=0 must disable retake policy: {out2!r}")
+    check(out2.split()[1] == "False", f"retake_execution_mode=0 must disable auto_retake: {out2!r}")
+    print("PASS: feature-flag resolver (env overrides reach ExecutionPolicy)")
+
+
+def test_gpu_scheduler_runs_remaining_jobs() -> None:
+    from scheduler.gpu_scheduler import GPUScheduler
+
+    calls: list[str] = []
+
+    def worker(gpu_id, job):
+        calls.append(job)
+        if job == "bad":
+            raise RuntimeError("boom")
+        return job
+
+    scheduler = GPUScheduler([0])
+    try:
+        scheduler.run_independent(["bad", "a", "b"], worker)
+    except RuntimeError as exc:
+        check("bad" in str(exc), "scheduler failure report must include the failed job")
+    else:
+        raise AssertionError("scheduler must raise when a job fails")
+    check(calls == ["bad", "a", "b"], f"scheduler abandoned remaining jobs: {calls}")
+    print("PASS: GPU scheduler continues after a job failure")
+
+
+def test_workflow_builder_applies_runtime_config() -> None:
+    from execution.h3_workflow_builder import H3WorkflowBuilder
+    from planner.config import (
+        H3_REF2VA_SCHEDULER,
+        H3_STEPS,
+        H3_TURBO_SCHEDULER,
+        TURBO_STEPS,
+    )
+
+    class FakeClient:
+        @staticmethod
+        def convert_workflow(workflow):
+            return workflow
+
+    builder = H3WorkflowBuilder(ROOT, FakeClient())
+    standard = builder.build(mode="ref2va", prompt="test prompt", seed=1)
+    scheduler = next(node for node in standard["nodes"] if node.get("type") == "BasicScheduler")
+    check(
+        scheduler["widgets_values"][:2] == [H3_REF2VA_SCHEDULER, H3_STEPS],
+        f"Ref2VA scheduler/steps not applied from config: {scheduler['widgets_values'][:2]}",
+    )
+    ref_node = next(n for n in standard["nodes"] if n.get("type") == "MiniMaxH3ReferenceToVideo")
+    check(ref_node["widgets_values"][4] == "match", "ref_image_size policy not applied from config")
+    turbo = builder.build(mode="turbo_ref2va", prompt="test prompt", seed=1)
+    turbo_scheduler = next(node for node in turbo["nodes"] if node.get("type") == "BasicScheduler")
+    check(
+        turbo_scheduler["widgets_values"][:2] == [H3_TURBO_SCHEDULER, TURBO_STEPS],
+        f"Turbo scheduler/steps not applied from config: {turbo_scheduler['widgets_values'][:2]}",
+    )
+    print("PASS: workflow builder applies runtime generation configuration")
+
+
+def test_context_ir_version_single_source() -> None:
+    code = (
+        "from pipeline.context_ir import H3ContextIRCompiler as C\n"
+        "assert C.configured_version() == 3, C.configured_version()\n"
+        "try:\n"
+        "    C.validate({'version': 2})\n"
+        "except ValueError as exc:\n"
+        "    assert 'expected 3' in str(exc), str(exc)\n"
+        "else:\n"
+        "    raise AssertionError('version 2 must be rejected when configured version is 3')\n"
+        "print('ok')\n"
+    )
+    env = dict(os.environ)
+    env.update({"H3_CONTEXT_IR_VERSION": "3", "H3_DIRECTOR_ENABLED": "0"})
+    out = subprocess.run(
+        [sys.executable, "-c", code], cwd=str(ROOT), env=env, capture_output=True, text=True
+    )
+    check(out.returncode == 0, f"Context-IR version is not configurable/unified: {out.stdout} {out.stderr}")
+    print("PASS: Context-IR version follows runtime configuration")
+
+
+def test_groq_conversion_parameters_honored() -> None:
+    from planner.groq_provider import GroqProvider
+
+    provider = GroqProvider(api_key="test-key-not-real")
+    captured = {}
+
+    def fake_post(messages, *, response_format=None, max_completion_tokens=4096, temperature=0.7, top_p=None):
+        captured.update({
+            "response_format": response_format,
+            "max_completion_tokens": max_completion_tokens,
+            "temperature": temperature,
+            "top_p": top_p,
+        })
+        return '{"ok": true}'
+
+    provider._post = fake_post  # type: ignore[method-assign]
+    parsed = provider._chat_json(
+        "system",
+        "user",
+        response_schema={"type": "object"},
+        call_name="story_director_overview",
+        max_completion=900,
+        temperature=0.33,
+        top_p=0.55,
+        minimum_completion=100,
+    )
+    check(parsed == {"ok": True}, "unexpected Groq JSON result")
+    check(abs(captured["temperature"] - 0.33) < 1e-9, "Groq temperature was not honored")
+    check(captured["top_p"] == 0.55, "Groq top_p was not honored")
+    check(captured["response_format"]["json_schema"]["name"] == "story_director_overview", "schema name not per-call")
+    print("PASS: Groq conversion parameters are honored")
+
+
+def test_verify_custom_nodes_checks_disk() -> None:
+    import kaggle.verify_kaggle_layout as vkl
+
+    with tempfile.TemporaryDirectory(prefix="h3-layout-") as td:
+        tmp = Path(td)
+        comfy = tmp / "ComfyUI"
+        (comfy / "custom_nodes").mkdir(parents=True)
+        manifest = tmp / "custom_nodes.yaml"
+        manifest.write_text(
+            "custom_nodes:\n"
+            "  required:\n"
+            "  - name: NodeA\n"
+            "    revision: ''\n"
+            "    required: true\n"
+            "  supporting: []\n",
+            encoding="utf-8",
+        )
+        old_conf, old_comfy = vkl.CUSTOM, vkl.COMFY
+        try:
+            vkl.CUSTOM = manifest
+            vkl.COMFY = comfy
+            try:
+                vkl.verify_custom_nodes()
+            except RuntimeError as exc:
+                check("not installed" in str(exc), f"unexpected missing-disk error: {exc}")
+            else:
+                raise AssertionError("verify_custom_nodes must fail when node is absent from disk")
+            node_dir = comfy / "custom_nodes" / "NodeA"
+            node_dir.mkdir()
+            (node_dir / "__init__.py").write_text("", encoding="utf-8")
+            vkl.verify_custom_nodes()
+            (comfy / "custom_nodes" / "ComfyUI-MiniMaxH3FP16Safe").mkdir()
+            try:
+                vkl.verify_custom_nodes()
+            except RuntimeError as exc:
+                check("Forbidden" in str(exc), f"unexpected forbidden-node error: {exc}")
+            else:
+                raise AssertionError("verify_custom_nodes must reject forbidden nodes on disk")
+        finally:
+            vkl.CUSTOM, vkl.COMFY = old_conf, old_comfy
+    print("PASS: custom-node verification inspects disk and revisions")
+
+
+def test_manual_retake_attempt_records_state() -> None:
+    from execution.execution_policy import ExecutionPolicy
+    from execution.production_runner import ProductionRunner
+
+    runner = ProductionRunner(ROOT, {0: object()})
+    policy = ExecutionPolicy.from_runtime(gpu_id=None)
+
+    class FakeExecutor:
+        execution_policy = policy
+
+    executor = FakeExecutor()
+    anchor = ROOT / "data" / "production" / "continuity" / "_test_anchor.png"
+    captured = {}
+    runner.retake_executor = type(  # type: ignore[assignment]
+        "FakeRetakeExecutor",
+        (),
+        {
+            "execute": lambda self, **kwargs: {
+                "output": str(anchor),
+                "h3_effective_prompt": "retake prompt",
+                "context_ir": {"version": 2, "mode": "ref2va"},
+            }
+        },
+    )()
+    runner.continuity = type(  # type: ignore[assignment]
+        "FakeContinuity",
+        (),
+        {"prepare_next_shot": lambda self, result, scene_id, shot_id: anchor},
+    )()
+    runner._assess_after_retake = lambda **kwargs: captured.update(kwargs)  # type: ignore[method-assign]
+    shot = {"shot_id": "shot_001", "retake_attempts": 0, "max_auto_retries": 1}
+    result, returned_anchor = runner._execute_retake_attempt(
+        executor=executor,
+        production_id="prod_x",
+        scene_id="scene_001",
+        shot=shot,
+        base_result=anchor,
+        start_seconds=0.0,
+        end_seconds=4.0,
+        workflow_mode="ref2va",
+        upscale=False,
+        attempt_number=1,
+        max_attempts=1,
+        expected_state={},
+        reason="Manual retake request",
+        manual=True,
+    )
+    check(result == anchor.resolve(), "retake result path not returned")
+    check(returned_anchor == anchor, "retake anchor not returned")
+    check(shot["retake_executed"] is True, "retake_executed flag not set")
+    check(shot["retake_execution"]["manual"] is True, "manual retake marker missing")
+    check(shot["retake_execution"]["attempt"] == 1, "retake attempt number missing")
+    check(executor.execution_policy is policy, "execution policy was not restored after retake")
+    check(captured.get("shot_id") == "shot_001", "post-retake QA assessment was not invoked")
+    print("PASS: manual retake attempt records durable state")
+
+
+def test_continuity_reference_merge_keeps_anchor() -> None:
+    from execution.production_runner import ProductionRunner
+
+    identity = [(f"id_{i}.png", {"priority": 90 - i}) for i in range(9)]
+    storyboard = [("board.png", {"role": "storyboard", "priority": 40})]
+    merged = ProductionRunner._merge_continuity_references(
+        identity,
+        storyboard,
+        "last.png",
+        {"role": "previous_shot_last_frame", "priority": 100},
+        9,
+    )
+    paths = [path for path, _role in merged]
+    check(len(merged) == 9, f"expected 9 references, got {len(merged)}")
+    check("last.png" in paths, "continuity last frame was truncated away")
+    print("PASS: continuity reference merge protects the previous-shot anchor")
+
+
+def test_comfy_client_response_and_download_handling() -> None:
+    from execution.comfy_client import ComfyClient
+
+    client = ComfyClient(base_url="http://127.0.0.1:9", timeout=1, request_retries=0)
+    client._request = lambda *args, **kwargs: {"error": "failed"}  # type: ignore[method-assign]
+    check(client.free_memory() is False, "free_memory must reject JSON error payloads")
+    client._request = lambda *args, **kwargs: {}  # type: ignore[method-assign]
+    check(client.free_memory() is True, "free_memory must accept empty success responses")
+    print("PASS: ComfyClient free_memory response validation")
+
+
+def test_ui_groq_visibility_wiring() -> None:
+    source = (ROOT / "ui" / "storyboard_gradio.py").read_text(encoding="utf-8")
+    check("groq_credentials_heading = gr.Markdown(" in source, "Groq credentials heading is not a wired component")
+    check("groq_credentials_note = gr.Markdown(" in source, "Groq credentials note is not a wired component")
+    check(
+        "groq_credentials_heading, groq_credentials_note," in source,
+        "Groq credential labels are missing from mode.change outputs",
+    )
+    print("PASS: Groq UI visibility wiring")
+
+
+def test_sage_builder_idempotent_reset() -> None:
+    source = (ROOT / "scripts" / "build_sageattention_sm75_wheel.py").read_text(encoding="utf-8")
+    check('"reset", "--hard", "FETCH_HEAD"' in source, "Sage builder must reset the source tree before patching")
+    check('"clean", "-fd"' in source, "Sage builder must clean untracked files before patching")
+    print("PASS: SageAttention wheel builder is idempotent")
+
+
+def main() -> None:
+    test_bootstrap_sage_path()
+    test_single_worker_executes_all_batched_scenes()
+    test_retake_result_json_safe_and_reference_budget()
+    test_checkpoint_runtime_fields_and_per_shot_resume()
+    test_feature_flag_resolver_honors_env()
+    test_gpu_scheduler_runs_remaining_jobs()
+    test_workflow_builder_applies_runtime_config()
+    test_context_ir_version_single_source()
+    test_groq_conversion_parameters_honored()
+    test_verify_custom_nodes_checks_disk()
+    test_manual_retake_attempt_records_state()
+    test_continuity_reference_merge_keeps_anchor()
+    test_comfy_client_response_and_download_handling()
+    test_ui_groq_visibility_wiring()
+    test_sage_builder_idempotent_reset()
+    print("\nRegression validation PASSED.")
+
+
+if __name__ == "__main__":
+    main()

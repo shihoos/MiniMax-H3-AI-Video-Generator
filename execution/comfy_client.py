@@ -263,7 +263,10 @@ class ComfyClient:
             retry=True,
             timeout=30,
         )
-        return result is None or result == b"" or isinstance(result, (dict, list))
+        if isinstance(result, dict):
+            # Explicit error payloads in a 200 response are failures.
+            return not any(key in result for key in ("error", "errors")) and not bool(result.get("failed"))
+        return result is None or result == b"" or isinstance(result, list)
 
     def free_and_wait(self, *, unload_models: bool = True, free_memory: bool = True) -> bool:
         ok = self.free_memory(unload_models=unload_models, free_memory=free_memory)
@@ -617,7 +620,9 @@ class ComfyClient:
         query = urlencode({"filename": filename, "subfolder": subfolder, "type": file_type})
         destination = Path(destination if destination is not None else filename).resolve()
         destination.parent.mkdir(parents=True, exist_ok=True)
-        temp_path = destination.with_name(f".{destination.name}.{os.getpid()}.download")
+        temp_path = destination.with_name(
+            f".{destination.name}.{os.getpid()}.{uuid.uuid4().hex}.download"
+        )
         attempts = self.request_retries + 1
         last_error = None
 
@@ -649,7 +654,11 @@ class ComfyClient:
                         raise last_error from error
                 except (URLError, TimeoutError, OSError, RuntimeError) as error:
                     last_error = error
-                    if attempt >= attempts - 1:
+                    permanent_response_error = isinstance(error, RuntimeError) and (
+                        "/view returned JSON" in str(error)
+                        or "/view returned an empty file" in str(error)
+                    )
+                    if permanent_response_error or attempt >= attempts - 1:
                         raise RuntimeError(f"ComfyUI download failed for {filename}: {error}") from error
                 delay = min(2 ** attempt, 10)
                 LOGGER.warning(

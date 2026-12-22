@@ -9,10 +9,16 @@ import tempfile
 from pathlib import Path
 from typing import Any
 
-from pipeline.vram_profile import resolve_vram_profile
+from pipeline.vram_profile import resolve_vram_profile, vram_config_from_runtime
 from planner.config import (
     RUNTIME, DIRECTOR_MODEL_CONFIG, DIRECTOR_MODEL_PATH, GROQ_MODEL,
     DIRECTOR_VLLM_ENV_DIR, groq_public_config, vlm_public_config,
+    H3_AUTO_RETAKE, H3_CONTEXT_IR_REQUIRED, H3_CONTEXT_IR_VERSION,
+    H3_DIAGNOSTIC_EXECUTION_MODE, H3_LIVE_PREVIEW,
+    H3_MAX_AUTO_RETAKES_PER_SHOT, H3_PREVIEW_EXECUTION_MODE,
+    H3_QA_ENABLED, H3_RETAKE_EXECUTION_MODE, H3_SELECTIVE_RETAKE,
+    H3_VLM_ENABLED, H3_VLM_QA_REQUIRED, H3_VLM_REFERENCE_ANALYSIS,
+    H3_VLM_VISUAL_QA,
 )
 
 
@@ -102,7 +108,6 @@ class RuntimeDiagnostics:
             return f"unavailable: {exc}"
 
     def collect(self, *, comfy_url: str | None = None) -> dict[str, Any]:
-        runtime_vram = dict(RUNTIME.get("runtime", {}).get("vram", {}) or {})
         gpu_id = None
         try:
             import torch
@@ -110,44 +115,55 @@ class RuntimeDiagnostics:
                 gpu_id = torch.cuda.current_device()
         except Exception:
             gpu_id = None
-        profile = resolve_vram_profile(runtime_vram, gpu_id=gpu_id)
-        features = dict(RUNTIME.get("features", {}) or {})
+        profile = resolve_vram_profile(vram_config_from_runtime(RUNTIME), gpu_id=gpu_id)
         vlm_settings_public = vlm_public_config()
+        reference_analysis_wired = False
         report: dict[str, Any] = {
             "python": platform.python_version(),
             "features": {
-                "live_preview": bool(features.get("live_preview", True)),
-                "qa_enabled": bool(features.get("qa_enabled", True)),
-                "vlm_enabled": bool(features.get("vlm_enabled", True)),
-                "vlm_qa_required": bool(features.get("vlm_qa_required", False)),
-                "vlm_reference_analysis": bool(features.get("vlm_reference_analysis", True)),
-                "vlm_visual_qa": bool(features.get("vlm_visual_qa", True)),
-                "selective_retake": bool(features.get("selective_retake", True)),
-                "auto_retake": bool(features.get("auto_retake", True)),
-                "max_auto_retakes_per_shot": int(features.get("max_auto_retakes_per_shot", 1) or 0),
-                "context_ir_version": int(features.get("context_ir_version", 2) or 0),
-                "preview_execution_mode": bool(features.get("preview_execution_mode", True)),
-                "diagnostic_execution_mode": bool(features.get("diagnostic_execution_mode", True)),
-                "retake_execution_mode": bool(features.get("retake_execution_mode", True)),
-                "context_ir_required": bool(features.get("context_ir_required", True)),
+                "live_preview": bool(H3_LIVE_PREVIEW),
+                "qa_enabled": bool(H3_QA_ENABLED),
+                "vlm_enabled": bool(H3_VLM_ENABLED),
+                "vlm_qa_required": bool(H3_VLM_QA_REQUIRED),
+                "vlm_reference_analysis": bool(H3_VLM_REFERENCE_ANALYSIS),
+                "vlm_visual_qa": bool(H3_VLM_VISUAL_QA),
+                "selective_retake": bool(H3_SELECTIVE_RETAKE),
+                "auto_retake": bool(H3_AUTO_RETAKE),
+                "max_auto_retakes_per_shot": int(H3_MAX_AUTO_RETAKES_PER_SHOT),
+                "context_ir_version": int(H3_CONTEXT_IR_VERSION),
+                "preview_execution_mode": bool(H3_PREVIEW_EXECUTION_MODE),
+                "diagnostic_execution_mode": bool(H3_DIAGNOSTIC_EXECUTION_MODE),
+                "retake_execution_mode": bool(H3_RETAKE_EXECUTION_MODE),
+                "context_ir_required": bool(H3_CONTEXT_IR_REQUIRED),
             },
             "vlm_configuration": {
                 **vlm_settings_public,
-                "reference_analysis_enabled": bool(features.get("vlm_reference_analysis", True)),
-                "visual_qa_enabled": bool(features.get("vlm_visual_qa", True)),
-                "qa_required": bool(features.get("vlm_qa_required", False)),
+                "reference_analysis_enabled": bool(reference_analysis_wired),
+                "reference_analysis_requested": bool(H3_VLM_REFERENCE_ANALYSIS),
+                "reference_analysis_status": (
+                    "active" if reference_analysis_wired
+                    else ("unavailable" if not vlm_settings_public.get("available") else "not_implemented")
+                ),
+                "visual_qa_enabled": bool(H3_VLM_VISUAL_QA and H3_QA_ENABLED and H3_VLM_ENABLED),
+                "qa_required": bool(H3_VLM_QA_REQUIRED),
                 "qa_policy": (
-                    "required" if bool(features.get("vlm_qa_required", False))
+                    "required" if bool(H3_VLM_QA_REQUIRED)
                     else "optional_technical_only"
                 ),
                 "semantic_implementation_required": bool(
-                    features.get("vlm_qa_required", False)
-                    and features.get("qa_enabled", True)
-                    and features.get("vlm_visual_qa", True)
+                    H3_VLM_QA_REQUIRED
+                    and H3_QA_ENABLED
+                    and H3_VLM_VISUAL_QA
+                    and H3_VLM_ENABLED
                 ),
                 "effective_mode": (
-                    "full_semantic_vlm" if vlm_settings_public.get("available")
-                    else ("unavailable_required_fails_preflight" if features.get("vlm_qa_required", False)
+                    "full_semantic_vlm" if (
+                        vlm_settings_public.get("available")
+                        and H3_VLM_ENABLED
+                        and H3_QA_ENABLED
+                        and H3_VLM_VISUAL_QA
+                    )
+                    else ("unavailable_required_fails_preflight" if H3_VLM_QA_REQUIRED
                           else "technical_only_optional_policy")
                 ),
             },

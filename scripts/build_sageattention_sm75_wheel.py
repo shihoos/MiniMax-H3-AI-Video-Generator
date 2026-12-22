@@ -685,7 +685,12 @@ def main() -> None:
         run("git", "init", source_dir)
         run("git", "-C", source_dir, "remote", "add", "origin", repository)
     run("git", "-C", source_dir, "fetch", "--depth=1", "origin", revision)
-    run("git", "-C", source_dir, "checkout", "--detach", "FETCH_HEAD")
+    run("git", "-C", source_dir, "checkout", "--detach", "--force", "FETCH_HEAD")
+    # The patching steps below mutate tracked sources. Reset + clean the tree
+    # first so re-running the builder is idempotent instead of failing on an
+    # already-patched header.
+    run("git", "-C", source_dir, "reset", "--hard", "FETCH_HEAD")
+    run("git", "-C", source_dir, "clean", "-fd")
     actual_revision = subprocess.check_output(["git", "-C", str(source_dir), "rev-parse", "HEAD"], text=True).strip()
     if actual_revision != revision:
         raise RuntimeError(f"SageAttention revision mismatch: expected={revision}, observed={actual_revision}.")
