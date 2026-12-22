@@ -3857,9 +3857,9 @@ def main():
         _timed_call("apply_embedded_h3_runtime_overlay", apply_embedded_h3_runtime_overlay)
         _timed_call("patch_h3_embedding_memory_compatibility", patch_h3_embedding_memory_compatibility, runtime)
 
-        if sage_reusable:
-            _BOOTSTRAP_PHASES.append({"phase": "reuse_sageattention_sm75_build", "seconds": 0.0, "status": "reused"})
-        elif sage_future is not None:
+        # A warm, verified build has no background future. When a rebuild was
+        # submitted, wait for it to finish before runtime verification proceeds.
+        if sage_future is not None:
             sage_future.result()
         if sage_executor is not None:
             sage_executor.shutdown(wait=True)
