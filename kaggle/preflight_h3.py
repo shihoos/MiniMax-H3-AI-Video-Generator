@@ -251,6 +251,7 @@ def check_director() -> None:
     model = find_director_model()
     print("DIRECTOR MODEL:", model)
     runtime = load_yaml(RUNTIME_MANIFEST)
+    model_paths = load_yaml(MODEL_MANIFEST)
     director = runtime.get("director", {}) or {}
     version = str(director.get("vllm_version", "") or "").strip()
     if not re.fullmatch(r"\d+\.\d+\.\d+", version):
@@ -263,13 +264,15 @@ def check_director() -> None:
         )
     transformers_version = _exact_requirement_pin("transformers")
     tokenizers_version = _exact_requirement_pin("tokenizers")
-    env_dir_value = str(director.get("vllm_env_dir", "") or "").strip()
-    env_dir_value = os.getenv("H3_DIRECTOR_VLLM_ENV_DIR", "").strip() or env_dir_value
+    runtime_paths = dict(model_paths.get("runtime_paths", {}) or {})
+    env_dir_value = str(runtime_paths.get("director_vllm_env_dir", "") or "").strip()
     if not version:
         raise RuntimeError("runtime_versions.yaml director.vllm_version is required.")
     if not env_dir_value:
-        raise RuntimeError("runtime_versions.yaml director.vllm_env_dir is required.")
+        raise RuntimeError("model_paths.yaml runtime_paths.director_vllm_env_dir is required.")
     env_dir = Path(env_dir_value).expanduser()
+    if not env_dir.is_absolute():
+        raise RuntimeError("model_paths.yaml runtime_paths.director_vllm_env_dir must be absolute.")
     venv_python = env_dir / "bin" / "python"
     pyvenv_cfg = env_dir / "pyvenv.cfg"
     if not version or not venv_python.is_file() or not pyvenv_cfg.is_file():

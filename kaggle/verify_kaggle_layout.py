@@ -13,10 +13,12 @@ ROOT = Path(__file__).resolve().parents[1]
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 RUNTIME = ROOT / "configs" / "runtime_versions.yaml"
+MODEL_PATHS = ROOT / "configs" / "model_paths.yaml"
 _RUNTIME_DATA = yaml.safe_load(RUNTIME.read_text(encoding="utf-8")) or {}
-_STORAGE_DATA = dict(_RUNTIME_DATA.get("storage", {}) or {})
+_MODEL_PATHS_DATA = yaml.safe_load(MODEL_PATHS.read_text(encoding="utf-8")) or {}
+_RUNTIME_PATHS_DATA = dict(_MODEL_PATHS_DATA.get("runtime_paths", {}) or {})
 COMFY = Path(
-    _STORAGE_DATA.get("runtime_cache_root", "/kaggle/working/.h3_runtime")
+    _RUNTIME_PATHS_DATA.get("runtime_cache_root", "")
 ).expanduser() / "ComfyUI"
 sys.path.insert(0, str(ROOT / "scripts"))
 import validate_runtime_contract as _vrc  # noqa: E402  (shared manifest checks)
@@ -254,20 +256,28 @@ def verify_director_runtime_source() -> None:
 
 
 def verify_sage_attention_patch_recipe() -> None:
-    """Verify the inline SageAttention SM75 source-replacement recipe and live result."""
+    """Verify the one-time builder owns SageAttention patches and bootstrap only installs its wheel."""
     source = BOOTSTRAP.read_text(encoding="utf-8")
+    builder_path = ROOT / "scripts" / "build_sageattention_sm75_wheel.py"
+    builder_source = builder_path.read_text(encoding="utf-8")
     try:
         ast.parse(source, filename=str(BOOTSTRAP))
+        ast.parse(builder_source, filename=str(builder_path))
     except SyntaxError as exc:
         fail(
-            f"kaggle/bootstrap.py has invalid Python syntax: "
+            f"SageAttention bootstrap/builder source has invalid Python syntax: "
             f"line={exc.lineno}, offset={exc.offset}, error={exc.msg}"
         )
         return
 
-    for forbidden in ("SAGE_SM75_PATCH", "git apply --check", "patch_sha256"):
+    for forbidden in (
+        "_apply_sage_sm75_source_corrections",
+        "_patch_sage_cxx_standard",
+        "git apply --check",
+        "patch_sha256",
+    ):
         if forbidden in source:
-            fail(f"Bootstrap contains retired SageAttention patch machinery: {forbidden}")
+            fail(f"Normal bootstrap contains one-time SageAttention build machinery: {forbidden}")
 
     required_recipe = (
         '_apply_sage_sm75_source_corrections',
@@ -287,10 +297,10 @@ def verify_sage_attention_patch_recipe() -> None:
         'source.count(old)',
         'if count != 1:',
     )
-    missing = [needle for needle in required_recipe if needle not in source]
+    missing = [needle for needle in required_recipe if needle not in builder_source]
     if missing:
         fail(
-            "Bootstrap SageAttention source-replacement recipe is incomplete:\n"
+            "scripts/build_sageattention_sm75_wheel.py SageAttention source-replacement recipe is incomplete:\n"
             + "\n".join(missing)
         )
 
@@ -298,10 +308,20 @@ def verify_sage_attention_patch_recipe() -> None:
     sage = runtime.get("sage_attention") or {}
     if "patch_sha256" in sage:
         fail("runtime_versions.yaml contains the retired sage_attention.patch_sha256 field")
-    directory = str(sage.get("directory", "") or "").strip()
+    if "wheel_dir" in sage:
+        fail("runtime_versions.yaml must not contain the SageAttention wheel mount path; move it to model_paths.yaml")
+    wheel_asset = dict((_MODEL_PATHS_DATA.get("runtime_assets", {}) or {}).get("sageattention_sm75_wheel", {}) or {})
+    directory = str(wheel_asset.get("install_directory", "") or "").strip()
     if not directory:
-        fail("runtime_versions.yaml sage_attention.directory is required")
+        fail("model_paths.yaml runtime_assets.sageattention_sm75_wheel.install_directory is required")
         return
+    wheel_path = str(wheel_asset.get("path", "") or "").strip()
+    if not wheel_path or not Path(wheel_path).is_absolute():
+        fail("model_paths.yaml runtime_assets.sageattention_sm75_wheel.path must be an absolute path")
+    if wheel_asset.get("wheel_glob") != "sageattention-*.whl":
+        fail("model_paths.yaml SageAttention wheel_glob must be sageattention-*.whl")
+    if wheel_asset.get("checksum_suffix") != ".sha256":
+        fail("model_paths.yaml SageAttention checksum_suffix must be .sha256")
 
     sage_kernel = (
         COMFY
@@ -336,7 +356,7 @@ def verify_sage_attention_patch_recipe() -> None:
     if "constexpr int WARP_K_SM75 = 16;" in sage_source:
         fail("Installed SageAttention SM75 source still contains WARP_K_SM75=16")
 
-    print("[PASS] SageAttention inline source-replacement recipe")
+    print("[PASS] SageAttention one-time builder recipe + centralized wheel path")
 
 def verify_h3_optimization_source() -> None:
     """Verify the project-owned H3-Optimizations patches before checking ComfyUI overlays."""

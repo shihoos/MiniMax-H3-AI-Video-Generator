@@ -25,13 +25,6 @@ except Exception:
         sys.path.insert(0, str(ROOT))
     from kaggle.env import load_project_env
 load_project_env(ROOT)
-_configured_input_root = os.getenv("H3_INPUT_ROOT", "").strip()
-if _configured_input_root:
-    KAGGLE_INPUT = Path(_configured_input_root).expanduser().resolve()
-elif Path("/kaggle/input").is_dir():
-    KAGGLE_INPUT = Path("/kaggle/input").resolve()
-else:
-    KAGGLE_INPUT = (ROOT / "input").resolve()
 MODEL_MANIFEST = (
     ROOT
     / "configs"
@@ -48,15 +41,25 @@ RUNTIME_MANIFEST = (
     / "runtime_versions.yaml"
 )
 
+# Path ownership is centralized in model_paths.yaml. runtime_versions.yaml is
+# intentionally limited to version pins and runtime behavior/settings.
+_BOOTSTRAP_MODEL_PATHS = yaml.safe_load(MODEL_MANIFEST.read_text(encoding="utf-8")) or {}
+_BOOTSTRAP_DATASET_ROOTS = dict(_BOOTSTRAP_MODEL_PATHS.get("dataset_roots", {}) or {})
+_BOOTSTRAP_RUNTIME_PATHS = dict(_BOOTSTRAP_MODEL_PATHS.get("runtime_paths", {}) or {})
+_BOOTSTRAP_SAGE_WHEEL_ASSET = dict(
+    (_BOOTSTRAP_MODEL_PATHS.get("runtime_assets", {}) or {}).get("sageattention_sm75_wheel", {}) or {}
+)
+_kaggle_input_value = str(_BOOTSTRAP_DATASET_ROOTS.get("kaggle_input", "") or "").strip()
+if not _kaggle_input_value or not Path(_kaggle_input_value).is_absolute():
+    raise RuntimeError("model_paths.yaml dataset_roots.kaggle_input must be an absolute path.")
+KAGGLE_INPUT = Path(_kaggle_input_value).expanduser().resolve()
+
 # Runtime artifacts must survive the notebook's common `rm -rf repo && git
-# clone` refresh pattern. Keep ComfyUI, custom nodes, vLLM environments and
-# compilation/pip caches in one persistent Kaggle working directory. A project
-# symlink preserves existing consumers that expect `<project>/ComfyUI`.
-_BOOTSTRAP_RUNTIME_CONFIG = yaml.safe_load(RUNTIME_MANIFEST.read_text(encoding="utf-8"))
-_BOOTSTRAP_STORAGE_CONFIG = dict((_BOOTSTRAP_RUNTIME_CONFIG or {}).get("storage", {}) or {})
-RUNTIME_CACHE_ROOT = Path(
-    str(_BOOTSTRAP_STORAGE_CONFIG.get("runtime_cache_root", "/kaggle/working/.h3_runtime"))
-).expanduser().resolve()
+# clone` refresh pattern. Paths are read only from model_paths.yaml.
+_runtime_cache_root_value = str(_BOOTSTRAP_RUNTIME_PATHS.get("runtime_cache_root", "") or "").strip()
+if not _runtime_cache_root_value or not Path(_runtime_cache_root_value).is_absolute():
+    raise RuntimeError("model_paths.yaml runtime_paths.runtime_cache_root must be an absolute path.")
+RUNTIME_CACHE_ROOT = Path(_runtime_cache_root_value).expanduser().resolve()
 COMFY_LINK = ROOT / "ComfyUI"
 COMFY = RUNTIME_CACHE_ROOT / "ComfyUI"
 CUSTOM = COMFY / "custom_nodes"
@@ -1353,10 +1356,12 @@ def install_director_runtime(
     expected_director_torch = f"{torch_version}+{cuda_tag}"
     transformers_version = _exact_requirement_pin("transformers")
     tokenizers_version = _exact_requirement_pin("tokenizers")
-    env_dir_value = str(director.get("vllm_env_dir", "") or "").strip()
+    env_dir_value = str(_BOOTSTRAP_RUNTIME_PATHS.get("director_vllm_env_dir", "") or "").strip()
     tensor_parallel_size = int(director.get("tensor_parallel_size", 0) or 0)
     if not env_dir_value:
-        raise RuntimeError("runtime_versions.yaml director.vllm_env_dir is required.")
+        raise RuntimeError("model_paths.yaml runtime_paths.director_vllm_env_dir is required.")
+    if not Path(env_dir_value).is_absolute():
+        raise RuntimeError("model_paths.yaml runtime_paths.director_vllm_env_dir must be absolute.")
     if tensor_parallel_size <= 0:
         raise RuntimeError("runtime_versions.yaml director.tensor_parallel_size must be positive.")
     env_dir = Path(env_dir_value).expanduser().resolve()
@@ -2692,20 +2697,24 @@ print('SageAttention SM75 runtime: PASS on both T4 GPUs')"""
 
 def _locate_sage_wheel(runtime: dict) -> tuple[Path, str]:
     """Find the single prebuilt SM75 wheel and verify its SHA-256 sidecar (no compilation happens in bootstrap)."""
-    cfg = dict(runtime.get("sage_attention", {}) or {})
-    wheel_dir_value = str(cfg.get("wheel_dir", "") or "").strip()
-    if not wheel_dir_value:
-        raise RuntimeError("runtime_versions.yaml sage_attention.wheel_dir is required.")
+    asset_cfg = _BOOTSTRAP_SAGE_WHEEL_ASSET
+    wheel_dir_value = str(asset_cfg.get("path", "") or "").strip()
+    wheel_pattern = str(asset_cfg.get("wheel_glob", "sageattention-*.whl") or "").strip()
+    checksum_suffix = str(asset_cfg.get("checksum_suffix", ".sha256") or "").strip()
+    if not wheel_dir_value or not Path(wheel_dir_value).is_absolute():
+        raise RuntimeError("model_paths.yaml runtime_assets.sageattention_sm75_wheel.path must be absolute.")
+    if not wheel_pattern or not checksum_suffix:
+        raise RuntimeError("model_paths.yaml SageAttention wheel_glob/checksum_suffix configuration is incomplete.")
     wheel_dir = Path(wheel_dir_value).expanduser()
-    wheels = sorted(wheel_dir.glob("sageattention-*.whl")) if wheel_dir.is_dir() else []
+    wheels = sorted(wheel_dir.glob(wheel_pattern)) if wheel_dir.is_dir() else []
     if len(wheels) != 1:
         raise FileNotFoundError(
             f"Expected exactly one prebuilt SageAttention wheel in {wheel_dir}; found {len(wheels)}. "
             "Build it once with scripts/build_sageattention_sm75_wheel.py and attach that output as the "
-            "Kaggle Dataset configured by sage_attention.wheel_dir."
+            "Kaggle Dataset configured by model_paths.yaml runtime_assets.sageattention_sm75_wheel.path."
         )
     wheel = wheels[0]
-    checksum_file = wheel.with_suffix(wheel.suffix + ".sha256")
+    checksum_file = wheel.with_suffix(wheel.suffix + checksum_suffix)
     if not checksum_file.is_file():
         raise FileNotFoundError(f"SageAttention wheel SHA-256 file is missing: {checksum_file}")
     expected_hash = checksum_file.read_text(encoding="utf-8").split()[0].strip().lower()
@@ -2720,9 +2729,14 @@ def install_sageattention_sm75(runtime: dict) -> None:
     """Install the prebuilt, pinned SM75 wheel. Compilation belongs in the one-time builder script."""
     cfg = dict(runtime.get("sage_attention", {}) or {})
     expected = str(cfg.get("version", "") or "").strip()
-    directory = str(cfg.get("directory", "") or "").strip()
-    if not all((expected, directory, str(cfg.get("wheel_dir", "") or "").strip())):
-        raise RuntimeError("runtime_versions.yaml sage_attention.version/directory/wheel_dir are required.")
+    directory = str(_BOOTSTRAP_SAGE_WHEEL_ASSET.get("install_directory", "") or "").strip()
+    if not all((expected, directory, str(_BOOTSTRAP_SAGE_WHEEL_ASSET.get("path", "") or "").strip())):
+        raise RuntimeError(
+            "runtime_versions.yaml sage_attention.version and model_paths.yaml "
+            "runtime_assets.sageattention_sm75_wheel.path/install_directory are required."
+        )
+    if Path(directory).name != directory or directory in {".", ".."}:
+        raise RuntimeError("model_paths.yaml SageAttention install_directory must be one safe directory name.")
     install_dir = CUSTOM / directory
     install_dir.mkdir(parents=True, exist_ok=True)
     if _sage_attention_probe(runtime, install_dir):
@@ -2828,7 +2842,7 @@ def main():
             print("[DIRECTOR] local Qwen disabled; Groq and JSON modes remain active.", flush=True)
 
         # Fail in seconds, not after ~9 minutes of installs, when the prebuilt Sage wheel is not attached.
-        sage_dir = CUSTOM / str((runtime.get("sage_attention", {}) or {}).get("directory", "") or "")
+        sage_dir = CUSTOM / str(_BOOTSTRAP_SAGE_WHEEL_ASSET.get("install_directory", "") or "")
         if not (sage_dir / "sageattention" / "__init__.py").is_file():
             wheel_path, _ = _locate_sage_wheel(runtime)
             print(f"[SAGE] prebuilt wheel verified up front: {wheel_path.name}", flush=True)
@@ -2840,7 +2854,7 @@ def main():
         _timed_call("verify_cuda_library_pins", verify_cuda_library_pins, runtime)
 
         director = dict(runtime.get("director", {}) or {})
-        director_env = Path(str(director.get("vllm_env_dir", ""))).expanduser()
+        director_env = Path(str(_BOOTSTRAP_RUNTIME_PATHS.get("director_vllm_env_dir", "") or "")).expanduser()
         director_future = None
         director_ready = bool(director_model and _probe_director_venv(runtime, director_env))
         if director_ready:
