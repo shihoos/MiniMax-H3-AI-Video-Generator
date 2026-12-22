@@ -201,8 +201,9 @@ data/production/*/runtime_diagnostics.json
 data/production/*/production_manifest.json
 !data/production/*/.gitkeep
 
-# Local Qwen/vLLM process ownership and inter-process locks
-.qwen_vllm_owner.json
-.qwen_vllm_owner.json.*.tmp
-.qwen_vllm_startup.lock
-.vllm_cache/
+# Local Qwen/vLLM runtime artifacts (repository root)
+/vllm_cache/
+/qwen3_vllm_server.log
+/qwen_vllm_owner.json
+/qwen_vllm_owner.json.*.tmp
+/.qwen_vllm_startup.lock
