@@ -83,7 +83,6 @@ def _h3_probe_host(host: str, port: int, timeout: float = 0.25) -> bool:
         return False
 
 
-
 def _chunked_file_sha256(path: Path, chunk_bytes: int = 32 * 1024 * 1024) -> str:
     """Compute a deterministic chunk-tree fingerprint without holding a model shard in memory."""
     path = Path(path)
@@ -101,10 +100,6 @@ def _chunked_file_sha256(path: Path, chunk_bytes: int = 32 * 1024 * 1024) -> str
             digest.update(chunk_hash)
             offset += len(chunk)
     return digest.hexdigest()
-
-
-
-
 
 
 class QwenDirectorError(RuntimeError):
@@ -650,24 +645,6 @@ class QwenDirectorRuntimeMixin:
         return model_name
 
     @staticmethod
-    def _character_extraction_json_schema() -> dict:
-        """Build the optional character-extraction schema from the canonical model."""
-        from planner.production_schema import ProductionCharacter, clean_provider_schema
-
-        character_schema = ProductionCharacter.json_schema_for_vllm()
-        return clean_provider_schema({
-            "type": "object",
-            "properties": {
-                "characters": {
-                    "type": "array",
-                    "items": character_schema,
-                }
-            },
-            "required": ["characters"],
-            "additionalProperties": False,
-        })
-
-    @staticmethod
     def _optional_directory_env(name: str) -> Path | None:
         value = os.getenv(name, "").strip()
         if not value:
@@ -794,98 +771,6 @@ class QwenDirectorRuntimeMixin:
             (f"error={error}" if error else ""),
             flush=True,
         )
-
-    @staticmethod
-    def _recovery_category(recovery_type: str) -> str:
-        name = str(recovery_type or "").strip().casefold()
-        if any(marker in name for marker in (
-            "warning", "failed", "rejected", "incomplete", "degraded", "error",
-        )):
-            return "recovery_warnings"
-        if any(marker in name for marker in (
-            "repair", "recovered_by_qwen", "qwen_recovery", "qwen_repair",
-        )):
-            return "qwen_repair_events"
-        return "deterministic_fallbacks"
-
-    def _record_recovery(
-        self,
-        recovery_type: str,
-        detail: str = "",
-    ) -> None:
-        category = self._recovery_category(recovery_type)
-        telemetry = self._qwen_telemetry
-        for key in ("deterministic_fallbacks", "qwen_repair_events", "recovery_warnings"):
-            telemetry.setdefault(key, 0)
-        telemetry[category] = int(telemetry.get(category, 0) or 0) + 1
-        # Legacy aggregate keeps its old key name but counts only deterministic fallbacks.
-        telemetry["deterministic_recoveries"] = int(telemetry.get("deterministic_fallbacks", 0) or 0)
-        events = telemetry.setdefault("recovery_events", [])
-        if not isinstance(events, list):
-            events = []
-            telemetry["recovery_events"] = events
-        events.append({
-            "category": category,
-            "type": str(recovery_type or "unknown")[:120],
-            "detail": str(detail or "")[:300],
-        })
-        if len(events) > 50:
-            del events[:-50]
-        print(
-            "[QWEN]",
-            "recovery",
-            f"category={category}",
-            f"type={recovery_type}",
-            (f"detail={str(detail)[:300]}" if detail else ""),
-            flush=True,
-        )
-
-    def _print_qwen_summary(self, label: str = "SUMMARY") -> None:
-        """Print a compact production-level Qwen accounting summary."""
-        calls = list(self._qwen_telemetry.get("calls", []) or [])
-        total_elapsed = float(
-            self._qwen_telemetry.get("total_elapsed_seconds", 0.0) or 0.0
-        )
-        prompt_tokens = int(
-            self._qwen_telemetry.get("prompt_tokens", 0) or 0
-        )
-        completion_tokens = int(
-            self._qwen_telemetry.get("completion_tokens", 0) or 0
-        )
-        retries = int(self._qwen_telemetry.get("retries", 0) or 0)
-        cache_hits = int(self._qwen_telemetry.get("cache_hits", 0) or 0)
-        deterministic_fallbacks = int(
-            self._qwen_telemetry.get("deterministic_fallbacks", 0) or 0
-        )
-        qwen_repair_events = int(
-            self._qwen_telemetry.get("qwen_repair_events", 0) or 0
-        )
-        recovery_warnings = int(
-            self._qwen_telemetry.get("recovery_warnings", 0) or 0
-        )
-
-        if label == "FINAL":
-            # One FINAL block per telemetry session; a second request with the
-            # same call count would only repeat identical numbers.
-            if self._qwen_telemetry.get("_final_printed_calls") == len(calls):
-                return
-            self._qwen_telemetry["_final_printed_calls"] = len(calls)
-
-        print(f"[QWEN] ==================== {label} ====================", flush=True)
-        print("[QWEN] calls=" + str(len(calls)), flush=True)
-        print("[QWEN] prompt_tokens=" + str(prompt_tokens), flush=True)
-        print("[QWEN] completion_tokens=" + str(completion_tokens), flush=True)
-        print("[QWEN] total_tokens=" + str(prompt_tokens + completion_tokens), flush=True)
-        print("[QWEN] total_elapsed=" + f"{total_elapsed:.2f}s", flush=True)
-        print("[QWEN] retries=" + str(retries), flush=True)
-        print("[QWEN] cache_hits=" + str(cache_hits), flush=True)
-        print("[QWEN] deterministic_fallbacks=" + str(deterministic_fallbacks), flush=True)
-        print("[QWEN] qwen_repair_events=" + str(qwen_repair_events), flush=True)
-        print("[QWEN] recovery_warnings=" + str(recovery_warnings), flush=True)
-        if calls:
-            names = ", ".join(str(item.get("call_name", "unknown")) for item in calls)
-            print("[QWEN] call_sequence=" + names, flush=True)
-        print("[QWEN] =====================================================", flush=True)
 
     def _trace_call(
         self,
@@ -2083,30 +1968,6 @@ class QwenDirectorRuntimeMixin:
         except Exception:
             pass
 
-    def _count_tokens(
-        self,
-        text: str,
-    ) -> int:
-        if self._vllm_session is None:
-            raise RuntimeError(
-                "Qwen director model is not loaded."
-            )
-
-        tokenizer = getattr(self, "_tokenizer", None)
-        if tokenizer is None:
-            raise RuntimeError(
-                "Qwen director tokenizer is not loaded."
-            )
-
-        return int(
-            len(
-                tokenizer.encode(
-                    text,
-                    add_special_tokens=True,
-                )
-            )
-        )
-
     def _available_output_tokens(
         self,
         system_prompt: str,
@@ -2551,9 +2412,6 @@ class QwenDirectorRuntimeMixin:
         if top_p is None:
             top_p = DIRECTOR_TOP_P
 
-        if call_name == "character_entity_extraction" and not response_schema:
-            response_schema = self._character_extraction_json_schema()
-
         if disable_thinking:
             user_prompt = user_prompt.rstrip() + NO_THINK_SUFFIX
 
@@ -2813,8 +2671,6 @@ class QwenDirectorRuntimeMixin:
         return parsed
 
 
-
-
 def last_qwen_model_identity() -> dict[str, str]:
     """Return the verified model identity from the most recent successful local-Qwen load."""
     return dict(_LAST_QWEN_MODEL_IDENTITY)
@@ -2857,9 +2713,6 @@ class LocalQwenClient(QwenDirectorRuntimeMixin):
         self._cache_dir = self._optional_directory_env("H3_DIRECTOR_CACHE_DIR")
         self._cache_namespace = "minimax-h3-qwen-production-json-v2"
         self._trace_dir = self._optional_directory_env("H3_DIRECTOR_TRACE_DIR")
-        self._progress_callback = None
-        self._run_seed = 0
-        self._stage_seeds: dict[str, int] = {}
         self._qwen_telemetry = {
             "calls": [],
             "total_elapsed_seconds": 0.0,
@@ -2867,12 +2720,5 @@ class LocalQwenClient(QwenDirectorRuntimeMixin):
             "completion_tokens": 0,
             "retries": 0,
             "cache_hits": 0,
-            "deterministic_recoveries": 0,
-            "deterministic_fallbacks": 0,
-            "qwen_repair_events": 0,
-            "recovery_warnings": 0,
-            "recovery_events": [],
         }
 
-    def set_progress_callback(self, callback=None) -> None:
-        self._progress_callback = callback if callable(callback) else None
