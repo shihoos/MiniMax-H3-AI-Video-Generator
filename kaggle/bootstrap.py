@@ -46,13 +46,32 @@ RUNTIME_MANIFEST = (
 _BOOTSTRAP_MODEL_PATHS = yaml.safe_load(MODEL_MANIFEST.read_text(encoding="utf-8")) or {}
 _BOOTSTRAP_DATASET_ROOTS = dict(_BOOTSTRAP_MODEL_PATHS.get("dataset_roots", {}) or {})
 _BOOTSTRAP_RUNTIME_PATHS = dict(_BOOTSTRAP_MODEL_PATHS.get("runtime_paths", {}) or {})
+
+
+def _repository_runtime_path(key: str) -> Path:
+    value = str(_BOOTSTRAP_RUNTIME_PATHS.get(key, "") or "").strip()
+    if not value:
+        raise RuntimeError(f"model_paths.yaml runtime_paths.{key} is required.")
+    configured = Path(value).expanduser()
+    if configured.is_absolute():
+        raise RuntimeError(f"model_paths.yaml runtime_paths.{key} must be repository-relative.")
+    resolved = (ROOT / configured).resolve()
+    if not resolved.is_relative_to(ROOT.resolve()):
+        raise RuntimeError(f"model_paths.yaml runtime_paths.{key} must remain inside the repository.")
+    return resolved
+
+
+VLLM_CACHE_ROOT = _repository_runtime_path("director_vllm_cache_root")
+VLLM_SERVER_LOG_PATH = _repository_runtime_path("director_vllm_log_path")
+VLLM_LEASE_PATH = _repository_runtime_path("director_vllm_lease_path")
+
 _kaggle_input_value = str(_BOOTSTRAP_DATASET_ROOTS.get("kaggle_input", "") or "").strip()
 if not _kaggle_input_value or not Path(_kaggle_input_value).is_absolute():
     raise RuntimeError("model_paths.yaml dataset_roots.kaggle_input must be an absolute path.")
 KAGGLE_INPUT = Path(_kaggle_input_value).expanduser().resolve()
 
-# ComfyUI keeps the established repository-local layout. Only cache/venv/log
-# locations that benefit from reuse outside a repo re-clone are external.
+# ComfyUI and vLLM runtime artifacts stay in the repository; only the
+# isolated vLLM environment remains external for reuse within the Kaggle session.
 _comfy_directory_value = str(_BOOTSTRAP_RUNTIME_PATHS.get("comfyui_directory", "") or "").strip()
 if not _comfy_directory_value:
     raise RuntimeError("model_paths.yaml runtime_paths.comfyui_directory is required.")
@@ -3789,7 +3808,9 @@ def main():
         os.environ["PIP_NO_CACHE_DIR"] = "1"
         os.environ["UV_NO_CACHE"] = "1"
         print(f"[BOOTSTRAP] ComfyUI directory: {COMFY}", flush=True)
-        print(f"[BOOTSTRAP] vLLM cache directory: {_BOOTSTRAP_RUNTIME_PATHS.get('director_vllm_cache_root')}", flush=True)
+        print(f"[BOOTSTRAP] vLLM cache directory: {VLLM_CACHE_ROOT}", flush=True)
+        print(f"[BOOTSTRAP] vLLM server log: {VLLM_SERVER_LOG_PATH}", flush=True)
+        print(f"[BOOTSTRAP] vLLM owner file: {VLLM_LEASE_PATH}", flush=True)
         sage_dir = SAGE_INSTALL_DIR
         toolkit_executor = None
         toolkit_future = None
@@ -3808,6 +3829,8 @@ def main():
 
         _timed_call("ensure_kaggle_startup_wrapt", ensure_kaggle_startup_wrapt, runtime)
         qwen_enabled = str(os.getenv("H3_INSTALL_LOCAL_QWEN", "1")).strip().lower() not in {"0", "false", "no", "off"}
+        if qwen_enabled:
+            VLLM_CACHE_ROOT.mkdir(parents=True, exist_ok=True)
         director_model = None
         if qwen_enabled:
             try:
