@@ -1,9 +1,11 @@
 from __future__ import annotations
 
+import html
 import json
 import os
 import sys
 import threading
+import time
 import traceback
 import uuid
 from datetime import datetime
@@ -596,12 +598,14 @@ class ProductionController:
     # GENERATION
     # ========================================================
 
-    def generate_groq_story(self, instruction: str, api_key: str = "") -> str:
+    def generate_groq_story(self, instruction: str, api_key: str = "", progress_callback=None) -> str:
         instruction = str(instruction or "").strip()
         if not instruction:
             raise ValueError("Enter a Groq story instruction first.")
         from planner.groq_provider import GroqProvider
-        return GroqProvider(api_key=str(api_key or "") or None).generate_story(instruction)
+        return GroqProvider(api_key=str(api_key or "") or None).generate_story(
+            instruction, progress_callback=progress_callback,
+        )
 
     def test_groq_connection(self, api_key: str = "") -> str:
         """Test Groq authentication without exposing or persisting the supplied key."""
@@ -765,6 +769,8 @@ class ProductionController:
             orchestrator = ProductionOrchestrator()
 
             if mode == IMPORTED_JSON_MODE:
+                if callable(progress_callback):
+                    progress_callback("Validating imported production JSON · parsing canonical plan and checking schema")
                 from planner.production_schema import parse_production_json
                 production = parse_production_json(production_json)
                 story = production.story
@@ -772,13 +778,21 @@ class ProductionController:
                 if not story:
                     raise RuntimeError("Generate or paste the Groq story first, review it, then convert it.")
                 from planner.groq_provider import GroqProvider
-                production = GroqProvider(api_key=str(api_key or "") or None).convert_story(story)
+                production = GroqProvider(api_key=str(api_key or "") or None).convert_story(
+                    story,
+                    progress_callback=lambda stage, detail="": progress_callback(
+                        stage + (" · " + detail if detail else "")
+                    ) if callable(progress_callback) else None,
+                )
             else:
                 from planner.story_director import StoryDirector
                 production = StoryDirector().convert_story(
                     story,
                     progress_callback=lambda stage, detail="": progress_callback(stage + (" · " + detail if detail else "")) if callable(progress_callback) else None,
                 )
+
+            if callable(progress_callback):
+                progress_callback("Compiling production plan · finalizing canonical IDs, timeline and render contracts")
 
             plan = orchestrator.create_production_plan_from_json(
                 production,
@@ -1614,6 +1628,38 @@ def build_app(
             gr.update(value=help_text, visible=True),
             gr.update(visible=is_groq),  # Groq credentials heading
             gr.update(visible=is_groq),  # Groq credentials note
+            gr.update(visible=not is_json),  # story word count
+        )
+
+    def _elapsed_label(started_at: float) -> str:
+        seconds = max(0, int(time.monotonic() - started_at))
+        hours, remainder = divmod(seconds, 3600)
+        minutes, seconds = divmod(remainder, 60)
+        return f"{hours:02d}:{minutes:02d}:{seconds:02d}" if hours else f"{minutes:02d}:{seconds:02d}"
+
+    def _progress_panel_html(message: str, started_at: float, state: str = "running") -> str:
+        """Render a truthful stage indicator; no synthetic model percentage is shown."""
+        raw = str(message or "Preparing production operation")
+        stage, separator, detail = raw.partition(" · ")
+        if not separator:
+            detail = "The operation is running; the provider does not expose token-level streaming for this request."
+        state = state if state in {"running", "complete", "error"} else "running"
+        labels = {"running": "IN PROGRESS", "complete": "COMPLETED", "error": "NEEDS ATTENTION"}
+        indicator = (
+            '<span class="h3-spinner" aria-hidden="true"></span>' if state == "running"
+            else ('<span class="h3-progress-check" aria-hidden="true">✓</span>' if state == "complete"
+                  else '<span class="h3-progress-error" aria-hidden="true">!</span>')
+        )
+        return (
+            f'<section class="h3-progress-card is-{state}" role="status" aria-live="polite">'
+            f'<div class="h3-progress-icon">{indicator}</div>'
+            '<div class="h3-progress-copy">'
+            f'<div class="h3-progress-label">{labels[state]}</div>'
+            f'<div class="h3-progress-stage">{html.escape(stage)}</div>'
+            f'<div class="h3-progress-detail">{html.escape(detail)}</div>'
+            '</div>'
+            f'<div class="h3-progress-elapsed"><span>ELAPSED</span><strong>{_elapsed_label(started_at)}</strong></div>'
+            '</section>'
         )
 
     def _stream_generation_ui(
@@ -1623,73 +1669,137 @@ def build_app(
         production_json_value: str = "",
         api_key_value: str = "",
     ):
-        # Run the existing synchronous controller in a worker thread while
-        # the Gradio callback yields heartbeat/status frames. This keeps the
-        # browser/proxy connection alive during long Qwen planning without
-        # changing the controller's locking/checkpoint behavior.
+        # Keep the existing synchronous production controller in a worker thread.
+        # Heartbeats update a visible spinner and elapsed timer without inventing
+        # model-token percentages or changing the underlying runtime architecture.
         result_holder = {}
         error_holder = {}
         progress_state = {"message": "Preparing production plan"}
         done = threading.Event()
+        started_at = time.monotonic()
 
         def progress_callback(message: str):
             progress_state["message"] = str(message or "Preparing production plan")
 
         def progress_frame() -> str:
-            """Show the real current Director phase; heartbeat repeats state, never a guessed percentage."""
             message = str(progress_state.get("message", "Preparing production plan") or "Preparing production plan")
             stage, separator, detail = message.partition(" · ")
-            if separator:
-                return f"### {stage.upper()}\n\n{detail}"
-            return f"### DIRECTOR\n\n{message}"
+            return f"### {stage.upper()}\n\n{detail}" if separator else f"### DIRECTOR\n\n{message}"
 
         def worker():
             try:
                 result_holder["result"] = controller.generate_storyboard(
-                    story_value,
-                    mode_value,
-                    progress_callback=progress_callback,
-                    instruction=instruction_value,
-                    production_json=production_json_value,
-                    api_key=api_key_value,
+                    story_value, mode_value, progress_callback=progress_callback,
+                    instruction=instruction_value, production_json=production_json_value, api_key=api_key_value,
                 )
-            except Exception as exc:  # controller already formats normal failures
+            except Exception as exc:
                 error_holder["error"] = exc
+                error_holder["traceback"] = traceback.format_exc()
             finally:
                 done.set()
 
-        threading.Thread(
-            target=worker,
-            name="storyboard-generation",
-            daemon=True,
-        ).start()
+        threading.Thread(target=worker, name="storyboard-generation", daemon=True).start()
+
+        busy_button = gr.update(value="Processing…", interactive=False)
+        idle_generate = gr.update(value="Generate Storyboard · Convert & Validate", interactive=True)
+        idle_retry = gr.update(value="Retry conversion", interactive=True)
+        busy_groq = gr.update(value="Wait for conversion…", interactive=False)
+        idle_groq = gr.update(value="Generate story draft with Groq", interactive=True)
 
         yield (
-            progress_frame(),
-            "", "", "", "", None, "",
-            dropdown_update(preserve_value=None),
-            {},
+            progress_frame(), "", "", "", "", None, "",
+            dropdown_update(preserve_value=None), {},
+            _progress_panel_html(progress_state["message"], started_at, "running"),
+            busy_button, gr.update(value="Processing…", interactive=False), busy_groq,
         )
 
-        while not done.wait(2.0):
+        while not done.wait(1.5):
             yield (
-                progress_frame(),
-                "", "", "", "", None, "",
-                dropdown_update(preserve_value=None),
-                {},
+                progress_frame(), "", "", "", "", None, "",
+                dropdown_update(preserve_value=None), {},
+                _progress_panel_html(progress_state["message"], started_at, "running"),
+                busy_button, gr.update(value="Processing…", interactive=False), busy_groq,
             )
 
         if "error" in error_holder:
-            raise error_holder["error"]
+            exc = error_holder["error"]
+            detail = f"{type(exc).__name__}: {exc}\n\n{error_holder.get('traceback', '')}"
+            result = [
+                f"### STORYBOARD GENERATION FAILED\n\n**{type(exc).__name__}:** {html.escape(str(exc)[:360])}",
+                "", "", "", f"```text\n{detail}\n```", None, "",
+                dropdown_update(preserve_value=None), {},
+            ]
+        else:
+            result = list(result_holder.get("result") or [])
+            while len(result) < 9:
+                result.append({})
+            stored_path = result[6] if len(result) > 6 else ""
+            result[7] = dropdown_update(selected_path=stored_path if stored_path else None)
 
-        result = list(result_holder["result"])
-        stored_path = result[6] if len(result) > 6 else ""
-        result[7] = dropdown_update(
-            selected_path=stored_path if stored_path else None,
-        )
-        yield tuple(result)
+        headline = str(result[0] or "")
+        failed = any(token in headline.upper() for token in ("FAILED", "### ERROR", "### BUSY"))
+        final_state = "error" if failed else "complete"
+        final_message = "Storyboard conversion finished" if not failed else "Storyboard conversion stopped; review the error details"
+        yield tuple(result + [
+            _progress_panel_html(final_message, started_at, final_state),
+            idle_generate, idle_retry, idle_groq,
+        ])
 
     generate_storyboard_ui = _stream_generation_ui
+
+    def _stream_groq_story_ui(instruction_value: str, api_key_value: str = "", current_story: str = ""):
+        result_holder = {}
+        error_holder = {}
+        progress_state = {"message": "Groq story · preparing provider request"}
+        done = threading.Event()
+        started_at = time.monotonic()
+
+        def progress_callback(stage: str, detail: str = ""):
+            progress_state["message"] = str(stage) + (" · " + str(detail) if detail else "")
+
+        def worker():
+            try:
+                result_holder["story"] = controller.generate_groq_story(
+                    instruction_value, api_key_value, progress_callback=progress_callback,
+                )
+            except Exception as exc:
+                error_holder["error"] = exc
+                error_holder["traceback"] = traceback.format_exc()
+            finally:
+                done.set()
+
+        threading.Thread(target=worker, name="groq-story-generation", daemon=True).start()
+        busy_button = gr.update(value="Generating story…", interactive=False)
+        idle_button = gr.update(value="Generate story draft with Groq", interactive=True)
+        busy_convert = gr.update(value="Wait for story draft…", interactive=False)
+        idle_generate = gr.update(value="Generate Storyboard · Convert & Validate", interactive=True)
+        idle_retry = gr.update(value="Retry conversion", interactive=True)
+
+        yield (
+            gr.update(value=current_story), "",
+            _progress_panel_html(progress_state["message"], started_at, "running"), busy_button,
+            busy_convert, gr.update(value="Wait for story draft…", interactive=False),
+        )
+        while not done.wait(1.5):
+            yield (
+                gr.update(value=current_story), "",
+                _progress_panel_html(progress_state["message"], started_at, "running"), busy_button,
+                busy_convert, gr.update(value="Wait for story draft…", interactive=False),
+            )
+
+        if "error" in error_holder:
+            exc = error_holder["error"]
+            story_result = current_story
+            message = f"Groq story generation failed: {type(exc).__name__}: {exc}"
+            state = "error"
+        else:
+            story_result = str(result_holder.get("story") or "")
+            message = "Groq story draft generated. Review and edit it before conversion."
+            state = "complete"
+        yield (
+            story_result, f"{len(story_result.split())} words",
+            _progress_panel_html(message, started_at, state), idle_button, idle_generate, idle_retry,
+        )
 
     def regenerate_storyboard_ui(
         story_value: str,
@@ -1898,6 +2008,46 @@ def build_app(
     .h3-groq-status { border: 1px solid rgba(230,188,115,.16); border-radius: 11px; padding: 10px 12px; background: rgba(0,0,0,.22); font-size: 12px !important; }
     .h3-stage-note { color: #e7c98f !important; font-size: 10px !important; font-family: ui-monospace, SFMono-Regular, Menlo, monospace !important; letter-spacing: .12em !important; }
 
+    /* Live operation feedback: spinner, elapsed clock and restrained disabled controls. */
+    .h3-progress-region { margin: 10px 0 2px !important; }
+    .h3-progress-card { display: grid; grid-template-columns: 38px minmax(0,1fr) auto; gap: 13px; align-items: center;
+      padding: 13px 15px; border: 1px solid rgba(230,188,115,.22); border-radius: 14px;
+      background: linear-gradient(105deg, rgba(230,188,115,.075), rgba(17,20,28,.91) 45%); }
+    .h3-progress-icon { width: 36px; height: 36px; display: grid; place-items: center; border-radius: 50%;
+      background: rgba(230,188,115,.11); border: 1px solid rgba(230,188,115,.24); }
+    .h3-spinner { width: 18px; height: 18px; display: block; border: 2px solid rgba(230,188,115,.24);
+      border-top-color: #f0cb88; border-right-color: #f0cb88; border-radius: 50%; animation: h3-spin .8s linear infinite; }
+    @keyframes h3-spin { to { transform: rotate(360deg); } }
+    .h3-progress-check, .h3-progress-error { font-size: 18px; font-weight: 900; color: #79d6a0; }
+    .h3-progress-error { color: #f2a18e; }
+    .h3-progress-copy { min-width: 0; display: flex; flex-direction: column; gap: 3px; }
+    .h3-progress-label { color: #d7b779; font: 800 9px/1.2 ui-monospace, SFMono-Regular, Menlo, monospace; letter-spacing: .18em; }
+    .h3-progress-stage { color: #f5f6f8; font-size: 13px; font-weight: 800; overflow-wrap: anywhere; }
+    .h3-progress-detail { color: #aab3c1; font-size: 11px; line-height: 1.45; overflow-wrap: anywhere; }
+    .h3-progress-elapsed { display: flex; flex-direction: column; align-items: flex-end; gap: 3px; padding-left: 12px; }
+    .h3-progress-elapsed span { color: #788395; font: 700 8px/1.2 ui-monospace, SFMono-Regular, Menlo, monospace; letter-spacing: .14em; }
+    .h3-progress-elapsed strong { color: #e9edf4; font: 700 14px/1.2 ui-monospace, SFMono-Regular, Menlo, monospace; font-variant-numeric: tabular-nums; }
+    .h3-shell button:disabled, .h3-shell button[disabled] { opacity: .48 !important; filter: grayscale(.7) saturate(.55) !important;
+      cursor: not-allowed !important; transform: none !important; box-shadow: none !important; }
+    .h3-word-count { color: #8e9bad !important; font: 700 10px/1.4 ui-monospace, SFMono-Regular, Menlo, monospace !important;
+      letter-spacing: .08em !important; text-align: right !important; margin: 0 !important; }
+    .h3-render-monitor { margin-top: 12px; padding: 16px; border: 1px solid var(--h3-border); border-radius: 15px;
+      background: linear-gradient(145deg, rgba(18,22,30,.95), rgba(8,11,16,.96)); }
+    .h3-render-monitor-head { display: flex; justify-content: space-between; gap: 12px; align-items: center; margin-bottom: 12px; }
+    .h3-render-monitor-title { color: #eff2f6; font-size: 13px; font-weight: 800; letter-spacing: .04em; }
+    .h3-render-monitor-state { color: #e6c486; font: 800 9px/1.2 ui-monospace, SFMono-Regular, Menlo, monospace; letter-spacing: .14em; }
+    .h3-render-monitor-metrics { display: flex; justify-content: space-between; gap: 10px; align-items: baseline; margin-bottom: 8px; }
+    .h3-render-monitor-count { color: #f4f5f7; font: 800 22px/1.1 ui-monospace, SFMono-Regular, Menlo, monospace; font-variant-numeric: tabular-nums; }
+    .h3-render-monitor-count small { color: #8f9bac; font-size: 11px; font-weight: 600; }
+    .h3-render-monitor-remaining { color: #9da8b8; font-size: 11px; }
+    .h3-render-track { height: 7px; overflow: hidden; border-radius: 999px; background: rgba(255,255,255,.075); }
+    .h3-render-fill { height: 100%; border-radius: inherit; background: linear-gradient(90deg, #c99a54, #f2d49a); transition: width .4s ease; }
+    .h3-render-monitor-foot { display: flex; flex-wrap: wrap; justify-content: space-between; gap: 8px; margin-top: 10px; color: #8793a3; font-size: 10px; }
+    .h3-hero { min-height: 172px; border-radius: 22px; }
+    .h3-hero:after { width: 104px; height: 104px; right: calc(5% + 128px); top: 16px; }
+    .h3-title { max-width: 780px; }
+    .h3-hero-pills span { backdrop-filter: blur(8px); }
+
     @media (max-width: 900px) {
       .h3-shell { padding: 12px 12px 38px; }
       .h3-hero { padding: 24px 20px; min-height: 160px; }
@@ -1909,6 +2059,9 @@ def build_app(
       .h3-input-grid { flex-direction: column !important; }
       .h3-groq-action-row { flex-direction: column !important; }
       .h3-groq-key-row { flex-wrap: nowrap !important; }
+      .h3-progress-card { grid-template-columns: 32px minmax(0,1fr); }
+      .h3-progress-elapsed { grid-column: 2; align-items: flex-start; padding-left: 0; }
+      .h3-render-monitor-head, .h3-render-monitor-metrics { align-items: flex-start; flex-direction: column; }
     }
     @media (prefers-reduced-motion: reduce) {
       html { scroll-behavior: auto !important; }
@@ -1966,9 +2119,9 @@ def build_app(
                 "<header class='h3-hero'>"
                 "<div class='h3-hero-copy'>"
                 "<div class='h3-kicker'>MINIMAX H3 · SPATIAL FILM STUDIO</div>"
-                "<h1 class='h3-title'>Your story. Directed into film.</h1>"
-                "<div class='h3-subtitle'>A cinematic production workstation for story conversion, 36-shot direction, timeline editing and final H3 rendering. "
-                "Local Qwen converts your completed story; Groq can draft it; imported JSON enters the same production pipeline.</div>"
+                "<h1 class='h3-title'>Direct your story into film.</h1>"
+                "<div class='h3-subtitle'>One production pipeline from narrative to validated storyboard, editable timeline and final MiniMax H3 render. "
+                "Groq writes the draft, local Qwen directs it, and canonical JSON can enter directly.</div>"
                 "<div class='h3-hero-pills'><span>01 · STORY</span><span>02 · STORYBOARD</span><span>03 · TIMELINE</span><span>04 · RENDER</span></div>"
                 "</div></header>"
             )
@@ -1995,7 +2148,12 @@ def build_app(
 
                     with gr.Row(elem_classes=["h3-input-grid"]):
                         with gr.Column(scale=7, elem_classes=["h3-card", "h3-card-accent", "h3-story-card"]):
-                            gr.Markdown("STORY EDITOR", elem_classes=["h3-card-heading"])
+                            with gr.Row(elem_classes=["h3-actions"]):
+                                gr.Markdown("STORY EDITOR", elem_classes=["h3-card-heading"])
+                                story_word_count = gr.Markdown(
+                                    f"{len(str(initial_story or '').split())} words",
+                                    elem_classes=["h3-word-count"],
+                                )
                             story = gr.Textbox(
                                 label=initial_story_label,
                                 value=initial_story or "",
@@ -2005,7 +2163,7 @@ def build_app(
                                 elem_classes=["h3-field", "h3-story-editor"],
                             )
                             gr.Markdown(
-                                "Your narrative is authoritative. Local Qwen converts it into production data; it does not rewrite or review the story.",
+                                "Your narrative remains the source of truth. The selected director converts it into a canonical production plan without rewriting the story.",
                                 elem_classes=["h3-muted-note"],
                             )
                             production_json = gr.Code(
@@ -2071,6 +2229,12 @@ def build_app(
                                 visible=initial_is_groq,
                                 elem_classes=["h3-primary"],
                             )
+                            groq_story_progress = gr.HTML(value="", elem_classes=["h3-progress-region"])
+
+                    story.input(
+                        fn=lambda value: f"{len(str(value or '').split())} words",
+                        inputs=[story], outputs=[story_word_count], show_progress="hidden",
+                    )
 
                     mode.change(
                         fn=_mode_visibility_ui,
@@ -2079,7 +2243,7 @@ def build_app(
                             story, instruction, groq_api_key, groq_key_toggle,
                             test_groq, generate_groq, groq_connection_status,
                             production_json, mode_help,
-                            groq_credentials_heading, groq_credentials_note,
+                            groq_credentials_heading, groq_credentials_note, story_word_count,
                         ],
                     )
                     # Show/hide is a client-side presentation toggle only. The
@@ -2123,6 +2287,7 @@ def build_app(
                     with gr.Row(elem_classes=["h3-main-actions", "h3-actions"]):
                         generate = gr.Button("Generate Storyboard · Convert & Validate", variant="primary", scale=3, elem_classes=["h3-primary"])
                         regenerate = gr.Button("Retry conversion", variant="secondary", scale=1, elem_classes=["h3-secondary"])
+                    conversion_progress_panel = gr.HTML(value="", elem_classes=["h3-progress-region"])
                     gr.Markdown(
                         "Conversion creates the canonical plan and 36-shot storyboard. Review it before approving H3 rendering.",
                         elem_classes=["h3-muted-note"],
@@ -2242,22 +2407,113 @@ def build_app(
                         approve = gr.Button("Approve & Generate Video · Final H3 Render", variant="primary", scale=3, elem_classes=["h3-primary"])
                         refresh_job = gr.Button("Refresh job status", variant="secondary", scale=1, elem_classes=["h3-secondary"])
                     result_status = gr.Markdown(elem_classes=["h3-status"])
+                    job_monitor = gr.HTML(
+                        value=(
+                            '<div class="h3-render-monitor"><div class="h3-render-monitor-head">'
+                            '<span class="h3-render-monitor-title">H3 PRODUCTION MONITOR</span>'
+                            '<span class="h3-render-monitor-state">NO ACTIVE JOB</span></div>'
+                            '<div class="h3-render-monitor-foot">Approve a storyboard to start a persisted render job. Progress is read from the production checkpoint.</div></div>'
+                        ),
+                        elem_classes=["h3-render-monitor-wrap"],
+                    )
+                    job_status_timer = gr.Timer(value=4.0, active=False)
+                    gr.Markdown("Job status refreshes automatically every 4 seconds while queued or running.", elem_classes=["h3-muted-note"])
 
             session_plan_path = gr.Textbox(value="", visible=False, interactive=False)
 
             generation_outputs = [status, characters, scenes, shots, result_status, final_video, session_plan_path, saved_draft, provider_metrics_panel]
 
+            def _job_monitor_markup(plan_path_value: str, headline: str = "") -> tuple[str, bool]:
+                """Build render progress only from the persisted plan and checkpoint, never estimated work."""
+                try:
+                    plan, _plan_path = controller._load_plan(plan_path_value)
+                    production_id = str(plan.get("production_id", "") or "").strip()
+                    total = len(plan.get("shots", []) or [])
+                    checkpoint = {}
+                    if production_id:
+                        try:
+                            checkpoint = ProductionCheckpoint(ROOT).load(production_id)
+                        except FileNotFoundError:
+                            checkpoint = {}
+                    valid_ids = {
+                        str(item.get("shot_id", "")).strip()
+                        for item in (plan.get("shots", []) or [])
+                        if isinstance(item, dict) and str(item.get("shot_id", "")).strip()
+                    }
+                    completed = {
+                        str(value).strip() for value in (checkpoint.get("completed_shot_ids", []) or [])
+                        if str(value).strip()
+                    }
+                    completed_records = checkpoint.get("completed_shots", {})
+                    if isinstance(completed_records, dict):
+                        completed.update(str(value).strip() for value in completed_records if str(value).strip())
+                    if valid_ids:
+                        completed_count = len(completed & valid_ids)
+                    else:
+                        completed_count = len(completed)
+                    if total:
+                        completed_count = min(completed_count, total)
+                    remaining = max(0, total - completed_count) if total else 0
+                    percent = int(round((completed_count / total) * 100)) if total else 0
+                    job_state = str(plan.get("job_status", "") or "").strip().lower()
+                    if not job_state:
+                        first_line = str(headline or "").splitlines()[0].strip()
+                        if first_line.startswith("### "):
+                            job_state = first_line[4:].strip().lower()
+                    stage = str(checkpoint.get("stage", "") or "").replace("_", " ").strip()
+                    current_scene = str(checkpoint.get("current_scene_id", "") or "").strip()
+                    if not stage:
+                        stage = "waiting for first render checkpoint" if job_state in {"queued", "running"} else "not started"
+                    stage_text = stage + (f" · {current_scene}" if current_scene else "")
+                    tone = "is-error" if job_state == "failed" else ("is-done" if job_state == "completed" else "")
+                    state_label = job_state.upper() if job_state else "NOT STARTED"
+                    progress_markup = (
+                        '<div class="h3-render-monitor ' + tone + '">'
+                        '<div class="h3-render-monitor-head">'
+                        '<span class="h3-render-monitor-title">H3 PRODUCTION MONITOR</span>'
+                        f'<span class="h3-render-monitor-state">{html.escape(state_label)}</span></div>'
+                        '<div class="h3-render-monitor-metrics">'
+                        f'<div class="h3-render-monitor-count">{completed_count}<small> / {total if total else "—"} shots completed</small></div>'
+                        f'<div class="h3-render-monitor-remaining">{remaining} remaining</div></div>'
+                        f'<div class="h3-render-track"><div class="h3-render-fill" style="width:{percent}%"></div></div>'
+                        '<div class="h3-render-monitor-foot">'
+                        f'<span>Stage: {html.escape(stage_text)}</span>'
+                        f'<span>{percent}% of shots persisted</span></div></div>'
+                    )
+                    return progress_markup, job_state in {"queued", "running"}
+                except Exception as exc:
+                    return (
+                        '<div class="h3-render-monitor"><div class="h3-render-monitor-title">H3 PRODUCTION MONITOR</div>'
+                        f'<div class="h3-render-monitor-foot">Progress is not available: {html.escape(type(exc).__name__ + ": " + str(exc)[:180])}</div></div>',
+                        False,
+                    )
+
+            def _refresh_job_ui(plan_path_value: str):
+                message, video, stored_path = controller.refresh_job_status(plan_path_value)
+                monitor_html, active = _job_monitor_markup(stored_path, message)
+                return message, video, stored_path, monitor_html, gr.update(active=active)
+
+            def _approve_job_ui(plan_path_value: str):
+                message, video, stored_path = controller.approve_and_generate(plan_path_value)
+                monitor_html, active = _job_monitor_markup(stored_path, message)
+                return message, video, stored_path, monitor_html, gr.update(active=active)
+
             generate_groq.click(
-                fn=controller.generate_groq_story, inputs=[instruction, groq_api_key], outputs=[story],
-                api_visibility="private",
+                fn=_stream_groq_story_ui,
+                inputs=[instruction, groq_api_key, story],
+                outputs=[story, story_word_count, groq_story_progress, generate_groq, generate, regenerate],
+                show_progress="hidden", api_visibility="private",
             )
+            generation_ui_outputs = generation_outputs + [
+                conversion_progress_panel, generate, regenerate, generate_groq,
+            ]
             generate.click(
                 fn=generate_storyboard_ui, inputs=[story, mode, instruction, production_json, groq_api_key],
-                outputs=generation_outputs, api_visibility="private",
+                outputs=generation_ui_outputs, show_progress="hidden", api_visibility="private",
             )
             regenerate.click(
                 fn=regenerate_storyboard_ui, inputs=[story, mode, instruction, production_json, groq_api_key],
-                outputs=generation_outputs, api_visibility="private",
+                outputs=generation_ui_outputs, show_progress="hidden", api_visibility="private",
             )
             resume_button.click(fn=controller.resume_production, inputs=[resume_id], outputs=generation_outputs)
             retry_finalization_button.click(fn=controller.retry_finalization, inputs=[resume_id], outputs=generation_outputs)
@@ -2265,8 +2521,21 @@ def build_app(
             latest.click(fn=preview_latest_ui, inputs=[mode], outputs=[saved_draft, status, characters, scenes, shots, result_status, final_video, session_plan_path])
             refresh.click(fn=refresh_saved_drafts_ui, inputs=[saved_draft], outputs=[saved_draft])
 
-            approve.click(fn=controller.approve_and_generate, inputs=[session_plan_path], outputs=[result_status, final_video, session_plan_path])
-            refresh_job.click(fn=controller.refresh_job_status, inputs=[session_plan_path], outputs=[result_status, final_video, session_plan_path])
+            approve.click(
+                fn=_approve_job_ui, inputs=[session_plan_path],
+                outputs=[result_status, final_video, session_plan_path, job_monitor, job_status_timer],
+                show_progress="minimal", api_visibility="private",
+            )
+            refresh_job.click(
+                fn=_refresh_job_ui, inputs=[session_plan_path],
+                outputs=[result_status, final_video, session_plan_path, job_monitor, job_status_timer],
+                show_progress="hidden", api_visibility="private",
+            )
+            job_status_timer.tick(
+                fn=_refresh_job_ui, inputs=[session_plan_path],
+                outputs=[result_status, final_video, session_plan_path, job_monitor, job_status_timer],
+                show_progress="hidden", api_visibility="private",
+            )
             refresh_live_preview.click(fn=controller.latest_live_preview, inputs=[session_plan_path], outputs=[live_preview, live_preview_status])
             live_preview_timer.tick(fn=controller.latest_live_preview, inputs=[session_plan_path], outputs=[live_preview, live_preview_status])
             load_timeline.click(fn=controller.timeline_table, inputs=[session_plan_path], outputs=[timeline_table, timeline_status])
