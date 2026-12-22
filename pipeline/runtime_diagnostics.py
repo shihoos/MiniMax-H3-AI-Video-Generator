@@ -12,7 +12,7 @@ from typing import Any
 from pipeline.vram_profile import resolve_vram_profile
 from planner.config import (
     RUNTIME, DIRECTOR_MODEL_CONFIG, DIRECTOR_MODEL_PATH, GROQ_MODEL,
-    groq_public_config, vlm_public_config,
+    DIRECTOR_VLLM_ENV_DIR, groq_public_config, vlm_public_config,
 )
 
 
@@ -24,7 +24,7 @@ class RuntimeDiagnostics:
         "H3_VLLM_HOST", "H3_VLLM_PORT", "H3_VLLM_MODEL",
         "H3_VLLM_SPECULATIVE_MODEL", "H3_VLLM_NUM_SPECULATIVE_TOKENS",
         "H3_VLM_ENDPOINT", "H3_VLM_MODEL", "H3_VLM_TIMEOUT", "H3_VLM_TIMEOUT_SECONDS",
-        "H3_INPUT_ROOT", "H3_PROFILE",
+        "H3_PROFILE",
     }
 
     SECRET_SUFFIXES = ("_API_KEY", "_TOKEN", "_SECRET", "_PASSWORD", "_PASSWD", "_CREDENTIAL")
@@ -74,10 +74,7 @@ class RuntimeDiagnostics:
 
     @staticmethod
     def _isolated_vllm_version() -> str:
-        runtime = dict(RUNTIME.get("director", {}) or {})
-        env_dir = Path(
-            str(runtime.get("vllm_env_dir", "/kaggle/working/.qwen_vllm"))
-        ).expanduser()
+        env_dir = Path(DIRECTOR_VLLM_ENV_DIR).expanduser()
         python = env_dir / "bin" / "python"
         if not python.is_file():
             return f"unavailable: {python}"
