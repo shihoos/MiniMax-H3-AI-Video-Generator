@@ -36,6 +36,34 @@ models:
     required: true
     purpose: "MiniMax H3 2D Conv v1 latent upscaler (FP16, sharpness tier 1)"
 
+# All externally mounted dataset paths and filesystem locations used by the
+# runtime live in this file. runtime_versions.yaml owns versions and runtime
+# behavior only; consumers must not duplicate these paths in code or env vars.
+dataset_roots:
+  kaggle_input: "/kaggle/input"
+
+runtime_assets:
+  sageattention_sm75_wheel:
+    # Kaggle Dataset mount containing exactly one compatible wheel and its
+    # adjacent `<wheel>.sha256` checksum file.
+    path: "/kaggle/input/sageattention-sm75-wheel"
+    wheel_glob: "sageattention-*.whl"
+    checksum_suffix: ".sha256"
+    install_directory: "SageAttention-T4"
+
+runtime_paths:
+  # Persistent runtime state: these survive source repository re-clones.
+  runtime_cache_root: "/kaggle/working/.h3_runtime"
+  director_vllm_env_dir: "/kaggle/working/.h3_runtime/h3_qwen_vllm_035_torch215_tf525_tok0233"
+  director_vllm_cache_root: "/kaggle/working/.h3_runtime/vllm-cache"
+  director_vllm_log_path: "/kaggle/working/.h3_runtime/qwen3_vllm_server.log"
+  director_vllm_lease_path: "/kaggle/working/.h3_runtime/qwen_vllm_owner.json"
+
+  # One-time SageAttention builder working/output directories. The output
+  # directory is uploaded as the Kaggle Dataset mounted at runtime_assets above.
+  sageattention_builder_work_dir: "/kaggle/working/.h3_runtime/sageattention-wheel-build"
+  sageattention_builder_output_dir: "/kaggle/working/sageattention-sm75-wheel"
+
 director_model:
   # Exact Kaggle mount path. This value is authoritative; consumers must not search or rewrite it.
   path: "/kaggle/input/datasets/shihoos/qwen3-14b-awq"

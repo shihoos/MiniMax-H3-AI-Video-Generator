@@ -67,12 +67,6 @@ director:
   eager_ram_safety_factor: 1.25
   eager_ram_warning_reserve_gib: 4.0
   allow_transformers_vllm_constraint_override: false
-  # Keep runtime environments, compilation caches and logs outside the cloned
-  # source tree so deleting/re-cloning the repository does not destroy them.
-  vllm_env_dir: /kaggle/working/.h3_runtime/h3_qwen_vllm_035_torch215_tf525_tok0233
-  vllm_cache_root: /kaggle/working/.h3_runtime/vllm-cache
-  vllm_log_path: /kaggle/working/.h3_runtime/qwen3_vllm_server.log
-  vllm_lease_path: /kaggle/working/.h3_runtime/qwen_vllm_owner.json
   context: 10240
   max_tokens: 7000
   temperature: 0.2
@@ -145,7 +139,6 @@ assembly:
 storage:
   keep_worker_logs: true
   keep_concat_file: false
-  runtime_cache_root: /kaggle/working/.h3_runtime
 pytorch:
   # PyTorch 2.15 is the latest stable release. It publishes CUDA 13.2 (not cu130)
   # wheels and retains Turing/SM75 support. Require the CUDA 13 minimum driver.
@@ -160,11 +153,11 @@ sage_attention:
   repository: https://github.com/THE-ANGEL-AI/SageAttention-SM75-path.git
   revision: 9f1c9a29be73abc3e92a56649bb24ce4278aea47
   version: 2.1.1-sm75.4
-  directory: SageAttention-T4
   required: true
   # Build once with scripts/build_sageattention_sm75_wheel.py and publish the
-  # wheel + .sha256 sidecar as a Kaggle Dataset. Bootstrap never compiles it.
-  wheel_dir: /kaggle/input/sageattention-sm75-wheel
+  # wheel + .sha256 sidecar as a Kaggle Dataset. Its mount path belongs to
+  # configs/model_paths.yaml runtime_assets.sageattention_sm75_wheel.path.
+  # Bootstrap never compiles SageAttention.
   smooth_k: true
   qk_quant_gran: per_warp
 h3_optimization:
