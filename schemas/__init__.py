@@ -1,12 +1,11 @@
 """MiniMax H3 AI Video Model package."""
 
-from schemas.character import Character
-from schemas.shot import Shot
-from schemas.dialogue import DialogueEvent
+from .character import Character
+from .dialogue import DialogueEvent
+from .shot import Shot
 
 __all__ = [
     "Character",
-    "Shot",
     "DialogueEvent",
+    "Shot",
 ]
-
