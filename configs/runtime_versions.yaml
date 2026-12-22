@@ -53,9 +53,6 @@ director:
   # CUDA toolkit the published vLLM wheel was built against (informational; no torch of that build is installed).
   vllm_wheel_build_cuda: cu132
   vllm_install_mode: stable_abi_no_deps
-  # Keep vLLM isolated, but reuse the project's exact Torch/TorchVision/TorchAudio
-  # from system site-packages instead of installing a second multi-GiB Torch stack.
-  system_site_packages: true
   # Single source of truth for the Director weight loader. lazy reads the
   # configured immutable Kaggle checkpoint directly; this project deliberately
   # does not copy the 9+ GiB model into /tmp.
@@ -65,10 +62,8 @@ director:
   # generation), only the ~50 s up-front Triton kernel warmup is skipped (kernels compile on first use).
   enforce_eager: false
   jit_warmup: false
-  # Keep cold startup out of bootstrap by default. Set H3_DIRECTOR_PREWARM=1 (or
-  # change this flag) only when a notebook prefers to pay startup time during bootstrap
-  # and have the first conversion reuse the already-running server.
-  prewarm_during_bootstrap: false
+  # vLLM gets an isolated environment but reuses the project's single Torch/CUDA install.
+  system_site_packages: true
   eager_ram_safety_factor: 1.25
   eager_ram_warning_reserve_gib: 4.0
   allow_transformers_vllm_constraint_override: false
@@ -151,16 +146,7 @@ storage:
   keep_worker_logs: true
   keep_concat_file: false
   runtime_cache_root: /kaggle/working/.h3_runtime
-  # Purge only disposable pip/uv download caches when free space falls below this threshold.
-  trim_package_caches_below_gib: 5.0
-  # Stop before native builds or Git writes can fail halfway through due to a full Kaggle disk.
-  minimum_free_gib: 2.5
-  # A source CUDA build needs more headroom than a cached/prebuilt Sage wheel install.
-  sage_source_build_minimum_free_gib: 3.5
 pytorch:
-  # Optional locked local wheelhouse with torch_wheelhouse_manifest.json; an
-  # invalid/incomplete wheelhouse falls back to the configured PyTorch index.
-  wheelhouse_dir: /kaggle/input/h3-torch-wheelhouse
   # PyTorch 2.15 is the latest stable release. It publishes CUDA 13.2 (not cu130)
   # wheels and retains Turing/SM75 support. Require the CUDA 13 minimum driver.
   version: 2.15.0
@@ -176,12 +162,9 @@ sage_attention:
   version: 2.1.1-sm75.4
   directory: SageAttention-T4
   required: true
-  # Optional prebuilt wheel artifact built outside Kaggle from the exact pinned
-  # patched source. Startup verifies the manifest/hash/source revision and falls
-  # back to the conditional source build when absent or incompatible.
-  prebuilt_wheel_dir: /kaggle/input/sageattention-sm75-wheel
-  prebuilt_wheel_manifest: sageattention_sm75_wheel.json
-  prebuilt_wheel_optional: true
+  # Build once with scripts/build_sageattention_sm75_wheel.py and publish the
+  # wheel + .sha256 sidecar as a Kaggle Dataset. Bootstrap never compiles it.
+  wheel_dir: /kaggle/input/sageattention-sm75-wheel
   smooth_k: true
   qk_quant_gran: per_warp
 h3_optimization:
