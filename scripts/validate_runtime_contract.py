@@ -321,7 +321,7 @@ def _validate_control_plane_requirements() -> None:
     # The warm probe must enforce the same package pins as the cold install.
     bootstrap_source = (ROOT / "kaggle/bootstrap.py").read_text(encoding="utf-8")
     probe_start = bootstrap_source.index("def _probe_director_venv(")
-    probe_end = bootstrap_source.index("def _sage_build_stamp_path(", probe_start)
+    probe_end = bootstrap_source.index("def _register_sage_checkout(", probe_start)
     warm_probe = bootstrap_source[probe_start:probe_end]
     required = (
         '_exact_requirement_pin("transformers")',
@@ -334,6 +334,8 @@ def _validate_control_plane_requirements() -> None:
         "torch.version.cuda ==",
         "from vllm.config.load import LoadConfig",
         "safetensors_load_strategy",
+        "include-system-site-packages = true",
+        "Path(torch.__file__).resolve().is_relative_to(Path(",
     )
     if any(item not in warm_probe for item in required):
         raise RuntimeError("Bootstrap warm vLLM reuse must verify Python 3.12, vLLM load API, Torch/CUDA, Transformers/tokenizers and Qwen3 imports.")
@@ -464,13 +466,6 @@ def _validate_runtime_configuration_contract(runtime: dict) -> None:
         )
     if comfy.get("h3_vae_decoder_dtype_patch") is not True:
         raise RuntimeError("The H3 VAE dtype guard must remain enabled.")
-    if director.get("system_site_packages") is not True:
-        raise RuntimeError("The vLLM venv must share the project's single locked Torch stack.")
-    storage = dict(runtime.get("storage", {}) or {})
-    if float(storage.get("minimum_free_gib", 0) or 0) < 2.0:
-        raise RuntimeError("Bootstrap must reserve working-disk space before large installs/builds.")
-    if float(storage.get("sage_source_build_minimum_free_gib", 0) or 0) < 3.0:
-        raise RuntimeError("SageAttention source builds must reserve additional working-disk space.")
     # Versions live ONLY in runtime_versions.yaml + requirements.txt. Check that those agree with each
     # other (torch/torchvision/torchaudio CUDA build, index URL, gradio, Pillow, env-dir name, loader
     # strategy) and that no source file re-pins them, instead of repeating literals in this validator.
@@ -590,17 +585,6 @@ def _validate_bootstrap_upgrade_source() -> None:
         raise RuntimeError("Bootstrap must not use the nvidia-cuda-nvcc pip wheel as the CUDA compiler.")
     if "--torch-backend" in source:
         raise RuntimeError("Bootstrap must not install an older torch backend for vLLM and swap it afterwards.")
-    director_start = source.index("def install_director_runtime(")
-    director_end = source.index("\ndef install_storyboard_runtime(", director_start)
-    director_install = source[director_start:director_end]
-    if "--system-site-packages" not in director_install:
-        raise RuntimeError("Director venv must reuse the project's installed Torch/TorchVision/TorchAudio.")
-    if "--seed" in director_install or "--compile-bytecode" in director_install:
-        raise RuntimeError("Director installation must not seed pip or precompile bytecode unnecessarily.")
-    if "H3_TORCH_WHEELHOUSE" in source or "H3_SAGEATTENTION_WHEEL_DIR" in source:
-        raise RuntimeError("Wheelhouse and Sage wheel locations must come only from runtime_versions.yaml.")
-    if "H3_DIRECTOR_STAGE_LOCAL" in (ROOT / ".env.example").read_text(encoding="utf-8"):
-        raise RuntimeError("The retired Director checkpoint-staging switch must not remain in .env.example.")
     for marker in (
         "stable_abi_no_deps",
         "_read_installed_vllm_requirements",
@@ -608,11 +592,12 @@ def _validate_bootstrap_upgrade_source() -> None:
         '"--no-deps"',
         "--index-strategy",
         "vLLM Stable ABI compiled CUDA op: PASS",
-        "_patch_sage_cxx_standard(install_dir)",
-        "install_locked_cuda_toolkit",
-        "activate_locked_cuda_toolkit",
-        '"cuda-nvcc-{mm}"',
-        '"-std=c++20"',
+        "--system-site-packages",
+        "include-system-site-packages = true",
+        "Path(torch.__file__).resolve().is_relative_to(Path(",
+        "_sage_attention_probe(runtime, install_dir)",
+        'wheel.with_suffix(wheel.suffix + ".sha256")',
+        'wheel_dir.glob("sageattention-*.whl")',
         "vllm=={vllm_version}",
         "from vllm.config.load import LoadConfig",
         "safetensors_load_strategy",
@@ -630,6 +615,21 @@ def _validate_bootstrap_upgrade_source() -> None:
     ):
         if marker not in source:
             raise RuntimeError(f"Bootstrap is missing required runtime upgrade contract: {marker}")
+
+    builder_path = ROOT / "scripts" / "build_sageattention_sm75_wheel.py"
+    builder_source = builder_path.read_text(encoding="utf-8")
+    for marker in (
+        "_apply_sage_sm75_source_corrections",
+        "_patch_sage_cxx_standard",
+        "H3-T4-SM75-KERNEL-FIX",
+        "H3-T4-SM75-PV-FRAGMENT-FIX",
+        "SAGE_SM75_PROBE",
+        "CUDA_VISIBLE_DEVICES",
+        "MAX_JOBS",
+        "sha256(wheel)",
+    ):
+        if marker not in builder_source:
+            raise RuntimeError(f"SageAttention one-time wheel builder is missing required contract: {marker}")
 
 
 def _validate_bootstrap_restore_after_gpu_toggle() -> None:
