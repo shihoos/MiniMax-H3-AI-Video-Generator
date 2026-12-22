@@ -1311,16 +1311,25 @@ def validate_director_runtime_manifest() -> None:
         and Path(comfyui_directory).as_posix() == "ComfyUI",
         "model_paths.yaml runtime_paths.comfyui_directory must be the repository-relative ComfyUI directory.",
     )
-    for key in (
-        "director_vllm_env_dir",
-        "director_vllm_cache_root",
-        "director_vllm_log_path",
-        "director_vllm_lease_path",
-    ):
+    env_dir = str(runtime_paths.get("director_vllm_env_dir", "")).strip()
+    require(
+        bool(env_dir) and Path(env_dir).is_absolute()
+        and not Path(env_dir).resolve().is_relative_to(ROOT.resolve()),
+        "model_paths.yaml runtime_paths.director_vllm_env_dir must remain absolute and outside the repository.",
+    )
+    expected_runtime_files = {
+        "director_vllm_cache_root": "vllm_cache",
+        "director_vllm_log_path": "qwen3_vllm_server.log",
+        "director_vllm_lease_path": "qwen_vllm_owner.json",
+    }
+    for key, expected in expected_runtime_files.items():
         value = str(runtime_paths.get(key, "")).strip()
+        configured = Path(value).expanduser() if value else Path()
+        resolved = (ROOT / configured).resolve() if value else ROOT
         require(
-            bool(value) and Path(value).is_absolute(),
-            f"model_paths.yaml runtime_paths.{key} must be an absolute path.",
+            value == expected and not configured.is_absolute()
+            and resolved.is_relative_to(ROOT.resolve()) and resolved.parent == ROOT.resolve(),
+            f"model_paths.yaml runtime_paths.{key} must be the repository-root path {expected!r}.",
         )
     require(
         not any(key in director_runtime for key in (

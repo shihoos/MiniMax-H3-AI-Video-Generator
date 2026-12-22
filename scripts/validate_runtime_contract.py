@@ -576,18 +576,28 @@ def _validate_runtime_configuration_contract(runtime: dict, model_paths: dict) -
     comfyui_directory = str(runtime_paths.get("comfyui_directory", "") or "").strip()
     if not comfyui_directory or Path(comfyui_directory).is_absolute() or Path(comfyui_directory).as_posix() != "ComfyUI":
         raise RuntimeError("model_paths.yaml runtime_paths.comfyui_directory must be the repository-relative ComfyUI directory.")
-    required_path_keys = (
-        "director_vllm_env_dir",
-        "director_vllm_cache_root",
-        "director_vllm_log_path",
-        "director_vllm_lease_path",
-    )
-    for key in required_path_keys:
+    env_dir = str(runtime_paths.get("director_vllm_env_dir", "") or "").strip()
+    if not env_dir or not Path(env_dir).is_absolute():
+        raise RuntimeError("model_paths.yaml runtime_paths.director_vllm_env_dir must be absolute.")
+    if Path(env_dir).resolve().is_relative_to(ROOT.resolve()):
+        raise RuntimeError("model_paths.yaml runtime_paths.director_vllm_env_dir must remain outside the repository.")
+    expected_runtime_files = {
+        "director_vllm_cache_root": "vllm_cache",
+        "director_vllm_log_path": "qwen3_vllm_server.log",
+        "director_vllm_lease_path": "qwen_vllm_owner.json",
+    }
+    for key, expected in expected_runtime_files.items():
         configured_path = str(runtime_paths.get(key, "") or "").strip()
-        if not configured_path or not Path(configured_path).is_absolute():
-            raise RuntimeError(f"model_paths.yaml runtime_paths.{key} must be an absolute path.")
-        if str(Path(configured_path).resolve()).startswith(str(ROOT.resolve())):
-            raise RuntimeError(f"model_paths.yaml runtime_paths.{key} must be outside the disposable repository checkout.")
+        configured = Path(configured_path).expanduser() if configured_path else Path()
+        resolved = (ROOT / configured).resolve() if configured_path else ROOT
+        if (
+            configured_path != expected or configured.is_absolute()
+            or not resolved.is_relative_to(ROOT.resolve())
+            or resolved.parent != ROOT.resolve()
+        ):
+            raise RuntimeError(
+                f"model_paths.yaml runtime_paths.{key} must be the repository-root path {expected!r}."
+            )
     production = dict(runtime.get("production", {}) or {})
     groq_story = dict(runtime.get("groq", {}) or {}).get("story_generation", {}) or {}
     if production.get("scene_count") != 12 or production.get("shots_per_scene") != 3:

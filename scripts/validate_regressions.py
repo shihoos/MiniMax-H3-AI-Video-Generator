@@ -862,9 +862,40 @@ def test_three_yaml_path_ownership() -> None:
     comfy_directory = str(dict(model_paths.get("runtime_paths", {}) or {}).get("comfyui_directory", "")).strip()
     check(cfg.COMFYUI_DIRECTORY == comfy_directory, "COMFYUI_DIRECTORY must come from model_paths.yaml")
     check(cfg.COMFYUI_ROOT == (ROOT / comfy_directory).resolve(), "COMFYUI_ROOT must derive from model_paths.yaml")
+    runtime_paths = dict(model_paths.get("runtime_paths", {}) or {})
+    expected_runtime_paths = {
+        "director_vllm_cache_root": ("vllm_cache", cfg.DIRECTOR_VLLM_CACHE_ROOT),
+        "director_vllm_log_path": ("qwen3_vllm_server.log", cfg.DIRECTOR_VLLM_LOG_PATH),
+        "director_vllm_lease_path": ("qwen_vllm_owner.json", cfg.DIRECTOR_VLLM_LEASE_PATH),
+    }
+    for key, (expected, resolved) in expected_runtime_paths.items():
+        check(runtime_paths.get(key) == expected, f"{key} must be configured at the repository root")
+        check(resolved == (ROOT / expected).resolve(), f"{key} must resolve against PROJECT_ROOT")
+    import kaggle.bootstrap as bootstrap
+    check(bootstrap.VLLM_CACHE_ROOT == (ROOT / "vllm_cache").resolve(), "bootstrap cache path must resolve inside repository")
+    check(bootstrap.VLLM_SERVER_LOG_PATH == (ROOT / "qwen3_vllm_server.log").resolve(), "bootstrap log path must resolve inside repository")
+    check(bootstrap.VLLM_LEASE_PATH == (ROOT / "qwen_vllm_owner.json").resolve(), "bootstrap owner path must resolve inside repository")
+    original_runtime_paths = cfg._configured_runtime_paths
+    try:
+        for unsafe in ("../outside", "/tmp/outside"):
+            cfg._configured_runtime_paths = {**original_runtime_paths, "director_vllm_cache_root": unsafe}
+            try:
+                cfg._required_model_path_config("director_vllm_cache_root")
+            except RuntimeError:
+                pass
+            else:
+                raise AssertionError(f"unsafe repository runtime path must be rejected: {unsafe}")
+    finally:
+        cfg._configured_runtime_paths = original_runtime_paths
+    env_value = str(runtime_paths.get("director_vllm_env_dir", ""))
+    check(Path(env_value).is_absolute(), "vLLM environment must remain external/absolute")
+    check(cfg.DIRECTOR_VLLM_ENV_DIR == Path(env_value).resolve(), "vLLM environment path must remain unchanged")
     check(preflight.COMFY == cfg.COMFYUI_ROOT, "preflight COMFY path must derive from model_paths.yaml")
     import kaggle.verify_kaggle_layout as layout
     check(layout.COMFY == cfg.COMFYUI_ROOT, "layout verifier COMFY path must derive from model_paths.yaml")
+    ignored = (ROOT / ".gitignore").read_text(encoding="utf-8")
+    for entry in ("/vllm_cache/", "/qwen3_vllm_server.log", "/qwen_vllm_owner.json", "/.qwen_vllm_startup.lock"):
+        check(entry in ignored, f".gitignore must exclude {entry}")
     for relative in ("kaggle/bootstrap.py", "kaggle/verify_kaggle_layout.py"):
         source = (ROOT / relative).read_text(encoding="utf-8")
         check(
