@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from dataclasses import dataclass, field, fields
+from dataclasses import dataclass, field
 from typing import Any, Optional
 import hashlib
 import json
@@ -264,20 +264,6 @@ class Character:
             self.story_state_profile,
             "story_state_profile",
         )
-
-    @classmethod
-    def from_dict(cls, value: dict[str, Any]) -> "Character":
-        """Reconstruct a Character from its persisted dict without feeding derived fields back into __init__."""
-        if not isinstance(value, dict):
-            raise TypeError("Character.from_dict expects a mapping.")
-        allowed = {item.name for item in fields(cls) if item.init}
-        payload = {key: value[key] for key in allowed if key in value}
-        profile = payload.get("identity_profile")
-        if isinstance(profile, dict):
-            payload["identity_profile"] = dict(profile)
-        else:
-            payload["identity_profile"] = {}
-        return cls(**payload)
 
     def normalized_reference_paths(self) -> list[str]:
         values = list(self.reference_paths or [])
