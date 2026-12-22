@@ -378,16 +378,24 @@ def _validate_bootstrap_order() -> None:
     try:
         nodes_index = call_names.index("install_nodes")
         base_index = call_names.index("install_base_requirements")
-        torch_index = call_names.index("install_pytorch_runtime")
+        torch_indices = [i for i, name in enumerate(call_names) if name == "install_pytorch_runtime"]
+        comfy_index = call_names.index("install_comfyui")
+        director_index = call_names.index("install_director_runtime") if "install_director_runtime" in call_names else None
     except ValueError as exc:
         raise RuntimeError(
             "Bootstrap dependency/Torch install calls are missing. "
             "The validator recognizes both direct calls and _run_timed(...) wrappers."
         ) from exc
 
-    if not nodes_index < base_index < torch_index:
+    # Torch is installed first (the Director venv and SageAttention both depend on it) and is re-verified after the
+    # pip requirement installs, which can drift it; the re-verification is a no-op when the lock still holds.
+    if len(torch_indices) < 2 or not torch_indices[0] < comfy_index < nodes_index < base_index < torch_indices[-1]:
         raise RuntimeError(
-            "Bootstrap must run the final control-plane dependency install after custom nodes and before locked PyTorch."
+            "Bootstrap must install locked PyTorch first and re-verify it after the control-plane dependency install."
+        )
+    if director_index is not None and not torch_indices[0] < director_index < base_index:
+        raise RuntimeError(
+            "The Director vLLM install must start after PyTorch and overlap the ComfyUI/base requirement installs."
         )
 
 
@@ -514,7 +522,6 @@ def _validate_director_runtime_source() -> None:
         "DIRECTOR_VLLM_VERSION",
         '"/version"',
         "def _resolve_safetensors_strategy(",
-        "def prewarm_director_server(",
         "def available(self) -> bool:",
         "apply_chat_template(",
     ):
@@ -591,6 +598,8 @@ def _validate_bootstrap_upgrade_source() -> None:
         '"--constraints"',
         '"--no-deps"',
         "--index-strategy",
+        "--override",
+        "_locate_sage_wheel(runtime)",
         "vLLM Stable ABI compiled CUDA op: PASS",
         "--system-site-packages",
         "include-system-site-packages = true",

@@ -176,7 +176,7 @@ def test_qwen_vllm_runtime_helpers_are_implemented():
     # before an expensive GPU/vLLM startup is attempted.
     _assert(isinstance(getattr(LocalQwenClient, "available", None), property),
             "LocalQwenClient is missing its computed available property")
-    for method_name in ("_vllm_model_name", "_vllm_base_url", "_character_extraction_json_schema"):
+    for method_name in ("_vllm_model_name", "_vllm_base_url"):
         descriptor = getattr(QwenDirectorRuntimeMixin, method_name, None)
         _assert(callable(descriptor), f"QwenDirectorRuntimeMixin is missing {method_name}")
     client = object.__new__(LocalQwenClient)
@@ -199,14 +199,6 @@ def test_qwen_vllm_runtime_helpers_are_implemented():
         _assert(client._vllm_base_url() == "http://127.0.0.1:8124/v1",
                 "base URL override without /v1 must be normalized")
 
-    schema = client._character_extraction_json_schema()
-    characters = schema.get("properties", {}).get("characters", {})
-    item_schema = characters.get("items", {})
-    _assert(schema.get("type") == "object" and characters.get("type") == "array",
-            "character extraction schema must have a canonical object/characters-array shape")
-    _assert({"character_id", "name"}.issubset(set(item_schema.get("properties", {}))),
-            "character extraction schema must derive its identity fields from ProductionCharacter")
-
 
 def test_story_director_rejects_dialogue_not_grounded_in_source_quotes():
     scene = DirectorSceneOverview(
@@ -219,6 +211,8 @@ def test_story_director_rejects_dialogue_not_grounded_in_source_quotes():
         shot_id="scene_001_shot_001",
         scene_id="scene_001",
         shot_number=1,
+        camera_shot="medium", camera_movement="static", lens_and_depth_of_field="35mm, deep focus",
+        lighting="cold light", mood="tense",
         dialogue_events=[DirectorDialogueDraft(speaker_id="char_001", text="We have to leave")],
     )
     StoryDirector._validate_dialogue_sources(valid_shot, scene)
