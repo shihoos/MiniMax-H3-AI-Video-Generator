@@ -11,7 +11,6 @@ import subprocess
 import sys
 import tempfile
 import time
-import zipfile
 from pathlib import Path
 import yaml
 ROOT = (
@@ -56,10 +55,7 @@ RUNTIME_MANIFEST = (
 _BOOTSTRAP_RUNTIME_CONFIG = yaml.safe_load(RUNTIME_MANIFEST.read_text(encoding="utf-8"))
 _BOOTSTRAP_STORAGE_CONFIG = dict((_BOOTSTRAP_RUNTIME_CONFIG or {}).get("storage", {}) or {})
 RUNTIME_CACHE_ROOT = Path(
-    os.getenv(
-        "H3_RUNTIME_CACHE_ROOT",
-        str(_BOOTSTRAP_STORAGE_CONFIG.get("runtime_cache_root", "/kaggle/working/.h3_runtime")),
-    )
+    str(_BOOTSTRAP_STORAGE_CONFIG.get("runtime_cache_root", "/kaggle/working/.h3_runtime"))
 ).expanduser().resolve()
 COMFY_LINK = ROOT / "ComfyUI"
 COMFY = RUNTIME_CACHE_ROOT / "ComfyUI"
@@ -92,28 +88,6 @@ def _prepare_persistent_runtime_workspace() -> None:
     elif COMFY_LINK.is_symlink() and COMFY_LINK.resolve(strict=False) != COMFY.resolve():
         COMFY_LINK.unlink(missing_ok=True)
         COMFY_LINK.symlink_to(COMFY, target_is_directory=True)
-
-
-def _ensure_bootstrap_disk_space(
-    stage: str, runtime: dict, *, purge_caches: bool = False, minimum_free_gib: float | None = None
-) -> None:
-    storage = dict(runtime.get("storage", {}) or {})
-    free = shutil.disk_usage(RUNTIME_CACHE_ROOT).free / (1024 ** 3)
-    if purge_caches and free < float(storage.get("trim_package_caches_below_gib", 5.0)):
-        for name in ("pip-cache", "uv-cache"):
-            cache = RUNTIME_CACHE_ROOT / name
-            shutil.rmtree(cache, ignore_errors=True)
-            cache.mkdir(parents=True, exist_ok=True)
-        free = shutil.disk_usage(RUNTIME_CACHE_ROOT).free / (1024 ** 3)
-    print(f"[BOOTSTRAP DISK] {stage}: {free:.2f} GiB free", flush=True)
-    minimum = float(
-        minimum_free_gib if minimum_free_gib is not None else storage.get("minimum_free_gib", 2.5)
-    )
-    if free < minimum:
-        raise RuntimeError(
-            f"Only {free:.2f} GiB is free before {stage}; at least {minimum:.2f} GiB is required. "
-            "Remove unrelated files from /kaggle/working or attach the verified SageAttention wheel."
-        )
 
 
 def run(
@@ -336,276 +310,26 @@ def _sha256_file(path: Path) -> str:
     return digest.hexdigest()
 
 
-def _torch_wheelhouse_dir(runtime: dict) -> Path | None:
-    configured = str((runtime.get("pytorch", {}) or {}).get("wheelhouse_dir", "") or "").strip()
-    if not configured:
-        return None
-    path = Path(configured).expanduser()
-    return path if path.is_dir() else None
 
 
-def _normalize_dist_name(value: str) -> str:
-    return re.sub(r"[-_.]+", "-", str(value or "").strip().lower())
 
 
-def _wheel_dist_name(filename: str) -> str:
-    return _normalize_dist_name(str(filename).split("-", 1)[0])
 
 
-def _requirement_dist_name(requirement: str) -> str:
-    text = str(requirement or "").strip()
-    if not text:
-        return ""
-    try:
-        from packaging.requirements import Requirement
-        return _normalize_dist_name(Requirement(text).name)
-    except Exception:
-        return _normalize_dist_name(re.split(r"[\s<>=!~;\[]", text, maxsplit=1)[0])
 
 
-def _wheel_metadata_requires(wheel_path: Path) -> tuple[set[str], str]:
-    """Read normalized Requires-Dist names from one wheel's METADATA."""
-    try:
-        with zipfile.ZipFile(wheel_path) as archive:
-            names = [name for name in archive.namelist() if name.endswith("/METADATA") or name == "METADATA"]
-            if not names:
-                return set(), "wheel has no METADATA"
-            metadata = archive.read(names[0]).decode("utf-8", errors="replace")
-    except Exception as exc:
-        return set(), f"unreadable wheel metadata: {exc}"
-    requirements: set[str] = set()
-    for line in metadata.splitlines():
-        if not line.lower().startswith("requires-dist:"):
-            continue
-        value = line.split(":", 1)[1].strip()
-        try:
-            from packaging.requirements import Requirement
-            req = Requirement(value)
-            if req.marker is not None and not req.marker.evaluate({"extra": ""}):
-                continue
-            requirements.add(_normalize_dist_name(req.name))
-        except Exception:
-            continue
-    return requirements, ""
 
 
-def _torch_wheelhouse_manifest_issues(runtime: dict, directory: Path) -> list[str]:
-    issues: list[str] = []
-    manifest_path = directory / "torch_wheelhouse_manifest.json"
-    if not manifest_path.is_file():
-        return [f"missing {manifest_path.name}"]
-    try:
-        manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
-    except Exception as exc:
-        return [f"invalid manifest JSON: {exc}"]
-    if not isinstance(manifest, dict) or manifest.get("schema") != TORCH_WHEELHOUSE_SCHEMA:
-        return ["manifest schema must be 1"]
-    pytorch = dict(runtime.get("pytorch", {}) or {})
-    expected_version = str(pytorch.get("version", "") or "").strip()
-    expected_cuda = str(pytorch.get("cuda", "") or "").strip().lower()
-    if str(manifest.get("torch_version", "") or "").strip() != expected_version:
-        issues.append(f"torch_version mismatch: expected {expected_version!r}, got {manifest.get('torch_version')!r}")
-    if str(manifest.get("torch_cuda", "") or "").strip().lower() != expected_cuda:
-        issues.append(f"torch_cuda mismatch: expected {expected_cuda!r}, got {manifest.get('torch_cuda')!r}")
-    files = manifest.get("files")
-    if not isinstance(files, dict) or not files:
-        issues.append("manifest files must map wheel filenames to SHA-256 hashes")
-        return issues
-    for filename, expected_hash in files.items():
-        wheel = directory / str(filename)
-        if not wheel.is_file():
-            issues.append(f"missing wheel {filename}")
-            continue
-        if not str(filename).endswith(".whl"):
-            issues.append(f"manifest entry is not a wheel: {filename}")
-            continue
-        actual = _sha256_file(wheel)
-        if actual != str(expected_hash or "").strip().lower():
-            issues.append(f"sha256 mismatch for {filename}")
-    # Offline --no-index use is only safe when the manifest declares and contains
-    # the complete dependency closure, not merely the three primary Torch wheels.
-    requires = manifest.get("requires")
-    if not isinstance(requires, list) or not requires:
-        issues.append("manifest requires the complete dependency closure as a non-empty 'requires' list")
-        return issues
-    provided = {_wheel_dist_name(str(name)) for name in files}
-    for requirement in requires:
-        dist = _requirement_dist_name(str(requirement))
-        if not dist:
-            issues.append(f"invalid wheelhouse requirement: {requirement!r}")
-        elif dist not in provided:
-            issues.append(f"wheelhouse closure missing dependency wheel: {dist}")
-    # Verify the wheel METADATA dependency graph, not only the hand-written names.
-    for filename in files:
-        wheel = directory / str(filename)
-        if not wheel.is_file() or not str(filename).endswith(".whl"):
-            continue
-        metadata_requires, metadata_error = _wheel_metadata_requires(wheel)
-        if metadata_error:
-            issues.append(f"{filename}: {metadata_error}")
-            continue
-        for dependency in sorted(metadata_requires - provided):
-            issues.append(f"{filename}: METADATA requires wheel missing from closure: {dependency}")
-    return issues
 
 
-def _torch_wheelhouse_args(runtime: dict, packages: tuple[str, ...] = ("torch", "torchvision", "torchaudio")) -> list[str]:
-    """Return offline pip/uv arguments when a complete verified local wheelhouse exists."""
-    directory = _torch_wheelhouse_dir(runtime)
-    if directory is None:
-        configured = str((runtime.get("pytorch", {}) or {}).get("wheelhouse_dir", "") or "").strip()
-        if configured:
-            print(f"[WHEELHOUSE] configured Torch wheelhouse is not mounted: {configured}; using the locked package index.", flush=True)
-        return []
-    issues = _torch_wheelhouse_manifest_issues(runtime, directory)
-    if issues:
-        print("[WHEELHOUSE] ignored invalid local Torch wheelhouse: " + "; ".join(issues[:6]), flush=True)
-        return []
-    names = {item.name.lower() for item in directory.glob("*.whl")}
-    missing = []
-    for package in packages:
-        normalized = package.lower().replace("-", "_")
-        if not any(name.startswith(normalized + "_") or name.startswith(normalized + "-") for name in names):
-            missing.append(package)
-    if missing:
-        print(f"[WHEELHOUSE] incomplete local Torch wheelhouse, missing: {', '.join(missing)}", flush=True)
-        return []
-    print(f"[WHEELHOUSE] using verified local Torch wheelhouse: {directory}", flush=True)
-    return ["--no-index", "--find-links", str(directory)]
 
 
-def _sage_prebuilt_candidate_dirs(runtime: dict) -> list[Path]:
-    """Use only the wheel directory declared in runtime_versions.yaml."""
-    configured = str((runtime.get("sage_attention", {}) or {}).get("prebuilt_wheel_dir", "") or "").strip()
-    if not configured:
-        return []
-    directory = Path(configured).expanduser()
-    if not directory.is_dir():
-        return []
-    return [directory.resolve()]
 
 
-def _validate_sage_prebuilt_manifest(
-    runtime: dict,
-    manifest: dict,
-    wheel_path: Path,
-    install_dir: Path | None = None,
-) -> list[str]:
-    issues: list[str] = []
-    sage = dict(runtime.get("sage_attention", {}) or {})
-    pytorch = dict(runtime.get("pytorch", {}) or {})
-    if not isinstance(manifest, dict):
-        return ["manifest must be a JSON object"]
-    if manifest.get("schema") != SAGE_PREBUILT_SCHEMA:
-        issues.append(f"schema must be {SAGE_PREBUILT_SCHEMA}")
-    if str(manifest.get("sage_revision", "") or "").strip() != str(sage.get("revision", "") or "").strip():
-        issues.append("sage_revision mismatch")
-    if str(manifest.get("sage_version", "") or "").strip() != str(sage.get("version", "") or "").strip():
-        issues.append("sage_version mismatch")
-    expected_torch = str(pytorch.get("version", "") or "").strip()
-    expected_cuda = str(pytorch.get("cuda", "") or "").strip().lower()
-    manifest_torch = str(manifest.get("torch_version", "") or "").strip()
-    manifest_cuda = str(manifest.get("torch_cuda", "") or "").strip().lower()
-    if manifest_torch not in {expected_torch, f"{expected_torch}+{expected_cuda}"}:
-        issues.append(f"torch_version mismatch: expected {expected_torch!r}, got {manifest_torch!r}")
-    if manifest_cuda != expected_cuda:
-        issues.append(f"torch_cuda mismatch: expected {expected_cuda!r}, got {manifest_cuda!r}")
-    expected_python = f"cp{sys.version_info.major}{sys.version_info.minor}"
-    manifest_python = str(manifest.get("python_tag", "") or manifest.get("python", "") or "").strip()
-    if manifest_python not in {expected_python, f"{sys.version_info.major}.{sys.version_info.minor}"}:
-        issues.append(f"python mismatch: expected {expected_python}, got {manifest_python!r}")
-    if str(manifest.get("gpu_arch", "") or "").strip().lower() not in {"sm75", "7.5"}:
-        issues.append("gpu_arch must be sm75/7.5")
-    if str(manifest.get("platform", "") or "").strip().lower() not in {"linux_x86_64", "linux", "x86_64"}:
-        issues.append("platform must be linux_x86_64")
-    if str(manifest.get("patch_recipe", "") or "").strip() != SAGE_PREBUILT_PATCH_RECIPE:
-        issues.append(f"patch_recipe must be {SAGE_PREBUILT_PATCH_RECIPE!r}")
-    wheel_path = Path(wheel_path)
-    if not wheel_path.is_file() or wheel_path.suffix != ".whl":
-        issues.append(f"wheel missing or not a .whl: {wheel_path}")
-    else:
-        expected_hash = str(manifest.get("wheel_sha256", "") or "").strip().lower()
-        actual_hash = _sha256_file(wheel_path)
-        if not expected_hash or expected_hash != actual_hash:
-            issues.append("wheel_sha256 mismatch")
-        filename = wheel_path.name.lower()
-        expected_wheel_version = str(sage.get("version", "") or "").strip().lower()
-        normalized_wheel_version = re.sub(r"[-+.]+", "_", expected_wheel_version)
-        if expected_wheel_version not in filename and normalized_wheel_version not in filename:
-            issues.append("wheel filename does not contain configured sage_attention.version")
-        if expected_python not in filename:
-            issues.append(f"wheel filename does not contain {expected_python}")
-    for key, relative in (
-        ("patched_kernel_sha256", "csrc/qattn/attn_cuda_sm75.h"),
-        ("patched_setup_sha256", "setup.py"),
-    ):
-        expected_hash = str(manifest.get(key, "") or "").strip().lower()
-        if len(expected_hash) != 64:
-            issues.append(f"{key} must be a 64-character SHA-256")
-        if install_dir is not None:
-            source_path = Path(install_dir) / relative
-            if source_path.is_file() and expected_hash and _sha256_file(source_path) != expected_hash:
-                issues.append(f"{key} does not match the patched pinned source")
-    return issues
 
 
-def _find_prebuilt_sage_wheel(runtime: dict) -> tuple[Path, dict, Path] | None:
-    cfg = dict(runtime.get("sage_attention", {}) or {})
-    manifest_name = str(cfg.get("prebuilt_wheel_manifest", "sageattention_sm75_wheel.json") or "sageattention_sm75_wheel.json")
-    for directory in _sage_prebuilt_candidate_dirs(runtime):
-        manifest_path = directory / manifest_name
-        if not manifest_path.is_file():
-            continue
-        try:
-            manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
-        except Exception as exc:
-            print(f"[SAGE WHEEL] ignoring invalid manifest {manifest_path}: {exc}", flush=True)
-            continue
-        wheel_name = str(manifest.get("wheel_filename", "") or "").strip() if isinstance(manifest, dict) else ""
-        wheel_path = directory / wheel_name if wheel_name else next(iter(sorted(directory.glob("sageattention-*.whl"))), None)
-        if wheel_path is None or not Path(wheel_path).is_file():
-            print(f"[SAGE WHEEL] ignoring manifest without wheel: {manifest_path}", flush=True)
-            continue
-        issues = _validate_sage_prebuilt_manifest(runtime, manifest, Path(wheel_path))
-        if issues:
-            print("[SAGE WHEEL] prebuilt wheel rejected: " + "; ".join(issues[:6]), flush=True)
-            continue
-        return Path(wheel_path), manifest, manifest_path
-    return None
 
 
-def _install_prebuilt_sage_wheel(install_dir: Path, wheel_path: Path, manifest: dict, manifest_path: Path, runtime: dict) -> None:
-    install_dir.mkdir(parents=True, exist_ok=True)
-    env = dict(os.environ)
-    _run_logged_build(
-        [
-            sys.executable, "-m", "pip", "install", "-q",
-            "--disable-pip-version-check", "--no-deps", "--force-reinstall", "--upgrade",
-            "--target", str(install_dir), str(wheel_path),
-        ],
-        env=env,
-        label="SAGEATTENTION PREBUILT WHEEL",
-    )
-    package_dir = install_dir / "sageattention"
-    if not (package_dir / "__init__.py").is_file() or not any(package_dir.rglob("*.so")):
-        raise RuntimeError("Prebuilt SageAttention wheel did not install package files and compiled extensions.")
-    record = {
-        "schema": SAGE_PREBUILT_SCHEMA,
-        "wheel_path": str(Path(wheel_path).resolve()),
-        "wheel_sha256": _sha256_file(Path(wheel_path)),
-        "manifest_sha256": _sha256_file(Path(manifest_path)),
-        "manifest": manifest,
-        "runtime": {
-            "sage_revision": str((runtime.get("sage_attention", {}) or {}).get("revision", "")),
-            "sage_version": str((runtime.get("sage_attention", {}) or {}).get("version", "")),
-            "torch_version": str((runtime.get("pytorch", {}) or {}).get("version", "")),
-            "torch_cuda": str((runtime.get("pytorch", {}) or {}).get("cuda", "")),
-            "python": f"{sys.version_info.major}.{sys.version_info.minor}",
-            "gpu_arch": "sm75",
-        },
-    }
-    (install_dir / ".h3_t4_prebuilt_wheel.json").write_text(json.dumps(record, indent=2, sort_keys=True), encoding="utf-8")
-    _register_sage_checkout(install_dir)
 
 
 def _remote_tag_revision(repository: str, tag: str) -> str:
@@ -840,144 +564,15 @@ def _probe_director_venv(runtime: dict, env_dir: Path) -> bool:
 
 
 
-def _sage_build_stamp_path(install_dir: Path) -> Path:
-    return install_dir / ".h3_t4_build_stamp.json"
 
 
-def _tool_version(command: str) -> str:
-    try:
-        result = subprocess.run(
-            [command, "--version"], capture_output=True, text=True, check=False, timeout=10
-        )
-    except (OSError, subprocess.TimeoutExpired):
-        return "unavailable"
-    if result.returncode != 0:
-        return "unavailable"
-    lines = [line.strip() for line in (result.stdout or result.stderr).splitlines() if line.strip()]
-    return " | ".join(lines[-2:]) if lines else "unknown"
 
 
-def _sage_build_stamp(runtime: dict, install_dir: Path | None = None) -> dict:
-    pytorch = dict(runtime.get("pytorch", {}) or {})
-    sage = dict(runtime.get("sage_attention", {}) or {})
-    cuda_runtime = dict(runtime.get("cuda_runtime", {}) or {})
-    kernel = (install_dir / "csrc" / "qattn" / "attn_cuda_sm75.h") if install_dir else None
-    setup_file = (install_dir / "setup.py") if install_dir else None
-    setup_sha256 = (
-        hashlib.sha256(setup_file.read_bytes()).hexdigest()
-        if setup_file is not None and setup_file.is_file() else None
-    )
-    kernel_sha256 = None
-    if kernel is not None and kernel.is_file():
-        kernel_sha256 = hashlib.sha256(kernel.read_bytes()).hexdigest()
-    prebuilt_record = (install_dir / ".h3_t4_prebuilt_wheel.json") if install_dir else None
-    prebuilt_wheel_sha256 = None
-    prebuilt_manifest_sha256 = None
-    if prebuilt_record is not None and prebuilt_record.is_file():
-        try:
-            record = json.loads(prebuilt_record.read_text(encoding="utf-8"))
-            prebuilt_wheel_sha256 = str(record.get("wheel_sha256", "") or "") or None
-            prebuilt_manifest_sha256 = str(record.get("manifest_sha256", "") or "") or None
-        except Exception:
-            pass
-    return {
-        "schema": 2,
-        "build_mode": "prebuilt_wheel" if prebuilt_wheel_sha256 else "source",
-        "prebuilt_wheel_sha256": prebuilt_wheel_sha256,
-        "prebuilt_manifest_sha256": prebuilt_manifest_sha256,
-        "sage_revision": str(sage.get("revision", "") or "").strip(),
-        "sage_version": str(sage.get("version", "") or "").strip(),
-        "torch_version": str(pytorch.get("version", "") or "").strip(),
-        "torchvision_version": str(pytorch.get("torchvision_version", "") or "").strip(),
-        "torchaudio_version": str(pytorch.get("torchaudio_version", "") or "").strip(),
-        "torch_cuda": str(pytorch.get("cuda", "") or "").strip().lower(),
-        "cuda_runtime": str(cuda_runtime.get("runtime_version", "") or "").strip(),
-        "cublas": str(cuda_runtime.get("cublas_version", "") or "").strip(),
-        "python": sys.version,
-        "platform": sys.platform,
-        "machine": __import__("platform").machine(),
-        "gpu_arch": "sm75",
-        "cxx_compiler": _tool_version("c++"),
-        "nvcc_compiler": _tool_version("nvcc"),
-        "patched_kernel_sha256": kernel_sha256,
-        "patched_setup_sha256": setup_sha256,
-    }
 
 
-def _sage_build_artifacts_match(runtime: dict, install_dir: Path) -> bool:
-    """Cheaply detect a complete pinned SM75 build without importing Torch/CUDA yet."""
-    if not install_dir.is_dir() or not (install_dir / ".git").is_dir():
-        return False
-    stamp_path = _sage_build_stamp_path(install_dir)
-    kernel = install_dir / "csrc" / "qattn" / "attn_cuda_sm75.h"
-    package_dir = install_dir / "sageattention"
-    if not stamp_path.is_file() or not kernel.is_file() or not package_dir.is_dir():
-        return False
-    try:
-        stamp = json.loads(stamp_path.read_text(encoding="utf-8"))
-        if stamp != _sage_build_stamp(runtime, install_dir):
-            return False
-        if _git_head(install_dir) != str(runtime.get("sage_attention", {}).get("revision", "")).strip():
-            return False
-        source = kernel.read_text(encoding="utf-8")
-    except (OSError, ValueError, subprocess.CalledProcessError):
-        return False
-    required = (
-        "H3-T4-SM75-KERNEL-FIX",
-        "H3-T4-SM75-PV-FRAGMENT-FIX",
-        "constexpr int WARP_K_SM75 = 64;",
-        "uint32_t thread_row1 = thread_row0 + 8;",
-    )
-    if any(needle not in source for needle in required):
-        return False
-    if "constexpr int WARP_K_SM75 = 16;" in source:
-        return False
-    if not any(package_dir.rglob("*.so")):
-        return False
-    return True
 
 
-def _sage_install_is_reusable(runtime: dict, install_dir: Path) -> bool:
-    """Verify that a matching cached build imports and executes on the installed Torch runtime."""
-    if not _sage_build_artifacts_match(runtime, install_dir):
-        return False
-    expected_version = str(runtime.get("sage_attention", {}).get("version", "") or "").strip()
-    library_dirs = _cuda_library_dirs(runtime)
-    if not library_dirs:
-        return False
-    env = _configure_cuda_environment(library_dirs)
-    env["CUDA_VISIBLE_DEVICES"] = "0"
 
-    def _imports() -> bool:
-        probe = subprocess.run(
-            [
-                sys.executable,
-                "-c",
-                f"import sageattention; assert sageattention.__version__ == {expected_version!r}; print(sageattention.__version__)",
-            ],
-            env=env,
-            cwd=str(ROOT),
-            capture_output=True,
-            text=True,
-            check=False,
-        )
-        return probe.returncode == 0
-
-    if _imports():
-        return True
-    # The checkout, its stamp and its compiled .so live in /kaggle/working and survive a GPU toggle; the editable-install
-    # registration in the reset system site-packages does not. Re-register the checkout instead of recompiling for minutes.
-    pth = _register_sage_checkout(install_dir)
-    if pth is None:
-        return False
-    if _imports():
-        print(f"[BOOTSTRAP WARM] re-registered the SageAttention checkout without rebuilding ({pth.name})", flush=True)
-        return True
-    try:
-        pth.unlink()
-    except OSError:
-        pass
-    return False
 
 
 def _register_sage_checkout(install_dir: Path, site_dir: Path | None = None) -> Path | None:
@@ -1076,155 +671,6 @@ def _configure_cuda_environment(
         values
     )
     return environment
-# nvcc + runtime headers, plus the cuBLAS/cuSPARSE/cuSOLVER headers that PyTorch's ATen/cuda/CUDAContext.h includes
-# (SageAttention's fused.cu includes it); the first build with only the first two packages failed on cusparse.h.
-_LOCKED_CUDA_TOOLKIT_PACKAGES = (
-    "cuda-nvcc-{mm}", "cuda-cudart-dev-{mm}", "libcublas-dev-{mm}", "libcusparse-dev-{mm}", "libcusolver-dev-{mm}",
-)
-_LOCKED_CUDA_REQUIRED_HEADERS = (
-    "cuda_runtime.h", "cuda_runtime_api.h", "cuda_fp16.h", "cuda_bf16.h", "cublas_v2.h", "cublasLt.h",
-    "cusparse.h", "cusolverDn.h", "cusolver_common.h",
-)
-_SYSTEM_CUDA_HOME_BEFORE_APT: str = ""
-_LOCKED_CUDA_TOOLKIT_ACTIVE: bool = False
-
-
-def _cuda_major_minor(runtime: dict) -> str:
-    version = str((runtime.get("cuda_runtime", {}) or {}).get("runtime_version", "") or "").strip()
-    parts = version.split(".")
-    if len(parts) < 2 or not parts[0].isdigit() or not parts[1].isdigit():
-        raise RuntimeError("runtime_versions.yaml cuda_runtime.runtime_version must look like 13.2.86.")
-    return f"{parts[0]}.{parts[1]}"
-
-
-def _nvcc_release(nvcc: Path) -> str:
-    try:
-        out = subprocess.run([str(nvcc), "--version"], capture_output=True, text=True, check=False, timeout=30)
-    except (OSError, subprocess.TimeoutExpired):
-        return ""
-    match = re.search(r"release (\d+\.\d+)", out.stdout or "")
-    return match.group(1) if (out.returncode == 0 and match) else ""
-
-
-def install_locked_cuda_toolkit(runtime: dict) -> Path | None:
-    """Install NVIDIA's apt CUDA compiler (cuda-nvcc-<MM>, the real nvcc driver) next to Kaggle's own toolkit.
-
-    Runs in the background while PyTorch installs. It never raises: if anything fails, bootstrap keeps using the
-    system nvcc, which is the combination already proven on Kaggle. Returns the toolkit root or None.
-    """
-    try:
-        mm = _cuda_major_minor(runtime)
-        candidates = [Path(f"/usr/local/cuda-{mm}"), Path("/usr/local/cuda")]
-        system_nvcc = shutil.which("nvcc")
-        if system_nvcc:
-            candidates.append(Path(system_nvcc).resolve().parent.parent)
-        seen_candidates = set()
-        for candidate in candidates:
-            try:
-                candidate = candidate.resolve()
-            except OSError:
-                continue
-            if str(candidate) in seen_candidates:
-                continue
-            seen_candidates.add(str(candidate))
-            nvcc = candidate / "bin" / "nvcc"
-            include_dirs = (candidate / "include", candidate / "targets" / "x86_64-linux" / "include")
-            missing_headers = [
-                header for header in _LOCKED_CUDA_REQUIRED_HEADERS
-                if not any((directory / header).is_file() for directory in include_dirs)
-            ]
-            has_cudart = any((candidate / lib / "libcudart.so").exists() for lib in ("lib64", "targets/x86_64-linux/lib"))
-            if nvcc.is_file() and _nvcc_release(nvcc) == mm and has_cudart and not missing_headers:
-                print(f"[CUDA TOOLKIT] reusing existing nvcc {mm} and development headers at {candidate}; apt install skipped", flush=True)
-                return candidate
-        global _SYSTEM_CUDA_HOME_BEFORE_APT
-        try:
-            _SYSTEM_CUDA_HOME_BEFORE_APT = str(Path("/usr/local/cuda").resolve()) if Path("/usr/local/cuda").exists() else ""
-        except OSError:
-            _SYSTEM_CUDA_HOME_BEFORE_APT = ""
-        import platform
-        release = {}
-        for line in Path("/etc/os-release").read_text(encoding="utf-8").splitlines():
-            key, _, value = line.partition("=")
-            release[key] = value.strip().strip('"')
-        if platform.machine() != "x86_64" or release.get("ID") != "ubuntu":
-            print("[CUDA TOOLKIT] skipped: NVIDIA apt repository is only configured for Ubuntu x86_64.", flush=True)
-            return None
-        distro = "ubuntu" + release.get("VERSION_ID", "").replace(".", "")
-        sudo = [] if os.geteuid() == 0 else (["sudo", "-n"] if shutil.which("sudo") else [])
-        apt_env = dict(os.environ, DEBIAN_FRONTEND="noninteractive")
-        keyring_url = f"https://developer.download.nvidia.com/compute/cuda/repos/{distro}/x86_64/cuda-keyring_1.1-1_all.deb"
-        with tempfile.TemporaryDirectory(prefix="h3-cuda-keyring-") as temporary:
-            keyring = Path(temporary) / "cuda-keyring.deb"
-            import urllib.request
-            with urllib.request.urlopen(keyring_url, timeout=60) as response:
-                keyring.write_bytes(response.read())
-            run(*sudo, "dpkg", "-i", keyring, env=apt_env)
-        sources = sorted(Path("/etc/apt/sources.list.d").glob("cuda-*.list"))
-        update = [*sudo, "apt-get", "update", "-qq"]
-        if len(sources) == 1:
-            # Refresh only NVIDIA's repository; Kaggle's other apt sources are irrelevant and can be slow.
-            update += ["-o", f"Dir::Etc::sourcelist={sources[0]}", "-o", "Dir::Etc::sourceparts=-",
-                       "-o", "APT::Get::List-Cleanup=0"]
-        run(*update, env=apt_env)
-        packages = [name.format(mm=mm.replace(".", "-")) for name in _LOCKED_CUDA_TOOLKIT_PACKAGES]
-        run(*sudo, "apt-get", "install", "-y", "-qq", "--no-install-recommends", *packages, env=apt_env)
-        # Free the ~1 GB of downloaded .deb files; the installed toolkit is unaffected.
-        try:
-            subprocess.run([*sudo, "apt-get", "clean"], env=apt_env, check=False, timeout=120)
-        except (OSError, subprocess.TimeoutExpired):
-            pass
-        release_found = _nvcc_release(root / "bin" / "nvcc")
-        if release_found != mm:
-            raise RuntimeError(f"{root}/bin/nvcc reports release {release_found or 'unknown'}, expected {mm}")
-        print(f"[CUDA TOOLKIT] installed {', '.join(packages)}; nvcc {mm} at {root / 'bin' / 'nvcc'}", flush=True)
-        return root
-    except Exception as exc:
-        print(f"[CUDA TOOLKIT] apt install failed ({type(exc).__name__}: {exc}); the system nvcc will be used.", flush=True)
-        return None
-
-
-def activate_locked_cuda_toolkit(runtime: dict, root: Path | None) -> None:
-    """Point the Sage build at the apt nvcc, but only if the headers/libraries PyTorch's CUDA headers need are present."""
-    global _LOCKED_CUDA_TOOLKIT_ACTIVE
-    if root is None:
-        print("[CUDA TOOLKIT] using the system nvcc (apt toolkit not available).", flush=True)
-        return
-    mm = _cuda_major_minor(runtime)
-    nvcc = root / "bin" / "nvcc"
-    include_dirs = [root / "include", root / "targets" / "x86_64-linux" / "include"]
-    missing = [
-        header for header in _LOCKED_CUDA_REQUIRED_HEADERS
-        if not any((directory / header).is_file() for directory in include_dirs)
-    ]
-    if not any((root / lib / "libcudart.so").exists() for lib in ("lib64", "targets/x86_64-linux/lib")):
-        missing.append("libcudart.so")
-    if _nvcc_release(nvcc) != mm or missing:
-        print(f"[CUDA TOOLKIT] apt toolkit {root} is incomplete (missing: {', '.join(missing) or 'nvcc ' + mm}); "
-              "the system nvcc will be used.", flush=True)
-        _restore_system_cuda_toolkit()
-        return
-    os.environ["CUDA_HOME"] = str(root)
-    os.environ["CUDA_PATH"] = str(root)
-    os.environ["PATH"] = str(root / "bin") + os.pathsep + os.environ.get("PATH", "")
-    _LOCKED_CUDA_TOOLKIT_ACTIVE = True
-    print(f"[CUDA TOOLKIT] Sage will build with nvcc {mm} from {nvcc} (headers and libraries: PASS)", flush=True)
-
-
-def _restore_system_cuda_toolkit() -> None:
-    """Use the CUDA toolkit Kaggle shipped (apt may have re-pointed /usr/local/cuda at the new one)."""
-    global _LOCKED_CUDA_TOOLKIT_ACTIVE
-    _LOCKED_CUDA_TOOLKIT_ACTIVE = False
-    previous = _SYSTEM_CUDA_HOME_BEFORE_APT
-    if not previous or not (Path(previous) / "bin" / "nvcc").is_file():
-        return
-    os.environ["CUDA_HOME"] = previous
-    os.environ["CUDA_PATH"] = previous
-    parts = [part for part in os.environ.get("PATH", "").split(os.pathsep) if part and not part.startswith("/usr/local/cuda")]
-    os.environ["PATH"] = os.pathsep.join([str(Path(previous) / "bin"), *parts])
-    print(f"[CUDA TOOLKIT] building with the system toolkit {previous}", flush=True)
-
-
 def ensure_kaggle_startup_wrapt(runtime: dict) -> None:
     """Provide Kaggle's sitecustomize dependency from the runtime lock."""
     wrapt_version = str(runtime["python"]["wrapt_version"]).strip()
@@ -1508,47 +954,8 @@ def _check_minimum_nvidia_driver(runtime: dict) -> None:
     print(f"[NVIDIA DRIVER] minimum={minimum} observed={','.join(versions)}: PASS")
 
 
-def _director_prewarm_enabled(runtime: dict) -> bool:
-    override = os.getenv("H3_DIRECTOR_PREWARM", "").strip().lower()
-    if override:
-        if override not in {"0", "1", "false", "true", "no", "yes", "off", "on"}:
-            raise RuntimeError("H3_DIRECTOR_PREWARM must be a boolean value.")
-        return override in {"1", "true", "yes", "on"}
-    value = dict(runtime.get("director", {}) or {}).get("prewarm_during_bootstrap", False)
-    if not isinstance(value, bool):
-        raise RuntimeError("runtime_versions.yaml director.prewarm_during_bootstrap must be true or false.")
-    return value
 
 
-def _start_director_server_early() -> None:
-    """Launch the Director vLLM server in a detached process; the planner reuses it when it is healthy.
-
-    Best-effort: any failure only means the planner starts the server itself later, as before.
-    """
-    code = (
-        "import sys; sys.path.insert(0, sys.argv[1]); "
-        "from planner.qwen_director_runtime import prewarm_director_server; "
-        "prewarm_director_server(sys.argv[1])"
-    )
-    env = os.environ.copy()
-    env["H3_DIRECTOR_VLLM_KEEP_ALIVE"] = "1"
-    try:
-        process = subprocess.Popen(
-            [sys.executable, "-c", code, str(ROOT)],
-            cwd=str(ROOT),
-            env=env,
-            stdin=subprocess.DEVNULL,
-            stdout=subprocess.DEVNULL,
-            stderr=subprocess.DEVNULL,
-            start_new_session=True,
-            # Lower CPU priority (inherited by every vLLM worker): the SageAttention compile is the longest
-            # step of the bootstrap and was slowed 254s -> 333s by the server start; the server had ~70s of slack.
-            preexec_fn=lambda: os.nice(10),
-        )
-    except Exception as exc:
-        print(f"[DIRECTOR] early start skipped: {type(exc).__name__}: {exc}", flush=True)
-        return
-    print(f"[DIRECTOR] server starting in the background (pid {process.pid}); it overlaps the SageAttention build", flush=True)
 
 
 def verify_cuda_library_pins(runtime: dict) -> None:
@@ -1634,14 +1041,10 @@ def install_pytorch_runtime(runtime: dict) -> None:
     print("=" * 80)
     print("INSTALLING LOCKED PYTORCH RUNTIME")
     print("=" * 80)
-    wheelhouse_args = _torch_wheelhouse_args(runtime)
-    if wheelhouse_args:
-        source_args = wheelhouse_args
-    else:
-        source_args = ["--index-url", index]
     args = [
         sys.executable, "-m", "pip", "install", "-q",
-        "--disable-pip-version-check", "--no-cache-dir", "--upgrade", *source_args,
+        "--disable-pip-version-check", "--no-cache-dir", "--upgrade",
+        "--index-url", index,
         f"torch=={base_version}",
         f"torchvision=={torchvision_version}",
         f"torchaudio=={torchaudio_version}",
@@ -1864,21 +1267,12 @@ def _exact_requirement_pin(package_name: str) -> str:
 
 
 def _director_isolated_environment() -> dict[str, str]:
-    """Environment for building/running the Director venv: no notebook Python paths, no implicit uv torch backend."""
+    """Keep notebook paths out of vLLM while sharing the one project Torch stack."""
     isolated = os.environ.copy()
-    for key in ("PYTHONPATH", "PYTHONHOME", "VIRTUAL_ENV", "CONDA_PREFIX", "UV_SYSTEM_PYTHON", "UV_TORCH_BACKEND"):
+    for key in ("PYTHONPATH", "PYTHONHOME", "VIRTUAL_ENV", "CONDA_PREFIX", "UV_SYSTEM_PYTHON", "UV_TORCH_BACKEND", "UV_CACHE_DIR"):
         isolated.pop(key, None)
-    isolated["UV_LINK_MODE"] = os.getenv("H3_DIRECTOR_UV_LINK_MODE", "hardlink").strip() or "hardlink"
-    # Share one uv cache across bootstrap processes when a writable local directory is available.
-    if not isolated.get("UV_CACHE_DIR"):
-        shared_cache = Path(
-            os.getenv("H3_UV_CACHE_DIR", str(RUNTIME_CACHE_ROOT / "uv-cache"))
-        ).expanduser()
-        try:
-            shared_cache.mkdir(parents=True, exist_ok=True)
-            isolated["UV_CACHE_DIR"] = str(shared_cache)
-        except OSError:
-            pass
+    isolated["UV_LINK_MODE"] = "hardlink"
+    isolated["UV_NO_CACHE"] = "1"
     return isolated
 
 
@@ -2006,9 +1400,7 @@ def install_director_runtime(
         raise RuntimeError("runtime_versions.yaml director.vllm_env_dir is required.")
     if tensor_parallel_size <= 0:
         raise RuntimeError("runtime_versions.yaml director.tensor_parallel_size must be positive.")
-    env_dir = Path(
-        os.getenv("H3_DIRECTOR_VLLM_ENV_DIR", env_dir_value)
-    ).expanduser().resolve()
+    env_dir = Path(env_dir_value).expanduser().resolve()
     print("=" * 80)
     print("INSTALLING QWEN DIRECTOR RUNTIME")
     print("=" * 80)
@@ -2222,6 +1614,7 @@ def install_director_runtime(
             f"observed={observed_gpu_count}, configured tensor_parallel_size={tensor_parallel_size}."
         )
     print("[DIRECTOR] standard Qwen decoding is active.")
+
 def install_storyboard_runtime(
     runtime: dict,
 ) -> None:
@@ -2339,48 +1732,31 @@ def remove_legacy_context_ir_node() -> None:
     print("[NODE] retired external MiniMax H3 Context-IR bridge removed")
 
 def prepare_locked_h3_optimization_source(runtime: dict) -> None:
-    """Verify the pinned H3-Optimizations commit without rewriting a valid checkout."""
+    """Return the locked H3-Optimizations checkout to pristine source before patching."""
     node_dir = CUSTOM / "H3-Optimizations"
     expected_revision = str(runtime.get("h3_optimization", {}).get("revision", "")).strip()
     if not node_dir.is_dir():
         raise RuntimeError(f"H3-Optimizations runtime directory is missing: {node_dir}")
     if len(expected_revision) != 40:
         raise RuntimeError("runtime_versions.yaml contains no valid H3-Optimizations SHA")
-    actual_revision = _git_head(node_dir)
-    if actual_revision != expected_revision:
+    current_revision = _git_head(node_dir)
+    if current_revision != expected_revision:
         _ensure_git_revision(node_dir, expected_revision)
-        run("git", "-C", node_dir, "reset", "--hard", expected_revision)
-        actual_revision = _git_head(node_dir)
-        if actual_revision != expected_revision:
-            raise RuntimeError(
-                "H3-Optimizations checkout did not reach the locked revision: "
-                f"expected={expected_revision}, actual={actual_revision}"
-            )
-        print("[H3 OPT] checkout repaired to the locked revision: PASS")
-        return
-
-    # The following four project-owned patches are idempotent and verify their
-    # own full source contracts. Preserve those exact overlays, but reset any
-    # unexpected worktree edits before the patch functions re-apply/verify them.
-    allowed_overlays = {
-        "h3_optimizations/qkv/providers.py",
-        "h3_optimizations/apply.py",
-        "h3_optimizations/qkv/bf16.py",
-        "h3_optimizations/attention_forward.py",
-    }
-    status = subprocess.run(
-        ["git", "-C", str(node_dir), "status", "--porcelain"],
-        capture_output=True, text=True, check=True,
-    ).stdout.splitlines()
-    unexpected = [
-        line[3:].strip() for line in status
-        if len(line) >= 4 and line[3:].strip() not in allowed_overlays
-    ]
-    if unexpected:
-        print("[H3 OPT] unexpected worktree changes; restoring pinned source: " + ", ".join(unexpected), flush=True)
-        run("git", "-C", node_dir, "reset", "--hard", expected_revision)
+        run("git", "-C", node_dir, "checkout", "--detach", expected_revision)
     else:
-        print("[BOOTSTRAP WARM] H3-Optimizations commit locked; preserving project-owned source overlays")
+        print("[BOOTSTRAP WARM] H3-Optimizations already at locked revision", flush=True)
+    actual_revision = subprocess.check_output(
+        ["git", "-C", str(node_dir), "rev-parse", "HEAD"],
+        text=True,
+        stderr=subprocess.STDOUT,
+    ).strip()
+    if actual_revision != expected_revision:
+        raise RuntimeError(
+            "H3-Optimizations source reset did not reach the locked revision: "
+            f"expected={expected_revision}, actual={actual_revision}"
+        )
+    print("[H3 OPT] locked source reset: PASS")
+
 
 
 def patch_h3_bounded_qkv(runtime: dict) -> None:
@@ -3224,24 +2600,17 @@ def install_nodes() -> None:
                 "name"
             ]
         )
-        if destination.exists():
-            checkout_usable = (destination / ".git").is_dir() and not (destination / ".git" / "index.lock").exists()
-            if checkout_usable:
-                try:
-                    _git_head(destination)
-                except (OSError, subprocess.CalledProcessError):
-                    checkout_usable = False
-            if not checkout_usable:
-                # A previous out-of-disk clone can leave an unusable directory.
-                # Remove only that incomplete custom-node checkout, then retry cleanly.
-                shutil.rmtree(destination, ignore_errors=True)
         if not destination.exists():
             run(
-                "git", "clone", "--filter=blob:none", "--no-checkout",
-                node["repository"], destination,
+                "git",
+                "clone",
+                node[
+                    "repository"
+                ],
+                destination,
             )
             checkout_locked = False
-        elif not (destination / ".git").is_dir():
+        elif not (destination / ".git").exists():
             raise RuntimeError(
                 f"Custom-node path exists but is not a git checkout: {destination}"
             )
@@ -3300,709 +2669,114 @@ def install_nodes() -> None:
 # The pinned upstream checkout is reset first; these exact source contracts are
 # then applied in-place with fail-closed replacement counts. No external patch
 # artifact or checksum bookkeeping is required.
-def _apply_sage_sm75_source_corrections(source: str) -> str:
-    old = r"""            // CRITICAL FIX: Renormalize RO AFTER computing both mq but BEFORE PV MMA
-            // This ensures: O_new = exp(m_old - m_new) * O_old + P @ V
-            // Each thread writes 2 output rows (2*(lane_id/4) and 2*(lane_id/4)+1).
-            // Use __shfl_sync to fetch m_old/m_i from the lane that computed
-            // the matching Q row (groupOf=4: src_lane = (row % 8) * 4).
-            {
-                uint32_t thread_row0 = (lane_id / 4) * 2;
-                uint32_t thread_row1 = thread_row0 + 1;
-
-                uint32_t src_lane0 = (thread_row0 % 8) * 4;
-                uint32_t src_lane1 = (thread_row1 % 8) * 4;
-
-                float m_old_0 = (thread_row0 < 8) ? __shfl_sync(0xffffffff, m_old[0], src_lane0) : __shfl_sync(0xffffffff, m_old[1], src_lane0);
-                float m_i_0   = (thread_row0 < 8) ? __shfl_sync(0xffffffff, m_i[0],   src_lane0) : __shfl_sync(0xffffffff, m_i[1],   src_lane0);
-                float m_old_1 = (thread_row1 < 8) ? __shfl_sync(0xffffffff, m_old[0], src_lane1) : __shfl_sync(0xffffffff, m_old[1], src_lane1);
-                float m_i_1   = (thread_row1 < 8) ? __shfl_sync(0xffffffff, m_i[0],   src_lane1) : __shfl_sync(0xffffffff, m_i[1],   src_lane1);
-
-                float o_scale_0 = math::ptx_exp2(m_old_0 - m_i_0);
-                float o_scale_1 = math::ptx_exp2(m_old_1 - m_i_1);
-
-                #pragma unroll
-                for(int fk = 0; fk < NUM_N_V_TILES; ++fk) {
-                    RO_accum[fk * 4 + 0] *= o_scale_0;
-                    RO_accum[fk * 4 + 1] *= o_scale_0;
-                    RO_accum[fk * 4 + 2] *= o_scale_1;
-                    RO_accum[fk * 4 + 3] *= o_scale_1;
-                }
-            }
-
-            // --- PV Computation (m16n8k8 FP16 MMA): RO += P × V ---
-"""
-    new = r"""            // H3-T4-SM75-PV-FRAGMENT-FIX
-            // m16n8k8 accumulator layout: c0/c1 -> row=groupID,
-            // c2/c3 -> row=groupID+8. m_old[0]/m_i[0] already belong to
-            // the top 8 Q rows and m_old[1]/m_i[1] to the bottom 8 rows.
-            {
-                float o_scale_top = math::ptx_exp2(m_old[0] - m_i[0]);
-                float o_scale_bottom = math::ptx_exp2(m_old[1] - m_i[1]);
-
-                #pragma unroll
-                for(int fk = 0; fk < NUM_N_V_TILES; ++fk) {
-                    RO_accum[fk * 4 + 0] *= o_scale_top;
-                    RO_accum[fk * 4 + 1] *= o_scale_top;
-                    RO_accum[fk * 4 + 2] *= o_scale_bottom;
-                    RO_accum[fk * 4 + 3] *= o_scale_bottom;
-                }
-            }
-
-            // --- PV Computation (m16n8k8 FP16 MMA): RO += P × V ---
-"""
-    count = source.count(old)
-    if count != 1:
-        raise RuntimeError(
-            f"SageAttention SM75 PV renormalization correction: expected exactly one source match, found {count}"
-        )
-    source = source.replace(old, new, 1)
-    print("[SAGE SM75 PATCH] SM75 PV renormalization correction: PASS")
-
-    old = r"""    // --- Final Normalization ---
-    // Each thread writes 2 output rows (2*(lane_id/4) and 2*(lane_id/4)+1).
-    // Use __shfl_sync to fetch l_i from the lane group that computed
-    // the matching Q row. src_lane = (row % 8) * 4 (groupOf=4 layout).
-    {
-        uint32_t thread_row0 = (lane_id / 4) * 2;
-        uint32_t thread_row1 = thread_row0 + 1;
-
-        uint32_t src_lane0 = (thread_row0 % 8) * 4;
-        float l_i_0 = (thread_row0 < 8) ? __shfl_sync(0xffffffff, l_i[0], src_lane0) : __shfl_sync(0xffffffff, l_i[1], src_lane0);
-
-        uint32_t src_lane1 = (thread_row1 % 8) * 4;
-        float l_i_1 = (thread_row1 < 8) ? __shfl_sync(0xffffffff, l_i[0], src_lane1) : __shfl_sync(0xffffffff, l_i[1], src_lane1);
-
-        float l_rcp_0 = (l_i_0 > 0.0f) ? math::ptx_rcp(l_i_0) : 0.0f;
-        float l_rcp_1 = (l_i_1 > 0.0f) ? math::ptx_rcp(l_i_1) : 0.0f;
-
-        #pragma unroll
-        for(int fk = 0; fk < NUM_N_V_TILES; ++fk) {
-            RO_accum[fk * 4 + 0] *= l_rcp_0;
-            RO_accum[fk * 4 + 1] *= l_rcp_0;
-            RO_accum[fk * 4 + 2] *= l_rcp_1;
-            RO_accum[fk * 4 + 3] *= l_rcp_1;
-        }
-    }
-
-    // --- Output ---
-"""
-    new = r"""    // --- Final Normalization ---
-    // m16n8k8 maps c0/c1 to row=groupID and c2/c3 to row=groupID+8.
-    {
-        float l_rcp_top = (l_i[0] > 0.0f) ? math::ptx_rcp(l_i[0]) : 0.0f;
-        float l_rcp_bottom = (l_i[1] > 0.0f) ? math::ptx_rcp(l_i[1]) : 0.0f;
-
-        #pragma unroll
-        for(int fk = 0; fk < NUM_N_V_TILES; ++fk) {
-            RO_accum[fk * 4 + 0] *= l_rcp_top;
-            RO_accum[fk * 4 + 1] *= l_rcp_top;
-            RO_accum[fk * 4 + 2] *= l_rcp_bottom;
-            RO_accum[fk * 4 + 3] *= l_rcp_bottom;
-        }
-    }
-
-    // --- Output ---
-"""
-    count = source.count(old)
-    if count != 1:
-        raise RuntimeError(
-            f"SageAttention SM75 final normalization correction: expected exactly one source match, found {count}"
-        )
-    source = source.replace(old, new, 1)
-    print("[SAGE SM75 PATCH] SM75 final normalization correction: PASS")
-
-    old = r"""        // For m16n8k8, each thread covers a 2×2 block of the 16×8 output.
-        // Thread i = lane_id: rows = 2*(i/4) and 2*(i/4)+1, cols = 2*(i%4) and 2*(i%4)+1
-        uint32_t thread_row0 = (lane_id / 4) * 2;
-        uint32_t thread_row1 = thread_row0 + 1;
-        uint32_t thread_col0 = (lane_id % 4) * 2;
-        uint32_t thread_col1 = thread_col0 + 1;
-        uint32_t smem_row_base = o_start_row_warp;
-"""
-    new = r"""        // H3-T4-SM75-PV-FRAGMENT-FIX: c0/c1 are row=r, c2/c3 are row=r+8.
-        uint32_t thread_row0 = lane_id / 4;
-        uint32_t thread_row1 = thread_row0 + 8;
-        uint32_t thread_col0 = (lane_id % 4) * 2;
-        uint32_t thread_col1 = thread_col0 + 1;
-        uint32_t smem_row_base = o_start_row_warp;
-"""
-    count = source.count(old)
-    if count != 1:
-        raise RuntimeError(
-            f"SageAttention SM75 staged-output fragment mapping correction: expected exactly one source match, found {count}"
-        )
-    source = source.replace(old, new, 1)
-    print("[SAGE SM75 PATCH] SM75 staged-output fragment mapping correction: PASS")
-
-    old = r"""        // Path B: Direct scattered write using the 2×2 per-thread mapping
-        #pragma unroll
-        for(int fk = 0; fk < NUM_N_V_TILES; ++fk) {
-            uint32_t col_base = fk * MMA_SV_N_SM75;
-            uint32_t thread_row0 = o_start_row_warp + (lane_id / 4) * 2;
-            uint32_t thread_row1 = thread_row0 + 1;
-            uint32_t thread_col0 = col_base + (lane_id % 4) * 2;
-            uint32_t thread_col1 = thread_col0 + 1;
-
-            // Check bounds and write (only write if global row < qo_len)
-            if (thread_row0 < qo_len + o_start_row_warp) {
-                uint32_t global_row0 = q_start_row_block + thread_row0;
-                if (global_row0 < qo_len) {
-                    uint32_t o_offset = batch_id * stride_bz_o + head_id * stride_h_o + global_row0 * stride_seq_o;
-                    O[o_offset + thread_col0] = __float2half_rn(RO_accum[fk * 4 + 0]);
-                    O[o_offset + thread_col1] = __float2half_rn(RO_accum[fk * 4 + 1]);
-                }
-            }
-            if (thread_row1 < qo_len + o_start_row_warp) {
-                uint32_t global_row1 = q_start_row_block + thread_row1;
-                if (global_row1 < qo_len) {
-                    uint32_t o_offset = batch_id * stride_bz_o + head_id * stride_h_o + global_row1 * stride_seq_o;
-                    O[o_offset + thread_col0] = __float2half_rn(RO_accum[fk * 4 + 2]);
-                    O[o_offset + thread_col1] = __float2half_rn(RO_accum[fk * 4 + 3]);
-                }
-            }
-        }
-    }
-"""
-    new = r"""        // Path B: Direct scattered write using the SM75 fragment row mapping.
-        #pragma unroll
-        for(int fk = 0; fk < NUM_N_V_TILES; ++fk) {
-            uint32_t col_base = fk * MMA_SV_N_SM75;
-            uint32_t thread_row0 = o_start_row_warp + (lane_id / 4);
-            uint32_t thread_row1 = thread_row0 + 8;
-            uint32_t thread_col0 = col_base + (lane_id % 4) * 2;
-            uint32_t thread_col1 = thread_col0 + 1;
-
-            uint32_t global_row0 = q_start_row_block + thread_row0;
-            if (global_row0 < qo_len) {
-                uint32_t o_offset = batch_id * stride_bz_o + head_id * stride_h_o + global_row0 * stride_seq_o;
-                O[o_offset + thread_col0] = __float2half_rn(RO_accum[fk * 4 + 0]);
-                O[o_offset + thread_col1] = __float2half_rn(RO_accum[fk * 4 + 1]);
-            }
-
-            uint32_t global_row1 = q_start_row_block + thread_row1;
-            if (global_row1 < qo_len) {
-                uint32_t o_offset = batch_id * stride_bz_o + head_id * stride_h_o + global_row1 * stride_seq_o;
-                O[o_offset + thread_col0] = __float2half_rn(RO_accum[fk * 4 + 2]);
-                O[o_offset + thread_col1] = __float2half_rn(RO_accum[fk * 4 + 3]);
-            }
-        }
-    }
-"""
-    count = source.count(old)
-    if count != 1:
-        raise RuntimeError(
-            f"SageAttention SM75 direct-output fragment mapping correction: expected exactly one source match, found {count}"
-        )
-    source = source.replace(old, new, 1)
-    print("[SAGE SM75 PATCH] SM75 direct-output fragment mapping correction: PASS")
-
-    legacy = "constexpr int WARP_K_SM75 = 16;"
-    fixed = "constexpr int WARP_K_SM75 = 64;"
-    patch_marker = (
-        "// H3-T4-SM75-KERNEL-FIX: pair each Q warp with the full CTA_K tile "
-        "to eliminate cross-K-warp softmax/output races.\n"
-    )
-    legacy_count = source.count(legacy)
-    fixed_count = source.count(fixed)
-    marker_count = source.count("H3-T4-SM75-KERNEL-FIX")
-    if not (legacy_count == 2 and fixed_count == 0 and marker_count == 0):
-        raise RuntimeError(
-            "SageAttention SM75 WARP_K source contract changed: expected exactly "
-            "two unmodified WARP_K_SM75=16 declarations before applying the fix "
-            f"(legacy={legacy_count}, fixed={fixed_count}, markers={marker_count})"
-        )
-    source = source.replace(legacy, patch_marker + fixed)
-    print("[SAGE SM75 PATCH] SM75 WARP_K dual-declaration correction: PASS")
-
-    return source
-
-def _patch_sage_cxx_standard(install_dir: Path) -> None:
-    """Build the Sage extension with C++20.
-
-    PyTorch 2.14+ ATen/c10 headers need C++20, but the pinned SageAttention fork hard-codes
-    -std=c++17 for both the host compiler and nvcc, which fails inside torch/extension.h
-    (cascade of "no match for operator!=" errors). Replace the pinned flag, idempotently.
-    """
-    setup_py = install_dir / "setup.py"
-    source = setup_py.read_text(encoding="utf-8")
-    legacy = source.count('"-std=c++17"')
-    if legacy:
-        if legacy != 2:
-            raise RuntimeError(
-                f"SageAttention setup.py has {legacy} '-std=c++17' flags; expected exactly the cxx and nvcc lists."
-            )
-        source = source.replace('"-std=c++17"', '"-std=c++20"')
-        setup_py.write_text(source, encoding="utf-8")
-    if '"-std=c++17"' in source or source.count('"-std=c++20"') != 2:
-        raise RuntimeError("SageAttention setup.py C++20 patch verification failed.")
-    print("[SAGE BUILD PATCH] setup.py -std=c++17 -> -std=c++20 (cxx + nvcc): PASS")
 
 
-def _describe_cuda_toolchain(runtime: dict, env: dict) -> None:
-    """Print the CUDA toolchain a native build will use, and warn on a toolkit/torch major mismatch."""
-    cuda_home = env.get("CUDA_HOME") or env.get("CUDA_PATH") or ""
-    nvcc = shutil.which("nvcc", path=env.get("PATH")) or (
-        str(Path(cuda_home) / "bin" / "nvcc") if cuda_home and (Path(cuda_home) / "bin" / "nvcc").is_file() else ""
-    )
-    if not nvcc and Path("/usr/local/cuda/bin/nvcc").is_file():
-        nvcc = "/usr/local/cuda/bin/nvcc"
-    nvcc_text = "not found"
-    if nvcc:
-        try:
-            out = subprocess.run([nvcc, "--version"], capture_output=True, text=True, check=False, timeout=20)
-            match = re.search(r"release (\d+)\.(\d+)", out.stdout)
-            nvcc_text = f"{nvcc} release {match.group(1)}.{match.group(2)}" if match else f"{nvcc} (version unparsed)"
-            if match:
-                torch_cuda = _cuda_runtime_from_tag(str((runtime.get("pytorch", {}) or {}).get("cuda", "")))
-                if match.group(1) != torch_cuda.split(".", 1)[0]:
-                    print(
-                        f"[SAGE TOOLCHAIN] system nvcc {match.group(1)}.{match.group(2)} differs from PyTorch's "
-                        f"CUDA {torch_cuda}; the SM75 build is checked by the compile and by the GPU correctness gates below."
-                    )
-        except Exception as exc:
-            nvcc_text = f"{nvcc} (query failed: {exc})"
-    print(f"[SAGE TOOLCHAIN] nvcc={nvcc_text} CUDA_HOME={cuda_home or '(unset; torch will search)'}", flush=True)
 
 
-def _run_logged_build(args: list, env: dict, label: str, tail_lines: int = 200) -> None:
-    """Run a long native build quietly; nothing is written to the project, the tail is printed on failure."""
-    print("+", " ".join(str(value) for value in args), flush=True)
-    with tempfile.TemporaryFile(mode="w+", encoding="utf-8", errors="replace") as handle:
-        result = subprocess.run(
-            [str(value) for value in args], env=env, stdout=handle, stderr=subprocess.STDOUT, text=True, check=False,
-        )
-        if result.returncode == 0:
-            print(f"[{label}] PASS", flush=True)
-            return
-        handle.seek(0)
-        tail = handle.read().splitlines()[-tail_lines:]
-    print(f"[{label} FAILED] exit={result.returncode}; last {len(tail)} build log lines:", flush=True)
-    print("\n".join(tail), flush=True)
-    raise RuntimeError(f"{label} failed with exit code {result.returncode} (build log tail printed above).")
+
+
+
+def _sage_attention_probe(runtime: dict, install_dir: Path) -> bool:
+    sage = dict(runtime.get("sage_attention", {}) or {})
+    expected = str(sage.get("version", "") or "").strip()
+    if not expected:
+        return False
+    try:
+        if _register_sage_checkout(install_dir) is None:
+            return False
+    except Exception:
+        return False
+    code = r"""import os, torch, sageattention
+from pathlib import Path
+from sageattention import core
+from sageattention import _qattn_sm75
+expected = os.environ['H3_EXPECTED_SAGE_VERSION']
+root = Path(os.environ['H3_SAGE_ROOT']).resolve()
+package = Path(sageattention.__file__).resolve()
+assert sageattention.__version__ == expected, sageattention.__version__
+assert package.is_relative_to(root / 'sageattention'), package
+assert sageattention.SM75_CUDA_ENABLED and core.SM75_ENABLED and core.FUSED_ENABLED
+assert callable(getattr(_qattn_sm75, 'qk_int8_sv_f16_accum_f32_attn_sm75', None))
+assert torch.cuda.is_available() and torch.cuda.device_count() == 2
+assert all(torch.cuda.get_device_capability(i) == (7, 5) for i in range(2))
+from sageattention import sageattn
+smooth_k = os.environ['H3_EXPECTED_SAGE_SMOOTH_K'] == 'true'
+qk_quant_gran = os.environ['H3_EXPECTED_SAGE_QK_GRAN']
+for gpu in (0, 1):
+    torch.cuda.set_device(gpu)
+    q = torch.randn((1, 56, 64, 64), device=f'cuda:{gpu}', dtype=torch.float16)
+    k = torch.randn((1, 56, 128, 64), device=f'cuda:{gpu}', dtype=torch.float16)
+    v = torch.randn_like(k)
+    out = sageattn(q, k, v, tensor_layout='HND', is_causal=False,
+                   smooth_k=smooth_k, qk_quant_gran=qk_quant_gran)
+    torch.cuda.synchronize(gpu)
+    assert out.shape == q.shape and torch.isfinite(out).all()
+print('SageAttention SM75 runtime: PASS on both T4 GPUs')"""
+    env = dict(os.environ)
+    env.update({
+        "H3_EXPECTED_SAGE_VERSION": expected,
+        "H3_EXPECTED_SAGE_SMOOTH_K": str(bool(sage.get("smooth_k", True))).lower(),
+        "H3_EXPECTED_SAGE_QK_GRAN": str(sage.get("qk_quant_gran", "per_warp")).strip().lower(),
+        "H3_SAGE_ROOT": str(install_dir),
+        "PYTHONPATH": str(install_dir) + os.pathsep + env.get("PYTHONPATH", ""),
+    })
+    result = subprocess.run([sys.executable, "-c", code], env=env, cwd=str(ROOT), capture_output=True, text=True, check=False)
+    if result.returncode != 0:
+        if result.stderr:
+            print("[SAGE PROBE]", result.stderr[-2000:], flush=True)
+        return False
+    print(result.stdout.strip(), flush=True)
+    return True
 
 
 def install_sageattention_sm75(runtime: dict) -> None:
-    """Clone, apply the proven SM75 fragment-mapping fix, build, and verify the pinned fork."""
+    """Install the prebuilt, pinned SM75 wheel. Compilation belongs in the one-time builder script."""
     cfg = dict(runtime.get("sage_attention", {}) or {})
-    repository = str(cfg.get("repository", "") or "").strip()
-    revision = str(cfg.get("revision", "") or "").strip()
-    expected_version = str(cfg.get("version", "") or "").strip()
+    expected = str(cfg.get("version", "") or "").strip()
     directory = str(cfg.get("directory", "") or "").strip()
-    if not directory:
-        raise RuntimeError("runtime_versions.yaml sage_attention.directory is required.")
+    wheel_dir_value = str(cfg.get("wheel_dir", "") or "").strip()
+    if not all((expected, directory, wheel_dir_value)):
+        raise RuntimeError("runtime_versions.yaml sage_attention.version/directory/wheel_dir are required.")
     install_dir = CUSTOM / directory
-    if not repository or len(revision) != 40:
-        raise RuntimeError("runtime_versions.yaml sage_attention.repository/revision are required and must be SHA-pinned.")
-    if not expected_version:
-        raise RuntimeError("runtime_versions.yaml sage_attention.version is required.")
+    install_dir.mkdir(parents=True, exist_ok=True)
+    if _sage_attention_probe(runtime, install_dir):
+        print(f"[BOOTSTRAP WARM] reusing SageAttention SM75={expected}", flush=True)
+        return
 
-    prebuilt_sage = _find_prebuilt_sage_wheel(runtime)
-    CUSTOM.mkdir(parents=True, exist_ok=True)
-    if install_dir.exists():
-        checkout_usable = (install_dir / ".git").is_dir() and not (install_dir / ".git" / "index.lock").exists()
-        if checkout_usable:
-            try:
-                _git_head(install_dir)
-            except (OSError, subprocess.CalledProcessError):
-                checkout_usable = False
-        if not checkout_usable:
-            # Recover a partial clone left when the previous run exhausted disk.
-            shutil.rmtree(install_dir, ignore_errors=True)
-    if not install_dir.exists():
-        run("git", "clone", "--filter=blob:none", "--no-checkout", repository, install_dir)
-
-    _ensure_git_revision(install_dir, revision)
-    run("git", "-C", install_dir, "reset", "--hard", revision)
-    actual_revision = subprocess.check_output(
-        ["git", "-C", str(install_dir), "rev-parse", "HEAD"],
-        text=True,
-        stderr=subprocess.STDOUT,
-    ).strip()
-    if actual_revision != revision:
-        raise RuntimeError(
-            "SageAttention checkout mismatch: "
-            f"expected={revision}, actual={actual_revision}"
+    wheel_dir = Path(wheel_dir_value).expanduser()
+    wheels = sorted(wheel_dir.glob("sageattention-*.whl")) if wheel_dir.is_dir() else []
+    if len(wheels) != 1:
+        raise FileNotFoundError(
+            f"Expected exactly one prebuilt SageAttention wheel in {wheel_dir}; found {len(wheels)}. "
+            "Build it once with scripts/build_sageattention_sm75_wheel.py and attach that output as the "
+            "Kaggle Dataset configured by sage_attention.wheel_dir."
         )
+    wheel = wheels[0]
+    checksum_file = wheel.with_suffix(wheel.suffix + ".sha256")
+    if not checksum_file.is_file():
+        raise FileNotFoundError(f"SageAttention wheel SHA-256 file is missing: {checksum_file}")
+    expected_hash = checksum_file.read_text(encoding="utf-8").split()[0].strip().lower()
+    if not re.fullmatch(r"[0-9a-f]{64}", expected_hash) or _sha256_file(wheel) != expected_hash:
+        raise RuntimeError(f"SageAttention wheel SHA-256 verification failed: {wheel}")
+    if "cp312" not in wheel.name or "linux_x86_64" not in wheel.name:
+        raise RuntimeError(f"SageAttention wheel must target CPython 3.12/Linux x86_64: {wheel.name}")
 
-    sage_kernel = install_dir / "csrc" / "qattn" / "attn_cuda_sm75.h"
-    if not sage_kernel.is_file():
-        raise RuntimeError(f"Pinned SageAttention SM75 kernel source is missing: {sage_kernel}")
-
-    source = sage_kernel.read_text(encoding="utf-8")
-    source = _apply_sage_sm75_source_corrections(source)
-    sage_kernel.write_text(source, encoding="utf-8")
-    print("[SAGE SM75 PATCH] embedded source corrections applied: PASS")
-
-    sage_source = sage_kernel.read_text(encoding="utf-8")
-    required_patch_contract = (
-        "H3-T4-SM75-KERNEL-FIX",
-        "constexpr int WARP_K_SM75 = 64;",
-        "H3-T4-SM75-PV-FRAGMENT-FIX",
-        "float o_scale_top = math::ptx_exp2(m_old[0] - m_i[0]);",
-        "float o_scale_bottom = math::ptx_exp2(m_old[1] - m_i[1]);",
-        "float l_rcp_top = (l_i[0] > 0.0f) ? math::ptx_rcp(l_i[0]) : 0.0f;",
-        "float l_rcp_bottom = (l_i[1] > 0.0f) ? math::ptx_rcp(l_i[1]) : 0.0f;",
-        "uint32_t thread_row1 = thread_row0 + 8;",
-        "uint32_t thread_row0 = o_start_row_warp + (lane_id / 4);",
-    )
-    missing = [needle for needle in required_patch_contract if needle not in sage_source]
-    if missing:
-        raise RuntimeError(
-            "SageAttention SM75 embedded patch application verification failed:\n"
-            + "\n".join(missing)
-        )
-    if "constexpr int WARP_K_SM75 = 16;" in sage_source:
-        raise RuntimeError("SageAttention SM75 patch application left a legacy WARP_K_SM75=16 declaration.")
-    print("[SAGE SM75 PATCH] embedded bootstrap patch applied: PASS")
-    _patch_sage_cxx_standard(install_dir)
-    if prebuilt_sage is not None:
-        prebuilt_wheel, prebuilt_manifest, prebuilt_manifest_path = prebuilt_sage
-        issues = _validate_sage_prebuilt_manifest(runtime, prebuilt_manifest, prebuilt_wheel, install_dir)
-        if issues:
-            print("[SAGE WHEEL] prebuilt wheel does not match patched source; falling back to source build: " + "; ".join(issues[:6]), flush=True)
-            prebuilt_sage = None
-        else:
-            print(f"[SAGE WHEEL] using verified prebuilt SM75 wheel: {prebuilt_wheel.name}", flush=True)
-
-    if prebuilt_sage is None and not _LOCKED_CUDA_TOOLKIT_ACTIVE:
-        print("[SAGE WHEEL] source build selected; ensuring the locked CUDA compiler is available.", flush=True)
-        toolkit_root = install_locked_cuda_toolkit(runtime)
-        activate_locked_cuda_toolkit(runtime, toolkit_root)
-
-    for relative in ("build", "dist", "sageattention.egg-info"):
-        path = install_dir / relative
+    # Remove only the previous Python package payload; leave the directory itself and any unrelated files untouched.
+    for path in list(install_dir.glob("sageattention")) + list(install_dir.glob("sageattention-*.dist-info")):
         if path.is_dir():
             shutil.rmtree(path, ignore_errors=True)
         elif path.exists():
             path.unlink()
-    sage_pkg_dir = install_dir / "sageattention"
-    if sage_pkg_dir.is_dir():
-        for artifact in sage_pkg_dir.glob("*.so"):
-            artifact.unlink()
-
-    def _build_sage() -> None:
-        if prebuilt_sage is not None:
-            prebuilt_wheel, prebuilt_manifest, prebuilt_manifest_path = prebuilt_sage
-            _install_prebuilt_sage_wheel(install_dir, prebuilt_wheel, prebuilt_manifest, prebuilt_manifest_path, runtime)
-            return
-        build_env = dict(os.environ)
-        build_env["TORCH_CUDA_ARCH_LIST"] = "7.5"
-        build_env["MAX_JOBS"] = "1"
-        build_env["CMAKE_BUILD_PARALLEL_LEVEL"] = "1"
-        _describe_cuda_toolchain(runtime, build_env)
-        _run_logged_build(
-            [
-                sys.executable, "-m", "pip", "install", "-v",
-                "--disable-pip-version-check", "--no-deps", "--no-build-isolation",
-                "-e", str(install_dir),
-            ],
-            env=build_env,
-            label="SAGEATTENTION BUILD",
-        )
-
-    try:
-        _build_sage()
-    except RuntimeError:
-        if not _LOCKED_CUDA_TOOLKIT_ACTIVE:
-            raise
-        # The apt nvcc could not build this source: rebuild once with the toolkit Kaggle shipped (proven on this stack).
-        print("[CUDA TOOLKIT] Sage did not build with the apt nvcc; rebuilding once with the system toolkit.", flush=True)
-        _restore_system_cuda_toolkit()
-        for relative in ("build", "dist", "sageattention.egg-info"):
-            leftover = install_dir / relative
-            if leftover.is_dir():
-                shutil.rmtree(leftover, ignore_errors=True)
-        for artifact in (install_dir / "sageattention").glob("*.so"):
-            artifact.unlink()
-        _build_sage()
-
-    library_dirs = _cuda_library_dirs(runtime)
-    if not library_dirs:
-        raise RuntimeError("SageAttention verification could not locate CUDA runtime libraries.")
-    for gpu_id in (0, 1):
-        child_env = _configure_cuda_environment(library_dirs)
-        child_env["CUDA_VISIBLE_DEVICES"] = str(gpu_id)
-        child_env["H3_EXPECTED_SAGE_VERSION"] = expected_version
-        child_env["H3_SAGE_ROOT"] = str(install_dir)
-        child_env["H3_SAGE_PHYSICAL_GPU_ID"] = str(gpu_id)
-        probe = r'''import inspect
-import math
-import os
-from pathlib import Path
-import torch
-import torch.nn.functional as F
-import sageattention
-from sageattention import sageattn
-from sageattention import _qattn_sm75 as _sage_sm75
-from sageattention import core as _sage_core
-
-expected = os.environ["H3_EXPECTED_SAGE_VERSION"]
-root = Path(os.environ["H3_SAGE_ROOT"]).resolve()
-physical_gpu_id = os.environ["H3_SAGE_PHYSICAL_GPU_ID"]
-
-# Package wrapper flags do not prove the underlying SM75 binary was loaded.
-if str(getattr(sageattention, "__version__", "")).strip() != expected:
-    raise RuntimeError(
-        f"SageAttention version mismatch: expected={expected}, actual={getattr(sageattention, '__version__', '')}"
+    run(
+        sys.executable, "-m", "pip", "install", "-q", "--no-cache-dir",
+        "--disable-pip-version-check", "--no-deps", "--upgrade", "--target", str(install_dir), str(wheel),
     )
+    if _register_sage_checkout(install_dir) is None:
+        raise RuntimeError("Could not register the installed SageAttention package in Python site-packages.")
+    if not _sage_attention_probe(runtime, install_dir):
+        raise RuntimeError("Installed SageAttention wheel failed its SM75 import/kernel smoke test on the two T4 GPUs.")
+    print(f"[SAGE] installed verified wheel {wheel.name}", flush=True)
 
-package_file = Path(getattr(sageattention, "__file__", "")).resolve()
-if not package_file.is_relative_to(root / "sageattention"):
-    raise RuntimeError(f"SageAttention imported outside pinned checkout: {package_file}")
-if not bool(getattr(sageattention, "SM75_CUDA_ENABLED", False)):
-    raise RuntimeError("SageAttention SM75 CUDA wrapper is not enabled")
-if not bool(getattr(_sage_core, "SM75_ENABLED", False)):
-    raise RuntimeError("SageAttention core could not load the compiled _qattn_sm75 extension")
-if not bool(getattr(_sage_core, "FUSED_ENABLED", False)):
-    raise RuntimeError("SageAttention core could not load the compiled _fused extension")
-if not callable(getattr(_sage_sm75, "qk_int8_sv_f16_accum_f32_attn_sm75", None)):
-    raise RuntimeError("SageAttention _qattn_sm75 extension lacks its SM75 attention entrypoint")
-if not callable(getattr(_sage_core, "per_warp_int8_cuda", None)):
-    raise RuntimeError("SageAttention fused per-warp quantizer is unavailable")
-if not torch.cuda.is_available():
-    raise RuntimeError("CUDA is unavailable during SageAttention verification")
-capability = torch.cuda.get_device_capability(0)
-if capability != (7, 5):
-    raise RuntimeError(f"Expected SM75/T4, got {capability}")
-torch.cuda.set_device(0)
-
-# This verifier is intentionally coupled to the SHA-pinned SM75 implementation.
-# A change to the internal quantizer contract must fail closed rather than
-# silently falling back to a weaker FP16-vs-INT8 statistical test.
-from sageattention.quant import per_warp_int8
-quant_params = set(inspect.signature(per_warp_int8).parameters)
-required_quant_params = {
-    "q", "k", "km", "BLKQ", "WARPQ", "BLKK", "tensor_layout",
-}
-missing = required_quant_params - quant_params
-if missing:
-    raise RuntimeError(
-        "Pinned SageAttention per_warp_int8 contract changed; refusing to weaken verification. "
-        f"Missing parameters: {sorted(missing)}"
-    )
-
-# These are part of the pinned SM75 implementation in core.py/attn_cuda_sm75.h:
-# Q is quantized with BLKQ=64 and WARPQ=16; K is quantized per 64-key block.
-BLKQ = 64
-WARPQ = 16
-BLKK = 64
-
-# The Q scale indexing below is defined per WARPQ rows inside each BLKQ
-# quantization tile. The pinned SM75 implementation requires BLKQ to be an
-# exact multiple of WARPQ; fail closed if that geometry ever changes.
-if BLKQ % WARPQ != 0:
-    raise RuntimeError(
-        f"Invalid SM75 quantization geometry: BLKQ={BLKQ} must be divisible by WARPQ={WARPQ}"
-    )
-
-EXPECTED_HEAD_DIMS = (64, 128)
-MAX_KERNEL_RELATIVE_L2 = 0.02
-MIN_KERNEL_COSINE = 0.999
-
-
-def _reference_from_exact_quantized_inputs(q, v, q_int8, q_scale, k_int8, k_scale, sm_scale):
-    """Reproduce the mathematical contract of the SM75 INT8-QK/FP16-PV kernel."""
-    q_len = q.shape[-2]
-    k_len = k_int8.shape[-2]
-    expected_q_scales = ((q_len + BLKQ - 1) // BLKQ) * (BLKQ // WARPQ)
-    expected_k_scales = (k_len + BLKK - 1) // BLKK
-
-    if q_scale.ndim != 3 or q_scale.shape[-1] != expected_q_scales:
-        raise RuntimeError(
-            "SM75 Q scale layout mismatch: "
-            f"shape={tuple(q_scale.shape)}, expected last dim={expected_q_scales} "
-            f"for BLKQ={BLKQ}, WARPQ={WARPQ}, q_len={q_len}"
-        )
-    if k_scale.ndim != 3 or k_scale.shape[-1] != expected_k_scales:
-        raise RuntimeError(
-            "SM75 K scale layout mismatch: "
-            f"shape={tuple(k_scale.shape)}, expected last dim={expected_k_scales} "
-            f"for BLKK={BLKK}, k_len={k_len}"
-        )
-
-    q_row_scales = torch.arange(q_len, device=q.device) // WARPQ
-    k_row_scales = torch.arange(k_len, device=q.device) // BLKK
-    q_scale_expanded = q_scale.index_select(2, q_row_scales).unsqueeze(-1)
-    k_scale_expanded = k_scale.index_select(2, k_row_scales).unsqueeze(-1)
-
-    q_dequant = q_int8.float() * q_scale_expanded
-    k_dequant = k_int8.float() * k_scale_expanded
-
-    scores = torch.matmul(q_dequant, k_dequant.transpose(-2, -1)) * sm_scale
-    probs = torch.softmax(scores, dim=-1)
-    # The CUDA kernel returns FP16, so round the dense reference to FP16 before
-    # computing error metrics. This removes pure output-cast noise from the gate.
-    return torch.matmul(probs, v.float()).to(torch.float16)
-
-
-def _verify_case(head_dim, smooth_k, qo_len=1024, kv_len=1024, num_heads=56, seed=1729):
-    torch.manual_seed(seed + head_dim + int(smooth_k) + qo_len + kv_len)
-    dtype = torch.float16
-    q = torch.randn((1, num_heads, qo_len, head_dim), device="cuda", dtype=dtype).contiguous()
-    k = torch.randn((1, num_heads, kv_len, head_dim), device="cuda", dtype=dtype).contiguous()
-    v = torch.randn((1, num_heads, kv_len, head_dim), device="cuda", dtype=dtype).contiguous()
-
-    sm_scale = head_dim ** -0.5
-    out = sageattn(
-        q,
-        k,
-        v,
-        tensor_layout="HND",
-        is_causal=False,
-        sm_scale=sm_scale,
-        smooth_k=smooth_k,
-        qk_quant_gran="per_warp",
-    )
-    torch.cuda.synchronize()
-
-    if tuple(out.shape) != tuple(q.shape):
-        raise RuntimeError(
-            f"SageAttention output shape mismatch: {tuple(out.shape)} != {tuple(q.shape)}"
-        )
-    if out.dtype != torch.float16:
-        raise RuntimeError(f"SageAttention SM75 output dtype mismatch: {out.dtype} != torch.float16")
-    if not torch.isfinite(out).all().item():
-        raise RuntimeError("SageAttention SM75 output contains non-finite values")
-
-    # Pinned SM75 smooth-K contract: when enabled, SageAttention computes the
-    # sequence-wise K mean (km) and applies the same mean-centered K contract
-    # used by the fused kernel. The verifier passes that exact km to the same
-    # pinned quantizer; it intentionally fails closed if the fork changes this
-    # semantic contract rather than silently accepting a weaker reference.
-    km = k.mean(dim=2, keepdim=True) if smooth_k else None
-    q_int8, q_scale, k_int8, k_scale = per_warp_int8(
-        q,
-        k,
-        km=km,
-        tensor_layout="HND",
-        BLKQ=BLKQ,
-        WARPQ=WARPQ,
-        BLKK=BLKK,
-    )
-
-    for name, tensor, expected_dtype in (
-        ("q_int8", q_int8, torch.int8),
-        ("k_int8", k_int8, torch.int8),
-        ("q_scale", q_scale, torch.float32),
-        ("k_scale", k_scale, torch.float32),
-    ):
-        if tensor.dtype != expected_dtype:
-            raise RuntimeError(f"{name} dtype mismatch: {tensor.dtype} != {expected_dtype}")
-        if not tensor.is_contiguous():
-            raise RuntimeError(f"{name} must be contiguous")
-        if not torch.isfinite(tensor.float()).all().item():
-            raise RuntimeError(f"{name} contains non-finite values")
-
-    quant_reference = _reference_from_exact_quantized_inputs(
-        q, v, q_int8, q_scale, k_int8, k_scale, sm_scale
-    )
-
-    diff = out.float() - quant_reference.float()
-    ref_norm = float(torch.linalg.vector_norm(quant_reference.float()).item())
-    err_norm = float(torch.linalg.vector_norm(diff).item())
-    relative_l2 = err_norm / max(ref_norm, 1e-12)
-    cosine_tensor = F.cosine_similarity(
-        out.float().reshape(1, -1),
-        quant_reference.float().reshape(1, -1),
-        dim=1,
-    )
-    if not torch.isfinite(cosine_tensor).all().item():
-        raise RuntimeError("SageAttention SM75 cosine similarity is non-finite")
-    # Cosine similarity is mathematically bounded to [-1, 1], but the
-    # floating-point reduction can produce tiny round-off overshoots such as
-    # 1.00000012. Clamp only the reported/gated metric; do not alter outputs.
-    cosine = float(torch.clamp(cosine_tensor, -1.0, 1.0).item())
-    if not math.isfinite(cosine):
-        raise RuntimeError("SageAttention SM75 cosine similarity is non-finite after clamping")
-    max_abs = float(diff.abs().max().item())
-    mean_abs = float(diff.abs().mean().item())
-
-    # Diagnostic only: compare the INT8 kernel to true FP16 SDPA. This must NOT
-    # be used as a kernel-correctness gate because INT8 Q/K quantization is expected.
-    k_reference = k - km if smooth_k else k
-    fp16_reference = F.scaled_dot_product_attention(
-        q, k_reference, v,
-        attn_mask=None,
-        dropout_p=0.0,
-        is_causal=False,
-        scale=sm_scale,
-    )
-    fp16_diff = out.float() - fp16_reference.float()
-    fp16_max_abs = float(fp16_diff.abs().max().item())
-    fp16_mean_abs = float(fp16_diff.abs().mean().item())
-
-    print(
-        f"[SAGE SM75 CASE] gpu={physical_gpu_id} hd={head_dim} smooth_k={smooth_k} "
-        f"shape={tuple(out.shape)} finite=PASS "
-        f"kernel_relative_l2={relative_l2:.6g} "
-        f"kernel_cosine={cosine:.8f} "
-        f"kernel_max_abs={max_abs:.6g} "
-        f"kernel_mean_abs={mean_abs:.6g} "
-        f"fp16_max_abs={fp16_max_abs:.6g} "
-        f"fp16_mean_abs={fp16_mean_abs:.6g}"
-    )
-
-    if relative_l2 > MAX_KERNEL_RELATIVE_L2 or cosine < MIN_KERNEL_COSINE:
-        raise RuntimeError(
-            "SageAttention SM75 kernel correctness gate failed: "
-            f"gpu={physical_gpu_id}, hd={head_dim}, smooth_k={smooth_k}, relative_l2={relative_l2:.6g}, "
-            f"cosine={cosine:.8f}, max_abs={max_abs:.6g}, mean_abs={mean_abs:.6g}; "
-            f"required relative_l2<={MAX_KERNEL_RELATIVE_L2} and cosine>={MIN_KERNEL_COSINE}"
-        )
-
-
-# H3 production-shape validation: 56 heads, non-causal HND, per-warp Q/K, FP32
-# accumulation, and a 1024x1024 multi-tile attention matrix. The head_dim=64 and
-# smooth-K-off cases isolate architecture/quantization behavior without changing production behavior.
-for _head_dim, _smooth_k in (
-    (64, False),
-    (64, True),
-    (128, False),
-    (128, True),
-):
-    if _head_dim not in EXPECTED_HEAD_DIMS:
-        raise RuntimeError(f"Unexpected SageAttention verification head_dim={_head_dim}")
-    _verify_case(
-        head_dim=_head_dim,
-        smooth_k=_smooth_k,
-        qo_len=1024,
-        kv_len=1024,
-        num_heads=56,
-    )
-
-print(
-    f"[SAGE SM75] version={sageattention.__version__} "
-    f"gpu={torch.cuda.get_device_name(0)} capability=sm75 "
-    f"all_kernel_correctness_gates=PASS"
-)'''
-
-        verification = subprocess.run(
-            [sys.executable, "-c", probe],
-            env=child_env,
-            cwd=str(ROOT),
-            capture_output=True,
-            text=True,
-            check=False,
-        )
-        if verification.stdout:
-            print(verification.stdout, end="")
-        if verification.stderr:
-            print(verification.stderr, end="")
-        if verification.returncode != 0:
-            raise RuntimeError(
-                f"SageAttention SM75 verification failed on physical GPU {gpu_id}."
-            )
-
-    stamp = _sage_build_stamp(runtime, install_dir)
-    _sage_build_stamp_path(install_dir).write_text(
-        json.dumps(stamp, sort_keys=True, indent=2) + "\n",
-        encoding="utf-8",
-    )
-    print(
-        f"[SAGE SM75] repository={repository} revision={actual_revision} "
-        f"version={expected_version} build=PASS gpu0=PASS gpu1=PASS"
-    )
 
 
 def install_models() -> None:
@@ -4058,83 +2832,33 @@ def _warn_if_torch_already_imported() -> None:
 
 
 def main():
-    bootstrap_started = time.perf_counter()
-    bootstrap_status = "failed"
+    started = time.perf_counter()
+    status = "failed"
     _BOOTSTRAP_PHASES.clear()
     director_executor = None
-    sage_executor = None
     try:
         _enforce_no_restart()
         _warn_if_torch_already_imported()
         runtime = load_yaml(RUNTIME_MANIFEST)
         _prepare_persistent_runtime_workspace()
         RUNTIME_CACHE_ROOT.mkdir(parents=True, exist_ok=True)
-        pip_cache = RUNTIME_CACHE_ROOT / "pip-cache"
-        uv_cache = RUNTIME_CACHE_ROOT / "uv-cache"
-        pip_cache.mkdir(parents=True, exist_ok=True)
-        uv_cache.mkdir(parents=True, exist_ok=True)
-        os.environ.setdefault("PIP_CACHE_DIR", str(pip_cache))
-        os.environ.setdefault("UV_CACHE_DIR", str(uv_cache))
-        os.environ.setdefault("H3_UV_CACHE_DIR", str(uv_cache))
-        os.environ.setdefault(
-            "H3_DIRECTOR_VLLM_CACHE_ROOT",
-            str(dict(runtime.get("director", {}) or {}).get("vllm_cache_root", RUNTIME_CACHE_ROOT / "vllm-cache")),
-        )
-        print(f"[BOOTSTRAP CACHE] persistent_runtime_root={RUNTIME_CACHE_ROOT}", flush=True)
-        _ensure_bootstrap_disk_space("bootstrap start", runtime, purge_caches=True)
+        os.environ["PIP_NO_CACHE_DIR"] = "1"
+        os.environ["UV_NO_CACHE"] = "1"
+        print(f"[BOOTSTRAP] runtime cache: {RUNTIME_CACHE_ROOT}", flush=True)
 
         _timed_call("ensure_kaggle_startup_wrapt", ensure_kaggle_startup_wrapt, runtime)
-        install_qwen_value = os.getenv("H3_INSTALL_LOCAL_QWEN", "1").strip().lower()
-        if install_qwen_value in {"0", "false", "no", "off"}:
-            qwen_enabled = False
-        elif install_qwen_value in {"1", "true", "yes", "on"}:
-            qwen_enabled = True
-        else:
-            raise RuntimeError("H3_INSTALL_LOCAL_QWEN must be a boolean value.")
-
+        qwen_enabled = str(os.getenv("H3_INSTALL_LOCAL_QWEN", "1")).strip().lower() not in {"0", "false", "no", "off"}
         director_model = None
-        qwen_available = False
         if qwen_enabled:
             try:
                 director_model = _resolve_director_checkpoint()
-                qwen_available = True
-                print(f"[DIRECTOR MODEL] resolved={director_model}")
+                print(f"[DIRECTOR MODEL] {director_model}", flush=True)
             except (OSError, RuntimeError) as exc:
-                print(f"[DIRECTOR MODEL] unavailable: {exc}")
-                print("[DIRECTOR] local Qwen conversion is unavailable; Groq and imported-JSON modes remain active.")
+                print(f"[DIRECTOR] local Qwen unavailable: {exc}; Groq and JSON modes remain active.", flush=True)
         else:
-            print("[DIRECTOR MODEL] disabled by H3_INSTALL_LOCAL_QWEN; Groq and imported-JSON modes remain active.")
+            print("[DIRECTOR] local Qwen disabled; Groq and JSON modes remain active.", flush=True)
 
-        director_env = Path(
-            os.getenv(
-                "H3_DIRECTOR_VLLM_ENV_DIR",
-                str(runtime.get("director", {}).get("vllm_env_dir", "")),
-            )
-        ).expanduser().resolve()
-        sage_dir = CUSTOM / str(runtime.get("sage_attention", {}).get("directory", "") or "")
-        sage_build_cached = _sage_build_artifacts_match(runtime, sage_dir)
-        prebuilt_sage = None if sage_build_cached else _find_prebuilt_sage_wheel(runtime)
-        toolkit_executor = None
-        toolkit_future = None
-        if not sage_build_cached and prebuilt_sage is None:
-            from concurrent.futures import ThreadPoolExecutor as _ToolkitExecutor
-            toolkit_executor = _ToolkitExecutor(max_workers=1, thread_name_prefix="h3-cuda-toolkit")
-            toolkit_future = toolkit_executor.submit(
-                _timed_call, "install_locked_cuda_toolkit", install_locked_cuda_toolkit, runtime
-            )
-            print("[CUDA TOOLKIT] source-build fallback selected; installing nvcc in parallel.", flush=True)
-        elif prebuilt_sage is not None:
-            print(
-                f"[SAGE WHEEL] verified prebuilt wheel selected; skipping CUDA compiler installation: {prebuilt_sage[0].name}",
-                flush=True,
-            )
-        else:
-            print("[SAGE WHEEL] reusable compiled SM75 installation found; skipping CUDA compiler installation.", flush=True)
-        director_future = None
-        director_ready = False
-        if not qwen_available:
-            print("[DIRECTOR] local Qwen conversion is unavailable; skipping vLLM install.")
-
+        # Fresh sessions install these components. Warm sessions check their exact lock and do nothing.
         _timed_call("install_comfyui", install_comfyui, runtime)
         _timed_call("install_custom_nodes", install_nodes)
         _timed_call("remove_legacy_context_ir_node", remove_legacy_context_ir_node)
@@ -4144,79 +2868,23 @@ def main():
         _timed_call("verify_cuda_library_pins", verify_cuda_library_pins, runtime)
         _timed_call("install_and_verify_pillow_runtime", install_and_verify_pillow_runtime, runtime)
 
-        # PyTorch is now installed once in the project environment. The Director
-        # venv uses --system-site-packages and installs only vLLM + its non-Torch
-        # dependencies, avoiding a second 1.5+ GiB Torch/TorchVision/Audio stack.
-        _ensure_bootstrap_disk_space("before Director and SageAttention setup", runtime, purge_caches=True)
-        if qwen_available:
-            director_ready = _probe_director_venv(runtime, director_env)
-            if director_ready:
-                _BOOTSTRAP_PHASES.append({
-                    "phase": "reuse_director_vllm_environment",
-                    "seconds": 0.0,
-                    "status": "reused",
-                })
-                print(f"[BOOTSTRAP WARM] reusing shared-Torch Director environment={director_env}")
-            else:
-                from concurrent.futures import ThreadPoolExecutor
-                director_executor = ThreadPoolExecutor(
-                    max_workers=1, thread_name_prefix="h3-qwen-bootstrap"
-                )
-                director_future = director_executor.submit(
-                    _timed_call, "install_director_runtime", install_director_runtime, runtime
-                )
-                print("[BOOTSTRAP PARALLEL] shared-Torch Director setup started")
-
-        sage_reusable = _sage_install_is_reusable(runtime, sage_dir) if sage_build_cached else False
-        if sage_build_cached and not sage_reusable:
-            # The cached binary stamp matched but the just-installed Torch
-            # runtime could not import/execute it. Fail closed into the source
-            # build path, installing nvcc now because it was intentionally
-            # skipped during the fast cached path.
-            print("[SAGE CACHE] cached binary failed live verification; rebuilding against the locked runtime.", flush=True)
-            if toolkit_future is None and prebuilt_sage is None:
-                from concurrent.futures import ThreadPoolExecutor as _ToolkitExecutor
-                toolkit_executor = _ToolkitExecutor(max_workers=1, thread_name_prefix="h3-cuda-toolkit")
-                toolkit_future = toolkit_executor.submit(
-                    _timed_call, "install_locked_cuda_toolkit", install_locked_cuda_toolkit, runtime
-                )
-
-        if toolkit_future is not None:
-            _timed_call("activate_locked_cuda_toolkit", activate_locked_cuda_toolkit, runtime, toolkit_future.result())
-            toolkit_executor.shutdown(wait=True)
-        else:
-            print("[CUDA TOOLKIT] skipped: verified SageAttention wheel/build does not require nvcc.", flush=True)
-
-        source_build = not sage_reusable and prebuilt_sage is None
-        sage_reserve = dict(runtime.get("storage", {}) or {}).get("sage_source_build_minimum_free_gib") if source_build else None
-        _ensure_bootstrap_disk_space(
-            "before SageAttention build", runtime, purge_caches=False,
-            minimum_free_gib=float(sage_reserve) if sage_reserve is not None else None,
-        )
-        if sage_reusable:
-            _BOOTSTRAP_PHASES.append({
-                "phase": "reuse_sageattention_sm75_build",
-                "seconds": 0.0,
-                "status": "reused",
-            })
-            print(f"[BOOTSTRAP WARM] reusing SageAttention SM75 build={sage_dir}")
-            sage_future = None
-        else:
-            if prebuilt_sage is None:
-                print(
-                    "[SAGE WHEEL] no compatible verified wheel is mounted; compiling the pinned SM75 source. "
-                    "Build and attach configs.sage_attention.prebuilt_wheel_dir to avoid this on future sessions.",
-                    flush=True,
-                )
+        # Torch is installed once in the project environment. The Director venv shares it.
+        director = dict(runtime.get("director", {}) or {})
+        director_env = Path(str(director.get("vllm_env_dir", ""))).expanduser()
+        director_future = None
+        director_ready = bool(director_model and _probe_director_venv(runtime, director_env))
+        if director_ready:
+            print(f"[BOOTSTRAP WARM] reusing vLLM={director.get('vllm_version')} with shared Torch", flush=True)
+        elif director_model:
             from concurrent.futures import ThreadPoolExecutor
-            sage_executor = ThreadPoolExecutor(
-                max_workers=1, thread_name_prefix="h3-sage-bootstrap"
+            director_executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="h3-vllm")
+            director_future = director_executor.submit(
+                _timed_call, "install_director_runtime", install_director_runtime, runtime
             )
-            sage_future = sage_executor.submit(
-                _timed_call, "install_sageattention_sm75", install_sageattention_sm75, runtime
-            )
-            print("[BOOTSTRAP PARALLEL] SageAttention build started")
+        else:
+            director_future = None
 
+        _timed_call("install_sageattention_sm75", install_sageattention_sm75, runtime)
         _timed_call("prepare_h3_optimization_source", prepare_locked_h3_optimization_source, runtime)
         _timed_call("patch_h3_bounded_qkv", patch_h3_bounded_qkv, runtime)
         _timed_call("patch_h3_qkv_binding_lifetime", patch_h3_qkv_binding_lifetime, runtime)
@@ -4224,59 +2892,21 @@ def main():
         _timed_call("apply_embedded_h3_runtime_overlay", apply_embedded_h3_runtime_overlay)
         _timed_call("patch_h3_embedding_memory_compatibility", patch_h3_embedding_memory_compatibility, runtime)
 
-        if qwen_available and (director_future is not None or director_ready):
-            # The Director venv must be ready before the server starts. Model
-            # weights are always read directly from the authoritative Kaggle path.
-            if _director_prewarm_enabled(runtime):
-                try:
-                    if director_future is not None:
-                        director_future.result()
-                    _start_director_server_early()
-                except Exception as exc:
-                    print(f"[DIRECTOR] early start skipped: {type(exc).__name__}: {exc}", flush=True)
-
-        background_failures = []
-        if sage_future is not None:
-            try:
-                sage_future.result()
-            except Exception as background_exc:
-                background_failures.append(("SageAttention SM75 build", background_exc))
-                print(
-                    f"[BOOTSTRAP FAILURE] SageAttention SM75 build: {type(background_exc).__name__}: {background_exc}",
-                    flush=True,
-                )
-        if background_failures:
-            raise RuntimeError(
-                "Bootstrap failed in "
-                + "; ".join(f"{label}: {exc}" for label, exc in background_failures)
-            ) from background_failures[0][1]
         if director_future is not None:
             try:
                 director_future.result()
-            except Exception as background_exc:
-                print(
-                    f"[DIRECTOR] optional local-Qwen install failed; Option 1 unavailable: "
-                    f"{type(background_exc).__name__}: {background_exc}",
-                    flush=True,
-                )
-                qwen_available = False
+            except Exception as exc:
+                print(f"[DIRECTOR] local Qwen install failed; Groq and JSON modes remain active: {type(exc).__name__}: {exc}", flush=True)
         _timed_call("verify_h3_optimization_runtime", verify_h3_optimization_runtime, runtime)
         _timed_call("install_models", install_models)
         _timed_call("verify_inventory", verify_inventory)
         _timed_call("verify_runtime_files", verify_runtime_files, runtime)
-        print("=" * 80)
-        print("MiniMax H3 Kaggle bootstrap PASSED.")
-        bootstrap_status = "passed"
+        print("MiniMax H3 Kaggle bootstrap PASSED.", flush=True)
+        status = "passed"
     finally:
-        try:
-            if director_executor is not None:
-                director_executor.shutdown(wait=True, cancel_futures=False)
-        finally:
-            try:
-                if sage_executor is not None:
-                    sage_executor.shutdown(wait=True, cancel_futures=False)
-            finally:
-                _print_bootstrap_summary(bootstrap_started, bootstrap_status)
+        if director_executor is not None:
+            director_executor.shutdown(wait=True, cancel_futures=False)
+        _print_bootstrap_summary(started, status)
 
 
 if __name__ == "__main__":
