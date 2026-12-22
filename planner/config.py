@@ -592,6 +592,9 @@ UPSCALE_HEIGHT = int(
 )
 
 
+UPSCALE_REFINE_SIGMAS = str(RUNTIME["upscale"]["refine_sigmas"]).strip()
+
+
 # ============================================================
 # FINAL DELIVERY
 # ============================================================
@@ -783,6 +786,18 @@ def validate_runtime_values() -> None:
     if DIRECTOR_TEMPERATURE < 0.0:
         raise RuntimeError(
             f"DIRECTOR_TEMPERATURE must be >= 0: {DIRECTOR_TEMPERATURE}"
+        )
+
+    sigmas = [float(value) for value in UPSCALE_REFINE_SIGMAS.split(",")]
+    if (
+        len(sigmas) < 2
+        or not 0.0 < sigmas[0] < 1.0
+        or sigmas[-1] != 0.0
+        or any(a <= b for a, b in zip(sigmas, sigmas[1:]))
+    ):
+        raise RuntimeError(
+            "upscale.refine_sigmas must start below 1.0, decrease, and end at 0.0: "
+            f"{UPSCALE_REFINE_SIGMAS!r}"
         )
 
     for name, width, height in (
