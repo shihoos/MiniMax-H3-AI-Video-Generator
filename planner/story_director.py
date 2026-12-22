@@ -227,6 +227,14 @@ class StoryDirector:
         return resolve
 
     @staticmethod
+    def _ensure_backend_ready(backend: Any, progress: Callable[[str, str], None]) -> None:
+        """Load the local model before reporting that story extraction has begun."""
+        load = getattr(backend, "load", None)
+        if getattr(backend, "_vllm_session", None) is None and callable(load):
+            progress("Loading local Qwen", "starting vLLM and waiting for model readiness")
+            load()
+
+    @staticmethod
     def _call_json(
         backend: Any,
         system: str,
@@ -333,7 +341,9 @@ class StoryDirector:
                 progress_callback(stage, detail)
 
         # The original story is sent once, for structural extraction. It is not
-        # redundantly repeated in each shot batch.
+        # redundantly repeated in each shot batch. Model startup is a separate
+        # stage so the UI never claims extraction has begun while vLLM is loading.
+        self._ensure_backend_ready(backend, progress)
         progress("Extracting production outline", "cast, 12 scenes, source beats and dialogue quotes")
         overview_raw = self._call_json(
             backend,

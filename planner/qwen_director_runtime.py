@@ -668,10 +668,6 @@ class QwenDirectorRuntimeMixin:
             )[0].strip()
         return value
 
-    @staticmethod
-
-    @staticmethod
-
     def _record_qwen_call(
         self,
         *,
