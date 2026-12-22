@@ -10,7 +10,7 @@ from pathlib import Path
 from typing import Any
 
 from pipeline.vram_profile import VRAMProfile, resolve_vram_profile, vram_config_from_runtime
-from planner.config import RUNTIME, STORAGE_KEEP_WORKER_LOGS
+from planner.config import COMFYUI_DIRECTORY, RUNTIME, STORAGE_KEEP_WORKER_LOGS
 
 
 class H3Runtime:
@@ -286,7 +286,7 @@ class H3Runtime:
                 )
 
         project_root = Path(project_root).resolve()
-        comfy_root = project_root / "ComfyUI"
+        comfy_root = project_root / COMFYUI_DIRECTORY
         if not (comfy_root / "main.py").is_file():
             raise RuntimeError(
                 f"ComfyUI is not installed at {comfy_root}. Run kaggle/bootstrap.py first."

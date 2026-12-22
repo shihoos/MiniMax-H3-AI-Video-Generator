@@ -62,23 +62,10 @@ class ProductionJobQueue:
             (str(job_id), str(event), str(status), time.time(), worker_token, json.dumps(details or {}, ensure_ascii=False)),
         )
 
-    def list_events(self, job_id: str) -> list[dict[str, Any]]:
-        with self._session() as conn:
-            rows = conn.execute(
-                "SELECT event_id, job_id, event, status, created_at, worker_token, details_json FROM job_events WHERE job_id=? ORDER BY event_id",
-                (str(job_id),),
-            ).fetchall()
-        return [dict(row) for row in rows]
-
-    def list_jobs(self) -> list[dict[str, Any]]:
-        with self._session() as conn:
-            rows = conn.execute("SELECT * FROM jobs ORDER BY created_at").fetchall()
-        return [dict(row) for row in rows]
-
     def submit(self, production_id: str, plan_path: Path, payload: dict[str, Any] | None = None) -> str:
         job_id = str(uuid.uuid4())
         now = time.time()
-        with self._lock, self._connect() as conn:
+        with self._lock, self._session() as conn:
             conn.execute("INSERT INTO jobs (job_id, production_id, plan_path, status, payload_json, result_json, error, created_at, updated_at, worker_token, lease_expires_at, heartbeat_at) VALUES (?, ?, ?, 'queued', ?, NULL, NULL, ?, ?, NULL, NULL, NULL)", (job_id, str(production_id), str(Path(plan_path).resolve()), json.dumps(payload or {}, ensure_ascii=False), now, now))
             self._record_event(conn, job_id, "submitted", "queued", details={"production_id": str(production_id)})
         return job_id
@@ -91,7 +78,7 @@ class ProductionJobQueue:
     def claim_next(self, lease_seconds: float = 21600.0) -> dict[str, Any] | None:
         worker_token = str(uuid.uuid4())
         now = time.time()
-        with self._lock, self._connect() as conn:
+        with self._lock, self._session() as conn:
             conn.execute("BEGIN IMMEDIATE")
             try:
                 row = conn.execute(

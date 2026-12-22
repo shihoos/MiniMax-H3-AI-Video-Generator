@@ -10,6 +10,7 @@ from execution.execution_policy import ExecutionPolicy
 from planner.config import RUNTIME
 
 from planner.config import (
+    COMFYUI_DIRECTORY,
     H3_HEIGHT,
     H3_LIVE_PREVIEW,
     H3_MAX_REFERENCE_AUDIO,
@@ -65,7 +66,7 @@ class ShotExecutor:
 
         self.comfy_input_root = (
             self.project_root
-            / "ComfyUI"
+            / COMFYUI_DIRECTORY
             / "input"
         ).resolve()
 
@@ -700,9 +701,3 @@ class ShotExecutor:
                     self._record("shot_oom_recovery_free_failed", shot_id=shot_id, error=str(recovery_error)[-1000:])
                 time.sleep(min(5.0, 1.0 * (2 ** (oom_retries - 1))))
 
-
-
-    def validate_rendered_media(self, output_path):
-        """Return stream-level A/V validation for a completed shot."""
-        from pipeline.dialogue_duration import FFProbeMediaDurationProvider
-        return FFProbeMediaDurationProvider().validate_video_audio_sync(output_path)

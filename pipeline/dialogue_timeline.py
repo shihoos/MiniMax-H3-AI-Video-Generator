@@ -747,16 +747,3 @@ class DialogueTimeline:
             continuation_by_scene[scene_id] = bool(
                 events and events[-1]["continues_to_next_shot"]
             )
-
-    @staticmethod
-    def validate_rendered_media(
-        media_path: str,
-        *,
-        tolerance_seconds: float = 0.30,
-    ) -> dict[str, Any]:
-        from pipeline.dialogue_duration import FFProbeMediaDurationProvider
-
-        return FFProbeMediaDurationProvider().validate_video_audio_sync(
-            media_path,
-            tolerance_seconds=tolerance_seconds,
-        )

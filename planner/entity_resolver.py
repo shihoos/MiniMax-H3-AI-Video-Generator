@@ -142,11 +142,6 @@ class EntityResolver:
         return cls._identity_table(characters)
 
     @classmethod
-    def identity_collisions(cls, characters) -> dict[str, list[str]]:
-        """Return every exact key that maps to more than one roster identity."""
-        return dict(cls._identity_table(characters)["collisions"])
-
-    @classmethod
     def resolve_character_item(cls, value, characters):
         """Resolve an exact, unambiguous character_id, canonical name or explicit alias."""
         text = str(value or "").strip()

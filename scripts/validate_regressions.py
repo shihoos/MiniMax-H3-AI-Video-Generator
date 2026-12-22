@@ -13,6 +13,7 @@ import subprocess
 import sys
 import tempfile
 from pathlib import Path
+from types import SimpleNamespace
 from unittest import mock
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -646,6 +647,158 @@ def test_hardware_lock_sha_single_source() -> None:
     print("PASS: hardware-lock SHAs derive from the single manifest source")
 
 
+
+def test_h3_gpu_ids_positional_worker_ports() -> None:
+    import kaggle.verify_live_runtime as live
+
+    probed: list[int] = []
+    with mock.patch.dict(os.environ, {"H3_GPU_IDS": "2,3"}, clear=False), \
+            mock.patch.object(live, "check_worker", side_effect=lambda port: probed.append(int(port))), \
+            mock.patch.object(live, "check_director_vllm", lambda: None):
+        live.main()
+    check(
+        probed == [8188, 8189],
+        f"workers must be verified by positional port mapping, got {probed}",
+    )
+    probed.clear()
+    with mock.patch.dict(os.environ, {"H3_GPU_IDS": "2"}, clear=False), \
+            mock.patch.object(live, "check_worker", side_effect=lambda port: probed.append(int(port))), \
+            mock.patch.object(live, "check_director_vllm", lambda: None):
+        live.main()
+    check(probed == [8188], f"non-contiguous GPU id must still map to first worker port: {probed}")
+    print("PASS: H3_GPU_IDS positional worker-port mapping")
+
+
+def test_assembly_mode_selection_and_logging() -> None:
+    from execution import assembly_manager as asm_mod
+    from execution.assembly_manager import AssemblyManager
+
+    def probe(width: int, height: int, fps: str = "24/1") -> dict:
+        return {
+            "streams": [
+                {
+                    "codec_type": "video",
+                    "codec_name": "h264",
+                    "width": width,
+                    "height": height,
+                    "r_frame_rate": fps,
+                    "pix_fmt": "yuv420p",
+                    "profile": "High",
+                },
+                {
+                    "codec_type": "audio",
+                    "codec_name": "aac",
+                    "sample_rate": "32000",
+                    "channels": 2,
+                },
+            ]
+        }
+
+    compatible = [probe(1280, 720)]
+    stream_copy, reason = AssemblyManager._select_assembly_mode(
+        compatible, 1280, 720, 24, force_transcode=False
+    )
+    check(stream_copy is True and "without re-encoding" in reason, "compatible inputs must select stream-copy")
+    forced_copy, forced_reason = AssemblyManager._select_assembly_mode(
+        compatible, 1280, 720, 24, force_transcode=True
+    )
+    check(forced_copy is False and "FORCE_TRANSCODE" in forced_reason, "force flag must select transcode")
+    mismatched_copy, mismatch_reason = AssemblyManager._select_assembly_mode(
+        [probe(1344, 768)], 1280, 720, 24, force_transcode=False
+    )
+    check(mismatched_copy is False and "normalization" in mismatch_reason, "mismatched inputs must transcode")
+
+    # Verify the selected mode is logged and stream-copy keeps -c copy.
+    import contextlib
+    import io
+
+    with tempfile.TemporaryDirectory(prefix="h3-assembly-") as td:
+        tmp = Path(td)
+        input_video = tmp / "shot.mp4"
+        input_video.write_bytes(b"input")
+        output_dir = tmp / "out"
+        manager = AssemblyManager(output_dir)
+        final_probe = probe(1280, 720)
+        final_probe["format"] = {"duration": "5.0"}
+        commands: list[list[str]] = []
+
+        def fake_run(command, **kwargs):
+            commands.append(list(command))
+            Path(command[-1]).write_bytes(b"final")
+            return SimpleNamespace(returncode=0, stdout="", stderr="")
+
+        good_media = {
+            "video_stream_present": True,
+            "audio_stream_present": True,
+            "within_tolerance": True,
+            "video_duration_seconds": 5.0,
+            "audio_duration_seconds": 5.0,
+        }
+        log = io.StringIO()
+        with mock.patch.object(manager, "check_ffmpeg", lambda: None), \
+                mock.patch.object(manager, "_validate_inputs", lambda videos: [input_video]), \
+                mock.patch.object(manager, "_probe", side_effect=[compatible[0], final_probe]), \
+                mock.patch.object(asm_mod.subprocess, "run", side_effect=fake_run), \
+                mock.patch(
+                    "pipeline.dialogue_duration.FFProbeMediaDurationProvider.validate_video_audio_sync",
+                    return_value=good_media,
+                ), \
+                contextlib.redirect_stdout(log):
+            result = manager.assemble([input_video], final_name="final.mp4", width=1280, height=720, fps=24)
+        check(result.is_file(), "assembly did not publish final video")
+        check("[ASSEMBLY] mode=stream-copy reason=" in log.getvalue(), f"stream-copy mode was not logged: {log.getvalue()!r}")
+        check("-c" in commands[0] and "copy" in commands[0], "stream-copy fast path must preserve -c copy")
+    print("PASS: assembly stream-copy fast path preserved with diagnostic logging")
+
+
+def test_three_yaml_path_ownership() -> None:
+    import yaml
+    import planner.config as cfg
+    import kaggle.preflight_h3 as preflight
+
+    model_paths = yaml.safe_load((ROOT / "configs" / "model_paths.yaml").read_text(encoding="utf-8"))
+    models = dict(model_paths.get("models", {}) or {})
+    expected_models = {
+        "diffusion_model": cfg.H3_REF2VA_MODEL,
+        "text_encoder": cfg.H3_TEXT_ENCODER,
+        "turbo_lora": cfg.H3_TURBO_LORA,
+        "video_vae": cfg.H3_VIDEO_VAE,
+        "audio_vae": cfg.H3_AUDIO_VAE,
+        "latent_upscaler": cfg.H3_LATENT_UPSCALER_2D,
+    }
+    for key, constant in expected_models.items():
+        manifest_name = str(dict(models.get(key, {}) or {}).get("filename", "")).strip()
+        check(manifest_name and constant == manifest_name, f"planner.config {key} must come from model_paths.yaml")
+    comfy_directory = str(dict(model_paths.get("runtime_paths", {}) or {}).get("comfyui_directory", "")).strip()
+    check(cfg.COMFYUI_DIRECTORY == comfy_directory, "COMFYUI_DIRECTORY must come from model_paths.yaml")
+    check(cfg.COMFYUI_ROOT == (ROOT / comfy_directory).resolve(), "COMFYUI_ROOT must derive from model_paths.yaml")
+    check(preflight.COMFY == cfg.COMFYUI_ROOT, "preflight COMFY path must derive from model_paths.yaml")
+    import kaggle.verify_kaggle_layout as layout
+    check(layout.COMFY == cfg.COMFYUI_ROOT, "layout verifier COMFY path must derive from model_paths.yaml")
+    for relative in ("kaggle/bootstrap.py", "kaggle/verify_kaggle_layout.py"):
+        source = (ROOT / relative).read_text(encoding="utf-8")
+        check(
+            'get("comfyui_directory", "ComfyUI")' not in source,
+            f"{relative} must not carry a hardcoded ComfyUI directory fallback",
+        )
+
+    model_filenames = [str(dict(models.get(key, {}) or {}).get("filename", "")) for key in models]
+    for relative in (
+        "planner/config.py",
+        "kaggle/preflight_h3.py",
+        "execution/shot_executor.py",
+        "execution/production_runner.py",
+        "execution/h3_runtime.py",
+    ):
+        source = (ROOT / relative).read_text(encoding="utf-8")
+        for filename in model_filenames:
+            if filename:
+                check(filename not in source, f"{relative} hard-codes model filename {filename}")
+        if relative in {"kaggle/preflight_h3.py", "execution/shot_executor.py", "execution/production_runner.py", "execution/h3_runtime.py"}:
+            check('"ComfyUI"' not in source, f"{relative} hard-codes the ComfyUI directory path")
+    print("PASS: three-YAML path ownership (model_paths drives model and ComfyUI paths)")
+
+
 def test_sage_builder_idempotent_reset() -> None:
     source = (ROOT / "scripts" / "build_sageattention_sm75_wheel.py").read_text(encoding="utf-8")
     check('"reset", "--hard", "FETCH_HEAD"' in source, "Sage builder must reset the source tree before patching")
@@ -669,6 +822,9 @@ def main() -> None:
     test_comfy_client_response_and_download_handling()
     test_ui_groq_visibility_wiring()
     test_hardware_lock_sha_single_source()
+    test_h3_gpu_ids_positional_worker_ports()
+    test_assembly_mode_selection_and_logging()
+    test_three_yaml_path_ownership()
     test_sage_builder_idempotent_reset()
     print("\nRegression validation PASSED.")
 

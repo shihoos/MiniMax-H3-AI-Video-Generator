@@ -17,8 +17,6 @@ ROOT = (
     .parents[1]
 )
 
-COMFY = ROOT / "ComfyUI"
-
 try:
     from kaggle.env import load_project_env
 except Exception:
@@ -44,6 +42,20 @@ RUNTIME_MANIFEST = (
     / "configs"
     / "runtime_versions.yaml"
 )
+
+_PREFLIGHT_MODEL_PATHS = yaml.safe_load(MODEL_MANIFEST.read_text(encoding="utf-8")) or {}
+_preflight_comfy_directory = str(
+    (_PREFLIGHT_MODEL_PATHS.get("runtime_paths", {}) or {}).get("comfyui_directory", "") or ""
+).strip()
+if not _preflight_comfy_directory or Path(_preflight_comfy_directory).is_absolute():
+    raise RuntimeError(
+        "model_paths.yaml runtime_paths.comfyui_directory must be repository-relative."
+    )
+COMFY = (ROOT / _preflight_comfy_directory).resolve()
+if COMFY.parent != ROOT.resolve():
+    raise RuntimeError(
+        "model_paths.yaml runtime_paths.comfyui_directory must remain directly under the repository root."
+    )
 
 PRODUCTION_WORKFLOWS = [
     (
@@ -494,6 +506,22 @@ def check_workflows() -> None:
 
 def check_upscale_contract() -> None:
 
+    model_manifest = load_yaml(MODEL_MANIFEST)
+    latent_upscaler = dict(
+        dict(model_manifest.get("models", {}) or {}).get("latent_upscaler", {}) or {}
+    )
+    upscaler_filename = str(latent_upscaler.get("filename", "") or "").strip()
+    if not upscaler_filename:
+        raise RuntimeError(
+            "model_paths.yaml models.latent_upscaler.filename is required."
+        )
+    runtime_config = load_yaml(RUNTIME_MANIFEST)
+    upscale_cfg = dict(runtime_config.get("upscale", {}) or {})
+    upscale_width = int(upscale_cfg.get("width", 0) or 0)
+    upscale_height = int(upscale_cfg.get("height", 0) or 0)
+    if upscale_width <= 0 or upscale_height <= 0:
+        raise RuntimeError("runtime_versions.yaml upscale width/height are required.")
+
     graph = load_json(
         PRODUCTION_WORKFLOWS[
             2
@@ -539,7 +567,7 @@ def check_upscale_contract() -> None:
     )
 
     if (
-        "minimax_h3_latent_upscaler_2d_conv_v1_fp16.safetensors"
+        upscaler_filename
         not in text
     ):
 
@@ -554,9 +582,9 @@ def check_upscale_contract() -> None:
         if node.get("type") == "MMH3LatentUpscaleWithModelParams"
     ]
     if len(params) != 1 or params[0].get("widgets_values") != [
-        "minimax_h3_latent_upscaler_2d_conv_v1_fp16.safetensors",
-        2016,
-        1152,
+        upscaler_filename,
+        upscale_width,
+        upscale_height,
         "cuda",
         "fp16",
         True,
@@ -581,7 +609,7 @@ def check_upscale_contract() -> None:
     ]
     if (
         source_types != ["MinimaxH3LatentUpscalerNode2D"]
-        or "minimax_h3_latent_upscaler_2d_conv_v1_fp16.safetensors" not in source_text
+        or upscaler_filename not in source_text
         or "upscaler_3d" in source_text
         or "LatentUpscaler3D" in source_text
     ):

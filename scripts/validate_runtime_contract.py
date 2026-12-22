@@ -37,13 +37,6 @@ def _lock_load_runtime(root: Path) -> dict:
     return yaml.safe_load((Path(root) / "configs" / "runtime_versions.yaml").read_text(encoding="utf-8")) or {}
 
 
-def _lock_cuda_runtime_from_tag(tag: str) -> str:
-    match = _LOCK_CUDA_TAG.fullmatch(str(tag).strip().lower())
-    if not match:
-        raise RuntimeError(f"CUDA wheel tag must look like cu132, got {tag!r}.")
-    return f"{match.group(1)}.{match.group(2)}"
-
-
 def _lock_requirement_pins(root: Path) -> dict[str, str]:
     pins: dict[str, str] = {}
     text = (Path(root) / "requirements.txt").read_text(encoding="utf-8")

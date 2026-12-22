@@ -21,6 +21,7 @@ if str(ROOT) not in sys.path:
 from execution.shot_executor import (
     ShotExecutor,
 )
+from planner.config import COMFYUI_DIRECTORY
 
 from pipeline.h3_scene_continuity import (
     H3SceneContinuity,
@@ -55,7 +56,7 @@ def main() -> None:
 
         comfy_input = (
             root
-            / "ComfyUI"
+            / COMFYUI_DIRECTORY
             / "input"
         )
 

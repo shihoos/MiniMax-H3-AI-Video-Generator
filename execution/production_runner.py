@@ -38,6 +38,7 @@ from pipeline.identity_anchor_store import (
     IdentityAnchorStore,
 )
 from planner.config import (
+    COMFYUI_DIRECTORY,
     DELIVERY_FPS,
     DELIVERY_HEIGHT,
     DELIVERY_WIDTH,
@@ -80,7 +81,7 @@ class ProductionRunner:
 
         self.input_root = (
             self.project_root
-            / "ComfyUI"
+            / COMFYUI_DIRECTORY
             / "input"
         )
 

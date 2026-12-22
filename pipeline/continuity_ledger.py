@@ -184,7 +184,7 @@ class ContinuityLedger:
             previous_by_order[str(shot.get("shot_id", ""))] = shot
 
     @classmethod
-    def _scene_reset_state(cls, shot: dict, identity_fingerprints: dict[str, str]) -> dict[str, Any]:
+    def _scene_reset_state(cls, identity_fingerprints: dict[str, str]) -> dict[str, Any]:
         return {
             "scene_boundary_reset": True,
             "environment": {},
@@ -230,7 +230,7 @@ class ContinuityLedger:
             is_boundary = self._scene_boundary(shot, previous)
             proposed_end = self._state_for_shot(shot, "continuity_end_state")
             if is_boundary:
-                start = self._scene_reset_state(shot, self._identity_map_for_shot(shot, fingerprint_map, name_to_id))
+                start = self._scene_reset_state(self._identity_map_for_shot(shot, fingerprint_map, name_to_id))
                 repaired = bool(shot.get("continuity_repair_applied", False))
                 shot["is_scene_boundary"] = True
             else:

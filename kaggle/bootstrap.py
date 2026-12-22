@@ -56,7 +56,9 @@ KAGGLE_INPUT = Path(_kaggle_input_value).expanduser().resolve()
 
 # ComfyUI keeps the established repository-local layout. Only cache/venv/log
 # locations that benefit from reuse outside a repo re-clone are external.
-_comfy_directory_value = str(_BOOTSTRAP_RUNTIME_PATHS.get("comfyui_directory", "ComfyUI") or "ComfyUI").strip()
+_comfy_directory_value = str(_BOOTSTRAP_RUNTIME_PATHS.get("comfyui_directory", "") or "").strip()
+if not _comfy_directory_value:
+    raise RuntimeError("model_paths.yaml runtime_paths.comfyui_directory is required.")
 _comfy_directory = Path(_comfy_directory_value).expanduser()
 if _comfy_directory.is_absolute():
     raise RuntimeError("model_paths.yaml runtime_paths.comfyui_directory must be repository-relative.")
@@ -141,6 +143,16 @@ def _locked_custom_node_revision(name: str) -> str:
             f"custom_nodes.yaml node {name!r} must pin a full 40-character revision SHA."
         )
     return revision
+
+
+def _locked_custom_node_dir(name: str) -> Path:
+    entry = _locked_custom_node_entry(name)
+    node_name = str(entry.get("name", "") or "").strip()
+    if not node_name or Path(node_name).name != node_name or node_name in {".", ".."}:
+        raise RuntimeError(
+            f"custom_nodes.yaml node {name!r} has an unsafe installation directory name."
+        )
+    return CUSTOM / node_name
 def link_model(
     source: Path,
     destination: Path,
@@ -311,11 +323,6 @@ def _ensure_git_revision(path: Path, revision: str) -> None:
         raise RuntimeError(
             f"Pinned Git revision is still unavailable after fetch: {revision}. {detail}"
         )
-
-
-SAGE_PREBUILT_SCHEMA = 1
-SAGE_PREBUILT_PATCH_RECIPE = "h3-t4-sm75-v4"
-TORCH_WHEELHOUSE_SCHEMA = 1
 
 
 def _sha256_file(path: Path) -> str:
@@ -789,7 +796,7 @@ def apply_embedded_h3_runtime_overlay() -> None:
     if missing_files:
         raise RuntimeError("H3 runtime overlay targets are missing:\n" + "\n".join(missing_files))
     runtime = load_yaml(RUNTIME_MANIFEST)
-    patch_h3_fp16_runtime(runtime)
+    patch_h3_fp16_runtime()
     patch_h3_vae_decoder_dtype(runtime)
     model_text = (COMFY / "comfy/ldm/minimax/model.py").read_text(encoding="utf-8")
     vae_text = (COMFY / "comfy/ldm/minimax/vae.py").read_text(encoding="utf-8")
@@ -1105,7 +1112,7 @@ def _repair_loaded_pillow(expected_version: str) -> None:
         )
     print("[PILLOW CACHE] live Pillow module already matches disk version:", expected_version)
 
-def patch_h3_fp16_runtime(runtime: dict) -> None:
+def patch_h3_fp16_runtime() -> None:
     """Enable the native ComfyUI 0.47.5 H3 FP16 model path on T4 without stale forward rewrites."""
     model = COMFY / "comfy/ldm/minimax/model.py"
     supported = COMFY / "comfy/supported_models.py"
@@ -1800,7 +1807,7 @@ def remove_legacy_context_ir_node() -> None:
 
 def prepare_locked_h3_optimization_source(runtime: dict) -> None:
     """Return the locked H3-Optimizations checkout to pristine source before patching."""
-    node_dir = CUSTOM / "H3-Optimizations"
+    node_dir = _locked_custom_node_dir("H3-Optimizations")
     expected_revision = _locked_custom_node_revision("H3-Optimizations")
     if not node_dir.is_dir():
         raise RuntimeError(f"H3-Optimizations runtime directory is missing: {node_dir}")
@@ -1823,7 +1830,7 @@ def prepare_locked_h3_optimization_source(runtime: dict) -> None:
     print("[H3 OPT] locked source reset: PASS")
 
 
-def patch_h3_bounded_qkv(runtime: dict) -> None:
+def patch_h3_bounded_qkv() -> None:
     """Patch the locked H3-Optimizations resolver for the H3 T4 QKV edge case.
 
     The rule belongs inside resolve_qkv_provider's Preserve-precision branch:
@@ -1831,7 +1838,7 @@ def patch_h3_bounded_qkv(runtime: dict) -> None:
     does not receive request or memory_optimize. The apply layer only adds
     selected-provider telemetry and never overrides an explicit user request.
     """
-    node_dir = CUSTOM / "H3-Optimizations"
+    node_dir = _locked_custom_node_dir("H3-Optimizations")
     providers = node_dir / "h3_optimizations" / "qkv" / "providers.py"
     apply_source = node_dir / "h3_optimizations" / "apply.py"
     expected_revision = _locked_custom_node_revision("H3-Optimizations")
@@ -2001,9 +2008,9 @@ def patch_h3_bounded_qkv(runtime: dict) -> None:
         f"at H3-Optimizations {actual_revision}"
     )
 
-def patch_h3_qkv_binding_lifetime(runtime: dict) -> None:
+def patch_h3_qkv_binding_lifetime() -> None:
     """Keep the native ConvRot QKV binding alive while streamed Q is consumed."""
-    node_dir = CUSTOM / "H3-Optimizations"
+    node_dir = _locked_custom_node_dir("H3-Optimizations")
     target = node_dir / "h3_optimizations" / "qkv" / "bf16.py"
     expected_revision = _locked_custom_node_revision("H3-Optimizations")
     marker = "# MINIMAX_H3_T4_KEEP_CONVROT_BINDING_FOR_Q_STREAM"
@@ -2082,7 +2089,7 @@ def patch_h3_sage_attention(runtime: dict) -> None:
     existing output-projection contract. Sage is used as the local per-worker
     attention engine; no cross-GPU Q/K/V transfers are introduced.
     """
-    node_dir = CUSTOM / "H3-Optimizations"
+    node_dir = _locked_custom_node_dir("H3-Optimizations")
     target = node_dir / "h3_optimizations" / "attention_forward.py"
     expected_revision = _locked_custom_node_revision("H3-Optimizations")
     sage_cfg = dict(runtime.get("sage_attention", {}) or {})
@@ -2314,7 +2321,7 @@ def patch_h3_sage_attention(runtime: dict) -> None:
 
 def patch_h3_embedding_memory_compatibility(runtime: dict) -> None:
     """Verify the locked ComfyUI/H3-Optimizations pair; ComfyUI 0.47.5 releases embedding temporaries itself."""
-    node_dir = CUSTOM / "H3-Optimizations"
+    node_dir = _locked_custom_node_dir("H3-Optimizations")
     expected_revision = _locked_custom_node_revision("H3-Optimizations")
     expected_comfy_revision = str(runtime.get("comfyui", {}).get("revision", "") or "").strip()
     for label, revision, checkout in (("H3-Optimizations", expected_revision, node_dir), ("ComfyUI", expected_comfy_revision, COMFY)):
@@ -2354,7 +2361,7 @@ def verify_h3_optimization_runtime(runtime: dict) -> None:
         raise RuntimeError(f"Unsupported PyTorch CUDA wheel tag: {pytorch_cuda!r}")
     expected_torch = f"{pytorch_version}+{pytorch_cuda}"
     expected_cuda = f"{cuda_digits[:2]}.{cuda_digits[2:]}"
-    node_dir = CUSTOM / "H3-Optimizations"
+    node_dir = _locked_custom_node_dir("H3-Optimizations")
     if not node_dir.is_dir():
         raise RuntimeError(f"H3-Optimizations runtime directory is missing: {node_dir}")
     actual_revision = subprocess.check_output(
@@ -2859,9 +2866,6 @@ def install_models() -> None:
         destination = MODELS / model["directory"] / filename
         link_model(source, destination)
         print("[MODEL]", filename)
-_BOOTSTRAP_PHASES: list[dict] = []
-
-
 def _timed_call(label: str, function, *args, **kwargs):
     started = time.perf_counter()
     print(f"[BOOTSTRAP TIMING] {label}: started")
@@ -2873,7 +2877,6 @@ def _timed_call(label: str, function, *args, **kwargs):
         raise
     finally:
         elapsed = round(time.perf_counter() - started, 3)
-        _BOOTSTRAP_PHASES.append({"phase": label, "seconds": elapsed, "status": status})
         print(f"[BOOTSTRAP TIMING] {label}: {elapsed:.3f}s ({status})")
 
 
@@ -2897,7 +2900,6 @@ def _warn_if_torch_already_imported() -> None:
 def main():
     started = time.perf_counter()
     status = "failed"
-    _BOOTSTRAP_PHASES.clear()
     director_executor = None
     director_degraded = ""
     try:
@@ -2958,8 +2960,8 @@ def main():
 
         _timed_call("install_sageattention_sm75", install_sageattention_sm75, runtime)
         _timed_call("prepare_h3_optimization_source", prepare_locked_h3_optimization_source, runtime)
-        _timed_call("patch_h3_bounded_qkv", patch_h3_bounded_qkv, runtime)
-        _timed_call("patch_h3_qkv_binding_lifetime", patch_h3_qkv_binding_lifetime, runtime)
+        _timed_call("patch_h3_bounded_qkv", patch_h3_bounded_qkv)
+        _timed_call("patch_h3_qkv_binding_lifetime", patch_h3_qkv_binding_lifetime)
         _timed_call("patch_h3_sage_attention", patch_h3_sage_attention, runtime)
         _timed_call("apply_embedded_h3_runtime_overlay", apply_embedded_h3_runtime_overlay)
         _timed_call("patch_h3_embedding_memory_compatibility", patch_h3_embedding_memory_compatibility, runtime)

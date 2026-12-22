@@ -103,7 +103,3 @@ def load_project_env(
                 os.environ[key] = value
     return parsed
 
-
-def loaded_env_keys(project_root: str | Path | None = None) -> list[str]:
-    root = Path(project_root) if project_root is not None else PROJECT_ROOT
-    return sorted(parse_env_file(root / ".env"))

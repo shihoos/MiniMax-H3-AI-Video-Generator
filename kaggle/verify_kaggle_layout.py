@@ -14,10 +14,11 @@ if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 RUNTIME = ROOT / "configs" / "runtime_versions.yaml"
 MODEL_PATHS = ROOT / "configs" / "model_paths.yaml"
-_RUNTIME_DATA = yaml.safe_load(RUNTIME.read_text(encoding="utf-8")) or {}
 _MODEL_PATHS_DATA = yaml.safe_load(MODEL_PATHS.read_text(encoding="utf-8")) or {}
 _RUNTIME_PATHS_DATA = dict(_MODEL_PATHS_DATA.get("runtime_paths", {}) or {})
-_comfy_directory_value = str(_RUNTIME_PATHS_DATA.get("comfyui_directory", "ComfyUI") or "ComfyUI").strip()
+_comfy_directory_value = str(_RUNTIME_PATHS_DATA.get("comfyui_directory", "") or "").strip()
+if not _comfy_directory_value:
+    raise RuntimeError("model_paths.yaml runtime_paths.comfyui_directory is required.")
 _comfy_directory = Path(_comfy_directory_value).expanduser()
 if _comfy_directory.is_absolute():
     raise RuntimeError("model_paths.yaml runtime_paths.comfyui_directory must be repository-relative.")
@@ -29,6 +30,22 @@ import validate_runtime_contract as _vrc  # noqa: E402  (shared manifest checks)
 
 CUSTOM = ROOT / "configs" / "custom_nodes.yaml"
 BOOTSTRAP = ROOT / "kaggle" / "bootstrap.py"
+
+
+def _custom_node_directory(name: str) -> Path:
+    config = yaml.safe_load(CUSTOM.read_text(encoding="utf-8")) or {}
+    for group in (config.get("custom_nodes", {}) or {}).values():
+        for node in group or []:
+            if not isinstance(node, dict):
+                continue
+            if str(node.get("name", "") or "").strip() != name:
+                continue
+            node_name = str(node.get("name", "") or "").strip()
+            if not node_name or Path(node_name).name != node_name or node_name in {".", ".."}:
+                fail(f"custom_nodes.yaml node {name!r} has an unsafe installation directory name.")
+            return COMFY / "custom_nodes" / node_name
+    fail(f"custom_nodes.yaml does not declare custom node {name!r}")
+    raise AssertionError("unreachable")
 
 
 def fail(message: str) -> None:
@@ -364,7 +381,7 @@ def verify_sage_attention_patch_recipe() -> None:
 
 def verify_h3_optimization_source() -> None:
     """Verify the project-owned H3-Optimizations patches before checking ComfyUI overlays."""
-    node_dir = COMFY / "custom_nodes" / "H3-Optimizations"
+    node_dir = _custom_node_directory("H3-Optimizations")
     if not node_dir.is_dir():
         fail(f"H3-Optimizations runtime directory is missing: {node_dir}")
 
@@ -450,7 +467,7 @@ def verify_comfy_runtime() -> None:
     model = COMFY / "comfy/ldm/minimax/model.py"
     vae = COMFY / "comfy/ldm/minimax/vae.py"
     supported = COMFY / "comfy/supported_models.py"
-    turbo = COMFY / "custom_nodes/ComfyUI-MiniMax-H3-Turbo/__init__.py"
+    turbo = _custom_node_directory("ComfyUI-MiniMax-H3-Turbo") / "__init__.py"
     for path in (model, vae, supported, turbo):
         require_file(path)
     verify_h3_optimization_source()

@@ -83,24 +83,6 @@ def run_media_command(
     return result
 
 
-def ffmpeg_run(
-    args: Sequence[object],
-    *,
-    timeout: float = 120.0,
-    check: bool = True,
-    ffmpeg_path: str | None = None,
-    log_label: str = "ffmpeg",
-) -> MediaCommandResult:
-    executable = ffmpeg_path or shutil.which("ffmpeg") or "ffmpeg"
-    return run_media_command(
-        executable,
-        ["-hide_banner", "-loglevel", "error", "-y", *[str(a) for a in args]],
-        timeout=timeout,
-        check=check,
-        log_label=log_label,
-    )
-
-
 def ffprobe_json(
     path: str | Path,
     *,

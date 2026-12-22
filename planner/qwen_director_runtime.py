@@ -319,7 +319,7 @@ def _h3_proc_start_ticks(pid: int) -> int | None:
         return None
 
 
-def _h3_lease_path(project_root: Path | str | None = None) -> Path:
+def _h3_lease_path() -> Path:
     # The lease path is owned by model_paths.yaml; do not allow a second
     # environment-variable path source to drift from bootstrap/preflight.
     return Path(DIRECTOR_VLLM_LEASE_PATH).expanduser().resolve()
@@ -327,7 +327,7 @@ def _h3_lease_path(project_root: Path | str | None = None) -> Path:
 
 def _h3_read_managed_vllm_lease(project_root: Path | str | None = None) -> dict | None:
     """Read and verify a lease written only after this application spawns vLLM."""
-    path = _h3_lease_path(project_root)
+    path = _h3_lease_path()
     try:
         lease = json.loads(path.read_text(encoding="utf-8"))
         pid = int(lease["pid"])
@@ -393,7 +393,7 @@ def _h3_write_managed_vllm_lease(
         "project_root": str(Path(project_root).resolve()),
         "created_at": time.time(),
     }
-    path = _h3_lease_path(project_root)
+    path = _h3_lease_path()
     path.parent.mkdir(parents=True, exist_ok=True)
     temporary = path.with_name(f".{path.name}.{os.getpid()}.tmp")
     temporary.write_text(json.dumps(lease, sort_keys=True), encoding="utf-8")
@@ -410,7 +410,7 @@ def _h3_remove_managed_vllm_lease(
     """Remove only the exact lease created by the caller; never wildcard-delete ownership."""
     if not owner_id:
         return
-    path = _h3_lease_path(project_root)
+    path = _h3_lease_path()
     try:
         current = json.loads(path.read_text(encoding="utf-8"))
         if current.get("owner_id") == owner_id:

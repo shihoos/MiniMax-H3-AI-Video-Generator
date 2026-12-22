@@ -271,51 +271,6 @@ class VLMAnalyzer:
             except OSError:
                 pass
 
-    def analyze_image(self, image_path: Path, instruction: str) -> dict[str, Any]:
-        image_path = Path(image_path).resolve()
-        cache_key = self._cache_key("analyze_image", image_path, {"instruction": instruction})
-        cached = self._cache_read(cache_key)
-        if cached is not None:
-            return cached
-        image_data = self._encode_image(image_path)
-        schema = {
-            "name": "visual_analysis",
-            "strict": True,
-            "schema": {
-                "type": "object",
-                "additionalProperties": False,
-                "properties": {
-                    "description": {"type": "string"},
-                    "subjects": {"type": "array", "items": {"type": "string"}},
-                    "wardrobe": {"type": "array", "items": {"type": "string"}},
-                    "environment": {"type": "array", "items": {"type": "string"}},
-                    "lighting": {"type": "string"},
-                    "composition": {"type": "string"},
-                    "identity_features": {"type": "array", "items": {"type": "string"}},
-                    "confidence": {"type": "number"},
-                },
-                "required": ["description", "subjects", "wardrobe", "environment", "lighting", "composition", "identity_features", "confidence"],
-            },
-        }
-        result = self._request([
-            {
-                "role": "system",
-                "content": "Analyze the image only. Be concrete and conservative. Do not invent unseen identity attributes.",
-            },
-            {
-                "role": "user",
-                "content": [
-                    {"type": "text", "text": instruction},
-                    {"type": "image_url", "image_url": {"url": image_data}},
-                ],
-            },
-        ], json_schema=schema)
-        if not isinstance(result, dict):
-            raise RuntimeError("VLM image analysis was not a JSON object.")
-        self._cache_write(cache_key, result)
-        return result
-
-
     def score_frames(self, image_paths: list[Path], expected_state: dict[str, Any]) -> dict[str, Any]:
         """Score multiple representative frames and aggregate conservatively."""
         valid = [Path(p) for p in image_paths if Path(p).is_file()]
@@ -347,23 +302,6 @@ class VLMAnalyzer:
             "recommended_action": "retake" if "retake" in actions else "review" if "review" in actions else "accept",
             "frames": [str(p.resolve()) for p in valid],
         }
-
-    def describe_references(self, paths: list[str]) -> dict[str, dict[str, Any]]:
-        if not self.available:
-            return {}
-        output: dict[str, dict[str, Any]] = {}
-        for raw in paths:
-            path = Path(str(raw)).expanduser()
-            if not path.is_file():
-                continue
-            try:
-                output[str(path.resolve())] = self.analyze_image(
-                    path,
-                    "Describe visual information useful for cinematic prompting and reference conditioning. Focus on visible character identity cues, wardrobe, environment, lighting and composition.",
-                )
-            except Exception:
-                continue
-        return output
 
     def score_frame(self, image_path: Path, expected_state: dict[str, Any]) -> dict[str, Any]:
         image_path = Path(image_path).resolve()

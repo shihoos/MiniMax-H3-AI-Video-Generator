@@ -85,9 +85,6 @@ class ProductionCompiler:
         runtime["title"] = plan.title
         return runtime
 
-    def compile_to_runtime_plan(self, production: ProductionPlan | Mapping[str, Any], *, input_mode: str = "imported_json") -> dict[str, Any]:
-        return self.compile(production, input_mode=input_mode)
-
 
 def compile_production_plan(production: ProductionPlan | Mapping[str, Any], *, input_mode: str = "imported_json") -> dict[str, Any]:
     return ProductionCompiler().compile(production, input_mode=input_mode)

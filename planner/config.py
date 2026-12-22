@@ -158,29 +158,24 @@ def ensure_directories() -> None:
 # MODEL INVENTORY
 # ============================================================
 
-H3_REF2VA_MODEL = (
-    "minimax_h3_ref2va_pruned_int8_convrot.safetensors"
-)
+def _model_filename(model_key: str) -> str:
+    models = dict(MODEL_PATHS.get("models", {}) or {})
+    entry = dict(models.get(model_key, {}) or {})
+    filename = str(entry.get("filename", "") or "").strip()
+    if not filename:
+        raise RuntimeError(
+            f"model_paths.yaml models.{model_key}.filename is required."
+        )
+    return filename
 
-H3_TEXT_ENCODER = (
-    "qwen3vl_32b_minimax_h3_int4_convrot.safetensors"
-)
 
-H3_TURBO_LORA = (
-    "minimax_h3_turbo_v4_step600_ema.safetensors"
-)
-
-H3_VIDEO_VAE = (
-    "minimax_h3_video_vae_fp16.safetensors"
-)
-
-H3_AUDIO_VAE = (
-    "minimax_h3_audio_vae_fp32.safetensors"
-)
-
-H3_LATENT_UPSCALER_2D = (
-    "minimax_h3_latent_upscaler_2d_conv_v1_fp16.safetensors"
-)
+# Model filenames are owned by configs/model_paths.yaml; never duplicate them here.
+H3_REF2VA_MODEL = _model_filename("diffusion_model")
+H3_TEXT_ENCODER = _model_filename("text_encoder")
+H3_TURBO_LORA = _model_filename("turbo_lora")
+H3_VIDEO_VAE = _model_filename("video_vae")
+H3_AUDIO_VAE = _model_filename("audio_vae")
+H3_LATENT_UPSCALER_2D = _model_filename("latent_upscaler")
 H3_UPSCALE_SHARPNESS = 1
 
 DIRECTOR_ENABLED_ENV = "H3_DIRECTOR_ENABLED"
@@ -272,17 +267,28 @@ def groq_public_config() -> dict[str, Any]:
 # the shot-direction budget (or vice versa).
 DIRECTOR_OVERVIEW_MAX_TOKENS = int(_conversion.get("overview_max_completion", 6000))
 DIRECTOR_SHOT_BATCH_MAX_TOKENS = int(_conversion.get("shot_batch_max_completion", 4200))
-# Compatibility alias for older diagnostics. New callers must use the
-# stage-specific constants above.
-DIRECTOR_CONVERSION_MAX_TOKENS = max(
-    DIRECTOR_OVERVIEW_MAX_TOKENS,
-    DIRECTOR_SHOT_BATCH_MAX_TOKENS,
-)
 DIRECTOR_SHOT_TEMPERATURE = float(_conversion.get("temperature", 0.2))
 DIRECTOR_SHOT_TOP_P = float(_conversion.get("top_p", 0.85))
 
 _configured_runtime_paths = dict(MODEL_PATHS.get("runtime_paths", {}) or {})
 _configured_dataset_roots = dict(MODEL_PATHS.get("dataset_roots", {}) or {})
+
+_comfyui_directory_value = str(
+    _configured_runtime_paths.get("comfyui_directory", "") or ""
+).strip()
+if not _comfyui_directory_value:
+    raise RuntimeError("model_paths.yaml runtime_paths.comfyui_directory is required.")
+_comfyui_directory_path = Path(_comfyui_directory_value).expanduser()
+if _comfyui_directory_path.is_absolute():
+    raise RuntimeError(
+        "model_paths.yaml runtime_paths.comfyui_directory must be repository-relative."
+    )
+COMFYUI_DIRECTORY = _comfyui_directory_path.as_posix()
+COMFYUI_ROOT = (PROJECT_ROOT / _comfyui_directory_path).resolve()
+if COMFYUI_ROOT.parent != PROJECT_ROOT.resolve():
+    raise RuntimeError(
+        "model_paths.yaml runtime_paths.comfyui_directory must remain directly under the repository root."
+    )
 
 _kaggle_input_root_value = str(_configured_dataset_roots.get("kaggle_input", "") or "").strip()
 if not _kaggle_input_root_value or not Path(_kaggle_input_root_value).is_absolute():
@@ -814,12 +820,6 @@ validate_runtime_values()
 LOCAL_QWEN_MODE = "local_qwen"
 GROQ_MODE = "groq"
 IMPORTED_JSON_MODE = "imported_json"
-
-VALID_STORY_MODES = {
-    LOCAL_QWEN_MODE,
-    GROQ_MODE,
-    IMPORTED_JSON_MODE,
-}
 
 
 # Workflow/profile identifiers are imported by the planner and production runner.

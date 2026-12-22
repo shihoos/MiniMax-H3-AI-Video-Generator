@@ -122,6 +122,24 @@ class AssemblyManager:
     def _has_audio(probe: dict) -> bool:
         return any(s.get("codec_type") == "audio" for s in probe.get("streams", []))
 
+    @classmethod
+    def _select_assembly_mode(
+        cls,
+        probes: list[dict],
+        width: int,
+        height: int,
+        fps: int,
+        *,
+        force_transcode: bool,
+    ) -> tuple[bool, str]:
+        """Return (stream_copy, reason) for the final assembly command."""
+        inputs_compatible = cls._can_stream_copy(probes, width, height, fps)
+        if inputs_compatible and not force_transcode:
+            return True, "inputs already match delivery codec/geometry/fps; preserving streams without re-encoding"
+        if force_transcode:
+            return False, "H3_FFMPEG_FORCE_TRANSCODE is enabled"
+        return False, "inputs require geometry/fps/codec normalization"
+
     @staticmethod
     def _write_concat_file(inputs: list[Path], output_dir: Path) -> Path:
         fd, name = tempfile.mkstemp(prefix="concat_", suffix=".txt", dir=output_dir)
@@ -192,7 +210,18 @@ class AssemblyManager:
             raise ValueError("final_name must not escape output_dir.")
         concat_file = self._write_concat_file(inputs, self.output_dir)
         temp_output = self.output_dir / f".{destination.stem}.{os.getpid()}.tmp.mp4"
-        stream_copy = self._can_stream_copy(probes, width, height, fps) and os.getenv("H3_FFMPEG_FORCE_TRANSCODE", "0").strip().lower() not in {"1", "true", "yes", "on"}
+        force_transcode = os.getenv("H3_FFMPEG_FORCE_TRANSCODE", "0").strip().lower() in {"1", "true", "yes", "on"}
+        stream_copy, assembly_reason = self._select_assembly_mode(
+            probes,
+            width,
+            height,
+            fps,
+            force_transcode=force_transcode,
+        )
+        print(
+            f"[ASSEMBLY] mode={'stream-copy' if stream_copy else 'transcode'} reason={assembly_reason}",
+            flush=True,
+        )
 
         if stream_copy:
             command = [
@@ -243,6 +272,10 @@ class AssemblyManager:
                     "FFmpeg assembly timed out after 1800 seconds."
                 ) from exc
             if result.returncode != 0 and stream_copy:
+                print(
+                    "[ASSEMBLY] stream-copy failed; falling back to transcode",
+                    flush=True,
+                )
                 vf = (
                     f"fps={int(fps)},scale={int(width)}:{int(height)}:force_original_aspect_ratio=increase,"
                     f"crop={int(width)}:{int(height)}:({int(width)}-iw)/2:({int(height)}-ih)/2,setsar=1"

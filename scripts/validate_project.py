@@ -1693,12 +1693,13 @@ def validate_execution_runtime_contracts() -> None:
         pass
 
     with tempfile.TemporaryDirectory(prefix="h3-validator-") as td:
+        from planner.config import COMFYUI_DIRECTORY
         tmp_root = Path(td)
-        (tmp_root / "ComfyUI" / "input").mkdir(parents=True, exist_ok=True)
+        (tmp_root / COMFYUI_DIRECTORY / "input").mkdir(parents=True, exist_ok=True)
         executor = ShotExecutor(
             comfy_client=_DummyClient(),
             project_root=tmp_root,
-            comfy_input_dir=tmp_root / "ComfyUI" / "input",
+            comfy_input_dir=tmp_root / COMFYUI_DIRECTORY / "input",
             gpu_id=1,
             metrics_path=tmp_root / "metrics.jsonl",
         )
