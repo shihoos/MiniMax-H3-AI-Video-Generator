@@ -36,15 +36,6 @@ models:
 dataset_roots:
   kaggle_input: "/kaggle/input"
 
-runtime_assets:
-  sageattention_sm75_wheel:
-    # Kaggle Dataset mount containing exactly one compatible wheel and its
-    # adjacent `<wheel>.sha256` checksum file.
-    path: "/kaggle/input/sageattention-sm75-wheel"
-    wheel_glob: "sageattention-*.whl"
-    checksum_suffix: ".sha256"
-    install_directory: "SageAttention-T4"
-
 runtime_paths:
   # ComfyUI stays in the repository, matching the previously successful Kaggle runs.
   comfyui_directory: "ComfyUI"
@@ -59,10 +50,9 @@ runtime_paths:
   director_vllm_log_path: "/kaggle/working/qwen3_vllm_server.log"
   director_vllm_lease_path: "/kaggle/working/qwen_vllm_owner.json"
 
-  # The SageAttention wheel builder runs once; its output is published as the
-  # Kaggle Dataset configured under runtime_assets above.
-  sageattention_builder_work_dir: "/tmp/h3_sageattention_sm75_build"
-  sageattention_builder_output_dir: "/kaggle/working/sageattention-sm75-wheel"
+  # Pinned SageAttention source checkout and compiled SM75 extension.
+  # Bootstrap builds it here and reuses it when the build stamp + live GPU probe match.
+  sageattention_install_dir: "ComfyUI/custom_nodes/SageAttention-T4"
 
 director_model:
   # Exact Kaggle mount path. This value is authoritative; consumers must not search or rewrite it.

@@ -156,10 +156,10 @@ sage_attention:
   revision: 9f1c9a29be73abc3e92a56649bb24ce4278aea47
   version: 2.1.1-sm75.4
   required: true
-  # Build once with scripts/build_sageattention_sm75_wheel.py and publish the
-  # wheel + .sha256 sidecar as a Kaggle Dataset. Its mount path belongs to
-  # configs/model_paths.yaml runtime_assets.sageattention_sm75_wheel.path.
-  # Bootstrap never compiles SageAttention.
+  # Bootstrap clones this SHA-pinned source, applies the SM75 corrections,
+  # compiles against the locked CUDA/PyTorch runtime, and verifies both T4s.
+  # The installed source checkout and compiled extension are reused when the
+  # build stamp and live kernel probe still match.
   smooth_k: true
   qk_quant_gran: per_warp
 h3_optimization:
