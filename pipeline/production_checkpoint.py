@@ -14,6 +14,8 @@ from contextlib import contextmanager
 
 import yaml
 
+from planner.config import GROQ_MODE, IMPORTED_JSON_MODE, LOCAL_QWEN_MODE
+
 try:
     import fcntl  # type: ignore
 except ImportError:  # pragma: no cover - Windows fallback
@@ -201,10 +203,8 @@ class ProductionCheckpoint:
         "planner/production_compiler.py",
         "schemas/__init__.py",
         "schemas/character.py",
-        "schemas/scene.py",
         "schemas/shot.py",
         "schemas/dialogue.py",
-        "schemas/parser.py",
         "pipeline/production_orchestrator.py",
         "pipeline/production_checkpoint.py",
         "pipeline/dialogue_duration.py",
@@ -435,17 +435,17 @@ class ProductionCheckpoint:
 
 
     PROVIDER_FINGERPRINT_FILES = {
-        "local_qwen": ("planner/qwen_director_runtime.py", "planner/story_director.py"),
-        "groq": ("planner/groq_provider.py", "planner/story_director.py"),
-        "imported_json": (),
+        LOCAL_QWEN_MODE: ("planner/qwen_director_runtime.py", "planner/story_director.py"),
+        GROQ_MODE: ("planner/groq_provider.py", "planner/story_director.py"),
+        IMPORTED_JSON_MODE: (),
     }
 
     @classmethod
     def provider_fingerprint(cls, project_root: Path, input_mode: str) -> str:
         root = Path(project_root).resolve()
-        files = cls.PROVIDER_FINGERPRINT_FILES.get(str(input_mode or "imported_json"), ())
+        files = cls.PROVIDER_FINGERPRINT_FILES.get(str(input_mode or IMPORTED_JSON_MODE), ())
         material = "".join(f"{name}:{cls.digest_file(root / name)}\n" for name in files)
-        material += f"mode:{input_mode or 'imported_json'}\n"
+        material += f"mode:{input_mode or IMPORTED_JSON_MODE}\n"
         return cls.digest_text(material)
 
     @staticmethod

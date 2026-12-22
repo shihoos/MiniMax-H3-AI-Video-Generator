@@ -10,6 +10,7 @@ from pathlib import Path
 from typing import Any
 
 from pipeline.production_checkpoint import ProductionCheckpoint
+from planner.config import IMPORTED_JSON_MODE, LOCAL_QWEN_MODE
 
 
 class ProductionManifest:
@@ -70,7 +71,7 @@ class ProductionManifest:
             director["runtime_version"] = str(runtime_director["vllm_version"])
         return {
             "production": production_models,
-            "local_qwen": director,
+            LOCAL_QWEN_MODE: director,
             "inventory_policy": dict(inventory.get("policy", {}) or {}),
         }
 
@@ -100,7 +101,7 @@ class ProductionManifest:
                 raise RuntimeError("Plan-supplied model provenance differs from the authoritative repository inventory.")
         model_manifest = authoritative_models
         production_models = model_manifest.get("production")
-        director_model = model_manifest.get("local_qwen") or {}
+        director_model = model_manifest.get(LOCAL_QWEN_MODE) or {}
         if not isinstance(production_models, dict) or not production_models:
             raise RuntimeError("Production model provenance is missing the production model paths.")
         if not isinstance(director_model, dict):
@@ -177,9 +178,9 @@ class ProductionManifest:
 
         manifest = {
             "version": self.VERSION,
-            "production_source": str(plan.get("production_source") or plan.get("input_mode") or "imported_json"),
+            "production_source": str(plan.get("production_source") or plan.get("input_mode") or IMPORTED_JSON_MODE),
             "production_plan_provenance": {
-                "source": str(plan.get("production_source") or plan.get("input_mode") or "imported_json"),
+                "source": str(plan.get("production_source") or plan.get("input_mode") or IMPORTED_JSON_MODE),
                 "provider": str(plan.get("provider") or plan.get("production_source") or plan.get("input_mode") or "external"),
                 "model": str(plan.get("provider_model") or ""),
                 "model_revision": str(plan.get("provider_model_revision") or ""),

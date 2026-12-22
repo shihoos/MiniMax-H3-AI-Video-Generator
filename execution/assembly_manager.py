@@ -1,7 +1,6 @@
 from __future__ import annotations
 
 import os
-import shutil
 import tempfile
 from pathlib import Path
 from typing import Iterable
@@ -17,7 +16,7 @@ from planner.config import (
     H3_ASSEMBLY_VIDEO_CODEC,
     STORAGE_KEEP_CONCAT_FILE,
 )
-from execution.media_process import MediaProcessTimeoutError, ffprobe_json, run_media_command
+from execution.media_process import MediaProcessTimeoutError, binary_version, ffprobe_json, run_media_command
 
 
 class AssemblyManager:
@@ -28,20 +27,9 @@ class AssemblyManager:
         self.output_dir.mkdir(parents=True, exist_ok=True)
 
     @staticmethod
-    def _binary_version(binary: str) -> str:
-        if shutil.which(binary) is None:
-            raise RuntimeError(f"{binary} is not installed or not on PATH.")
-        result = run_media_command(binary, ["-version"], timeout=30.0, check=False, log_label=binary)
-        if result.returncode != 0:
-            raise RuntimeError(
-                f"{binary} failed version check: {result.stderr[-2000:]}"
-            )
-        return (result.stdout or result.stderr).splitlines()[0].strip()
-
-    @classmethod
-    def check_ffmpeg(cls) -> None:
-        cls._binary_version("ffmpeg")
-        cls._binary_version("ffprobe")
+    def check_ffmpeg() -> None:
+        binary_version("ffmpeg", timeout=30.0)
+        binary_version("ffprobe", timeout=30.0)
 
     @staticmethod
     def _validate_inputs(videos: Iterable[Path]) -> list[Path]:

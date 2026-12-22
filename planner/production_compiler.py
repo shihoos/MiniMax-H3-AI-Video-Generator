@@ -3,14 +3,14 @@ from __future__ import annotations
 
 from typing import Any, Mapping
 
-from planner.config import H3_FPS, H3_FRAMES_PER_SHOT
+from planner.config import H3_FPS, H3_FRAMES_PER_SHOT, IMPORTED_JSON_MODE
 from planner.production_schema import ProductionPlan
 
 
 class ProductionCompiler:
     """Prepare runtime Character/Scene/Shot structures without creative rewriting."""
 
-    def compile(self, production: ProductionPlan | Mapping[str, Any], *, input_mode: str = "imported_json") -> dict[str, Any]:
+    def compile(self, production: ProductionPlan | Mapping[str, Any], *, input_mode: str = IMPORTED_JSON_MODE) -> dict[str, Any]:
         plan = (
             production
             if isinstance(production, ProductionPlan)
@@ -80,11 +80,11 @@ class ProductionCompiler:
             shot.setdefault("is_scene_boundary", int(shot.get("shot_number") or 0) == 1)
 
         runtime["production_schema_version"] = plan.schema_version
-        runtime["production_source"] = str(input_mode or "imported_json")
+        runtime["production_source"] = str(input_mode or IMPORTED_JSON_MODE)
         runtime["story"] = plan.story
         runtime["title"] = plan.title
         return runtime
 
 
-def compile_production_plan(production: ProductionPlan | Mapping[str, Any], *, input_mode: str = "imported_json") -> dict[str, Any]:
+def compile_production_plan(production: ProductionPlan | Mapping[str, Any], *, input_mode: str = IMPORTED_JSON_MODE) -> dict[str, Any]:
     return ProductionCompiler().compile(production, input_mode=input_mode)

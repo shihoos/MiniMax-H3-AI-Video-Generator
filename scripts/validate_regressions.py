@@ -169,7 +169,9 @@ def test_retake_result_json_safe_and_reference_budget() -> None:
                 output.write_bytes(b"replacement")
                 return output
 
-        executor = RetakeExecutor(ROOT)
+        project_root = tmp / "project"
+        project_root.mkdir(parents=True, exist_ok=True)
+        executor = RetakeExecutor(project_root)
         executor.probe = FakeProbe()
         executor.retake_manager = FakeManager()
         shot = {

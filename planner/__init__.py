@@ -1,1 +1,1 @@
-"""MiniMax H3 AI Video Model package."""
+"""Planning and production-plan modules for MiniMax H3."""

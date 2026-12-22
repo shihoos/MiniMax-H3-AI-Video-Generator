@@ -27,7 +27,6 @@ class RetakeExecutor:
     def __init__(self, project_root: Path):
         self.project_root = Path(project_root).resolve()
         self.retake_manager = RetakeManager(self.project_root)
-        self.continuity = H3SceneContinuity(self.project_root)
         self.probe = FFProbeMediaDurationProvider()
 
     @staticmethod

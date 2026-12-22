@@ -325,7 +325,7 @@ def _h3_lease_path() -> Path:
     return Path(DIRECTOR_VLLM_LEASE_PATH).expanduser().resolve()
 
 
-def _h3_read_managed_vllm_lease(project_root: Path | str | None = None) -> dict | None:
+def _h3_read_managed_vllm_lease() -> dict | None:
     """Read and verify a lease written only after this application spawns vLLM."""
     path = _h3_lease_path()
     try:
@@ -403,7 +403,6 @@ def _h3_write_managed_vllm_lease(
 
 
 def _h3_remove_managed_vllm_lease(
-    project_root: Path | str | None = None,
     *,
     owner_id: str | None = None,
 ) -> None:
@@ -425,7 +424,7 @@ def _h3_find_vllm_pids(project_root: Path | str | None = None) -> list[int]:
     Deliberately do not scan /proc for arbitrary matching vLLM processes: an
     external server or another user's process must never be treated as ours.
     """
-    lease = _h3_read_managed_vllm_lease(project_root)
+    lease = _h3_read_managed_vllm_lease()
     return [int(lease["pid"])] if lease else []
 
 
@@ -444,7 +443,7 @@ def _h3_kill_stray_vllm(
     global _SHARED_VLLM_PROCESS, _SHARED_VLLM_LOG_HANDLE, _SHARED_VLLM_TOKENIZER, _SHARED_VLLM_LEASE_OWNER
     import signal as _sig
 
-    lease = _h3_read_managed_vllm_lease(project_root)
+    lease = _h3_read_managed_vllm_lease()
     if lease is None:
         return 0
     pid = int(lease["pid"])
@@ -457,7 +456,7 @@ def _h3_kill_stray_vllm(
     try:
         os.killpg(pgid, _sig.SIGTERM)
     except ProcessLookupError:
-        _h3_remove_managed_vllm_lease(project_root, owner_id=owner_id)
+        _h3_remove_managed_vllm_lease(owner_id=owner_id)
         return 1
     except PermissionError as exc:
         raise RuntimeError(f"Cannot stop app-owned vLLM process group {pgid}: {exc}") from exc
@@ -473,7 +472,7 @@ def _h3_kill_stray_vllm(
         time.sleep(0.25)
 
     if _h3_process_group_alive(pgid):
-        current = _h3_read_managed_vllm_lease(project_root)
+        current = _h3_read_managed_vllm_lease()
         if not current or current.get("owner_id") != owner_id:
             raise RuntimeError(
                 "vLLM did not exit after SIGTERM and its ownership lease could not be revalidated; "
@@ -502,7 +501,7 @@ def _h3_kill_stray_vllm(
         except Exception:
             pass
 
-    _h3_remove_managed_vllm_lease(project_root, owner_id=owner_id)
+    _h3_remove_managed_vllm_lease(owner_id=owner_id)
     if _SHARED_VLLM_PROCESS is not None and int(_SHARED_VLLM_PROCESS.pid) == pid:
         _SHARED_VLLM_PROCESS = None
         handle = _SHARED_VLLM_LOG_HANDLE
@@ -538,7 +537,7 @@ def shutdown_qwen_before_render(director=None, project_root: Path | str | None =
                 "They were not signalled after the leader exited; inspect the vLLM group before H3 rendering."
             )
         if _SHARED_VLLM_LEASE_OWNER:
-            _h3_remove_managed_vllm_lease(root, owner_id=_SHARED_VLLM_LEASE_OWNER)
+            _h3_remove_managed_vllm_lease(owner_id=_SHARED_VLLM_LEASE_OWNER)
         _SHARED_VLLM_PROCESS = None
         _SHARED_VLLM_LEASE_OWNER = None
         handle = _SHARED_VLLM_LOG_HANDLE
@@ -570,7 +569,7 @@ def shutdown_qwen_before_render(director=None, project_root: Path | str | None =
             )
         return
 
-    lease = _h3_read_managed_vllm_lease(root)
+    lease = _h3_read_managed_vllm_lease()
     if lease is None or int(lease.get("pid", -1)) != int(process.pid):
         raise RuntimeError(
             "Refusing GPU handoff: the active vLLM process is not backed by a valid application ownership lease. "
@@ -1480,7 +1479,7 @@ class QwenDirectorRuntimeMixin:
                                         raise RuntimeError(last_error)
                                     time.sleep(0.5)
                                     continue
-                                managed_lease = _h3_read_managed_vllm_lease(self.project_root)
+                                managed_lease = _h3_read_managed_vllm_lease()
                                 if (
                                     _SHARED_VLLM_PROCESS is None
                                     and managed_lease is None
@@ -1912,7 +1911,6 @@ class QwenDirectorRuntimeMixin:
                         pass
                 if owned_lease_owner:
                     _h3_remove_managed_vllm_lease(
-                        self.project_root,
                         owner_id=owned_lease_owner,
                     )
                     if _SHARED_VLLM_LEASE_OWNER == owned_lease_owner:

@@ -31,6 +31,9 @@ from pipeline.production_checkpoint import ProductionCheckpoint
 from pipeline.retake_manager import RetakeManager
 from ui.shot_view_model import shot_choices, render_shot_card
 from planner.config import (
+    GROQ_MODE,
+    IMPORTED_JSON_MODE,
+    LOCAL_QWEN_MODE,
     RUNTIME,
     STORYBOARD_HOST,
     STORYBOARD_PORT,
@@ -711,27 +714,27 @@ class ProductionController:
         story = str(
             story or ""
         ).strip()
-        mode = str(mode or "local_qwen").strip()
+        mode = str(mode or LOCAL_QWEN_MODE).strip()
         instruction = str(instruction or "").strip()
         production_json = str(production_json or "").strip()
 
-        if mode not in {"local_qwen", "groq", "imported_json"}:
+        if mode not in {LOCAL_QWEN_MODE, GROQ_MODE, IMPORTED_JSON_MODE}:
             return (
                 "### ERROR\nUnknown production input mode. Use local_qwen, groq, or imported_json.",
                 "", "", "", "", None, "", self._draft_choices(), {},
             )
 
-        if mode == "imported_json" and not production_json:
+        if mode == IMPORTED_JSON_MODE and not production_json:
             return (
                 "### ERROR\nPlease paste production JSON.",
                 "", "", "", "", None, "", self._draft_choices(), {},
             )
-        if mode == "groq" and not story:
+        if mode == GROQ_MODE and not story:
             return (
                 "### ERROR\nClick Generate Story first, review/edit the story, then convert it.",
                 "", "", "", "", None, "", self._draft_choices(), {},
             )
-        if mode == "local_qwen" and not story:
+        if mode == LOCAL_QWEN_MODE and not story:
             return (
                 "### ERROR\nPlease paste a completed story; local Qwen converts it and does not expand premises into stories.",
                 "", "", "", "", None, "", self._draft_choices(), {},
@@ -761,11 +764,11 @@ class ProductionController:
 
             orchestrator = ProductionOrchestrator()
 
-            if mode == "imported_json":
+            if mode == IMPORTED_JSON_MODE:
                 from planner.production_schema import parse_production_json
                 production = parse_production_json(production_json)
                 story = production.story
-            elif mode == "groq":
+            elif mode == GROQ_MODE:
                 if not story:
                     raise RuntimeError("Generate or paste the Groq story first, review it, then convert it.")
                 from planner.groq_provider import GroqProvider
@@ -1513,7 +1516,7 @@ class ProductionController:
 def build_app(
     controller: ProductionController | None = None,
     initial_story: str | None = None,
-    initial_mode: str = "local_qwen",
+    initial_mode: str = LOCAL_QWEN_MODE,
 ):
     try:
 
@@ -1570,9 +1573,9 @@ def build_app(
         )
 
     def _mode_visibility_ui(mode_value: str):
-        mode_value = str(mode_value or "local_qwen")
-        is_groq = mode_value == "groq"
-        is_json = mode_value == "imported_json"
+        mode_value = str(mode_value or LOCAL_QWEN_MODE)
+        is_groq = mode_value == GROQ_MODE
+        is_json = mode_value == IMPORTED_JSON_MODE
         if is_groq:
             story_label = "Editable story · Groq generated or manually revised"
             story_placeholder = "Generate a story with Groq, then edit the complete story here before conversion…"
@@ -1913,9 +1916,9 @@ def build_app(
     }
     """
 
-    initial_mode = initial_mode if initial_mode in {"local_qwen", "groq", "imported_json"} else "local_qwen"
-    initial_is_groq = initial_mode == "groq"
-    initial_is_json = initial_mode == "imported_json"
+    initial_mode = initial_mode if initial_mode in {LOCAL_QWEN_MODE, GROQ_MODE, IMPORTED_JSON_MODE} else LOCAL_QWEN_MODE
+    initial_is_groq = initial_mode == GROQ_MODE
+    initial_is_json = initial_mode == IMPORTED_JSON_MODE
     if initial_is_groq:
         initial_story_label = "Editable story · Groq generated or manually revised"
         initial_story_placeholder = "Generate a story with Groq, then edit the complete story here before conversion…"
@@ -2282,7 +2285,7 @@ def build_app(
                     from ui.storyboard_services import runtime_status_cards
                     report = RuntimeDiagnostics(ROOT).collect()
                     runtime_text, vlm_text = runtime_status_cards(report)
-                    server_key = bool((report.get("providers", {}) or {}).get("groq", {}).get("configured"))
+                    server_key = bool((report.get("providers", {}) or {}).get(GROQ_MODE, {}).get("configured"))
                     session_key_provided = bool(str(session_groq_key or "").strip())
                     runtime_text += (
                         f" · Groq key: session={'provided (not yet validated)' if session_key_provided else 'not provided'}, "
@@ -2304,7 +2307,7 @@ def serve_storyboard_gradio(
     plan_path: Path | None = None,
     wait_for_approval: bool = False,
     initial_story: str | None = None,
-    initial_mode: str = "local_qwen",
+    initial_mode: str = LOCAL_QWEN_MODE,
 ):
 
     del plan_path

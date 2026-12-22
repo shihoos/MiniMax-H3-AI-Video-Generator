@@ -1823,7 +1823,7 @@ def remove_legacy_context_ir_node() -> None:
         os.environ.pop(key, None)
     print("[NODE] retired external MiniMax H3 Context-IR bridge removed")
 
-def prepare_locked_h3_optimization_source(runtime: dict) -> None:
+def prepare_locked_h3_optimization_source() -> None:
     """Return the locked H3-Optimizations checkout to pristine source before patching."""
     node_dir = _locked_custom_node_dir("H3-Optimizations")
     expected_revision = _locked_custom_node_revision("H3-Optimizations")
@@ -3796,8 +3796,6 @@ def main():
         else:
             print("[DIRECTOR] local Qwen disabled; Groq and JSON modes remain active.", flush=True)
 
-        sage_dir = SAGE_INSTALL_DIR
-
         # Torch is the root of the dependency graph (Director venv, SageAttention and ComfyUI all use it), so it
         # goes first. The Director venv shares this one Torch, which lets the vLLM install overlap the slow
         # ComfyUI/base-requirement pip installs instead of running after them.
@@ -3850,7 +3848,7 @@ def main():
             )
             print("[BOOTSTRAP PARALLEL] SageAttention SM75 source build started", flush=True)
 
-        _timed_call("prepare_h3_optimization_source", prepare_locked_h3_optimization_source, runtime)
+        _timed_call("prepare_h3_optimization_source", prepare_locked_h3_optimization_source)
         _timed_call("patch_h3_bounded_qkv", patch_h3_bounded_qkv)
         _timed_call("patch_h3_qkv_binding_lifetime", patch_h3_qkv_binding_lifetime)
         _timed_call("patch_h3_sage_attention", patch_h3_sage_attention, runtime)

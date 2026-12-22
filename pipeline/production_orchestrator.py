@@ -28,6 +28,9 @@ from planner.config import (
     H3_MAX_REFERENCE_VIDEOS,
     H3_STEPS,
     H3_WIDTH,
+    GROQ_MODE,
+    IMPORTED_JSON_MODE,
+    LOCAL_QWEN_MODE,
     PROFILE_TURBO,
     TURBO_STEPS,
     WORKFLOW_AUTO,
@@ -1244,7 +1247,7 @@ class ProductionOrchestrator:
         production,
         *,
         production_id: str = "",
-        input_mode: str = "imported_json",
+        input_mode: str = IMPORTED_JSON_MODE,
         workflow_mode: str = WORKFLOW_AUTO,
         profile: str = "turbo",
         progress_callback=None,
@@ -1266,7 +1269,7 @@ class ProductionOrchestrator:
             if not isinstance(production, dict) or not isinstance(production.get("shots"), list) or not production.get("shots"):
                 raise RuntimeError("Failed finalization checkpoint has no reusable compiled base plan.")
             plan = deepcopy(production)
-            input_mode = str(plan.get("input_mode") or input_mode or "imported_json")
+            input_mode = str(plan.get("input_mode") or input_mode or IMPORTED_JSON_MODE)
             progress("Retrying production finalization", "reusing the saved compiled production plan")
         else:
             progress("Preparing production", "compiling canonical JSON")
@@ -1274,19 +1277,19 @@ class ProductionOrchestrator:
 
         production_id = str(production_id or plan.get("production_id") or "").strip() or self._new_session_id()
         plan["production_id"] = production_id
-        plan["input_mode"] = str(input_mode or "imported_json")
+        plan["input_mode"] = str(input_mode or IMPORTED_JSON_MODE)
         if not _compiled_plan:
-            plan["provider"] = {"local_qwen": "local_qwen", "groq": "groq", "imported_json": "external"}.get(plan["input_mode"], "external")
+            plan["provider"] = {LOCAL_QWEN_MODE: LOCAL_QWEN_MODE, GROQ_MODE: GROQ_MODE, IMPORTED_JSON_MODE: "external"}.get(plan["input_mode"], "external")
             plan["provider_model_revision"] = ""
             plan["provider_model_fingerprint"] = ""
             plan["provider_runtime_version"] = ""
             plan["provider_model_fingerprint_source"] = ""
-            if plan["provider"] == "groq":
+            if plan["provider"] == GROQ_MODE:
                 from planner.config import GROQ_MODEL
                 plan["provider_model"] = GROQ_MODEL
                 plan["provider_runtime_version"] = "groq-chat-completions"
                 plan["provider_model_fingerprint_source"] = "provider_model_id"
-            elif plan["provider"] == "local_qwen":
+            elif plan["provider"] == LOCAL_QWEN_MODE:
                 from planner.config import DIRECTOR_MODEL_PATH
                 configured_path = str(DIRECTOR_MODEL_PATH)
                 try:
@@ -1320,7 +1323,7 @@ class ProductionOrchestrator:
         checkpoint_store = self._checkpoint_store()
         self._save_checkpoint(
             production_id,
-            mode=str(input_mode or "imported_json"),
+            mode=str(input_mode or IMPORTED_JSON_MODE),
             user_input=str(plan.get("story", "") or ""),
             workflow_mode=workflow_mode,
             profile=profile,
@@ -1442,7 +1445,7 @@ class ProductionOrchestrator:
             try:
                 self._save_checkpoint(
                     production_id,
-                    mode=str(input_mode or "imported_json"),
+                    mode=str(input_mode or IMPORTED_JSON_MODE),
                     user_input=str(plan.get("story", "") or ""),
                     workflow_mode=workflow_mode,
                     profile=profile,
@@ -1465,7 +1468,7 @@ class ProductionOrchestrator:
                     (failed_session_dir / artifact_name).unlink(missing_ok=True)
                 self._save_checkpoint(
                     production_id,
-                    mode=str(input_mode or "imported_json"),
+                    mode=str(input_mode or IMPORTED_JSON_MODE),
                     user_input=str(base_plan.get("story", "") or ""),
                     workflow_mode=workflow_mode,
                     profile=profile,
@@ -1511,7 +1514,7 @@ class ProductionOrchestrator:
         return self.create_production_plan_from_json(
             deepcopy(base_plan),
             production_id=session_id,
-            input_mode=str(state.get("input_mode") or state.get("mode") or base_plan.get("input_mode") or "imported_json"),
+            input_mode=str(state.get("input_mode") or state.get("mode") or base_plan.get("input_mode") or IMPORTED_JSON_MODE),
             workflow_mode=str(state.get("workflow_mode") or base_plan.get("workflow_mode") or WORKFLOW_AUTO),
             profile=str(state.get("profile") or base_plan.get("profile") or "turbo"),
             progress_callback=progress_callback,

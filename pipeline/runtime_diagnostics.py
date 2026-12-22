@@ -11,7 +11,7 @@ from typing import Any
 
 from pipeline.vram_profile import resolve_vram_profile, vram_config_from_runtime
 from planner.config import (
-    RUNTIME, DIRECTOR_MODEL_CONFIG, DIRECTOR_MODEL_PATH, GROQ_MODEL,
+    RUNTIME, DIRECTOR_MODEL_CONFIG, DIRECTOR_MODEL_PATH, GROQ_MODE, GROQ_MODEL, LOCAL_QWEN_MODE,
     DIRECTOR_VLLM_ENV_DIR, groq_public_config, vlm_public_config,
     H3_AUTO_RETAKE, H3_CONTEXT_IR_REQUIRED, H3_CONTEXT_IR_VERSION,
     H3_DIAGNOSTIC_EXECUTION_MODE, H3_LIVE_PREVIEW,
@@ -188,11 +188,11 @@ class RuntimeDiagnostics:
             "director_backend": str((RUNTIME.get("director", {}) or {}).get("backend", "")),
             "director_model_path": str(DIRECTOR_MODEL_PATH),
             "providers": {
-                "local_qwen": {
+                LOCAL_QWEN_MODE: {
                     "backend": str((RUNTIME.get("director", {}) or {}).get("backend", "")),
                     "configured": bool(DIRECTOR_MODEL_CONFIG.get("path")),
                 },
-                "groq": self._groq_status(),
+                GROQ_MODE: self._groq_status(),
             },
             "vllm": self._isolated_vllm_version(),
             "environment": self._safe_environment(),

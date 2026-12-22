@@ -20,7 +20,12 @@ if str(ROOT) not in sys.path:
     )
 
 
-from planner.config import RUNTIME
+from planner.config import (
+    GROQ_MODE,
+    IMPORTED_JSON_MODE,
+    LOCAL_QWEN_MODE,
+    RUNTIME,
+)
 from pipeline.production_plan_store import ProductionPlanStore
 
 def discover_gpu_ids():
@@ -296,11 +301,11 @@ def main():
 
     parser.add_argument(
         "--mode",
-        default="local_qwen",
+        default=LOCAL_QWEN_MODE,
         choices=[
-            "groq",
-            "local_qwen",
-            "imported_json",
+            GROQ_MODE,
+            LOCAL_QWEN_MODE,
+            IMPORTED_JSON_MODE,
         ],
         help="Production input mode: local Qwen conversion, Groq generation, or imported JSON.",
     )
@@ -432,12 +437,12 @@ def main():
 
     else:
 
-        if args.mode == "imported_json":
+        if args.mode == IMPORTED_JSON_MODE:
             if not args.production_json:
                 raise RuntimeError("--production-json is required for mode=imported_json.")
             from planner.production_schema import parse_production_json
             production = parse_production_json(Path(args.production_json).read_text(encoding="utf-8"))
-        elif args.mode == "groq":
+        elif args.mode == GROQ_MODE:
             from planner.groq_provider import GroqProvider
             provider = GroqProvider()
             story = provider.generate_story(args.instruction or args.story or "")

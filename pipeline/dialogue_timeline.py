@@ -222,7 +222,6 @@ class DialogueTimeline:
         shot_characters: list[str],
         *,
         allow_unbound: bool = False,
-        delivery: str = "in_person",
     ) -> dict:
         key = self._norm(name_or_id)
         if key in self._by_name:
@@ -349,7 +348,6 @@ class DialogueTimeline:
                 speaker_ref,
                 shot_characters,
                 allow_unbound=True,
-                delivery=delivery,
             )
             text = str(raw.get("text", ""))
             if not text.strip():
