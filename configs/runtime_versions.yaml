@@ -24,6 +24,10 @@ upscale:
   # Exactly 1.5x of the 1344x768 generation size (both multiples of 32). 2D Conv v1 model, sharpness tier 1.
   width: 2016
   height: 1152
+  # Sigma schedule for the upscale refine pass (3 steps). It must start below 1.0: at 1.0 the
+  # upscaled latent is ignored and the clip is generated again from noise. A lower first value
+  # stays closer to the original clip; a higher one repaints more detail.
+  refine_sigmas: "0.9035, 0.6316, 0.3158, 0.0"
 delivery:
   width: 1280
   height: 720
