@@ -2,14 +2,15 @@
 """Build the pinned MiniMax H3 SageAttention SM75 wheel once on 2x Tesla T4.
 
 Run in a Kaggle Python 3.12 session with two T4 GPUs:
-    python scripts/build_sageattention_sm75_wheel.py --output-dir /kaggle/working/sageattention-sm75-wheel
+    python scripts/build_sageattention_sm75_wheel.py
 
-Publish the output directory as the Kaggle Dataset configured in runtime_versions.yaml.
+The output/work directories and production Kaggle mount path are read from
+configs/model_paths.yaml. Publish the output directory as the Dataset mounted
+at runtime_assets.sageattention_sm75_wheel.path.
 Normal project bootstrap only installs this verified wheel; it never compiles SageAttention.
 """
 from __future__ import annotations
 
-import argparse
 import hashlib
 from importlib.metadata import PackageNotFoundError, version as installed_version
 import os
@@ -25,6 +26,7 @@ import yaml
 
 ROOT = Path(__file__).resolve().parents[1]
 RUNTIME_FILE = ROOT / "configs" / "runtime_versions.yaml"
+MODEL_PATHS_FILE = ROOT / "configs" / "model_paths.yaml"
 
 
 def run(*args: object, cwd: Path | None = None, env: dict[str, str] | None = None) -> None:
@@ -636,15 +638,28 @@ print(
 
 
 def main() -> None:
-    parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--output-dir", default="/kaggle/working/sageattention-sm75-wheel")
-    parser.add_argument("--work-dir", default="/kaggle/working/.h3_runtime/sageattention-wheel-build")
-    args = parser.parse_args()
     if sys.version_info[:2] != (3, 12):
         raise RuntimeError(f"Expected Python 3.12, observed {sys.version.split()[0]}.")
     if platform.system() != "Linux" or platform.machine() != "x86_64":
         raise RuntimeError("SageAttention SM75 wheel requires Linux x86_64.")
     runtime = yaml.safe_load(RUNTIME_FILE.read_text(encoding="utf-8")) or {}
+    model_paths = yaml.safe_load(MODEL_PATHS_FILE.read_text(encoding="utf-8")) or {}
+    runtime_paths = dict(model_paths.get("runtime_paths", {}) or {})
+    wheel_asset = dict((model_paths.get("runtime_assets", {}) or {}).get("sageattention_sm75_wheel", {}) or {})
+    configured_work_dir = str(runtime_paths.get("sageattention_builder_work_dir", "") or "").strip()
+    configured_output_dir = str(runtime_paths.get("sageattention_builder_output_dir", "") or "").strip()
+    dataset_mount = str(wheel_asset.get("path", "") or "").strip()
+    install_directory = str(wheel_asset.get("install_directory", "") or "").strip()
+    if not configured_work_dir or not configured_output_dir or not dataset_mount or not install_directory:
+        raise RuntimeError(
+            "model_paths.yaml must configure runtime_paths.sageattention_builder_work_dir, "
+            "runtime_paths.sageattention_builder_output_dir and "
+            "runtime_assets.sageattention_sm75_wheel.path."
+        )
+    if not all(Path(item).is_absolute() for item in (configured_work_dir, configured_output_dir, dataset_mount)):
+        raise RuntimeError("SageAttention builder and Kaggle Dataset paths in model_paths.yaml must be absolute.")
+    if Path(install_directory).name != install_directory or install_directory in {".", ".."}:
+        raise RuntimeError("model_paths.yaml SageAttention install_directory must be one safe directory name.")
     sage = dict(runtime.get("sage_attention", {}) or {})
     ensure_torch(runtime)
     toolkit = ensure_nvcc(runtime)
@@ -657,9 +672,9 @@ def main() -> None:
     expected_version = str(sage.get("version", "")).strip()
     if not repository or len(revision) != 40 or not expected_version:
         raise RuntimeError("runtime_versions.yaml sage_attention repository/revision/version are incomplete.")
-    work_dir = Path(args.work_dir).expanduser().resolve()
-    source_dir = work_dir / "SageAttention-T4"
-    output_dir = Path(args.output_dir).expanduser().resolve()
+    work_dir = Path(configured_work_dir).expanduser().resolve()
+    source_dir = work_dir / install_directory
+    output_dir = Path(configured_output_dir).expanduser().resolve()
     work_dir.mkdir(parents=True, exist_ok=True)
     output_dir.mkdir(parents=True, exist_ok=True)
 
@@ -727,7 +742,7 @@ def main() -> None:
     print("[SAGE WHEEL] BUILD + BOTH T4 VERIFICATION PASSED", flush=True)
     print(f"[SAGE WHEEL] wheel={wheel}", flush=True)
     print(f"[SAGE WHEEL] sha256={sidecar}", flush=True)
-    print("Publish this output directory as the Kaggle Dataset configured at sage_attention.wheel_dir.", flush=True)
+    print(f"Publish this output directory as the Kaggle Dataset mounted at {dataset_mount}.", flush=True)
 
 
 if __name__ == "__main__":

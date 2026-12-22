@@ -139,12 +139,15 @@ def _lock_check_manifests(root: Path, runtime: dict | None = None) -> list[str]:
     for name in ("transformers", "tokenizers", "psutil", "pyyaml", "gradio"):
         if not _LOCK_SEMVER.fullmatch(pins.get(name, "")):
             problems.append(f"requirements.txt must contain one exact {name}==X.Y.Z pin")
-    env_dir = str(director.get("vllm_env_dir", "")).strip()
+    model_paths_file = Path(root) / "configs" / "model_paths.yaml"
+    model_paths = yaml.safe_load(model_paths_file.read_text(encoding="utf-8")) or {}
+    runtime_paths = dict(model_paths.get("runtime_paths", {}) or {})
+    env_dir = str(runtime_paths.get("director_vllm_env_dir", "")).strip()
     if pins.get("transformers") and pins.get("tokenizers") and _LOCK_SEMVER.fullmatch(str(director.get("vllm_version", ""))):
         expected_name = _lock_expected_director_env_name(runtime, pins)
         if Path(env_dir).name != expected_name:
             problems.append(
-                f"director.vllm_env_dir must be named {expected_name} (encodes vLLM/transformers/tokenizers "
+                f"model_paths.yaml runtime_paths.director_vllm_env_dir must be named {expected_name} (encodes vLLM/transformers/tokenizers "
                 f"versions so a version change always creates a fresh environment), got {Path(env_dir).name!r}"
             )
 
@@ -454,7 +457,7 @@ def _validate_custom_node_ordering() -> None:
         raise RuntimeError("Custom-node dependency cycles must fail closed.")
 
 
-def _validate_runtime_configuration_contract(runtime: dict) -> None:
+def _validate_runtime_configuration_contract(runtime: dict, model_paths: dict) -> None:
     comfy = dict(runtime.get("comfyui", {}) or {})
     director = dict(runtime.get("director", {}) or {})
     python = dict(runtime.get("python", {}) or {})
@@ -493,16 +496,57 @@ def _validate_runtime_configuration_contract(runtime: dict) -> None:
         raise RuntimeError("Director four-scene shot-batch completion cap must be a bounded positive value below the model context.")
     if int((runtime.get("groq", {}).get("conversion", {}) or {}).get("max_completion_tokens", 0) or 0) < shot_batch_cap:
         raise RuntimeError("Groq fallback conversion cap must be at least the configured shot-batch cap.")
+    # All filesystem paths (mounted datasets, external runtime workspace,
+    # vLLM state and one-time wheel-builder directories) are in model_paths.yaml.
+    # The version/runtime manifest must not grow a second path inventory.
     storage = dict(runtime.get("storage", {}) or {})
-    cache_root = str(storage.get("runtime_cache_root", "") or "").strip()
-    if not cache_root or not Path(cache_root).is_absolute():
-        raise RuntimeError("storage.runtime_cache_root must be an absolute persistent runtime-cache path.")
-    for key in ("vllm_cache_root", "vllm_log_path", "vllm_lease_path", "vllm_env_dir"):
-        configured_path = str(director.get(key, "") or "").strip()
+    sage = dict(runtime.get("sage_attention", {}) or {})
+    path_fields = {
+        "storage.runtime_cache_root": "runtime_cache_root" in storage,
+        "director.vllm_env_dir": "vllm_env_dir" in director,
+        "director.vllm_cache_root": "vllm_cache_root" in director,
+        "director.vllm_log_path": "vllm_log_path" in director,
+        "director.vllm_lease_path": "vllm_lease_path" in director,
+        "sage_attention.wheel_dir": "wheel_dir" in sage,
+        "sage_attention.directory": "directory" in sage,
+    }
+    duplicated = [name for name, present in path_fields.items() if present]
+    if duplicated:
+        raise RuntimeError(
+            "Filesystem paths must be owned by model_paths.yaml, not runtime_versions.yaml: "
+            + ", ".join(duplicated)
+        )
+
+    dataset_roots = dict(model_paths.get("dataset_roots", {}) or {})
+    kaggle_input = str(dataset_roots.get("kaggle_input", "") or "").strip()
+    if not kaggle_input or not Path(kaggle_input).is_absolute():
+        raise RuntimeError("model_paths.yaml dataset_roots.kaggle_input must be an absolute path.")
+    wheel_asset = dict((model_paths.get("runtime_assets", {}) or {}).get("sageattention_sm75_wheel", {}) or {})
+    wheel_mount = str(wheel_asset.get("path", "") or "").strip()
+    if not wheel_mount or not Path(wheel_mount).is_absolute():
+        raise RuntimeError("model_paths.yaml runtime_assets.sageattention_sm75_wheel.path must be absolute.")
+    if wheel_asset.get("wheel_glob") != "sageattention-*.whl" or wheel_asset.get("checksum_suffix") != ".sha256":
+        raise RuntimeError("model_paths.yaml SageAttention wheel_glob/checksum_suffix is invalid.")
+    install_directory = str(wheel_asset.get("install_directory", "") or "").strip()
+    if not install_directory or Path(install_directory).name != install_directory or install_directory in {".", ".."}:
+        raise RuntimeError("model_paths.yaml SageAttention install_directory must be one safe directory name.")
+
+    runtime_paths = dict(model_paths.get("runtime_paths", {}) or {})
+    required_path_keys = (
+        "runtime_cache_root",
+        "director_vllm_env_dir",
+        "director_vllm_cache_root",
+        "director_vllm_log_path",
+        "director_vllm_lease_path",
+        "sageattention_builder_work_dir",
+        "sageattention_builder_output_dir",
+    )
+    for key in required_path_keys:
+        configured_path = str(runtime_paths.get(key, "") or "").strip()
         if not configured_path or not Path(configured_path).is_absolute():
-            raise RuntimeError(f"director.{key} must be an absolute path outside the disposable repository checkout.")
-        if str(Path(configured_path)).startswith(str(ROOT)):
-            raise RuntimeError(f"director.{key} must not be stored inside the disposable repository checkout.")
+            raise RuntimeError(f"model_paths.yaml runtime_paths.{key} must be an absolute path.")
+        if str(Path(configured_path).resolve()).startswith(str(ROOT.resolve())):
+            raise RuntimeError(f"model_paths.yaml runtime_paths.{key} must be outside the disposable repository checkout.")
     production = dict(runtime.get("production", {}) or {})
     groq_story = dict(runtime.get("groq", {}) or {}).get("story_generation", {}) or {}
     if production.get("scene_count") != 12 or production.get("shots_per_scene") != 3:
@@ -605,8 +649,8 @@ def _validate_bootstrap_upgrade_source() -> None:
         "include-system-site-packages = true",
         "Path(torch.__file__).resolve().is_relative_to(Path(",
         "_sage_attention_probe(runtime, install_dir)",
-        'wheel.with_suffix(wheel.suffix + ".sha256")',
-        'wheel_dir.glob("sageattention-*.whl")',
+        'wheel.with_suffix(wheel.suffix + checksum_suffix)',
+        'wheel_dir.glob(wheel_pattern)',
         "vllm=={vllm_version}",
         "from vllm.config.load import LoadConfig",
         "safetensors_load_strategy",
@@ -697,7 +741,7 @@ def main() -> int:
     _validate_custom_node_ordering()
     _validate_control_plane_requirements()
     _validate_bootstrap_order()
-    _validate_runtime_configuration_contract(runtime)
+    _validate_runtime_configuration_contract(runtime, model_inventory)
     _validate_single_pass_story_writer(runtime)
     _validate_director_runtime_source()
     _validate_bootstrap_upgrade_source()
@@ -764,8 +808,9 @@ def main() -> int:
         raise RuntimeError("Director vllm_version is required in runtime_versions.yaml.")
     if int(director.get("tensor_parallel_size", 0) or 0) <= 0:
         raise RuntimeError("Director tensor_parallel_size must be positive in runtime_versions.yaml.")
-    if not str(director.get("vllm_env_dir", "") or "").strip():
-        raise RuntimeError("Director vllm_env_dir is required in runtime_versions.yaml.")
+    runtime_paths = dict(model_inventory.get("runtime_paths", {}) or {})
+    if not str(runtime_paths.get("director_vllm_env_dir", "") or "").strip():
+        raise RuntimeError("model_paths.yaml runtime_paths.director_vllm_env_dir is required.")
     if not str(director.get("generation_config", "") or "").strip():
         raise RuntimeError("Director generation_config is required in runtime_versions.yaml.")
     comfy = runtime.get("comfyui", {})

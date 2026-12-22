@@ -1272,6 +1272,10 @@ def validate_director_runtime_manifest() -> None:
     director_runtime = dict(runtime.get("director", {}) or {})
     director_inventory = dict(inventory.get("director_model", {}) or {})
     policy = dict(inventory.get("policy", {}) or {})
+    runtime_paths = dict(inventory.get("runtime_paths", {}) or {})
+    dataset_roots = dict(inventory.get("dataset_roots", {}) or {})
+    runtime_assets = dict(inventory.get("runtime_assets", {}) or {})
+    sage_wheel = dict(runtime_assets.get("sageattention_sm75_wheel", {}) or {})
 
     require(
         policy.get("allow_director_qwen") is True,
@@ -1293,6 +1297,52 @@ def validate_director_runtime_manifest() -> None:
     require(
         "dataset" not in director_inventory,
         "Director dataset owner/slug metadata must not duplicate the authoritative model path.",
+    )
+    require(
+        Path(str(dataset_roots.get("kaggle_input", "")).strip()).is_absolute(),
+        "model_paths.yaml dataset_roots.kaggle_input must be an absolute dataset mount root.",
+    )
+    require(
+        Path(str(sage_wheel.get("path", "")).strip()).is_absolute(),
+        "model_paths.yaml runtime_assets.sageattention_sm75_wheel.path must be an absolute dataset mount path.",
+    )
+    require(
+        sage_wheel.get("wheel_glob") == "sageattention-*.whl"
+        and sage_wheel.get("checksum_suffix") == ".sha256",
+        "model_paths.yaml SageAttention wheel filename/checksum contract is invalid.",
+    )
+    install_directory = str(sage_wheel.get("install_directory", "")).strip()
+    require(
+        bool(install_directory)
+        and Path(install_directory).name == install_directory
+        and install_directory not in {".", ".."},
+        "model_paths.yaml SageAttention install_directory must be one safe directory name.",
+    )
+    for key in (
+        "runtime_cache_root",
+        "director_vllm_env_dir",
+        "director_vllm_cache_root",
+        "director_vllm_log_path",
+        "director_vllm_lease_path",
+        "sageattention_builder_work_dir",
+        "sageattention_builder_output_dir",
+    ):
+        value = str(runtime_paths.get(key, "")).strip()
+        require(
+            bool(value) and Path(value).is_absolute(),
+            f"model_paths.yaml runtime_paths.{key} must be an absolute path.",
+        )
+    require(
+        not any(key in director_runtime for key in (
+            "vllm_env_dir", "vllm_cache_root", "vllm_log_path", "vllm_lease_path",
+        )),
+        "runtime_versions.yaml must not contain Director filesystem paths; use model_paths.yaml.",
+    )
+    require(
+        "runtime_cache_root" not in dict(runtime.get("storage", {}) or {})
+        and "wheel_dir" not in dict(runtime.get("sage_attention", {}) or {})
+        and "directory" not in dict(runtime.get("sage_attention", {}) or {}),
+        "runtime_versions.yaml must not contain storage, SageAttention wheel, or install-directory paths.",
     )
     require(
         int(director_runtime.get("tensor_parallel_size", 0)) == 2,
