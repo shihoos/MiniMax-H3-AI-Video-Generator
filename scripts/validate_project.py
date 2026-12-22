@@ -1274,8 +1274,6 @@ def validate_director_runtime_manifest() -> None:
     policy = dict(inventory.get("policy", {}) or {})
     runtime_paths = dict(inventory.get("runtime_paths", {}) or {})
     dataset_roots = dict(inventory.get("dataset_roots", {}) or {})
-    runtime_assets = dict(inventory.get("runtime_assets", {}) or {})
-    sage_wheel = dict(runtime_assets.get("sageattention_sm75_wheel", {}) or {})
 
     require(
         policy.get("allow_director_qwen") is True,
@@ -1302,21 +1300,12 @@ def validate_director_runtime_manifest() -> None:
         Path(str(dataset_roots.get("kaggle_input", "")).strip()).is_absolute(),
         "model_paths.yaml dataset_roots.kaggle_input must be an absolute dataset mount root.",
     )
+    sage_install_directory = str(runtime_paths.get("sageattention_install_dir", "")).strip()
     require(
-        Path(str(sage_wheel.get("path", "")).strip()).is_absolute(),
-        "model_paths.yaml runtime_assets.sageattention_sm75_wheel.path must be an absolute dataset mount path.",
-    )
-    require(
-        sage_wheel.get("wheel_glob") == "sageattention-*.whl"
-        and sage_wheel.get("checksum_suffix") == ".sha256",
-        "model_paths.yaml SageAttention wheel filename/checksum contract is invalid.",
-    )
-    install_directory = str(sage_wheel.get("install_directory", "")).strip()
-    require(
-        bool(install_directory)
-        and Path(install_directory).name == install_directory
-        and install_directory not in {".", ".."},
-        "model_paths.yaml SageAttention install_directory must be one safe directory name.",
+        bool(sage_install_directory)
+        and not Path(sage_install_directory).is_absolute()
+        and Path(sage_install_directory).as_posix() == "ComfyUI/custom_nodes/SageAttention-T4",
+        "model_paths.yaml runtime_paths.sageattention_install_dir must be ComfyUI/custom_nodes/SageAttention-T4.",
     )
     comfyui_directory = str(runtime_paths.get("comfyui_directory", "") or "").strip()
     require(
@@ -1330,8 +1319,6 @@ def validate_director_runtime_manifest() -> None:
         "director_vllm_cache_root",
         "director_vllm_log_path",
         "director_vllm_lease_path",
-        "sageattention_builder_work_dir",
-        "sageattention_builder_output_dir",
     ):
         value = str(runtime_paths.get(key, "")).strip()
         require(

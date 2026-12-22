@@ -568,17 +568,11 @@ def _validate_runtime_configuration_contract(runtime: dict, model_paths: dict) -
     kaggle_input = str(dataset_roots.get("kaggle_input", "") or "").strip()
     if not kaggle_input or not Path(kaggle_input).is_absolute():
         raise RuntimeError("model_paths.yaml dataset_roots.kaggle_input must be an absolute path.")
-    wheel_asset = dict((model_paths.get("runtime_assets", {}) or {}).get("sageattention_sm75_wheel", {}) or {})
-    wheel_mount = str(wheel_asset.get("path", "") or "").strip()
-    if not wheel_mount or not Path(wheel_mount).is_absolute():
-        raise RuntimeError("model_paths.yaml runtime_assets.sageattention_sm75_wheel.path must be absolute.")
-    if wheel_asset.get("wheel_glob") != "sageattention-*.whl" or wheel_asset.get("checksum_suffix") != ".sha256":
-        raise RuntimeError("model_paths.yaml SageAttention wheel_glob/checksum_suffix is invalid.")
-    install_directory = str(wheel_asset.get("install_directory", "") or "").strip()
-    if not install_directory or Path(install_directory).name != install_directory or install_directory in {".", ".."}:
-        raise RuntimeError("model_paths.yaml SageAttention install_directory must be one safe directory name.")
-
     runtime_paths = dict(model_paths.get("runtime_paths", {}) or {})
+    sage_install = str(runtime_paths.get("sageattention_install_dir", "") or "").strip()
+    sage_install_path = Path(sage_install)
+    if not sage_install or sage_install_path.is_absolute() or sage_install_path.as_posix() != "ComfyUI/custom_nodes/SageAttention-T4":
+        raise RuntimeError("model_paths.yaml runtime_paths.sageattention_install_dir must be ComfyUI/custom_nodes/SageAttention-T4.")
     comfyui_directory = str(runtime_paths.get("comfyui_directory", "") or "").strip()
     if not comfyui_directory or Path(comfyui_directory).is_absolute() or Path(comfyui_directory).as_posix() != "ComfyUI":
         raise RuntimeError("model_paths.yaml runtime_paths.comfyui_directory must be the repository-relative ComfyUI directory.")
@@ -587,8 +581,6 @@ def _validate_runtime_configuration_contract(runtime: dict, model_paths: dict) -
         "director_vllm_cache_root",
         "director_vllm_log_path",
         "director_vllm_lease_path",
-        "sageattention_builder_work_dir",
-        "sageattention_builder_output_dir",
     )
     for key in required_path_keys:
         configured_path = str(runtime_paths.get(key, "") or "").strip()
@@ -692,14 +684,17 @@ def _validate_bootstrap_upgrade_source() -> None:
         '"--no-deps"',
         "--index-strategy",
         "--override",
-        "_locate_sage_wheel(runtime)",
         "vLLM Stable ABI compiled CUDA op: PASS",
         "--system-site-packages",
         "include-system-site-packages = true",
         "Path(torch.__file__).resolve().is_relative_to(Path(",
         "_sage_attention_probe(runtime, install_dir)",
-        'wheel.with_suffix(wheel.suffix + checksum_suffix)',
-        'wheel_dir.glob(wheel_pattern)',
+        "_apply_sage_sm75_source_corrections",
+        "_patch_sage_cxx_standard",
+        "_sage_build_artifacts_match(runtime, install_dir)",
+        "def install_locked_cuda_toolkit(runtime: dict)",
+        "install_locked_cuda_toolkit, runtime",
+        "pip",
         "vllm=={vllm_version}",
         "from vllm.config.load import LoadConfig",
         "safetensors_load_strategy",
@@ -718,20 +713,21 @@ def _validate_bootstrap_upgrade_source() -> None:
         if marker not in source:
             raise RuntimeError(f"Bootstrap is missing required runtime upgrade contract: {marker}")
 
-    builder_path = ROOT / "scripts" / "build_sageattention_sm75_wheel.py"
-    builder_source = builder_path.read_text(encoding="utf-8")
     for marker in (
         "_apply_sage_sm75_source_corrections",
         "_patch_sage_cxx_standard",
         "H3-T4-SM75-KERNEL-FIX",
         "H3-T4-SM75-PV-FRAGMENT-FIX",
-        "SAGE_SM75_PROBE",
         "CUDA_VISIBLE_DEVICES",
         "MAX_JOBS",
-        "sha256(wheel)",
+        "TORCH_CUDA_ARCH_LIST",
+        "_sage_build_stamp_path",
+        "_sage_install_is_reusable",
     ):
-        if marker not in builder_source:
-            raise RuntimeError(f"SageAttention one-time wheel builder is missing required contract: {marker}")
+        if marker not in source:
+            raise RuntimeError(f"Inline SageAttention source-build contract is missing: {marker}")
+    if "_locate_sage_wheel" in source or "sageattention_sm75_wheel" in source:
+        raise RuntimeError("Bootstrap must compile and install SageAttention from its pinned source; no wheel dataset is required.")
 
 
 def _validate_bootstrap_restore_after_gpu_toggle() -> None:

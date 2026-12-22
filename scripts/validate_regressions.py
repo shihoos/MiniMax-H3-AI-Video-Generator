@@ -36,7 +36,7 @@ def test_bootstrap_sage_path() -> None:
         "bootstrap must not read the removed runtime_versions sage_attention.directory key",
     )
     check(
-        'H3_SAGE_ROOT": str(CUSTOM / sage_install_directory)' in bootstrap_source,
+        'H3_SAGE_ROOT": str(SAGE_INSTALL_DIR)' in bootstrap_source,
         "bootstrap final verification must resolve the Sage checkout from model_paths.yaml install_directory",
     )
     check(
@@ -53,8 +53,8 @@ def test_bootstrap_sage_path() -> None:
         "bootstrap must not depend on private pip packaging API",
     )
     check(
-        "CUDA_KEYRING_SHA256" in (ROOT / "scripts" / "build_sageattention_sm75_wheel.py").read_text(encoding="utf-8"),
-        "SageAttention builder must verify the cuda-keyring checksum",
+        "CUDA_KEYRING_SHA256" in bootstrap_source and "actual_hash != expected_hash" in bootstrap_source,
+        "inline SageAttention toolchain setup must verify the NVIDIA cuda-keyring checksum",
     )
     check(
         "def install_director_runtime(" in bootstrap_source
@@ -837,40 +837,60 @@ def test_three_yaml_path_ownership() -> None:
 
 
 
-def test_verify_sage_layout_accepts_wheel_package() -> None:
+def test_verify_sage_layout_accepts_source_checkout() -> None:
+    import subprocess
+    import yaml
     import kaggle.verify_kaggle_layout as layout
 
     old_comfy = layout.COMFY
+    old_runtime = layout.RUNTIME
+    old_model_paths = layout._MODEL_PATHS_DATA
     try:
         with tempfile.TemporaryDirectory(prefix="h3-sage-layout-") as td:
             tmp = Path(td)
             comfy = tmp / "ComfyUI"
-            layout.COMFY = comfy
-            try:
-                layout.verify_sage_attention_patch_recipe()
-            except RuntimeError as exc:
-                check("wheel directory is missing" in str(exc), f"unexpected missing-wheel error: {exc}")
-            else:
-                raise AssertionError("missing installed SageAttention wheel must fail verification")
-
             install_dir = comfy / "custom_nodes" / "SageAttention-T4"
-            package = install_dir / "sageattention"
-            package.mkdir(parents=True)
-            (package / "__init__.py").write_text('__version__ = "2.1.1-sm75.4"\n', encoding="utf-8")
-            (install_dir / "sageattention-2.1.1.dist-info").mkdir()
-            try:
-                layout.verify_sage_attention_patch_recipe()
-            except RuntimeError as exc:
-                check("compiled SM75 extension" in str(exc), f"unexpected extension error: {exc}")
-            else:
-                raise AssertionError("wheel without compiled extension must fail verification")
-
-            (package / "_qattn_sm75.cpython-312-x86_64-linux-gnu.so").write_bytes(b"binary")
+            kernel = install_dir / "csrc" / "qattn" / "attn_cuda_sm75.h"
+            kernel.parent.mkdir(parents=True)
+            (install_dir / "sageattention").mkdir(parents=True)
+            (install_dir / "sageattention" / "__init__.py").write_text('__version__ = "2.1.1-sm75.4"\n', encoding="utf-8")
+            (install_dir / "sageattention" / "_qattn_sm75.cpython-312-x86_64-linux-gnu.so").write_bytes(b"binary")
+            (install_dir / "setup.py").write_text('extra_compile_args = ["-std=c++20"]\nextra_compile_args_nvcc = ["-std=c++20"]\n', encoding="utf-8")
+            kernel.write_text("\n".join((
+                "// H3-T4-SM75-KERNEL-FIX",
+                "// H3-T4-SM75-PV-FRAGMENT-FIX",
+                "constexpr int WARP_K_SM75 = 64;",
+                "float o_scale_top = math::ptx_exp2(m_old[0] - m_i[0]);",
+                "float o_scale_bottom = math::ptx_exp2(m_old[1] - m_i[1]);",
+                "float l_rcp_top = (l_i[0] > 0.0f) ? math::ptx_rcp(l_i[0]) : 0.0f;",
+                "float l_rcp_bottom = (l_i[1] > 0.0f) ? math::ptx_rcp(l_i[1]) : 0.0f;",
+                "uint32_t thread_row1 = thread_row0 + 8;",
+            )) + "\n", encoding="utf-8")
+            subprocess.run(["git", "init"], cwd=install_dir, check=True, capture_output=True)
+            subprocess.run(["git", "config", "user.email", "test@example.invalid"], cwd=install_dir, check=True)
+            subprocess.run(["git", "config", "user.name", "Regression Test"], cwd=install_dir, check=True)
+            subprocess.run(["git", "add", "."], cwd=install_dir, check=True)
+            subprocess.run(["git", "commit", "-m", "fixture"], cwd=install_dir, check=True, capture_output=True)
+            revision = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=install_dir, text=True).strip()
+            (install_dir / ".h3_t4_build_stamp.json").write_text(
+                json.dumps({"sage_revision": revision, "build_mode": "source"}), encoding="utf-8"
+            )
+            runtime_file = tmp / "runtime_versions.yaml"
+            runtime_file.write_text(yaml.safe_dump({"sage_attention": {"revision": revision, "version": "2.1.1-sm75.4"}}), encoding="utf-8")
+            layout.COMFY = comfy
+            layout.RUNTIME = runtime_file
+            layout._MODEL_PATHS_DATA = {
+                "runtime_paths": {
+                    "comfyui_directory": "ComfyUI",
+                    "sageattention_install_dir": "ComfyUI/custom_nodes/SageAttention-T4",
+                }
+            }
             layout.verify_sage_attention_patch_recipe()
     finally:
         layout.COMFY = old_comfy
-    print("PASS: SageAttention layout verifier matches the wheel-only architecture")
-
+        layout.RUNTIME = old_runtime
+        layout._MODEL_PATHS_DATA = old_model_paths
+    print("PASS: SageAttention layout verifier matches the inline source-build architecture")
 
 def test_director_env_installation_is_transactional() -> None:
     import kaggle.bootstrap as bootstrap
@@ -1029,11 +1049,23 @@ def test_small_bootstrap_preflight_fixes() -> None:
     print("PASS: small bootstrap/preflight/runtime configuration fixes")
 
 
-def test_sage_builder_idempotent_reset() -> None:
-    source = (ROOT / "scripts" / "build_sageattention_sm75_wheel.py").read_text(encoding="utf-8")
-    check('"reset", "--hard", "FETCH_HEAD"' in source, "Sage builder must reset the source tree before patching")
-    check('"clean", "-fd"' in source, "Sage builder must clean untracked files before patching")
-    print("PASS: SageAttention wheel builder is idempotent")
+def test_sageattention_inline_source_build_and_reuse() -> None:
+    bootstrap = (ROOT / "kaggle" / "bootstrap.py").read_text(encoding="utf-8")
+    model_paths = (ROOT / "configs" / "model_paths.yaml").read_text(encoding="utf-8")
+    check("def _apply_sage_sm75_source_corrections(" in bootstrap, "SM75 source corrections must live in normal bootstrap")
+    check("def install_sageattention_sm75(runtime: dict)" in bootstrap, "normal bootstrap must compile/install SageAttention")
+    check("_sage_build_artifacts_match(runtime, install_dir)" in bootstrap, "warm source build reuse must compare build stamps")
+    check("def _sage_install_is_reusable(" in bootstrap, "warm source build reuse must perform a live two-T4 probe")
+    check('"-e", str(install_dir)' in bootstrap, "SageAttention must compile/install directly from the pinned checkout")
+    check('"TORCH_CUDA_ARCH_LIST"] = "7.5"' in bootstrap, "SageAttention build must target SM75 explicitly")
+    check("CUDA_KEYRING_SHA256" in bootstrap, "CUDA compiler keyring download must be checksum verified")
+    import yaml
+    path_config = yaml.safe_load(model_paths) or {}
+    configured_sage_dir = str((path_config.get("runtime_paths", {}) or {}).get("sageattention_install_dir", ""))
+    check(configured_sage_dir == "ComfyUI/custom_nodes/SageAttention-T4", "SageAttention install path must be in model_paths.yaml")
+    check("sageattention_sm75_wheel" not in model_paths and "sageattention_builder_" not in model_paths, "separate SageAttention wheel/builder paths must be removed")
+    check("_locate_sage_wheel" not in bootstrap and "prebuilt_wheel" not in bootstrap, "normal bootstrap must not depend on a prebuilt wheel")
+    print("PASS: SageAttention inline source build, checksum-verified toolchain and warm reuse")
 
 
 def main() -> None:
@@ -1055,14 +1087,14 @@ def main() -> None:
     test_h3_gpu_ids_positional_worker_ports()
     test_assembly_mode_selection_and_logging()
     test_three_yaml_path_ownership()
-    test_verify_sage_layout_accepts_wheel_package()
+    test_verify_sage_layout_accepts_source_checkout()
     test_director_env_installation_is_transactional()
     test_vlm_reference_feature_is_disabled()
     test_media_wrapper_consolidation()
     test_continuity_last_frame_cache()
     test_production_topology_single_source()
     test_small_bootstrap_preflight_fixes()
-    test_sage_builder_idempotent_reset()
+    test_sageattention_inline_source_build_and_reuse()
     print("\nRegression validation PASSED.")
 
 
