@@ -110,6 +110,37 @@ def load_yaml(
             f"Invalid YAML mapping: {path}"
         )
     return value
+
+
+def _locked_custom_nodes_manifest() -> dict:
+    manifest = load_yaml(NODE_MANIFEST)
+    custom = dict(manifest.get("custom_nodes", {}) or {})
+    if not custom:
+        raise RuntimeError("custom_nodes.yaml contains no custom nodes.")
+    return manifest
+
+
+def _locked_custom_node_entry(name: str) -> dict:
+    manifest = _locked_custom_nodes_manifest()
+    for group in (manifest.get("custom_nodes", {}) or {}).values():
+        for node in group or []:
+            if isinstance(node, dict) and str(node.get("name", "") or "").strip() == name:
+                return dict(node)
+    raise RuntimeError(
+        f"custom_nodes.yaml does not declare custom node {name!r}."
+    )
+
+
+def _locked_custom_node_revision(name: str) -> str:
+    entry = _locked_custom_node_entry(name)
+    revision = str(entry.get("revision", "") or "").strip()
+    if len(revision) != 40 or any(
+        char not in "0123456789abcdefABCDEF" for char in revision
+    ):
+        raise RuntimeError(
+            f"custom_nodes.yaml node {name!r} must pin a full 40-character revision SHA."
+        )
+    return revision
 def link_model(
     source: Path,
     destination: Path,
@@ -696,13 +727,16 @@ def install_comfyui(runtime: dict) -> None:
     repository = str(config.get("repository", "") or "").strip()
     revision = str(config.get("revision", "") or "").strip()
     expected_version = str(config.get("expected_version", "") or "").strip()
-    if expected_version != "0.47.5" or revision != "fb5f03bf629f7e359afcaa609d041de790beb2c1":
+    if not repository:
+        raise RuntimeError("runtime_versions.yaml comfyui.repository is required.")
+    if (
+        not expected_version
+        or not re.fullmatch(r"\d+\.\d+\.\d+", expected_version)
+        or not re.fullmatch(r"[0-9a-fA-F]{40}", revision)
+    ):
         raise RuntimeError(
-            "This runtime upgrade is locked to ComfyUI 0.47.5 at "
-            "fb5f03bf629f7e359afcaa609d041de790beb2c1."
+            "runtime_versions.yaml comfyui.expected_version/revision are missing or invalid."
         )
-    if not repository or not revision:
-        raise RuntimeError("runtime_versions.yaml comfyui.repository/revision are required.")
 
     COMFY.parent.mkdir(parents=True, exist_ok=True)
     if COMFY.exists() and not (COMFY / ".git").is_dir():
@@ -866,6 +900,30 @@ def verify_runtime_files(runtime: dict) -> None:
         raise RuntimeError(
             f"ComfyUI checkout is not the expected release tag: expected={expected_version}, actual={tagged or 'untagged'}"
         )
+    # Independently verify every custom-node checkout against custom_nodes.yaml.
+    custom_manifest = _locked_custom_nodes_manifest()
+    for group in (custom_manifest.get("custom_nodes", {}) or {}).values():
+        for node in group or []:
+            if not isinstance(node, dict):
+                continue
+            name = str(node.get("name", "") or "").strip()
+            revision_expected = str(node.get("revision", "") or "").strip()
+            if not name or not revision_expected:
+                continue
+            node_checkout = CUSTOM / name
+            if not node_checkout.is_dir():
+                raise RuntimeError(f"Custom node checkout is missing: {node_checkout}")
+            if not (node_checkout / ".git").exists():
+                raise RuntimeError(f"Custom node is not a git checkout: {node_checkout}")
+            node_head = subprocess.check_output(
+                ["git", "-C", str(node_checkout), "rev-parse", "HEAD"],
+                text=True,
+                stderr=subprocess.STDOUT,
+            ).strip()
+            if node_head != revision_expected:
+                raise RuntimeError(
+                    f"Custom node {name!r} checkout mismatch: expected={revision_expected}, actual={node_head}"
+                )
 
 
 def _version_tuple(value: str) -> tuple[int, ...]:
@@ -1743,11 +1801,9 @@ def remove_legacy_context_ir_node() -> None:
 def prepare_locked_h3_optimization_source(runtime: dict) -> None:
     """Return the locked H3-Optimizations checkout to pristine source before patching."""
     node_dir = CUSTOM / "H3-Optimizations"
-    expected_revision = str(runtime.get("h3_optimization", {}).get("revision", "")).strip()
+    expected_revision = _locked_custom_node_revision("H3-Optimizations")
     if not node_dir.is_dir():
         raise RuntimeError(f"H3-Optimizations runtime directory is missing: {node_dir}")
-    if len(expected_revision) != 40:
-        raise RuntimeError("runtime_versions.yaml contains no valid H3-Optimizations SHA")
     current_revision = _git_head(node_dir)
     if current_revision != expected_revision:
         _ensure_git_revision(node_dir, expected_revision)
@@ -1778,16 +1834,7 @@ def patch_h3_bounded_qkv(runtime: dict) -> None:
     node_dir = CUSTOM / "H3-Optimizations"
     providers = node_dir / "h3_optimizations" / "qkv" / "providers.py"
     apply_source = node_dir / "h3_optimizations" / "apply.py"
-    expected_revision = "c86419305a4563b54aa988722ef7c0dcb465a385"
-    configured_revision = str(
-        runtime.get("h3_optimization", {}).get("revision", "")
-    ).strip()
-    if configured_revision != expected_revision:
-        raise RuntimeError(
-            "Refusing the H3 T4 bounded-QKV patch because runtime_versions.yaml "
-            "does not pin the source contract this patch targets: "
-            f"expected={expected_revision}, configured={configured_revision or 'missing'}."
-        )
+    expected_revision = _locked_custom_node_revision("H3-Optimizations")
     if not node_dir.is_dir():
         raise RuntimeError(f"H3-Optimizations runtime directory is missing: {node_dir}")
 
@@ -1958,14 +2005,7 @@ def patch_h3_qkv_binding_lifetime(runtime: dict) -> None:
     """Keep the native ConvRot QKV binding alive while streamed Q is consumed."""
     node_dir = CUSTOM / "H3-Optimizations"
     target = node_dir / "h3_optimizations" / "qkv" / "bf16.py"
-    expected_revision = "c86419305a4563b54aa988722ef7c0dcb465a385"
-    configured_revision = str(runtime.get("h3_optimization", {}).get("revision", "") or "").strip()
-    if configured_revision != expected_revision:
-        raise RuntimeError(
-            "Refusing the H3 T4 QKV binding-lifetime patch because runtime_versions.yaml "
-            "does not pin the source contract this patch targets: "
-            f"expected={expected_revision}, configured={configured_revision or 'missing'}."
-        )
+    expected_revision = _locked_custom_node_revision("H3-Optimizations")
     marker = "# MINIMAX_H3_T4_KEEP_CONVROT_BINDING_FOR_Q_STREAM"
 
     if not target.is_file():
@@ -2044,14 +2084,7 @@ def patch_h3_sage_attention(runtime: dict) -> None:
     """
     node_dir = CUSTOM / "H3-Optimizations"
     target = node_dir / "h3_optimizations" / "attention_forward.py"
-    expected_revision = "c86419305a4563b54aa988722ef7c0dcb465a385"
-    configured_revision = str(runtime.get("h3_optimization", {}).get("revision", "") or "").strip()
-    if configured_revision != expected_revision:
-        raise RuntimeError(
-            "Refusing the H3 T4 Sage-attention patch because runtime_versions.yaml "
-            "does not pin the H3 source contract this patch targets: "
-            f"expected={expected_revision}, configured={configured_revision or 'missing'}."
-        )
+    expected_revision = _locked_custom_node_revision("H3-Optimizations")
     sage_cfg = dict(runtime.get("sage_attention", {}) or {})
     sage_version = str(sage_cfg.get("version", "") or "").strip()
     if "smooth_k" not in sage_cfg:
@@ -2282,7 +2315,7 @@ def patch_h3_sage_attention(runtime: dict) -> None:
 def patch_h3_embedding_memory_compatibility(runtime: dict) -> None:
     """Verify the locked ComfyUI/H3-Optimizations pair; ComfyUI 0.47.5 releases embedding temporaries itself."""
     node_dir = CUSTOM / "H3-Optimizations"
-    expected_revision = str(runtime.get("h3_optimization", {}).get("revision", "") or "").strip()
+    expected_revision = _locked_custom_node_revision("H3-Optimizations")
     expected_comfy_revision = str(runtime.get("comfyui", {}).get("revision", "") or "").strip()
     for label, revision, checkout in (("H3-Optimizations", expected_revision, node_dir), ("ComfyUI", expected_comfy_revision, COMFY)):
         if not checkout.is_dir():
@@ -2309,7 +2342,7 @@ def verify_h3_optimization_runtime(runtime: dict) -> None:
     in a clean child interpreter.
     """
     cfg = dict(runtime.get("h3_optimization", {}) or {})
-    expected_revision = str(cfg.get("revision", "")).strip()
+    expected_revision = _locked_custom_node_revision("H3-Optimizations")
     expected_version = str(cfg.get("version", "")).strip()
     pytorch_cfg = dict(runtime.get("pytorch", {}) or {})
     pytorch_version = str(pytorch_cfg.get("version", "") or "").strip()
@@ -2324,8 +2357,6 @@ def verify_h3_optimization_runtime(runtime: dict) -> None:
     node_dir = CUSTOM / "H3-Optimizations"
     if not node_dir.is_dir():
         raise RuntimeError(f"H3-Optimizations runtime directory is missing: {node_dir}")
-    if len(expected_revision) != 40:
-        raise RuntimeError("runtime_versions.yaml contains no valid H3-Optimizations SHA")
     actual_revision = subprocess.check_output(
         ["git", "-C", str(node_dir), "rev-parse", "HEAD"],
         text=True,

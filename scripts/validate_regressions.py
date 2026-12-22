@@ -571,6 +571,81 @@ def test_ui_groq_visibility_wiring() -> None:
     print("PASS: Groq UI visibility wiring")
 
 
+def test_hardware_lock_sha_single_source() -> None:
+    import yaml
+    import kaggle.bootstrap as bootstrap
+
+    runtime = yaml.safe_load((ROOT / "configs" / "runtime_versions.yaml").read_text(encoding="utf-8"))
+    custom = yaml.safe_load((ROOT / "configs" / "custom_nodes.yaml").read_text(encoding="utf-8"))
+    h3_opt = dict(runtime.get("h3_optimization", {}) or {})
+    check("revision" not in h3_opt, "runtime_versions.yaml must not duplicate the H3-Optimizations revision")
+    check("repository" not in h3_opt, "runtime_versions.yaml must not duplicate the H3-Optimizations repository")
+    nodes = {
+        node["name"]: node
+        for group in (custom.get("custom_nodes", {}) or {}).values()
+        for node in group or []
+        if isinstance(node, dict) and node.get("name")
+    }
+    check("H3-Optimizations" in nodes, "custom_nodes.yaml must declare H3-Optimizations")
+    expected_revision = str(nodes["H3-Optimizations"].get("revision", "")).strip()
+    check(len(expected_revision) == 40, "custom_nodes.yaml must pin the H3-Optimizations SHA")
+    check(
+        bootstrap._locked_custom_node_revision("H3-Optimizations") == expected_revision,
+        "bootstrap must derive the H3-Optimizations revision from custom_nodes.yaml",
+    )
+
+    # The manifest is the live source of truth: changing it changes every check.
+    with tempfile.TemporaryDirectory(prefix="h3-sha-") as td:
+        temp_manifest = Path(td) / "custom_nodes.yaml"
+        temp_manifest.write_text(
+            yaml.safe_dump(
+                {
+                    "custom_nodes": {
+                        "required": [
+                            {
+                                "name": "H3-Optimizations",
+                                "repository": "https://example.invalid/H3-Optimizations.git",
+                                "revision": "a" * 40,
+                            }
+                        ]
+                    }
+                }
+            ),
+            encoding="utf-8",
+        )
+        old_manifest = bootstrap.NODE_MANIFEST
+        try:
+            bootstrap.NODE_MANIFEST = temp_manifest
+            check(
+                bootstrap._locked_custom_node_revision("H3-Optimizations") == "a" * 40,
+                "bootstrap custom-node revision helper is not reading custom_nodes.yaml dynamically",
+            )
+        finally:
+            bootstrap.NODE_MANIFEST = old_manifest
+
+    locked_shas = {expected_revision}
+    for key in ("comfyui", "sage_attention"):
+        revision = str((runtime.get(key, {}) or {}).get("revision", "") or "").strip()
+        if revision:
+            locked_shas.add(revision)
+    for node in nodes.values():
+        revision = str(node.get("revision", "") or "").strip()
+        if len(revision) == 40:
+            locked_shas.add(revision)
+    for relative in (
+        "kaggle/bootstrap.py",
+        "kaggle/verify_kaggle_layout.py",
+        "kaggle/preflight_h3.py",
+        "planner/config.py",
+        "planner/qwen_director_runtime.py",
+        "scripts/validate_runtime_contract.py",
+    ):
+        source = (ROOT / relative).read_text(encoding="utf-8")
+        for sha in locked_shas:
+            check(sha not in source, f"{relative} hard-codes manifest-owned SHA {sha}")
+    print("PASS: hardware-lock SHAs derive from the single manifest source")
+
+
 def test_sage_builder_idempotent_reset() -> None:
     source = (ROOT / "scripts" / "build_sageattention_sm75_wheel.py").read_text(encoding="utf-8")
     check('"reset", "--hard", "FETCH_HEAD"' in source, "Sage builder must reset the source tree before patching")
@@ -593,6 +668,7 @@ def main() -> None:
     test_continuity_reference_merge_keeps_anchor()
     test_comfy_client_response_and_download_handling()
     test_ui_groq_visibility_wiring()
+    test_hardware_lock_sha_single_source()
     test_sage_builder_idempotent_reset()
     print("\nRegression validation PASSED.")
 

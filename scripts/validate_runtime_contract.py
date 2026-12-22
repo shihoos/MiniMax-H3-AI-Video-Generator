@@ -216,8 +216,63 @@ def _lock_check_no_repinned_versions(root: Path, runtime: dict | None = None) ->
     return problems
 
 
+def _lock_check_no_repinned_shas(root: Path, runtime: dict) -> list[str]:
+    """Fail when code repeats a manifest-owned repository revision SHA."""
+    root = Path(root)
+    problems: list[str] = []
+    h3_opt = dict(runtime.get("h3_optimization", {}) or {})
+    if "revision" in h3_opt:
+        problems.append(
+            "runtime_versions.yaml h3_optimization.revision duplicates custom_nodes.yaml; "
+            "custom_nodes.yaml owns repository revisions"
+        )
+    if "repository" in h3_opt:
+        problems.append(
+            "runtime_versions.yaml h3_optimization.repository duplicates custom_nodes.yaml; "
+            "custom_nodes.yaml owns repository URLs"
+        )
+    manifest_path = root / "configs" / "custom_nodes.yaml"
+    custom_manifest = (
+        yaml.safe_load(manifest_path.read_text(encoding="utf-8")) or {}
+        if manifest_path.is_file()
+        else {}
+    )
+    locked: dict[str, str] = {}
+    comfy = dict(runtime.get("comfyui", {}) or {})
+    if str(comfy.get("revision", "") or "").strip():
+        locked[str(comfy["revision"]).strip()] = "runtime_versions.yaml comfyui.revision"
+    sage = dict(runtime.get("sage_attention", {}) or {})
+    if str(sage.get("revision", "") or "").strip():
+        locked[str(sage["revision"]).strip()] = "runtime_versions.yaml sage_attention.revision"
+    for group in (custom_manifest.get("custom_nodes", {}) or {}).values():
+        for node in group or []:
+            if not isinstance(node, dict):
+                continue
+            revision = str(node.get("revision", "") or "").strip()
+            if revision:
+                locked.setdefault(revision, f"custom_nodes.yaml {node.get('name')!r}")
+    sources = tuple(dict.fromkeys((*_LOCK_DERIVED_SOURCES, "kaggle/verify_kaggle_layout.py")))
+    for relative in sources:
+        path = root / relative
+        if not path.is_file():
+            continue
+        source = path.read_text(encoding="utf-8")
+        for sha, origin in locked.items():
+            if sha and sha in source:
+                problems.append(
+                    f"{relative} hard-codes hardware lock SHA {sha} owned by {origin}; "
+                    "derive it from the manifest instead"
+                )
+    return problems
+
+
 def _lock_require_consistent(root: Path, runtime: dict | None = None) -> None:
-    problems = _lock_check_manifests(root, runtime) + _lock_check_no_repinned_versions(root, runtime)
+    resolved_runtime = runtime if runtime is not None else _lock_load_runtime(root)
+    problems = (
+        _lock_check_manifests(root, runtime)
+        + _lock_check_no_repinned_versions(root, runtime)
+        + _lock_check_no_repinned_shas(root, resolved_runtime)
+    )
     if problems:
         raise RuntimeError("Runtime version lock is inconsistent:\n- " + "\n- ".join(problems))
 
@@ -468,6 +523,8 @@ def _validate_runtime_configuration_contract(runtime: dict, model_paths: dict) -
         "cuda_runtime.runtime_package": "runtime_package" in cuda_runtime,
         "cuda_runtime.cublas_package": "cublas_package" in cuda_runtime,
         "h3_optimization.sparse_attention": "sparse_attention" in h3_optimization,
+        "h3_optimization.revision": "revision" in h3_optimization,
+        "h3_optimization.repository": "repository" in h3_optimization,
     }
     active_retired = [name for name, present in retired_config.items() if present]
     if active_retired:
@@ -653,7 +710,7 @@ def _validate_bootstrap_upgrade_source() -> None:
         "vllm=={vllm_version}",
         "from vllm.config.load import LoadConfig",
         "safetensors_load_strategy",
-        "fb5f03bf629f7e359afcaa609d041de790beb2c1",
+        "_locked_custom_node_revision(\"H3-Optimizations\")",
         "memory_usage_factor = 0.17",
         "supported_inference_dtypes = [torch.bfloat16, torch.float16, torch.float32]",
         "# H3-T4-VAE-DTYPE: decoder input matches decoder parameters",

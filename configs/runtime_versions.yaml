@@ -161,8 +161,8 @@ sage_attention:
   smooth_k: true
   qk_quant_gran: per_warp
 h3_optimization:
-  repository: https://github.com/Zironic/H3-Optimizations.git
-  revision: c86419305a4563b54aa988722ef7c0dcb465a385
+  # Repository URL and pinned revision are owned by configs/custom_nodes.yaml
+  # (H3-Optimizations). This section owns package version and runtime settings only.
   version: 0.4.0
   memory_optimization: true
   precision_mode: Preserve native
