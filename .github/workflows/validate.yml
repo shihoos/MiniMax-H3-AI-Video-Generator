@@ -70,7 +70,6 @@ jobs:
               "websocket",
               "jsonschema",
               "pydantic",
-              "pydantic_settings",
               "jinja2",
               "dotenv",
           ]
