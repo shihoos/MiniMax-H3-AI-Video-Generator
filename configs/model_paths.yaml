@@ -44,11 +44,10 @@ runtime_paths:
   # It is probed and reused on warm reruns in the same Kaggle session.
   director_vllm_env_dir: "/tmp/h3_qwen_vllm_035_torch215_tf525_tok0233"
 
-  # Reuse vLLM/TorchInductor/Triton/CUDA compilation artifacts across repository re-clones
-  # within the same Kaggle working session. No separate runtime workspace is created.
-  director_vllm_cache_root: "/kaggle/working/vllm_cache"
-  director_vllm_log_path: "/kaggle/working/qwen3_vllm_server.log"
-  director_vllm_lease_path: "/kaggle/working/qwen_vllm_owner.json"
+  # Runtime artifacts stay at the repository root and are excluded by .gitignore.
+  director_vllm_cache_root: "vllm_cache"
+  director_vllm_log_path: "qwen3_vllm_server.log"
+  director_vllm_lease_path: "qwen_vllm_owner.json"
 
   # Pinned SageAttention source checkout and compiled SM75 extension.
   # Bootstrap builds it here and reuses it when the build stamp + live GPU probe match.
