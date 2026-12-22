@@ -283,10 +283,7 @@ DIRECTOR_SHOT_TOP_P = float(_conversion.get("top_p", 0.85))
 
 _storage_config = dict(RUNTIME.get("storage", {}) or {})
 DIRECTOR_RUNTIME_CACHE_ROOT = Path(
-    os.getenv(
-        "H3_RUNTIME_CACHE_ROOT",
-        str(_storage_config.get("runtime_cache_root", "/kaggle/working/.h3_runtime")),
-    )
+    str(_storage_config.get("runtime_cache_root", "/kaggle/working/.h3_runtime"))
 ).expanduser()
 _director_runtime_config = dict(RUNTIME.get("director", {}) or {})
 DIRECTOR_VLLM_CACHE_ROOT = Path(

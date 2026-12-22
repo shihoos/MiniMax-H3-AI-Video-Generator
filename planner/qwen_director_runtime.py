@@ -2815,24 +2815,6 @@ class QwenDirectorRuntimeMixin:
 
 
 
-def prewarm_director_server(project_root: str) -> None:
-    """Start the Director vLLM server and leave it running (called from a detached bootstrap subprocess).
-
-    This is the planner's own load() (identical command, version and context checks); with
-    H3_DIRECTOR_VLLM_KEEP_ALIVE=1 the server outlives this process, and the planner later finds it
-    healthy and reuses it, or waits for it if it is still starting. If this fails nothing is lost: the
-    planner starts the server itself as before.
-    """
-    try:
-        director = LocalQwenClient(Path(project_root))
-        if not director.available:
-            return
-        director.load()
-    except BaseException as exc:
-        print(f"[QWEN] early Director start skipped: {type(exc).__name__}: {exc}", flush=True)
-        raise SystemExit(1)
-
-
 def last_qwen_model_identity() -> dict[str, str]:
     """Return the verified model identity from the most recent successful local-Qwen load."""
     return dict(_LAST_QWEN_MODEL_IDENTITY)
