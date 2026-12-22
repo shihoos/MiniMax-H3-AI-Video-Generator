@@ -1726,8 +1726,8 @@ class QwenDirectorRuntimeMixin:
             # H3_AUTOFIX_FORCE_AOT_LOAD_OFF_V1
             child_env["VLLM_FORCE_AOT_LOAD"] = "0"
 
-            # Persistent caches live outside the source checkout so re-cloning
-            # the project does not discard CUDA/Triton/vLLM compilation artifacts.
+            # Keep compilation caches at the repository-root path configured in
+            # model_paths.yaml; do not fall back to a process-wide default cache.
             cache_path = Path(DIRECTOR_VLLM_CACHE_ROOT).expanduser().resolve()
 
             try:
@@ -1791,6 +1791,7 @@ class QwenDirectorRuntimeMixin:
             )
 
             try:
+                log_path.parent.mkdir(parents=True, exist_ok=True)
                 log_handle = log_path.open("ab")
             except Exception:
                 session.close()

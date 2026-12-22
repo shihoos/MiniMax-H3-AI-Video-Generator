@@ -301,9 +301,16 @@ def _required_model_path_config(key: str) -> Path:
     if not value:
         raise RuntimeError(f"model_paths.yaml runtime_paths.{key} is required.")
     path = Path(value).expanduser()
-    if not path.is_absolute():
-        raise RuntimeError(f"model_paths.yaml runtime_paths.{key} must be an absolute path.")
-    return path
+    if key == "director_vllm_env_dir":
+        if not path.is_absolute():
+            raise RuntimeError(f"model_paths.yaml runtime_paths.{key} must be absolute.")
+        return path.resolve()
+    if path.is_absolute():
+        raise RuntimeError(f"model_paths.yaml runtime_paths.{key} must be repository-relative.")
+    resolved = (PROJECT_ROOT / path).resolve()
+    if not resolved.is_relative_to(PROJECT_ROOT.resolve()):
+        raise RuntimeError(f"model_paths.yaml runtime_paths.{key} must remain inside the repository.")
+    return resolved
 
 
 DIRECTOR_VLLM_CACHE_ROOT = _required_model_path_config("director_vllm_cache_root")
