@@ -120,7 +120,9 @@ features:
   selective_retake: true
   auto_retake: true
   max_auto_retakes_per_shot: 1
-  vlm_reference_analysis: true
+  # VLM reference-image semantic analysis is not wired into the production path;
+  # keep the advertised feature disabled until an implementation exists.
+  vlm_reference_analysis: false
   vlm_visual_qa: true
   # Explicit policy: false = VLM unavailable degrades to technical-only (no mandatory manual review);
   # true = production preflight rejects a run unless VLM endpoint/model are configured.

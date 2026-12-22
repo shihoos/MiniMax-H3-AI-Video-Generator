@@ -349,7 +349,7 @@ class ProductionRunner:
     @staticmethod
     def _workflow_for_shot(
         shot: dict,
-        profile: str,
+        turbo: bool,
     ) -> str:
 
         explicit = str(
@@ -366,7 +366,7 @@ class ProductionRunner:
         }:
             return explicit
 
-        if profile == PROFILE_TURBO:
+        if turbo:
             return WORKFLOW_TURBO_REF2VA
 
         return WORKFLOW_REF2VA
@@ -1374,7 +1374,7 @@ class ProductionRunner:
             workflow_mode = (
                 self._workflow_for_shot(
                     shot,
-                    profile,
+                    bool(executor.execution_policy.turbo),
                 )
             )
 

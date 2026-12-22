@@ -839,7 +839,14 @@ def verify_inventory() -> None:
         "put_vae_here",
     }
     actual = set()
-    for directory_name in {"diffusion_models", "text_encoders", "loras", "vae", "latent_upscale_models"}:
+    model_directories = sorted(
+        {
+            str(model.get("directory", "") or "").strip()
+            for model in (manifest.get("models", {}) or {}).values()
+            if isinstance(model, dict) and str(model.get("directory", "") or "").strip()
+        }
+    )
+    for directory_name in model_directories:
         directory = MODELS / directory_name
         if not directory.is_dir():
             continue
@@ -1292,17 +1299,18 @@ def _read_installed_vllm_requirements(venv_python: Path, env: dict[str, str]) ->
     """
     code = r'''
 import json
+import re
 from importlib import metadata
-from pip._vendor.packaging.requirements import Requirement
 skip = {"torch", "torchvision", "torchaudio"}
 out = []
 for raw in metadata.requires("vllm") or []:
-    req = Requirement(raw)
-    if req.marker is not None and not req.marker.evaluate({"extra": ""}):
+    text = str(raw).strip()
+    if not text:
         continue
-    if req.name.lower().replace("_", "-") in skip:
+    name = re.split(r"[\s;<>=!~\[]", text, maxsplit=1)[0].strip().lower().replace("_", "-")
+    if name in skip:
         continue
-    out.append(str(req))
+    out.append(text)
 print("H3_VLLM_REQUIREMENTS=" + json.dumps(out))
 '''
     result = subprocess.run([str(venv_python), "-c", code], capture_output=True, text=True, check=False, env=env)
@@ -1424,13 +1432,13 @@ def _install_director_runtime_isolated(
         uv = shutil.which("uv")
     if uv is None:
         raise RuntimeError("uv is required to create the isolated Director environment.")
-    # A failed/partial Director install must not be reused. The versioned env path
-    # is deliberately separate from the historical 0.31 path; only this venv
-    # is removed, never either model checkpoint directory.
+    # The public install_director_runtime() wrapper supplies a fresh staging
+    # path. Never delete an existing environment here; refuse so a direct call
+    # cannot destroy a working runtime.
     if env_dir.is_symlink():
         raise RuntimeError(f"Refusing to rebuild a symlinked Director environment: {env_dir}")
     if env_dir.exists():
-        shutil.rmtree(env_dir)
+        raise RuntimeError(f"Refusing to overwrite an existing Director environment in place: {env_dir}")
     env_dir.parent.mkdir(parents=True, exist_ok=True)
     env = _director_isolated_environment()
     uv_link_mode = str(env.get("UV_LINK_MODE", "hardlink") or "hardlink")
@@ -2734,6 +2742,8 @@ def _sage_attention_probe(runtime: dict, install_dir: Path) -> bool:
     expected = str(sage.get("version", "") or "").strip()
     if not expected:
         return False
+    if "smooth_k" not in sage or not isinstance(sage["smooth_k"], bool):
+        raise RuntimeError("runtime_versions.yaml sage_attention.smooth_k must be boolean.")
     try:
         if _register_sage_checkout(install_dir) is None:
             return False
@@ -2768,7 +2778,7 @@ print('SageAttention SM75 runtime: PASS on both T4 GPUs')"""
     env = dict(os.environ)
     env.update({
         "H3_EXPECTED_SAGE_VERSION": expected,
-        "H3_EXPECTED_SAGE_SMOOTH_K": str(bool(sage.get("smooth_k", True))).lower(),
+        "H3_EXPECTED_SAGE_SMOOTH_K": "true" if sage["smooth_k"] else "false",
         "H3_EXPECTED_SAGE_QK_GRAN": str(sage.get("qk_quant_gran", "per_warp")).strip().lower(),
         "H3_SAGE_ROOT": str(install_dir),
         "PYTHONPATH": str(install_dir) + os.pathsep + env.get("PYTHONPATH", ""),

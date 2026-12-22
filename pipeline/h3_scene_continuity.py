@@ -105,6 +105,18 @@ class H3SceneContinuity:
             exist_ok=True,
         )
 
+        # Reuse an existing valid extraction for the same unchanged video
+        # instead of decoding it twice (post-render QA anchor + next-shot relay).
+        try:
+            if (
+                destination.is_file()
+                and destination.stat().st_size > 0
+                and destination.stat().st_mtime_ns >= video_path.stat().st_mtime_ns
+            ):
+                return destination
+        except OSError:
+            pass
+
         duration = None
         try:
             from pipeline.dialogue_duration import FFProbeMediaDurationProvider

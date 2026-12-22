@@ -317,6 +317,12 @@ def verify_sage_attention_patch_recipe() -> None:
         'SM75 WARP_K dual-declaration correction',
         'source.count(old)',
         'if count != 1:',
+        'float o_scale_top = math::ptx_exp2(m_old[0] - m_i[0]);',
+        'float o_scale_bottom = math::ptx_exp2(m_old[1] - m_i[1]);',
+        'float l_rcp_top = (l_i[0] > 0.0f) ? math::ptx_rcp(l_i[0]) : 0.0f;',
+        'float l_rcp_bottom = (l_i[1] > 0.0f) ? math::ptx_rcp(l_i[1]) : 0.0f;',
+        'uint32_t thread_row1 = thread_row0 + 8;',
+        'uint32_t thread_row0 = o_start_row_warp + (lane_id / 4);',
     )
     missing = [needle for needle in required_recipe if needle not in builder_source]
     if missing:
@@ -344,40 +350,27 @@ def verify_sage_attention_patch_recipe() -> None:
     if wheel_asset.get("checksum_suffix") != ".sha256":
         fail("model_paths.yaml SageAttention checksum_suffix must be .sha256")
 
-    sage_kernel = (
-        COMFY
-        / "custom_nodes"
-        / directory
-        / "csrc"
-        / "qattn"
-        / "attn_cuda_sm75.h"
+    # Normal bootstrap installs the prebuilt wheel with `pip install --target`;
+    # there is no C++ source checkout under custom_nodes. Verify the installed
+    # wheel payload here; the fresh-process GPU kernel probe belongs to
+    # bootstrap/preflight (verify_h3_optimization_runtime/_sage_attention_probe).
+    install_dir = COMFY / "custom_nodes" / directory
+    if not install_dir.is_dir():
+        fail(f"Installed SageAttention wheel directory is missing: {install_dir}")
+    package_dir = install_dir / "sageattention"
+    if not (package_dir / "__init__.py").is_file():
+        fail(f"Installed SageAttention package is missing: {package_dir / '__init__.py'}")
+    if not list(install_dir.glob("sageattention-*.dist-info")):
+        fail(f"Installed SageAttention wheel metadata is missing under {install_dir}")
+    compiled_extensions = sorted(
+        path for path in package_dir.rglob("*.so") if path.is_file()
     )
-    if not sage_kernel.is_file():
-        fail(f"Installed SageAttention SM75 kernel source is missing: {sage_kernel}")
-        return
-
-    sage_source = sage_kernel.read_text(encoding="utf-8")
-    required_live = (
-        "H3-T4-SM75-KERNEL-FIX",
-        "constexpr int WARP_K_SM75 = 64;",
-        "H3-T4-SM75-PV-FRAGMENT-FIX",
-        "float o_scale_top = math::ptx_exp2(m_old[0] - m_i[0]);",
-        "float o_scale_bottom = math::ptx_exp2(m_old[1] - m_i[1]);",
-        "float l_rcp_top = (l_i[0] > 0.0f) ? math::ptx_rcp(l_i[0]) : 0.0f;",
-        "float l_rcp_bottom = (l_i[1] > 0.0f) ? math::ptx_rcp(l_i[1]) : 0.0f;",
-        "uint32_t thread_row1 = thread_row0 + 8;",
-        "uint32_t thread_row0 = o_start_row_warp + (lane_id / 4);",
-    )
-    missing_live = [needle for needle in required_live if needle not in sage_source]
-    if missing_live:
+    if not compiled_extensions:
         fail(
-            "Installed SageAttention SM75 source is missing required corrections:\n"
-            + "\n".join(missing_live)
+            f"Installed SageAttention package contains no compiled SM75 extension under {package_dir}"
         )
-    if "constexpr int WARP_K_SM75 = 16;" in sage_source:
-        fail("Installed SageAttention SM75 source still contains WARP_K_SM75=16")
 
-    print("[PASS] SageAttention one-time builder recipe + centralized wheel path")
+    print("[PASS] SageAttention one-time builder recipe + installed wheel package")
 
 def verify_h3_optimization_source() -> None:
     """Verify the project-owned H3-Optimizations patches before checking ComfyUI overlays."""
@@ -718,7 +711,7 @@ def verify_bootstrap() -> None:
         "vllm_wheel_build_cuda",
         "_read_installed_vllm_requirements",
         "metadata.requires(\"vllm\")",
-        "pip._vendor.packaging.requirements",
+        "name in skip",
         "--no-deps",
         "--constraints",
         "_director_isolated_environment",

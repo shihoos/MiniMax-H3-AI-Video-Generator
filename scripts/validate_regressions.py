@@ -44,6 +44,19 @@ def test_bootstrap_sage_path() -> None:
         "bootstrap must format sage_attention.smooth_k strictly as true/false",
     )
     check(
+        '_sage_attention_probe' in bootstrap_source
+        and 'if "smooth_k" not in sage or not isinstance(sage["smooth_k"], bool):' in bootstrap_source,
+        "bootstrap SageAttention probe must validate smooth_k strictly",
+    )
+    check(
+        "from pip._vendor" not in bootstrap_source,
+        "bootstrap must not depend on private pip packaging API",
+    )
+    check(
+        "CUDA_KEYRING_SHA256" in (ROOT / "scripts" / "build_sageattention_sm75_wheel.py").read_text(encoding="utf-8"),
+        "SageAttention builder must verify the cuda-keyring checksum",
+    )
+    check(
         "def install_director_runtime(" in bootstrap_source
         and ".staging-" in bootstrap_source
         and ".backup-" in bootstrap_source,
@@ -405,12 +418,13 @@ def test_groq_conversion_parameters_honored() -> None:
     provider = GroqProvider(api_key="test-key-not-real")
     captured = {}
 
-    def fake_post(messages, *, response_format=None, max_completion_tokens=4096, temperature=0.7, top_p=None):
+    def fake_post(messages, *, response_format=None, max_completion_tokens=4096, temperature=0.7, top_p=None, seed=None):
         captured.update({
             "response_format": response_format,
             "max_completion_tokens": max_completion_tokens,
             "temperature": temperature,
             "top_p": top_p,
+            "seed": seed,
         })
         return '{"ok": true}'
 
@@ -424,11 +438,26 @@ def test_groq_conversion_parameters_honored() -> None:
         temperature=0.33,
         top_p=0.55,
         minimum_completion=100,
+        seed=1234,
     )
     check(parsed == {"ok": True}, "unexpected Groq JSON result")
     check(abs(captured["temperature"] - 0.33) < 1e-9, "Groq temperature was not honored")
     check(captured["top_p"] == 0.55, "Groq top_p was not honored")
+    check(captured["seed"] == 1234, "Groq seed was not forwarded")
     check(captured["response_format"]["json_schema"]["name"] == "story_director_overview", "schema name not per-call")
+    try:
+        provider._chat_json(
+            "system",
+            "user",
+            response_schema={"type": "object"},
+            call_name="story_director_overview",
+            max_completion=50,
+            minimum_completion=100,
+        )
+    except ValueError as exc:
+        check("below the required minimum" in str(exc), f"unexpected minimum error: {exc}")
+    else:
+        raise AssertionError("minimum_completion above the completion budget must fail validation")
     print("PASS: Groq conversion parameters are honored")
 
 
@@ -556,6 +585,14 @@ def test_comfy_client_response_and_download_handling() -> None:
     client = ComfyClient(base_url="http://127.0.0.1:9", timeout=1, request_retries=0)
     client._request = lambda *args, **kwargs: {"error": "failed"}  # type: ignore[method-assign]
     check(client.free_memory() is False, "free_memory must reject JSON error payloads")
+    client._request = lambda *args, **kwargs: {"failed": True}  # type: ignore[method-assign]
+    check(client.free_memory() is False, "free_memory must reject failed JSON payloads")
+    client._request = lambda *args, **kwargs: [{"error": "failed"}]  # type: ignore[method-assign]
+    check(client.free_memory() is False, "free_memory must reject non-empty list payloads")
+    client._request = lambda *args, **kwargs: []  # type: ignore[method-assign]
+    check(client.free_memory() is True, "free_memory must accept an empty list response")
+    client._request = lambda *args, **kwargs: ""  # type: ignore[method-assign]
+    check(client.free_memory() is True, "free_memory must accept an empty text response")
     client._request = lambda *args, **kwargs: {}  # type: ignore[method-assign]
     check(client.free_memory() is True, "free_memory must accept empty success responses")
     print("PASS: ComfyClient free_memory response validation")
@@ -722,9 +759,9 @@ def test_assembly_mode_selection_and_logging() -> None:
         final_probe["format"] = {"duration": "5.0"}
         commands: list[list[str]] = []
 
-        def fake_run(command, **kwargs):
-            commands.append(list(command))
-            Path(command[-1]).write_bytes(b"final")
+        def fake_run(executable, args, **kwargs):
+            commands.append([executable, *list(args)])
+            Path(args[-1]).write_bytes(b"final")
             return SimpleNamespace(returncode=0, stdout="", stderr="")
 
         good_media = {
@@ -738,7 +775,7 @@ def test_assembly_mode_selection_and_logging() -> None:
         with mock.patch.object(manager, "check_ffmpeg", lambda: None), \
                 mock.patch.object(manager, "_validate_inputs", lambda videos: [input_video]), \
                 mock.patch.object(manager, "_probe", side_effect=[compatible[0], final_probe]), \
-                mock.patch.object(asm_mod.subprocess, "run", side_effect=fake_run), \
+                mock.patch.object(asm_mod, "run_media_command", side_effect=fake_run), \
                 mock.patch(
                     "pipeline.dialogue_duration.FFProbeMediaDurationProvider.validate_video_audio_sync",
                     return_value=good_media,
@@ -799,6 +836,199 @@ def test_three_yaml_path_ownership() -> None:
     print("PASS: three-YAML path ownership (model_paths drives model and ComfyUI paths)")
 
 
+
+def test_verify_sage_layout_accepts_wheel_package() -> None:
+    import kaggle.verify_kaggle_layout as layout
+
+    old_comfy = layout.COMFY
+    try:
+        with tempfile.TemporaryDirectory(prefix="h3-sage-layout-") as td:
+            tmp = Path(td)
+            comfy = tmp / "ComfyUI"
+            layout.COMFY = comfy
+            try:
+                layout.verify_sage_attention_patch_recipe()
+            except RuntimeError as exc:
+                check("wheel directory is missing" in str(exc), f"unexpected missing-wheel error: {exc}")
+            else:
+                raise AssertionError("missing installed SageAttention wheel must fail verification")
+
+            install_dir = comfy / "custom_nodes" / "SageAttention-T4"
+            package = install_dir / "sageattention"
+            package.mkdir(parents=True)
+            (package / "__init__.py").write_text('__version__ = "2.1.1-sm75.4"\n', encoding="utf-8")
+            (install_dir / "sageattention-2.1.1.dist-info").mkdir()
+            try:
+                layout.verify_sage_attention_patch_recipe()
+            except RuntimeError as exc:
+                check("compiled SM75 extension" in str(exc), f"unexpected extension error: {exc}")
+            else:
+                raise AssertionError("wheel without compiled extension must fail verification")
+
+            (package / "_qattn_sm75.cpython-312-x86_64-linux-gnu.so").write_bytes(b"binary")
+            layout.verify_sage_attention_patch_recipe()
+    finally:
+        layout.COMFY = old_comfy
+    print("PASS: SageAttention layout verifier matches the wheel-only architecture")
+
+
+def test_director_env_installation_is_transactional() -> None:
+    import kaggle.bootstrap as bootstrap
+
+    with tempfile.TemporaryDirectory(prefix="h3-director-env-") as td:
+        tmp = Path(td)
+        final_env = tmp / "env"
+        final_env.mkdir()
+        (final_env / "marker.txt").write_text("old", encoding="utf-8")
+        manifest_value = str(final_env)
+        original_manifest = bootstrap._BOOTSTRAP_RUNTIME_PATHS.get("director_vllm_env_dir")
+
+        def fake_install_ok(runtime):
+            current = Path(bootstrap._BOOTSTRAP_RUNTIME_PATHS["director_vllm_env_dir"])
+            check(current != final_env, "installer must not operate on the live environment path")
+            current.mkdir(parents=True)
+            (current / "marker.txt").write_text("new", encoding="utf-8")
+
+        old_inner = bootstrap._install_director_runtime_isolated
+        try:
+            bootstrap._BOOTSTRAP_RUNTIME_PATHS["director_vllm_env_dir"] = manifest_value
+            bootstrap._install_director_runtime_isolated = fake_install_ok
+            bootstrap.install_director_runtime({})
+            check((final_env / "marker.txt").read_text(encoding="utf-8") == "new", "successful install did not swap in the replacement")
+            leftovers = [p.name for p in tmp.iterdir() if p.name != "env"]
+            check(not leftovers, f"staging/backup directories were left behind: {leftovers}")
+
+            # Failure in the staged install must preserve the existing env untouched.
+            (final_env / "marker.txt").write_text("old", encoding="utf-8")
+
+            def fake_install_fail(runtime):
+                current = Path(bootstrap._BOOTSTRAP_RUNTIME_PATHS["director_vllm_env_dir"])
+                current.mkdir(parents=True)
+                (current / "marker.txt").write_text("partial", encoding="utf-8")
+                raise RuntimeError("simulated vLLM install failure")
+
+            bootstrap._install_director_runtime_isolated = fake_install_fail
+            try:
+                bootstrap.install_director_runtime({})
+            except RuntimeError as exc:
+                check("simulated vLLM install failure" in str(exc), f"unexpected failure: {exc}")
+            else:
+                raise AssertionError("install failure must propagate")
+            check((final_env / "marker.txt").read_text(encoding="utf-8") == "old", "failed install destroyed the existing environment")
+            leftovers = [p.name for p in tmp.iterdir() if p.name != "env"]
+            check(not leftovers, f"failed staging directory was left behind: {leftovers}")
+        finally:
+            bootstrap._install_director_runtime_isolated = old_inner
+            if original_manifest is None:
+                bootstrap._BOOTSTRAP_RUNTIME_PATHS.pop("director_vllm_env_dir", None)
+            else:
+                bootstrap._BOOTSTRAP_RUNTIME_PATHS["director_vllm_env_dir"] = original_manifest
+    print("PASS: Director environment install swaps only verified replacements")
+
+
+def test_vlm_reference_feature_is_disabled() -> None:
+    import yaml
+    import planner.config as cfg
+
+    runtime = yaml.safe_load((ROOT / "configs" / "runtime_versions.yaml").read_text(encoding="utf-8"))
+    check(runtime["features"]["vlm_reference_analysis"] is False, "unimplemented VLM reference analysis must be disabled in YAML")
+    check(cfg.H3_VLM_REFERENCE_ANALYSIS is False, "resolved VLM reference analysis flag must default false")
+    diag_source = (ROOT / "pipeline" / "runtime_diagnostics.py").read_text(encoding="utf-8")
+    check('"disabled" if not H3_VLM_REFERENCE_ANALYSIS' in diag_source, "diagnostics must report the disabled feature state")
+    print("PASS: unimplemented VLM reference analysis is disabled honestly")
+
+
+def test_media_wrapper_consolidation() -> None:
+    for relative in ("execution/shot_executor.py", "execution/assembly_manager.py"):
+        source = (ROOT / relative).read_text(encoding="utf-8")
+        check("subprocess.run" not in source, f"{relative} must route media subprocesses through execution.media_process")
+    shot_source = (ROOT / "execution/shot_executor.py").read_text(encoding="utf-8")
+    check("ffprobe_json(" in shot_source and "run_media_command(" in shot_source, "ShotExecutor must use media_process helpers")
+    assembly_source = (ROOT / "execution/assembly_manager.py").read_text(encoding="utf-8")
+    check("run_media_command(" in assembly_source, "AssemblyManager must use media_process helpers")
+    print("PASS: media subprocess execution is consolidated in execution.media_process")
+
+
+def test_continuity_last_frame_cache() -> None:
+    from pipeline.h3_scene_continuity import H3SceneContinuity
+    import pipeline.h3_scene_continuity as continuity_mod
+    import pipeline.dialogue_duration as duration_mod
+
+    with tempfile.TemporaryDirectory(prefix="h3-continuity-") as td:
+        tmp = Path(td)
+        video = tmp / "shot.mp4"
+        video.write_bytes(b"video")
+        continuity = H3SceneContinuity(tmp, production_id="prod_cache")
+        calls = []
+
+        def fake_run(executable, args, **kwargs):
+            calls.append((executable, list(args)))
+            destination = Path(args[-1])
+            destination.write_bytes(b"png")
+            return SimpleNamespace(returncode=0, stdout="", stderr="")
+
+        with mock.patch.object(continuity_mod, "run_media_command", side_effect=fake_run), \
+                mock.patch.object(duration_mod.FFProbeMediaDurationProvider, "duration_seconds", return_value=5.2):
+            first = continuity.prepare_next_shot(video, "scene_001", "shot_001")
+            second = continuity.prepare_next_shot(video, "scene_001", "shot_001")
+        check(first == second and first.is_file(), "cached last-frame path must be returned")
+        check(len(calls) == 1, f"unchanged video was re-decoded {len(calls)} times")
+        # A newer video (e.g., a retake replacement) must invalidate the cache.
+        newer = video.stat().st_mtime_ns + 5_000_000_000
+        os.utime(video, ns=(newer, newer))
+        with mock.patch.object(continuity_mod, "run_media_command", side_effect=fake_run), \
+                mock.patch.object(duration_mod.FFProbeMediaDurationProvider, "duration_seconds", return_value=5.2):
+            continuity.prepare_next_shot(video, "scene_001", "shot_001")
+        check(len(calls) == 2, "newer video must trigger a fresh frame extraction")
+    print("PASS: continuity last frame is cached until the source video changes")
+
+
+def test_production_topology_single_source() -> None:
+    import yaml
+    import planner.config as cfg
+    from planner.production_schema import (
+        PRODUCTION_SCENE_COUNT,
+        PRODUCTION_SHOT_COUNT,
+        PRODUCTION_SHOTS_PER_SCENE,
+    )
+
+    runtime = yaml.safe_load((ROOT / "configs" / "runtime_versions.yaml").read_text(encoding="utf-8"))
+    production = runtime["production"]
+    check(cfg.DIRECTOR_STORY_SCENES == production["scene_count"], "scene_count must be resolved from YAML")
+    check(cfg.DIRECTOR_SHOTS_PER_SCENE == production["shots_per_scene"], "shots_per_scene must be resolved from YAML")
+    check(PRODUCTION_SCENE_COUNT == cfg.DIRECTOR_STORY_SCENES, "production schema must reuse planner config topology")
+    check(PRODUCTION_SHOTS_PER_SCENE == cfg.DIRECTOR_SHOTS_PER_SCENE, "production schema shot count must reuse planner config")
+    check(PRODUCTION_SHOT_COUNT == PRODUCTION_SCENE_COUNT * PRODUCTION_SHOTS_PER_SCENE, "total shot count mismatch")
+    print("PASS: production topology has a single manifest source")
+
+
+def test_small_bootstrap_preflight_fixes() -> None:
+    preflight = (ROOT / "kaggle" / "preflight_h3.py").read_text(encoding="utf-8")
+    check("            find_director_model()\n            check_director()" not in preflight, "preflight must not call find_director_model twice")
+    live = (ROOT / "kaggle" / "verify_live_runtime.py").read_text(encoding="utf-8")
+    check("objects = check_basic_endpoints(" in live, "live verifier must reuse the /object_info response")
+    check(live.count('"/object_info"') == 1, "live verifier must fetch /object_info once")
+    check("all_types = workflow_types(" in live and live.count("workflow_types(") == 2, "workflow types must be parsed once per workflow")
+    bootstrap_source = (ROOT / "kaggle" / "bootstrap.py").read_text(encoding="utf-8")
+    check('for directory_name in model_directories:' in bootstrap_source, "verify_inventory must scan manifest-declared directories")
+    policy_source = (ROOT / "execution" / "shot_executor.py").read_text(encoding="utf-8")
+    check("upscale = bool(upscale or policy.upscale)" in policy_source, "ShotExecutor must honor policy.upscale")
+    runner_source = (ROOT / "execution" / "production_runner.py").read_text(encoding="utf-8")
+    check("bool(executor.execution_policy.turbo)" in runner_source, "production runner must honor policy.turbo")
+    runtime_source = (ROOT / "execution" / "h3_runtime.py").read_text(encoding="utf-8")
+    check("profile = replace(profile, cpu_vae=bool(cpu_vae))" in runtime_source, "H3Runtime must apply cpu_vae override")
+    model_paths = (ROOT / "configs" / "model_paths.yaml").read_text(encoding="utf-8")
+    for dead_key in ("loaded_during", "unloaded_before", "allow_separate_upscaler_dataset"):
+        check(dead_key not in model_paths, f"dead model_paths key must be removed: {dead_key}")
+    job_queue_source = (ROOT / "pipeline" / "job_queue.py").read_text(encoding="utf-8")
+    check(
+        "with self._connect() as conn:" not in job_queue_source
+        and "with self._lock, self._connect() as conn:" not in job_queue_source,
+        "job queue connections must always use the closing _session() helper",
+    )
+    print("PASS: small bootstrap/preflight/runtime configuration fixes")
+
+
 def test_sage_builder_idempotent_reset() -> None:
     source = (ROOT / "scripts" / "build_sageattention_sm75_wheel.py").read_text(encoding="utf-8")
     check('"reset", "--hard", "FETCH_HEAD"' in source, "Sage builder must reset the source tree before patching")
@@ -825,6 +1055,13 @@ def main() -> None:
     test_h3_gpu_ids_positional_worker_ports()
     test_assembly_mode_selection_and_logging()
     test_three_yaml_path_ownership()
+    test_verify_sage_layout_accepts_wheel_package()
+    test_director_env_installation_is_transactional()
+    test_vlm_reference_feature_is_disabled()
+    test_media_wrapper_consolidation()
+    test_continuity_last_frame_cache()
+    test_production_topology_single_source()
+    test_small_bootstrap_preflight_fixes()
     test_sage_builder_idempotent_reset()
     print("\nRegression validation PASSED.")
 

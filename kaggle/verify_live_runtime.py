@@ -232,7 +232,7 @@ def check_director_vllm() -> None:
 
 def check_basic_endpoints(
     base: str,
-) -> None:
+) -> dict:
 
     # --------------------------------------------------------
     # SYSTEM HEALTH
@@ -279,6 +279,7 @@ def check_basic_endpoints(
     print(
         "PASS /object_info"
     )
+    return object_info
 
 
 def workflow_types(
@@ -352,17 +353,12 @@ def check_worker(
     # HTTP HEALTH
     # --------------------------------------------------------
 
-    check_basic_endpoints(
-        base
-    )
-
     # --------------------------------------------------------
     # LIVE NODE REGISTRY
     # --------------------------------------------------------
 
-    objects = get(
-        base,
-        "/object_info",
+    objects = check_basic_endpoints(
+        base
     )
 
     available = set(
@@ -424,10 +420,11 @@ def check_worker(
         PRODUCTION.items()
     ):
 
+        all_types = workflow_types(
+            path
+        )
         types = (
-            workflow_types(
-                path
-            )
+            all_types
             - ignored
         )
 
@@ -448,7 +445,7 @@ def check_worker(
                 )
             )
 
-        if "MiniMaxH3ContextIR" in workflow_types(path):
+        if "MiniMaxH3ContextIR" in all_types:
             raise RuntimeError(
                 f"{name}: retired external Context-IR node is still present."
             )

@@ -652,7 +652,7 @@ H3_LIVE_PREVIEW = feature_enabled("live_preview", True)
 H3_CONTEXT_IR_VERSION = int(os.getenv("H3_CONTEXT_IR_VERSION", str(RUNTIME.get("features", {}).get("context_ir_version", 2))))
 H3_VLM_ENABLED = feature_enabled("vlm_enabled", True)
 H3_QA_ENABLED = feature_enabled("qa_enabled", True)
-H3_VLM_REFERENCE_ANALYSIS = feature_enabled("vlm_reference_analysis", True)
+H3_VLM_REFERENCE_ANALYSIS = feature_enabled("vlm_reference_analysis", False)
 H3_VLM_VISUAL_QA = feature_enabled("vlm_visual_qa", True)
 H3_VLM_QA_REQUIRED = feature_enabled("vlm_qa_required", False)
 # Resolved execution-policy flags. YAML plus H3_* environment overrides are

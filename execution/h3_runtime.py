@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import gc
 import os
+from dataclasses import replace
 import socket
 import subprocess
 import sys
@@ -46,7 +47,7 @@ class H3Runtime:
             pass
 
     @staticmethod
-    def worker_environment(gpu_id: int, *, extra_env: dict[str, str] | None = None) -> dict[str, str]:
+    def worker_environment(gpu_id: int) -> dict[str, str]:
         env = os.environ.copy()
         env["CUDA_VISIBLE_DEVICES"] = str(gpu_id)
         env["PYTORCH_CUDA_ALLOC_CONF"] = env.get(
@@ -56,8 +57,6 @@ class H3Runtime:
         env["PYTHONUNBUFFERED"] = "1"
         expected_torch, _ = H3Runtime._locked_torch_runtime()
         env["H3_LOCKED_TORCH_RUNTIME"] = expected_torch
-        if extra_env:
-            env.update({str(k): str(v) for k, v in extra_env.items()})
         return env
 
     @staticmethod
@@ -164,6 +163,8 @@ class H3Runtime:
                 profile = resolve_vram_profile({"cpu_vae": cpu_vae}, gpu_id=gpu_id)
         else:
             profile = vram_profile
+        if cpu_vae is not None:
+            profile = replace(profile, cpu_vae=bool(cpu_vae))
         if lowvram:
             command.append("--lowvram")
         if profile.async_offload_streams > 0:

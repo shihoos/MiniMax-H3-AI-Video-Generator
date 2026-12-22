@@ -2,7 +2,6 @@ from __future__ import annotations
 
 import os
 import shutil
-import subprocess
 import tempfile
 from pathlib import Path
 from typing import Iterable
@@ -18,7 +17,7 @@ from planner.config import (
     H3_ASSEMBLY_VIDEO_CODEC,
     STORAGE_KEEP_CONCAT_FILE,
 )
-from execution.media_process import ffprobe_json, run_media_command
+from execution.media_process import MediaProcessTimeoutError, ffprobe_json, run_media_command
 
 
 class AssemblyManager:
@@ -141,6 +140,21 @@ class AssemblyManager:
         return False, "inputs require geometry/fps/codec normalization"
 
     @staticmethod
+    def _run_ffmpeg_command(command: list[str], *, timeout: float = 1800.0):
+        try:
+            return run_media_command(
+                command[0],
+                command[1:],
+                timeout=timeout,
+                check=False,
+                log_label="ffmpeg",
+            )
+        except MediaProcessTimeoutError as exc:
+            raise RuntimeError(
+                f"FFmpeg assembly timed out after {int(timeout)} seconds."
+            ) from exc
+
+    @staticmethod
     def _write_concat_file(inputs: list[Path], output_dir: Path) -> Path:
         fd, name = tempfile.mkstemp(prefix="concat_", suffix=".txt", dir=output_dir)
         os.close(fd)
@@ -258,19 +272,7 @@ class AssemblyManager:
             ]
 
         try:
-            try:
-                result = subprocess.run(
-                    command,
-                    stdout=subprocess.PIPE,
-                    stderr=subprocess.PIPE,
-                    text=True,
-                    check=False,
-                    timeout=1800.0,
-                )
-            except subprocess.TimeoutExpired as exc:
-                raise RuntimeError(
-                    "FFmpeg assembly timed out after 1800 seconds."
-                ) from exc
+            result = self._run_ffmpeg_command(command, timeout=1800.0)
             if result.returncode != 0 and stream_copy:
                 print(
                     "[ASSEMBLY] stream-copy failed; falling back to transcode",
@@ -293,19 +295,7 @@ class AssemblyManager:
                     "-pix_fmt", "yuv420p", "-c:a", audio_codec,
                     "-b:a", audio_bitrate, "-movflags", "+faststart", str(temp_output),
                 ]
-                try:
-                    result = subprocess.run(
-                        command,
-                        stdout=subprocess.PIPE,
-                        stderr=subprocess.PIPE,
-                        text=True,
-                        check=False,
-                        timeout=1800.0,
-                    )
-                except subprocess.TimeoutExpired as exc:
-                    raise RuntimeError(
-                        "FFmpeg assembly timed out after 1800 seconds."
-                    ) from exc
+                result = self._run_ffmpeg_command(command, timeout=1800.0)
             if result.returncode != 0:
                 raise RuntimeError("FFmpeg assembly failed:\n" + result.stderr[-5000:])
             if not temp_output.is_file() or temp_output.stat().st_size <= 0:

@@ -265,8 +265,11 @@ class ComfyClient:
         )
         if isinstance(result, dict):
             # Explicit error payloads in a 200 response are failures.
-            return not any(key in result for key in ("error", "errors")) and not bool(result.get("failed"))
-        return result is None or result == b"" or isinstance(result, list)
+            return not any(key in result for key in ("error", "errors")) and not bool(result.get("failed")) and not bool(result)
+        if isinstance(result, list):
+            # Only an empty list is a success response; any payload is unexpected.
+            return len(result) == 0
+        return result is None or result == b"" or result == ""
 
     def free_and_wait(self, *, unload_models: bool = True, free_memory: bool = True) -> bool:
         ok = self.free_memory(unload_models=unload_models, free_memory=free_memory)

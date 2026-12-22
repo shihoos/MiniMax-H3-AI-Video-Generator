@@ -28,6 +28,13 @@ ROOT = Path(__file__).resolve().parents[1]
 RUNTIME_FILE = ROOT / "configs" / "runtime_versions.yaml"
 MODEL_PATHS_FILE = ROOT / "configs" / "model_paths.yaml"
 
+# SHA-256 of NVIDIA's pinned cuda-keyring_1.1-1_all.deb per Ubuntu release.
+CUDA_KEYRING_SHA256 = {
+    "ubuntu2004": "cf5ca9853118b9fb2b78dd2708786e1eb5ab14e39d8738539281429428eb4efe",
+    "ubuntu2204": "d93190d50b98ad4699ff40f4f7af50f16a76dac3bb8da1eaaf366d47898ff8df",
+    "ubuntu2404": "d2a6b11c096396d868758b86dab1823b25e14d70333f1dfa74da5ddaf6a06dba",
+}
+
 
 def run(*args: object, cwd: Path | None = None, env: dict[str, str] | None = None) -> None:
     command = [str(value) for value in args]
@@ -123,10 +130,21 @@ def ensure_nvcc(runtime: dict) -> Path:
     sources = list(Path("/etc/apt/sources.list.d").glob("cuda-*.list"))
     if not sources:
         keyring_url = f"https://developer.download.nvidia.com/compute/cuda/repos/{distro}/x86_64/cuda-keyring_1.1-1_all.deb"
+        expected_keyring_hash = CUDA_KEYRING_SHA256.get(distro)
+        if not expected_keyring_hash:
+            raise RuntimeError(
+                f"Unsupported Ubuntu release for verified cuda-keyring download: {distro!r}"
+            )
         with tempfile.TemporaryDirectory(prefix="h3-cuda-keyring-") as tmp:
             keyring = Path(tmp) / "cuda-keyring.deb"
             with urllib.request.urlopen(keyring_url, timeout=60) as response:
                 keyring.write_bytes(response.read())
+            actual_keyring_hash = sha256(keyring)
+            if actual_keyring_hash != expected_keyring_hash:
+                raise RuntimeError(
+                    "cuda-keyring download checksum mismatch: "
+                    f"expected={expected_keyring_hash}, actual={actual_keyring_hash}"
+                )
             run(*sudo, "dpkg", "-i", keyring, env=env)
         sources = list(Path("/etc/apt/sources.list.d").glob("cuda-*.list"))
     update = [*sudo, "apt-get", "update", "-qq"]

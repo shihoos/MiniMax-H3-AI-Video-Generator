@@ -12,9 +12,13 @@ from typing import Any
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
+from planner.config import DIRECTOR_SHOTS_PER_SCENE, DIRECTOR_STORY_SCENES
+
 PRODUCTION_SCHEMA_VERSION = "1.0"
-PRODUCTION_SCENE_COUNT = 12
-PRODUCTION_SHOTS_PER_SCENE = 3
+# runtime_versions.yaml (production.scene_count / shots_per_scene) is the
+# single source of truth; planner.config resolves and validates it.
+PRODUCTION_SCENE_COUNT = int(DIRECTOR_STORY_SCENES)
+PRODUCTION_SHOTS_PER_SCENE = int(DIRECTOR_SHOTS_PER_SCENE)
 PRODUCTION_SHOT_COUNT = PRODUCTION_SCENE_COUNT * PRODUCTION_SHOTS_PER_SCENE
 
 

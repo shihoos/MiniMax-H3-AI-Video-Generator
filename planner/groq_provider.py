@@ -60,7 +60,7 @@ class GroqProvider:
 
     def _post(self, messages: list[dict[str, str]], *, response_format: dict[str, Any] | None = None,
               max_completion_tokens: int = 4096, temperature: float = 0.7,
-              top_p: float | None = None) -> str:
+              top_p: float | None = None, seed: int | None = None) -> str:
         if not self.available:
             raise RuntimeError(self.configuration_warning or "Groq is not configured.")
         payload: dict[str, Any] = {
@@ -71,6 +71,8 @@ class GroqProvider:
         }
         if top_p is not None:
             payload["top_p"] = float(top_p)
+        if seed is not None:
+            payload["seed"] = int(seed)
         if response_format is not None:
             payload["response_format"] = response_format
         try:
@@ -160,7 +162,9 @@ class GroqProvider:
         seed: int | None = None,
         **kwargs: Any,
     ) -> dict[str, Any]:
-        del disable_thinking, creative, seed, kwargs
+        # Groq's OpenAI-compatible chat API has no equivalent for these
+        # Qwen-only presentation flags; shared StoryDirector calls pass them.
+        del disable_thinking, creative, kwargs
         if not json_mode:
             raise ValueError("Groq _chat_json requires json_mode=True.")
         effective_temperature = float(
@@ -192,7 +196,11 @@ class GroqProvider:
         if completion_budget < 1:
             raise ValueError(f"Groq JSON completion budget must be positive, got {completion_budget}.")
         if minimum_completion is not None:
-            required_completion = min(int(minimum_completion), completion_budget)
+            required_completion = int(minimum_completion)
+            if required_completion < 0:
+                raise ValueError(
+                    f"Groq JSON minimum completion must be non-negative, got {required_completion}."
+                )
             if completion_budget < required_completion:
                 raise ValueError(
                     f"Groq JSON completion budget {completion_budget} is below the required minimum "
@@ -207,6 +215,7 @@ class GroqProvider:
                 max_completion_tokens=completion_budget,
                 temperature=effective_temperature,
                 top_p=top_p,
+                seed=seed,
             ).strip()
         except GroqAPIError as exc:
             # Fall back only when the API explicitly reports that this model
@@ -244,6 +253,7 @@ class GroqProvider:
                 max_completion_tokens=completion_budget,
                 temperature=effective_temperature,
                 top_p=top_p,
+                seed=seed,
             ).strip()
         content = re.sub(r"^```(?:json)?\s*", "", content, flags=re.IGNORECASE)
         content = re.sub(r"\s*```$", "", content).strip()

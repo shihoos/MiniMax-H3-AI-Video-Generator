@@ -142,7 +142,10 @@ class RuntimeDiagnostics:
                 "reference_analysis_requested": bool(H3_VLM_REFERENCE_ANALYSIS),
                 "reference_analysis_status": (
                     "active" if reference_analysis_wired
-                    else ("unavailable" if not vlm_settings_public.get("available") else "not_implemented")
+                    else (
+                        "disabled" if not H3_VLM_REFERENCE_ANALYSIS
+                        else ("unavailable" if not vlm_settings_public.get("available") else "not_implemented")
+                    )
                 ),
                 "visual_qa_enabled": bool(H3_VLM_VISUAL_QA and H3_QA_ENABLED and H3_VLM_ENABLED),
                 "qa_required": bool(H3_VLM_QA_REQUIRED),

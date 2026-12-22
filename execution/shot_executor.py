@@ -7,6 +7,7 @@ from pathlib import Path
 
 from pipeline.comfy_preview import ComfyPreviewStreamer
 from execution.execution_policy import ExecutionPolicy
+from execution.media_process import MediaProcessError, MediaProcessTimeoutError, ffprobe_json, run_media_command
 from planner.config import RUNTIME
 
 from planner.config import (
@@ -390,35 +391,16 @@ class ShotExecutor:
 
     @staticmethod
     def _probe_media(path: Path) -> dict:
-        import json
-        import subprocess
-
-        result = subprocess.run(
-            [
-                "ffprobe", "-v", "error",
-                "-show_streams", "-show_format",
-                "-of", "json", str(path),
-            ],
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
-            text=True,
-            check=False,
-            timeout=30.0,
-        )
-        if result.returncode != 0:
-            raise RuntimeError(
-                f"ffprobe failed for shot output {path}: {result.stderr[-2000:]}"
-            )
         try:
-            return json.loads(result.stdout or "{}")
-        except json.JSONDecodeError as exc:
-            raise RuntimeError(f"Invalid ffprobe output for {path}.") from exc
+            return ffprobe_json(path, timeout=30.0)
+        except MediaProcessError as exc:
+            raise RuntimeError(
+                f"ffprobe failed for shot output {path}: {exc}"
+            ) from exc
 
     @classmethod
     def _normalize_shot_audio(cls, result: Path) -> Path:
         """Normalize missing/incompatible shot audio without touching compliant output."""
-        import subprocess
-
         probe = cls._probe_media(result)
         streams = probe.get("streams", []) or []
         video = next((s for s in streams if s.get("codec_type") == "video"), None)
@@ -477,10 +459,20 @@ class ShotExecutor:
             ]
 
         try:
-            completed = subprocess.run(
-                command, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-                text=True, check=False, timeout=300.0,
-            )
+            try:
+                completed = run_media_command(
+                    command[0],
+                    command[1:],
+                    timeout=300.0,
+                    check=False,
+                    log_label="ffmpeg",
+                )
+            except MediaProcessTimeoutError as exc:
+                raise RuntimeError(
+                    "FFmpeg audio normalization timed out after 300 seconds."
+                ) from exc
+            except MediaProcessError as exc:
+                raise RuntimeError(f"FFmpeg audio normalization failed:\n{exc}") from exc
             if completed.returncode != 0 or not normalized.is_file() or normalized.stat().st_size <= 0:
                 raise RuntimeError(
                     "FFmpeg audio normalization failed:\n" + completed.stderr[-4000:]
@@ -505,6 +497,11 @@ class ShotExecutor:
             output_dir
         )
         policy = execution_policy or self.execution_policy
+        upscale = bool(upscale or policy.upscale)
+        if policy.mode == "production":
+            explicit_shot_workflow = str(shot.get("workflow_mode", "") or "").strip().lower()
+            if explicit_shot_workflow not in {"ref2va", "turbo_ref2va"} and workflow_mode in {"ref2va", "turbo_ref2va"}:
+                workflow_mode = "turbo_ref2va" if policy.turbo else "ref2va"
 
         if policy.require_context_ir and context_ir is None:
             raise RuntimeError(f"{shot.get('shot_id')}: production execution requires Ref2VA Context-IR.")
