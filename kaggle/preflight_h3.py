@@ -406,13 +406,17 @@ def check_comfyui() -> None:
 
     model_source = (COMFY / "comfy/ldm/minimax/model.py").read_text(encoding="utf-8")
     vae_source = (COMFY / "comfy/ldm/minimax/vae.py").read_text(encoding="utf-8")
-    supported_source = (COMFY / "comfy/supported_models.py").read_text(encoding="utf-8")
+    supported_block = re.search(
+        r"(?ms)^class MiniMaxH3\(.*?(?=^class |\Z)",
+        (COMFY / "comfy/supported_models.py").read_text(encoding="utf-8"),
+    )
+    supported_source = supported_block.group(0) if supported_block else ""
     required_model = ("class MiniMaxH3Model", "def _embed_and_pack(", "preferred_attention=self.comfy_attention")
     missing = [marker for marker in required_model if marker not in model_source]
     if missing:
         raise RuntimeError("ComfyUI H3 model.py source contract mismatch: " + ", ".join(missing))
     if "v = v.clone()" in model_source:
-        raise RuntimeError("Obsolete H3 value clone is present in ComfyUI 0.47.5 model.py")
+        raise RuntimeError("Obsolete H3 value clone is present in ComfyUI 0.49.3 model.py")
     if "# H3-T4-VAE-DTYPE: decoder input matches decoder parameters" not in vae_source:
         raise RuntimeError("H3 VAE decoder dtype patch marker is missing")
     if "decoder_parameter.dtype" not in vae_source:
@@ -589,10 +593,13 @@ def check_upscale_contract() -> None:
         "fp16",
         True,
         1,
+        -1.0,
+        0,
+        22,
     ]:
         raise RuntimeError(
-            "MMH3LatentUpscaleWithModelParams must have exactly the 7 widgets of the pinned "
-            "UltimateUpscale revision (no Steppe fields)."
+            "MMH3LatentUpscaleWithModelParams must have exactly the 10 widgets of the pinned "
+            "UltimateUpscale revision (Steppe frame pass disabled)."
         )
 
     source = load_json(

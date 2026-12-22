@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import re
 import sys
 import ast
 import json
@@ -464,7 +465,8 @@ def verify_comfy_runtime() -> None:
 
     model_text = model.read_text(encoding="utf-8")
     vae_text = vae.read_text(encoding="utf-8")
-    supported_text = supported.read_text(encoding="utf-8")
+    supported_block = re.search(r"(?ms)^class MiniMaxH3\(.*?(?=^class |\Z)", supported.read_text(encoding="utf-8"))
+    supported_text = supported_block.group(0) if supported_block else ""
     turbo_text = turbo.read_text(encoding="utf-8")
 
     required_model = (
@@ -474,9 +476,9 @@ def verify_comfy_runtime() -> None:
     )
     for marker in required_model:
         if marker not in model_text:
-            fail(f"ComfyUI 0.47.5 native H3 model source marker is missing: {marker}")
+            fail(f"ComfyUI 0.49.3 native H3 model source marker is missing: {marker}")
     if "v = v.clone()" in model_text:
-        fail("Obsolete H3 V clone is present in ComfyUI 0.47.5 model.py")
+        fail("Obsolete H3 V clone is present in ComfyUI 0.49.3 model.py")
     for forbidden in (
         "condition_proj(text_states.to(torch.float32))",
         "low_precision_attention=False",
@@ -517,7 +519,7 @@ def verify_comfy_runtime() -> None:
     expected_comfy_version = str(runtime.get("comfyui", {}).get("expected_version", "")).strip()
     if tag not in {expected_comfy_version, f"v{expected_comfy_version}"}:
         fail(f"ComfyUI release tag must be v{expected_comfy_version}, got {tag!r}")
-    print("[PASS] ComfyUI 0.47.5 native H3/T4 runtime patches")
+    print("[PASS] ComfyUI 0.49.3 native H3/T4 runtime patches")
 
 def verify_custom_nodes() -> None:
     require_file(CUSTOM)

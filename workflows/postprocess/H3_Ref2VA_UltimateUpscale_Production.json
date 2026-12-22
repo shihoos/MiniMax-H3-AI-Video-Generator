@@ -1054,7 +1054,7 @@
       ],
       "properties": {
         "cnr_id": "Comfyui-MMH3-UltimateUpscale",
-        "ver": "26cf738a33bbd497299663c26c6dfc8f26d5c2ee",
+        "ver": "c10e114aedd74cde458adcca43ed53dd47f7bd69",
         "Node name for S&R": "MMH3LatentUpscaleWithModelParams",
         "aux_id": "bbaudio-2025/Comfyui-MMH3-UltimateUpscale"
       },
@@ -1065,7 +1065,10 @@
         "cuda",
         "fp16",
         true,
-        1
+        1,
+        -1.0,
+        0,
+        22
       ],
       "widgets_values_named": {
         "model_name": "minimax_h3_latent_upscaler_2d_conv_v1_fp16.safetensors",
@@ -1074,7 +1077,10 @@
         "device": "cuda",
         "precision": "fp16",
         "offload_model": true,
-        "sharpness": 1
+        "sharpness": 1,
+        "steppe_hff": -1.0,
+        "steppe_2x_frame_pass": 0,
+        "steppe_2x_frame_window": 22
       }
     },
     {
@@ -1103,19 +1109,31 @@
       ],
       "properties": {
         "cnr_id": "Comfyui-MMH3-UltimateUpscale",
-        "ver": "26cf738a33bbd497299663c26c6dfc8f26d5c2ee",
+        "ver": "c10e114aedd74cde458adcca43ed53dd47f7bd69",
         "Node name for S&R": "MMH3TemporalSplitParams",
         "aux_id": "bbaudio-2025/Comfyui-MMH3-UltimateUpscale"
       },
       "widgets_values": [
+        "standard",
         85,
         17,
-        0.999
+        0.999,
+        false,
+        4.0,
+        34,
+        "overlap-linear",
+        false
       ],
       "widgets_values_named": {
+        "temporal_tile_mode": "standard",
         "chunk_length": 85,
         "temporal_overlap": 17,
-        "anchor_strength": 0.999
+        "anchor_strength": 0.999,
+        "auto_split": false,
+        "cut_threshold": 4.0,
+        "cut_min_shot_frames": 34,
+        "tiled_overlap_mode": "overlap-linear",
+        "tiled_boundary_shift": false
       }
     },
     {

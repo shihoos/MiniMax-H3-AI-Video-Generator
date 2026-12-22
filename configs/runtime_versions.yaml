@@ -1,11 +1,11 @@
 python:
   ci: '3.11'
   kaggle: '3.12'
-  wrapt_version: 2.4.1
+  wrapt_version: 2.5.2
 comfyui:
   repository: https://github.com/Comfy-Org/ComfyUI.git
-  expected_version: 0.47.5
-  revision: fb5f03bf629f7e359afcaa609d041de790beb2c1
+  expected_version: 0.49.3
+  revision: a75193d3fb7218b5bc53d8be6f2542a6cbcc5def
   h3_vae_decoder_dtype_patch: true
 cuda_runtime:
   runtime_version: 13.2.86
@@ -93,8 +93,8 @@ director:
 storyboard:
   host: 0.0.0.0
   port: 8765
-  gradio_version: 6.33.0
-  # Gradio 6.33.0 declares pillow<14, so Pillow 13 is compatible; it is still installed last and smoke-tested.
+  gradio_version: 6.34.0
+  # Gradio 6.34.0 declares pillow<14, so Pillow 13 is compatible; it is still installed last and smoke-tested.
   # Pillow 13.0.0 is the patched release for CVE-2026-112403.
   pillow_version: 13.0.0
 runtime:

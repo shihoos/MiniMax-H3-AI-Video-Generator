@@ -1131,14 +1131,17 @@ def validate_workflows() -> None:
             "fp16",
             True,
             1,
+            -1.0,
+            0,
+            22,
         ],
-        "MMH3LatentUpscaleWithModelParams must have exactly the 7 widgets of the pinned "
-        "UltimateUpscale revision (2D Conv v1 fp16, 2016x1152, cuda, fp16, offload, sharpness 1).",
+        "MMH3LatentUpscaleWithModelParams must have exactly the 10 widgets of the pinned "
+        "UltimateUpscale revision (2D Conv v1 fp16, 2016x1152, cuda, fp16, offload, sharpness 1, Steppe off).",
     )
     named = upscale_param[0].get("widgets_values_named") or {}
     require(
-        not any(str(key).startswith("steppe") for key in named),
-        "Upscale param node must not carry Steppe fields.",
+        named.get("steppe_2x_frame_pass", 0) == 0,
+        "Upscale param node must keep the Steppe frame pass disabled.",
     )
 
     upscale_source = load_json(

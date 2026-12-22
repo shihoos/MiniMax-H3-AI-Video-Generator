@@ -9,7 +9,7 @@ custom_nodes:
     required: true
   - name: Comfyui-MMH3-UltimateUpscale
     repository: https://github.com/bbaudio-2025/Comfyui-MMH3-UltimateUpscale.git
-    revision: 0d0df43132486115a24cacf6eddaaabd1b7dd980
+    revision: c10e114aedd74cde458adcca43ed53dd47f7bd69
     purpose: VRAM-bounded H3 temporal chunking, spatial tiling, latent upscaling,
       refinement and stitching
     depends_on:
@@ -34,7 +34,7 @@ custom_nodes:
   supporting:
   - name: ComfyUI-VideoHelperSuite
     repository: https://github.com/Kosinkadink/ComfyUI-VideoHelperSuite.git
-    revision: 4ee72c065db22c9d96c2427954dc69e7b908444b
+    revision: 079c7abc852394afeec2f516696b13372e23fb35
     purpose: Video loading, saving and assembly support
     required: true
 policy:
