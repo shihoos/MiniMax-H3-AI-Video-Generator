@@ -608,7 +608,7 @@ def _validate_runtime_configuration_contract(runtime: dict, model_paths: dict) -
         raise RuntimeError("The 124-frame H3 baseline must be preserved.")
 
 
-def _validate_director_runtime_source() -> None:
+def _validate_director_runtime_source(runtime: dict) -> None:
     path = ROOT / "planner/qwen_director_runtime.py"
     source = path.read_text(encoding="utf-8")
     for marker in (
@@ -622,17 +622,16 @@ def _validate_director_runtime_source() -> None:
     ):
         if marker not in source:
             raise RuntimeError(f"Director runtime source is missing required vLLM Director contract: {marker}")
-    for forbidden in (
-        "_stage_to_local_scratch",
-        "_parallel_copy_file",
-        "prestage_director_checkpoints",
-        "H3_DIRECTOR_STAGE_LOCAL",
-        "/tmp/staged_models",
-    ):
+    for forbidden in ("_stage_to_local_scratch", "_parallel_copy_file", "prestage_director_checkpoints", "/tmp/staged_models"):
         if forbidden in source:
-            raise RuntimeError(f"Director runtime must use the inventory path directly; staging code remains: {forbidden}")
-    if "DIRECTOR_MODEL_PATH" not in source or "staging=disabled" not in source:
-        raise RuntimeError("Director runtime must load the exact configured model_paths.yaml path without staging.")
+            raise RuntimeError(f"Stale pre-refactor staging code remains in the Director runtime: {forbidden}")
+    if "DIRECTOR_MODEL_PATH" not in source or "resolve_launch_path(" not in source:
+        raise RuntimeError("Director runtime must resolve its launch path from the model_paths.yaml path via resolve_launch_path.")
+    stage_cfg = dict(runtime.get("director", {}).get("local_stage", {}) or {})
+    if not stage_cfg.get("root") or int(stage_cfg.get("threads", 0) or 0) < 1:
+        raise RuntimeError("director.local_stage requires root and threads >= 1.")
+    if str(stage_cfg.get("root", "")).startswith("/kaggle/working"):
+        raise RuntimeError("director.local_stage.root must not be under /kaggle/working.")
     if '"weight_shards_identity"' not in source:
         raise RuntimeError("Large immutable Kaggle weight shards must not be fully re-hashed for request-cache identity.")
 
@@ -798,7 +797,7 @@ def main() -> int:
     _validate_bootstrap_order()
     _validate_runtime_configuration_contract(runtime, model_inventory)
     _validate_single_pass_story_writer(runtime)
-    _validate_director_runtime_source()
+    _validate_director_runtime_source(runtime)
     _validate_bootstrap_upgrade_source()
     _validate_bootstrap_restore_after_gpu_toggle()
     _validate_kaggle_layout_planner_contract()
