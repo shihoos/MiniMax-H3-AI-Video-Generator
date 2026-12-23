@@ -19,13 +19,14 @@ from urllib.parse import urlsplit, urlunsplit
 
 import requests
 
-from planner.model_staging import resolve_launch_path
+from planner.model_staging import ensure_staged, resolve_launch_path
 
 from planner.config import (
     DIRECTOR_MAX_TOKENS,
     DIRECTOR_MODEL_PATH,
     DIRECTOR_STAGE_LOCAL,
     DIRECTOR_STAGE_ROOT,
+    DIRECTOR_STAGE_THREADS,
     KAGGLE_INPUT_ROOT,
     DIRECTOR_TEMPERATURE,
     DIRECTOR_TOP_P,
@@ -1608,13 +1609,15 @@ class QwenDirectorRuntimeMixin:
                 raise FileNotFoundError(
                     f"Configured Qwen checkpoint does not exist: {self._source_model_path}"
                 )
+            if DIRECTOR_STAGE_LOCAL:
+                ensure_staged(self._source_model_path, DIRECTOR_STAGE_ROOT, DIRECTOR_STAGE_THREADS)
             self._model_path, _origin = resolve_launch_path(
                 self._source_model_path, DIRECTOR_STAGE_ROOT if DIRECTOR_STAGE_LOCAL else None
             )
             if DIRECTOR_STAGE_LOCAL and _origin == "source":
                 print(
                     "[QWEN] WARNING: no complete local checkpoint copy; loading from the input path "
-                    "(slow on FUSE, expect 10+ min). Re-run bootstrap to stage it.",
+                    "(slow on FUSE, expect 10+ min). Staging failed or was disabled; see [STAGE] lines above.",
                     flush=True,
                 )
             print(f"[QWEN] checkpoint_source={self._model_path} origin={_origin}", flush=True)

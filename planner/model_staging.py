@@ -22,6 +22,12 @@ _CHUNK_BYTES = 16 * 1024 * 1024
 _DEFAULT_THREADS = 8
 _FORBIDDEN_ROOT = Path("/kaggle/working")
 
+# Background staging state (one staging job per process).
+_BG = {"state": "idle", "done": 0, "total": 0, "path": None}
+_BG_LOCK = threading.Lock()
+_BG_DONE = threading.Event()
+_BG_DONE.set()
+
 
 def _bool_env(name: str, default: bool) -> bool:
     raw = os.getenv(name, "").strip().lower()
@@ -122,9 +128,14 @@ def stage_checkpoint(source: Path, stage_root: Path, threads: int = _DEFAULT_THR
         stop = threading.Event()
 
         def report() -> None:
-            while not stop.wait(30):
+            ticks = 0
+            while not stop.wait(1):
                 with lock:
                     done = counter[0]
+                _BG["done"], _BG["total"] = done, total
+                ticks += 1
+                if ticks % 30:
+                    continue
                 log(f"[STAGE] {done / 1024**3:.1f}/{total / 1024**3:.1f} GiB at {done / max(time.perf_counter() - started, 1e-6) / 1024**2:.0f} MiB/s")
 
         threading.Thread(target=report, daemon=True).start()
@@ -153,6 +164,47 @@ def stage_checkpoint(source: Path, stage_root: Path, threads: int = _DEFAULT_THR
     os.replace(part, final)
     log(f"[STAGE] checkpoint staged locally in {time.perf_counter() - started:.0f}s ({total / 1024**3:.1f} GiB): {final}")
     return final
+
+
+def background_stage_status() -> dict:
+    """Snapshot for the UI: state is idle|running|done|failed; sizes in GiB."""
+    with _BG_LOCK:
+        return {
+            "state": _BG["state"],
+            "done_gib": _BG["done"] / 1024**3,
+            "total_gib": _BG["total"] / 1024**3,
+        }
+
+
+def start_background_stage(source: Path, stage_root: Path, threads: int = _DEFAULT_THREADS, log=print) -> bool:
+    """Start staging in a daemon thread. Idempotent: returns False if one is running/finished OK already."""
+    source = Path(source)
+    with _BG_LOCK:
+        if _BG["state"] in {"running", "done"}:
+            return False
+        if staged_copy_is_valid(staged_path_for(source, stage_root)):
+            _BG.update(state="done", path=staged_path_for(source, stage_root))
+            return False
+        _BG.update(state="running", done=0, total=0, path=None)
+        _BG_DONE.clear()
+
+    def _run() -> None:
+        result = stage_checkpoint_safe(source, stage_root, threads, log)
+        with _BG_LOCK:
+            _BG.update(state="done" if result else "failed", path=result)
+        _BG_DONE.set()
+
+    threading.Thread(target=_run, name="h3-stage-bg", daemon=True).start()
+    return True
+
+
+def ensure_staged(source: Path, stage_root: Path, threads: int = _DEFAULT_THREADS, log=print, timeout: float = 1800.0) -> Path | None:
+    """Return the staged path, starting staging if needed and waiting for it. None => use the source."""
+    start_background_stage(source, stage_root, threads, log)
+    if not _BG_DONE.is_set():
+        log("[STAGE] waiting for the local Qwen checkpoint copy to finish (faster than loading from the input mount)…")
+        _BG_DONE.wait(timeout)
+    return resolve_launch_path(source, stage_root)[0] if staged_copy_is_valid(staged_path_for(source, stage_root)) else None
 
 
 def stage_checkpoint_safe(source: Path, stage_root: Path, threads: int = _DEFAULT_THREADS, log=print) -> Path | None:

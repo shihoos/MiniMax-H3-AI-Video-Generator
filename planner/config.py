@@ -364,6 +364,7 @@ if _stage_env and _stage_env not in {"0", "1", "false", "true", "no", "yes", "of
 DIRECTOR_STAGE_LOCAL = (
     _stage_env in {"1", "true", "yes", "on"} if _stage_env else bool(_local_stage.get("enabled", False))
 )
+DIRECTOR_STAGE_THREADS = max(1, min(int(_local_stage.get("threads", 8) or 8), 32))
 DIRECTOR_STAGE_ROOT = Path(
     os.getenv("H3_DIRECTOR_STAGE_ROOT", "").strip() or str(_local_stage.get("root", "") or "/tmp/h3_staged_models")
 ).expanduser()
