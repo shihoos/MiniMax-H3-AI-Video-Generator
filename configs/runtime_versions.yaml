@@ -57,10 +57,15 @@ director:
   # CUDA toolkit the published vLLM wheel was built against (informational; no torch of that build is installed).
   vllm_wheel_build_cuda: cu132
   vllm_install_mode: stable_abi_no_deps
-  # Single source of truth for the Director weight loader. lazy reads the
-  # configured immutable Kaggle checkpoint directly; this project deliberately
-  # does not copy the 9+ GiB model into /tmp.
+  # Single source of truth for the Director weight loader. lazy mmaps the shards, which is only fast on local
+  # disk: on the GCSFUSE Kaggle input it costs 10+ minutes of random reads. local_stage copies the checkpoint
+  # once (sequential, parallel) to scratch disk OUTSIDE /kaggle/working during bootstrap, hidden behind the
+  # installs; vLLM loads that copy (~30 s). If staging fails the runtime falls back to the input path.
   safetensors_load_strategy: lazy
+  local_stage:
+    enabled: true
+    root: /tmp/h3_staged_models
+    threads: 8
   # Startup vs generation speed. enforce_eager=true: no torch.compile, CUDA graphs or JIT warmup (shortest
   # start, slowest generation). enforce_eager=false + jit_warmup=false: compile and graphs stay (fast
   # generation), only the ~50 s up-front Triton kernel warmup is skipped (kernels compile on first use).
