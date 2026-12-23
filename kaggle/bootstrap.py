@@ -3832,10 +3832,22 @@ def main():
         if qwen_enabled:
             VLLM_CACHE_ROOT.mkdir(parents=True, exist_ok=True)
         director_model = None
+        stage_executor = None
+        stage_future = None
         if qwen_enabled:
             try:
                 director_model = _resolve_director_checkpoint()
                 print(f"[DIRECTOR MODEL] {director_model}", flush=True)
+                from planner.model_staging import stage_checkpoint_safe, staging_settings
+                stage_enabled, stage_root, stage_threads = staging_settings(runtime)
+                if stage_enabled:
+                    from concurrent.futures import ThreadPoolExecutor
+                    stage_executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="h3-stage-main")
+                    stage_future = stage_executor.submit(
+                        _timed_call, "stage_director_checkpoint",
+                        stage_checkpoint_safe, director_model, stage_root, stage_threads,
+                    )
+                    print("[BOOTSTRAP PARALLEL] Director checkpoint staging to local scratch started", flush=True)
             except (OSError, RuntimeError) as exc:
                 print(f"[DIRECTOR] local Qwen unavailable: {exc}; Groq and JSON modes remain active.", flush=True)
         else:
@@ -3914,6 +3926,8 @@ def main():
             except Exception as exc:
                 director_degraded = f"{type(exc).__name__}: {exc}"
                 print(f"[DIRECTOR] local Qwen install failed; Groq and JSON modes remain active: {director_degraded}", flush=True)
+        if stage_future is not None:
+            stage_future.result()  # never raises: failure degrades to loading from the input path
         _timed_call("verify_h3_optimization_runtime", verify_h3_optimization_runtime, runtime)
         _timed_call("install_models", install_models)
         _timed_call("verify_inventory", verify_inventory)
@@ -3930,6 +3944,8 @@ def main():
     finally:
         if director_executor is not None:
             director_executor.shutdown(wait=True, cancel_futures=False)
+        if "stage_executor" in locals() and stage_executor is not None:
+            stage_executor.shutdown(wait=True, cancel_futures=False)
         if "sage_executor" in locals() and sage_executor is not None:
             sage_executor.shutdown(wait=True, cancel_futures=False)
         if "toolkit_executor" in locals() and toolkit_executor is not None:

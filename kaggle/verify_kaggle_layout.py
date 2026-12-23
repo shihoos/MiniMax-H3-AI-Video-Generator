@@ -263,17 +263,11 @@ def verify_director_runtime_source() -> None:
     for marker in required:
         if marker not in source:
             fail(f"Director runtime source is missing required contract: {marker}")
-    for forbidden in (
-        "_stage_to_local_scratch",
-        "_parallel_copy_file",
-        "prestage_director_checkpoints",
-        "H3_DIRECTOR_STAGE_LOCAL",
-        "/tmp/staged_models",
-    ):
+    for forbidden in ("_stage_to_local_scratch", "_parallel_copy_file", "prestage_director_checkpoints", "/tmp/staged_models"):
         if forbidden in source:
-            fail(f"Director checkpoint staging is forbidden; stale code remains: {forbidden}")
-    if "DIRECTOR_MODEL_PATH" not in source or "staging=disabled" not in source:
-        fail("Director runtime must use the exact configured model inventory path directly")
+            fail(f"Stale pre-refactor staging code remains in the Director runtime: {forbidden}")
+    if "DIRECTOR_MODEL_PATH" not in source or "resolve_launch_path(" not in source:
+        fail("Director runtime must resolve its launch path from the inventory path via resolve_launch_path")
     print("[PASS] Director runtime source")
 
 
