@@ -1,0 +1,164 @@
+"""Stage the Director checkpoint from the slow FUSE-backed Kaggle input to local scratch disk.
+
+vLLM's ``lazy`` loader mmaps the shards; on GCSFUSE that is many small random reads (~12 s per layer).
+One sequential multi-threaded copy to local disk is far faster and runs during bootstrap, hidden behind the
+installs. Standard library only. The staged dir keeps the source basename so the served model name is unchanged.
+A staged copy is trusted only if the completion marker exists and every recorded file size matches.
+The stage root must never be under /kaggle/working (limited quota).
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import shutil
+import threading
+import time
+from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
+
+MARKER_NAME = ".h3_stage_complete.json"
+_CHUNK_BYTES = 16 * 1024 * 1024
+_DEFAULT_THREADS = 8
+_FORBIDDEN_ROOT = Path("/kaggle/working")
+
+
+def _bool_env(name: str, default: bool) -> bool:
+    raw = os.getenv(name, "").strip().lower()
+    if not raw:
+        return default
+    if raw in {"1", "true", "yes", "on"}:
+        return True
+    if raw in {"0", "false", "no", "off"}:
+        return False
+    raise RuntimeError(f"{name} must be a boolean value; got {raw!r}.")
+
+
+def staging_settings(runtime: dict) -> tuple[bool, Path, int]:
+    cfg = dict((runtime.get("director", {}) or {}).get("local_stage", {}) or {})
+    enabled = _bool_env("H3_DIRECTOR_STAGE_LOCAL", bool(cfg.get("enabled", False)))
+    root = Path(os.getenv("H3_DIRECTOR_STAGE_ROOT", "").strip() or str(cfg.get("root", "") or "/tmp/h3_staged_models")).expanduser()
+    threads = int(cfg.get("threads", _DEFAULT_THREADS) or _DEFAULT_THREADS)
+    return enabled, root, max(1, min(threads, 32))
+
+
+def staged_path_for(source: Path, stage_root: Path) -> Path:
+    return Path(stage_root) / Path(source).name
+
+
+def staged_copy_is_valid(staged: Path) -> bool:
+    try:
+        files = json.loads((staged / MARKER_NAME).read_text(encoding="utf-8"))["files"]
+        if not isinstance(files, dict) or not files:
+            return False
+        return all((staged / rel).is_file() and (staged / rel).stat().st_size == int(size) for rel, size in files.items())
+    except (OSError, ValueError, KeyError, TypeError):
+        return False
+
+
+def resolve_launch_path(source: Path, stage_root: Path | None) -> tuple[Path, str]:
+    """Return (directory vLLM should load, 'staged'|'source')."""
+    if stage_root is not None:
+        staged = staged_path_for(source, stage_root)
+        if staged_copy_is_valid(staged):
+            return staged, "staged"
+    return Path(source), "source"
+
+
+def _copy_range(src: Path, dst_fd: int, offset: int, length: int, counter: list[int], lock: threading.Lock) -> None:
+    with open(src, "rb", buffering=0) as handle:
+        done = 0
+        while done < length:
+            chunk = os.pread(handle.fileno(), min(_CHUNK_BYTES, length - done), offset + done)
+            if not chunk:
+                raise OSError(f"Short read from {src} at offset {offset + done}")
+            written = 0
+            while written < len(chunk):
+                written += os.pwrite(dst_fd, chunk[written:], offset + done + written)
+            done += len(chunk)
+            with lock:
+                counter[0] += len(chunk)
+
+
+def stage_checkpoint(source: Path, stage_root: Path, threads: int = _DEFAULT_THREADS, log=print) -> Path:
+    source = Path(source).resolve()
+    if not source.is_dir():
+        raise FileNotFoundError(f"Checkpoint directory does not exist: {source}")
+    stage_root = Path(stage_root).expanduser().resolve()
+    if stage_root == _FORBIDDEN_ROOT or _FORBIDDEN_ROOT in stage_root.parents:
+        raise ValueError(f"Refusing to stage under {_FORBIDDEN_ROOT} (limited quota): {stage_root}")
+    final = staged_path_for(source, stage_root)
+    if staged_copy_is_valid(final):
+        log(f"[STAGE] reusing complete local copy: {final}")
+        return final
+    files = sorted(p for p in source.rglob("*") if p.is_file())
+    if not any(p.suffix == ".safetensors" for p in files):
+        raise FileNotFoundError(f"No .safetensors shards found in {source}")
+    sizes = {p.relative_to(source).as_posix(): p.stat().st_size for p in files}
+    total = sum(sizes.values())
+    stage_root.mkdir(parents=True, exist_ok=True)
+    free = shutil.disk_usage(stage_root).free
+    if free < total + 2 * 1024**3:
+        raise OSError(f"Not enough free disk to stage: need {total / 1024**3:.1f} GiB, free {free / 1024**3:.1f} GiB")
+
+    part = final.with_name(final.name + ".part")
+    if part.exists():
+        shutil.rmtree(part, ignore_errors=True)
+    part.mkdir(parents=True)
+    started = time.perf_counter()
+    counter, lock, jobs, fds = [0], threading.Lock(), [], []
+    try:
+        for path in files:
+            dst = part / path.relative_to(source)
+            dst.parent.mkdir(parents=True, exist_ok=True)
+            size = path.stat().st_size
+            fd = os.open(dst, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o644)
+            fds.append(fd)
+            if size:
+                os.ftruncate(fd, size)
+            span = max(_CHUNK_BYTES * 4, -(-size // max(1, threads)))
+            for offset in range(0, size, span):
+                jobs.append((path, fd, offset, min(span, size - offset)))
+        stop = threading.Event()
+
+        def report() -> None:
+            while not stop.wait(30):
+                with lock:
+                    done = counter[0]
+                log(f"[STAGE] {done / 1024**3:.1f}/{total / 1024**3:.1f} GiB at {done / max(time.perf_counter() - started, 1e-6) / 1024**2:.0f} MiB/s")
+
+        threading.Thread(target=report, daemon=True).start()
+        try:
+            with ThreadPoolExecutor(max_workers=threads, thread_name_prefix="h3-stage") as pool:
+                for future in [pool.submit(_copy_range, p, fd, off, ln, counter, lock) for p, fd, off, ln in jobs]:
+                    future.result()
+        finally:
+            stop.set()
+    except BaseException:
+        shutil.rmtree(part, ignore_errors=True)
+        raise
+    finally:
+        for fd in fds:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+    for rel, size in sizes.items():
+        if (part / rel).stat().st_size != size:
+            shutil.rmtree(part, ignore_errors=True)
+            raise OSError(f"Staged file size mismatch: {rel}")
+    (part / MARKER_NAME).write_text(json.dumps({"source": str(source), "files": sizes}), encoding="utf-8")
+    if final.exists():
+        shutil.rmtree(final, ignore_errors=True)
+    os.replace(part, final)
+    log(f"[STAGE] checkpoint staged locally in {time.perf_counter() - started:.0f}s ({total / 1024**3:.1f} GiB): {final}")
+    return final
+
+
+def stage_checkpoint_safe(source: Path, stage_root: Path, threads: int = _DEFAULT_THREADS, log=print) -> Path | None:
+    """Never raises: on failure logs and returns None so Qwen loads from the source."""
+    try:
+        return stage_checkpoint(source, stage_root, threads, log)
+    except Exception as exc:
+        log(f"[STAGE] staging failed ({type(exc).__name__}: {exc}); Qwen will load from the source checkpoint.")
+        return None

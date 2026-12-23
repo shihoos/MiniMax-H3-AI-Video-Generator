@@ -357,6 +357,16 @@ if DIRECTOR_VLLM_SAFETENSORS_LOAD_STRATEGY not in {"eager", "lazy", "prefetch", 
         "Director safetensors_load_strategy must be one of eager/lazy/prefetch/torchao; "
         f"got {DIRECTOR_VLLM_SAFETENSORS_LOAD_STRATEGY!r}."
     )
+_local_stage = dict(RUNTIME["director"].get("local_stage", {}) or {})
+_stage_env = os.getenv("H3_DIRECTOR_STAGE_LOCAL", "").strip().lower()
+if _stage_env and _stage_env not in {"0", "1", "false", "true", "no", "yes", "off", "on"}:
+    raise RuntimeError("H3_DIRECTOR_STAGE_LOCAL must be a boolean value.")
+DIRECTOR_STAGE_LOCAL = (
+    _stage_env in {"1", "true", "yes", "on"} if _stage_env else bool(_local_stage.get("enabled", False))
+)
+DIRECTOR_STAGE_ROOT = Path(
+    os.getenv("H3_DIRECTOR_STAGE_ROOT", "").strip() or str(_local_stage.get("root", "") or "/tmp/h3_staged_models")
+).expanduser()
 # enforce_eager skips torch.compile, CUDA-graph capture and vLLM's Triton JIT warmup: ~2 minutes shorter
 # Director start, at the cost of slower token generation. Environment override: H3_DIRECTOR_VLLM_ENFORCE_EAGER.
 _enforce_eager_env = os.getenv("H3_DIRECTOR_VLLM_ENFORCE_EAGER", "").strip().lower()

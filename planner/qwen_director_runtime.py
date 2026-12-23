@@ -19,9 +19,13 @@ from urllib.parse import urlsplit, urlunsplit
 
 import requests
 
+from planner.model_staging import resolve_launch_path
+
 from planner.config import (
     DIRECTOR_MAX_TOKENS,
     DIRECTOR_MODEL_PATH,
+    DIRECTOR_STAGE_LOCAL,
+    DIRECTOR_STAGE_ROOT,
     KAGGLE_INPUT_ROOT,
     DIRECTOR_TEMPERATURE,
     DIRECTOR_TOP_P,
@@ -1048,7 +1052,7 @@ class QwenDirectorRuntimeMixin:
         cached = getattr(self, "_artifact_fingerprint_cache", None)
         if cached:
             return str(cached)
-        root = Path(self._model_path).resolve()
+        root = Path(getattr(self, "_source_model_path", None) or self._model_path).resolve()
         identity_names = (
             "config.json",
             "model.safetensors.index.json",
@@ -1596,15 +1600,24 @@ class QwenDirectorRuntimeMixin:
                     f"{vllm_python}. Run kaggle/bootstrap.py first."
                 )
 
-            # Model inventory is authoritative: read the immutable Kaggle dataset
-            # directly. Never copy the 9+ GiB checkpoint into /tmp or another path.
-            self._model_path = Path(DIRECTOR_MODEL_PATH).expanduser().resolve()
-            if not self._model_path.is_dir():
+            # The inventory path stays authoritative for identity (served name, cache fingerprint).
+            # Bootstrap stages a verified local copy so vLLM avoids slow FUSE random reads.
+            self._source_model_path = Path(DIRECTOR_MODEL_PATH).expanduser().resolve()
+            if not self._source_model_path.is_dir():
                 session.close()
                 raise FileNotFoundError(
-                    f"Configured Qwen checkpoint does not exist: {self._model_path}"
+                    f"Configured Qwen checkpoint does not exist: {self._source_model_path}"
                 )
-            print(f"[QWEN] checkpoint_source={self._model_path} staging=disabled", flush=True)
+            self._model_path, _origin = resolve_launch_path(
+                self._source_model_path, DIRECTOR_STAGE_ROOT if DIRECTOR_STAGE_LOCAL else None
+            )
+            if DIRECTOR_STAGE_LOCAL and _origin == "source":
+                print(
+                    "[QWEN] WARNING: no complete local checkpoint copy; loading from the input path "
+                    "(slow on FUSE, expect 10+ min). Re-run bootstrap to stage it.",
+                    flush=True,
+                )
+            print(f"[QWEN] checkpoint_source={self._model_path} origin={_origin}", flush=True)
 
             max_batched_tokens = os.getenv("H3_DIRECTOR_VLLM_MAX_NUM_BATCHED_TOKENS", "10240").strip()
 
