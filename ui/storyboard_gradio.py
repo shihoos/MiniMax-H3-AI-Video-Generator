@@ -32,15 +32,46 @@ from pipeline.runtime_diagnostics import RuntimeDiagnostics
 from pipeline.production_checkpoint import ProductionCheckpoint
 from pipeline.retake_manager import RetakeManager
 from ui.shot_view_model import shot_choices, render_shot_card
+from ui.storyboard_cards import CARDS_CSS, character_cards, scene_cards, shot_detail_list
+from ui.studio_panels import (
+    STUDIO_CSS,
+    gpu_snapshot,
+    production_snapshot,
+    render_dock,
+    render_header,
+    estimate_duration,
+    record_duration,
+    render_shot_field,
+)
+from planner.model_staging import background_stage_status, start_background_stage
 from planner.config import (
     GROQ_MODE,
     IMPORTED_JSON_MODE,
+    DIRECTOR_MODEL_PATH,
+    DIRECTOR_STAGE_LOCAL,
+    DIRECTOR_STAGE_ROOT,
+    DIRECTOR_STAGE_THREADS,
     LOCAL_QWEN_MODE,
     RUNTIME,
+    director_enabled,
     STORYBOARD_HOST,
     STORYBOARD_PORT,
     storyboard_share_enabled,
 )
+
+
+TIMINGS_PATH = ROOT / "data" / "production" / "conversion_timings.json"
+
+
+def _maybe_start_qwen_staging(mode_value: str) -> None:
+    """Copy the Qwen checkpoint to local scratch in the background once Local Qwen is in use."""
+    if mode_value != LOCAL_QWEN_MODE or not DIRECTOR_STAGE_LOCAL or not director_enabled():
+        return
+    try:
+        if Path(DIRECTOR_MODEL_PATH).is_dir():
+            start_background_stage(DIRECTOR_MODEL_PATH, DIRECTOR_STAGE_ROOT, DIRECTOR_STAGE_THREADS)
+    except Exception as exc:
+        print(f"[STAGE] could not start background staging: {exc}", flush=True)
 
 
 SESSIONS_ROOT = (
@@ -412,96 +443,11 @@ class ProductionController:
             )
         )
 
-        character_text = "\n\n".join(
-            (
-                f"### {character.get('name', '')}\n"
-                f"**Role:** {character.get('role', '')}\n\n"
-                f"{character.get('description', '')}\n\n"
-                f"**Personality:** "
-                f"{character.get('personality', '')}\n\n"
-                f"**Appearance:** "
-                f"{json.dumps(character.get('appearance', {}), ensure_ascii=False)}\n\n"
-                f"**Continuity:** "
-                f"{', '.join(character.get('continuity_rules', []) or [])}"
-            )
-            for character
-            in characters
+        character_text = character_cards([c for c in characters if isinstance(c, dict)])
+        scene_text = scene_cards(
+            [c for c in scenes if isinstance(c, dict)], [c for c in shots if isinstance(c, dict)]
         )
-
-        if not character_text:
-
-            character_text = (
-                "No named characters are required "
-                "for this story."
-            )
-
-        scene_text = "\n\n".join(
-            (
-                f"### {scene.get('scene_id', '')} — "
-                f"{scene.get('title', '') or scene.get('location', '')}\n\n"
-                f"{scene.get('description', '')}\n\n"
-                f"**Location:** {scene.get('location', '')}\n"
-                f"**Time:** {scene.get('time_of_day', '')}\n"
-                f"**Weather:** {scene.get('weather', '')}\n"
-                f"**Atmosphere:** {scene.get('atmosphere', '')}\n"
-                f"**Mood:** {scene.get('mood', '')}\n"
-                f"**Lighting:** {scene.get('lighting', '')}\n"
-                f"**Color Temperature:** "
-                f"{scene.get('color_temperature', '')}\n"
-                f"**Environment Details:** "
-                f"{', '.join(scene.get('environment_details', []) or [])}\n"
-                f"**Key Props:** "
-                f"{', '.join(scene.get('key_props', []) or [])}\n"
-                f"**Characters:** "
-                f"{', '.join(scene.get('characters', []) or [])}\n\n"
-                f"**Continuity:** "
-                f"{scene.get('continuity_notes', '')}"
-            )
-            for scene
-            in scenes
-        )
-
-        shot_text = "\n\n".join(
-            (
-                f"### {shot.get('shot_id', '')}\n"
-                f"**Scene:** {shot.get('scene_id', '')}\n"
-                f"**Duration:** "
-                f"{shot.get('duration_seconds', '')} sec\n"
-                f"**Characters:** "
-                f"{', '.join(shot.get('characters', []) or [])}\n"
-                f"**Camera:** "
-                f"{shot.get('camera_shot', '')}\n"
-                f"**Movement:** "
-                f"{shot.get('camera_movement', '')}\n"
-                f"**Lens / DOF:** "
-                f"{shot.get('lens_and_depth_of_field', '')}\n"
-                f"**Composition:** "
-                f"{shot.get('composition_notes', '')}\n"
-                f"**Lighting:** "
-                f"{shot.get('lighting', '')}\n"
-                f"**Color Temperature:** "
-                f"{shot.get('color_temperature', '')}\n"
-                f"**Mood:** "
-                f"{shot.get('mood', '')}\n"
-                f"**Action:** "
-                f"{shot.get('action', '')}\n\n"
-                f"**Visual Direction:** "
-                f"{shot.get('detailed_description', '') or shot.get('visual_prompt', '')}\n\n"
-                f"**Soundscape:** "
-                f"{shot.get('overall_soundscape', '')}\n"
-                f"**Music:** "
-                f"{shot.get('non_diegetic_music', '')}\n"
-                f"**Dialogue:** "
-                f"{shot.get('speech_text', '')}\n"
-                f"**Continuity:** "
-                f"{shot.get('continuity_notes', '')}\n"
-                f"**Continuity Mode:** {shot.get('continuity_mode', 'chained')}\n"
-                f"**QA:** {json.dumps(shot.get('quality_gate', {}) or {}, ensure_ascii=False)}\n"
-                f"**Retake Recommended:** {bool(shot.get('retake_recommended', False))}"
-            )
-            for shot
-            in shots
-        )
+        shot_text = shot_detail_list([c for c in shots if isinstance(c, dict)])
 
         visual_language = (
             plan.get(
@@ -1637,7 +1583,21 @@ def build_app(
         minutes, seconds = divmod(remainder, 60)
         return f"{hours:02d}:{minutes:02d}:{seconds:02d}" if hours else f"{minutes:02d}:{seconds:02d}"
 
-    def _progress_panel_html(message: str, started_at: float, state: str = "running") -> str:
+    def _estimate_markup(started_at: float, state: str, estimate: tuple[float, int] | None) -> str:
+        """Honest estimate: median of this machine's previous conversions, or a note that none exist yet."""
+        if state != "running":
+            return ""
+        if not estimate:
+            return "<span>NO ESTIMATE YET · FIRST RUN</span>"
+        typical, runs = estimate
+        left = typical - (time.monotonic() - started_at)
+        minutes, seconds = divmod(int(max(left, 0)), 60)
+        basis = f"median of last {runs} run{'s' if runs != 1 else ''}"
+        if left > 0:
+            return f"<span>EST. ~{minutes}:{seconds:02d} LEFT · {basis}</span>"
+        return f"<span>TAKING LONGER THAN USUAL · {basis}</span>"
+
+    def _progress_panel_html(message: str, started_at: float, state: str = "running", estimate: tuple[float, int] | None = None) -> str:
         """Render a truthful stage indicator; no synthetic model percentage is shown."""
         raw = str(message or "Preparing production operation")
         stage, separator, detail = raw.partition(" · ")
@@ -1658,7 +1618,7 @@ def build_app(
             f'<div class="h3-progress-stage">{html.escape(stage)}</div>'
             f'<div class="h3-progress-detail">{html.escape(detail)}</div>'
             '</div>'
-            f'<div class="h3-progress-elapsed"><span>ELAPSED</span><strong>{_elapsed_label(started_at)}</strong></div>'
+            f'<div class="h3-progress-elapsed"><span>ELAPSED</span><strong>{_elapsed_label(started_at)}</strong>{_estimate_markup(started_at, state, estimate)}</div>'
             '</section>'
         )
 
@@ -1677,6 +1637,9 @@ def build_app(
         progress_state = {"message": "Preparing production plan"}
         done = threading.Event()
         started_at = time.monotonic()
+        estimate = estimate_duration(TIMINGS_PATH, f"conversion:{mode_value}")
+        if mode_value == LOCAL_QWEN_MODE:
+            _maybe_start_qwen_staging(mode_value)
 
         def progress_callback(message: str):
             progress_state["message"] = str(message or "Preparing production plan")
@@ -1709,7 +1672,7 @@ def build_app(
         yield (
             progress_frame(), "", "", "", "", None, "",
             dropdown_update(preserve_value=None), {},
-            _progress_panel_html(progress_state["message"], started_at, "running"),
+            _progress_panel_html(progress_state["message"], started_at, "running", estimate),
             busy_button, gr.update(value="Processing…", interactive=False), busy_groq,
         )
 
@@ -1717,7 +1680,7 @@ def build_app(
             yield (
                 progress_frame(), "", "", "", "", None, "",
                 dropdown_update(preserve_value=None), {},
-                _progress_panel_html(progress_state["message"], started_at, "running"),
+                _progress_panel_html(progress_state["message"], started_at, "running", estimate),
                 busy_button, gr.update(value="Processing…", interactive=False), busy_groq,
             )
 
@@ -1739,6 +1702,8 @@ def build_app(
         headline = str(result[0] or "")
         failed = any(token in headline.upper() for token in ("FAILED", "### ERROR", "### BUSY"))
         final_state = "error" if failed else "complete"
+        if not failed:
+            record_duration(TIMINGS_PATH, f"conversion:{mode_value}", time.monotonic() - started_at)
         final_message = "Storyboard conversion finished" if not failed else "Storyboard conversion stopped; review the error details"
         yield tuple(result + [
             _progress_panel_html(final_message, started_at, final_state),
@@ -1888,34 +1853,6 @@ def build_app(
     .gradio-container .wrap { min-width: 0; }
 
     .h3-shell { width: min(100%, 1520px); margin: 0 auto; padding: 18px 24px 64px; gap: 20px !important; }
-    .h3-hero {
-      position: relative; isolation: isolate; overflow: hidden; display: flex; align-items: center;
-      min-height: 184px; padding: 30px 36px; border-radius: 24px;
-      border: 1px solid rgba(230,188,115,.22);
-      background: linear-gradient(112deg, rgba(18,20,27,.98), rgba(16,22,31,.97) 56%, rgba(30,25,34,.92));
-      box-shadow: 0 26px 70px rgba(0,0,0,.48), inset 0 1px rgba(255,255,255,.09);
-      transform-style: preserve-3d;
-    }
-    .h3-hero:before {
-      content: ""; position: absolute; z-index: -1; width: 360px; height: 360px; right: 5%; top: -185px;
-      border-radius: 50%; border: 1px solid rgba(230,188,115,.32);
-      box-shadow: 0 0 0 22px rgba(230,188,115,.035), 0 0 0 50px rgba(147,197,253,.035),
-        0 0 0 86px rgba(255,255,255,.018), 0 0 100px rgba(230,188,115,.13), inset 0 0 55px rgba(147,197,253,.08);
-      transform: perspective(700px) rotateX(62deg) rotateZ(-16deg); pointer-events: none;
-    }
-    .h3-hero:after {
-      content: ""; position: absolute; z-index: -1; width: 118px; height: 118px; right: calc(5% + 120px); top: 5px;
-      border-radius: 50%; background: radial-gradient(circle at 35% 30%, #fff1ca 0, #e6bc73 20%, #8f6d3d 47%, #1d2633 72%);
-      box-shadow: 0 0 40px rgba(230,188,115,.22), inset -12px -16px 24px rgba(0,0,0,.55), inset 5px 5px 12px rgba(255,255,255,.32);
-      transform: translateZ(35px); pointer-events: none;
-    }
-    .h3-hero-copy { position: relative; z-index: 1; max-width: 900px; }
-    .h3-kicker { color: var(--h3-cyan); font-size: 10px; font-weight: 800; letter-spacing: .23em; margin-bottom: 12px; }
-    .h3-title { color: #f8f9fb; font-size: clamp(30px, 4vw, 45px); line-height: 1.04; letter-spacing: -.045em; font-weight: 800; margin: 0 0 11px; }
-    .h3-subtitle { color: #aeb8c7; font-size: 14px; line-height: 1.65; max-width: 760px; }
-    .h3-hero-pills { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 17px; }
-    .h3-hero-pills span { color: #e6e9ef; font-size: 10px; font-weight: 700; letter-spacing: .08em; padding: 7px 10px; border: 1px solid rgba(230,188,115,.17); border-radius: 999px; background: rgba(7,9,13,.55); }
-
     .h3-tabs { gap: 18px !important; }
     .h3-tabs .tab-nav { display: flex; flex-wrap: wrap; gap: 8px; border-bottom: 1px solid var(--h3-border) !important; padding: 0 2px 10px; }
     .h3-tabs .tab-nav button {
@@ -2043,16 +1980,9 @@ def build_app(
     .h3-render-track { height: 7px; overflow: hidden; border-radius: 999px; background: rgba(255,255,255,.075); }
     .h3-render-fill { height: 100%; border-radius: inherit; background: linear-gradient(90deg, #c99a54, #f2d49a); transition: width .4s ease; }
     .h3-render-monitor-foot { display: flex; flex-wrap: wrap; justify-content: space-between; gap: 8px; margin-top: 10px; color: #8793a3; font-size: 10px; }
-    .h3-hero { min-height: 172px; border-radius: 22px; }
-    .h3-hero:after { width: 104px; height: 104px; right: calc(5% + 128px); top: 16px; }
-    .h3-title { max-width: 780px; }
-    .h3-hero-pills span { backdrop-filter: blur(8px); }
 
     @media (max-width: 900px) {
       .h3-shell { padding: 12px 12px 38px; }
-      .h3-hero { padding: 24px 20px; min-height: 160px; }
-      .h3-hero:before { right: -150px; opacity: .6; }
-      .h3-hero:after { right: 12px; opacity: .3; }
       .h3-mode-picker .wrap { grid-template-columns: 1fr !important; }
       .h3-story-editor textarea { min-height: 300px !important; }
       .h3-shot-grid { grid-template-columns: 1fr; }
@@ -2068,6 +1998,8 @@ def build_app(
       .h3-card, .h3-result-card, .h3-shell button { transition: none !important; }
     }
     """
+
+    css += STUDIO_CSS + CARDS_CSS
 
     initial_mode = initial_mode if initial_mode in {LOCAL_QWEN_MODE, GROQ_MODE, IMPORTED_JSON_MODE} else LOCAL_QWEN_MODE
     initial_is_groq = initial_mode == GROQ_MODE
@@ -2115,16 +2047,12 @@ def build_app(
         demo.h3_launch_options = {"theme": theme, "css": css}
 
         with gr.Column(elem_classes=["h3-shell"]):
-            gr.HTML(
-                "<header class='h3-hero'>"
-                "<div class='h3-hero-copy'>"
-                "<div class='h3-kicker'>MINIMAX H3 · SPATIAL FILM STUDIO</div>"
-                "<h1 class='h3-title'>Direct your story into film.</h1>"
-                "<div class='h3-subtitle'>One production pipeline from narrative to validated storyboard, editable timeline and final MiniMax H3 render. "
-                "Groq writes the draft, local Qwen directs it, and canonical JSON can enter directly.</div>"
-                "<div class='h3-hero-pills'><span>01 · STORY</span><span>02 · STORYBOARD</span><span>03 · TIMELINE</span><span>04 · RENDER</span></div>"
-                "</div></header>"
+            gr.HTML(render_header())
+            dock_html = gr.HTML(
+                render_dock(production_snapshot("", controller._load_plan, ProductionCheckpoint(ROOT).load), []),
+                elem_classes=["h3-dock-wrap"],
             )
+            dock_timer = gr.Timer(value=3.0, active=True)
 
             with gr.Tabs(elem_classes=["h3-tabs"]):
                 with gr.Tab("01 · Story", id="story"):
@@ -2236,6 +2164,7 @@ def build_app(
                         inputs=[story], outputs=[story_word_count], show_progress="hidden",
                     )
 
+                    mode.change(fn=_maybe_start_qwen_staging, inputs=[mode], outputs=None, show_progress="hidden", api_visibility="private", queue=False)
                     mode.change(
                         fn=_mode_visibility_ui,
                         inputs=[mode],
@@ -2314,17 +2243,14 @@ def build_app(
                     gr.Markdown("02 / STORYBOARD & DIRECTION", elem_classes=["h3-section-kicker"])
                     gr.Markdown("Review the film before rendering.", elem_classes=["h3-section-title"])
                     gr.Markdown("Inspect the character roster, scene progression and shot-level direction. All edits remain attached to the current production plan.", elem_classes=["h3-section-copy"])
-                    with gr.Row(elem_classes=["h3-result-grid"]):
-                        with gr.Column(scale=1, elem_classes=["h3-result-card"]):
-                            gr.Markdown("CHARACTER ROSTER", elem_classes=["h3-card-heading"])
-                            with gr.Accordion("Characters", open=True, elem_classes=["h3-accordion"]):
-                                characters = gr.Markdown()
-                        with gr.Column(scale=1, elem_classes=["h3-result-card"]):
-                            gr.Markdown("SCENE BREAKDOWN", elem_classes=["h3-card-heading"])
-                            with gr.Accordion("Scenes", open=True, elem_classes=["h3-accordion"]):
-                                scenes = gr.Markdown()
-                    with gr.Accordion("Shots & complete production plan", open=False, elem_classes=["h3-accordion"]):
-                        shots = gr.Markdown()
+                    with gr.Column(elem_classes=["h3-result-card"]):
+                        gr.Markdown("CHARACTER ROSTER", elem_classes=["h3-card-heading"])
+                        characters = gr.HTML()
+                    with gr.Column(elem_classes=["h3-result-card"]):
+                        gr.Markdown("SCENES & SHOTS · THE FILM AT A GLANCE", elem_classes=["h3-card-heading"])
+                        scenes = gr.HTML()
+                    with gr.Accordion("Full shot direction (every field)", open=False, elem_classes=["h3-accordion"]):
+                        shots = gr.HTML()
                     with gr.Accordion("Provider diagnostics", open=False, elem_classes=["h3-accordion"]):
                         provider_metrics_panel = gr.JSON(label="Run metrics and actionable findings")
 
@@ -2402,6 +2328,9 @@ def build_app(
                         retake_reason = gr.Textbox(label="Why should this range be retaken?", lines=3, elem_classes=["h3-field"])
                         request_retake = gr.Button("Create retake request", variant="secondary", elem_classes=["h3-secondary"])
                         retake_status = gr.Markdown()
+                    with gr.Column(elem_classes=["h3-card"]):
+                        gr.Markdown("SHOT FIELD · LIVE FROM THE PRODUCTION CHECKPOINT", elem_classes=["h3-card-heading"])
+                        shot_field = gr.HTML(render_shot_field(production_snapshot("", controller._load_plan, ProductionCheckpoint(ROOT).load)))
                     gr.Markdown("FINAL APPROVAL", elem_classes=["h3-section-kicker"])
                     with gr.Row(elem_classes=["h3-final-action", "h3-actions"]):
                         approve = gr.Button("Approve & Generate Video · Final H3 Render", variant="primary", scale=3, elem_classes=["h3-primary"])
@@ -2536,6 +2465,37 @@ def build_app(
                 outputs=[result_status, final_video, session_plan_path, job_monitor, job_status_timer],
                 show_progress="hidden", api_visibility="private",
             )
+            def _studio_panels_ui(plan_path_value: str):
+                snap = production_snapshot(plan_path_value, controller._load_plan, ProductionCheckpoint(ROOT).load)
+                return render_dock(snap, gpu_snapshot(), background_stage_status()), render_shot_field(snap)
+
+            dock_timer.tick(
+                fn=_studio_panels_ui, inputs=[session_plan_path], outputs=[dock_html, shot_field],
+                show_progress="hidden", api_visibility="private", queue=False,
+            )
+            session_plan_path.change(
+                fn=_studio_panels_ui, inputs=[session_plan_path], outputs=[dock_html, shot_field],
+                show_progress="hidden", api_visibility="private", queue=False,
+            )
+
+            def _restore_active_job_ui():
+                """After a browser reload, re-attach the newest storyboard whose render job is still active."""
+                try:
+                    for _label, path in controller._saved_drafts()[:12]:
+                        try:
+                            state = str(json.loads(Path(path).read_text(encoding="utf-8")).get("job_status", "") or "").strip().lower()
+                        except (OSError, ValueError):
+                            continue
+                        if state in {"queued", "running"}:
+                            return str(path), gr.update(active=True)
+                except Exception:
+                    pass
+                return gr.update(), gr.update()
+
+            demo.load(
+                fn=_restore_active_job_ui, inputs=None, outputs=[session_plan_path, job_status_timer],
+                show_progress="hidden", api_visibility="private", queue=False,
+            )
             refresh_live_preview.click(fn=controller.latest_live_preview, inputs=[session_plan_path], outputs=[live_preview, live_preview_status])
             live_preview_timer.tick(fn=controller.latest_live_preview, inputs=[session_plan_path], outputs=[live_preview, live_preview_status])
             load_timeline.click(fn=controller.timeline_table, inputs=[session_plan_path], outputs=[timeline_table, timeline_status])
@@ -2588,6 +2548,7 @@ def serve_storyboard_gradio(
         ProductionController()
     )
 
+    _maybe_start_qwen_staging(initial_mode)
     demo = build_app(
         controller=controller,
         initial_story=initial_story,
