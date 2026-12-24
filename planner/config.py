@@ -309,10 +309,20 @@ def _required_model_path_config(key: str) -> Path:
     if not value:
         raise RuntimeError(f"model_paths.yaml runtime_paths.{key} is required.")
     path = Path(value).expanduser()
-    if key == "director_vllm_env_dir":
+    if key in {
+        "director_vllm_env_dir",
+        "director_vllm_lease_path",
+        "director_vllm_startup_lock_path",
+    }:
         if not path.is_absolute():
             raise RuntimeError(f"model_paths.yaml runtime_paths.{key} must be absolute.")
-        return path.resolve()
+        resolved = path.resolve()
+        if key != "director_vllm_env_dir" and resolved.is_relative_to(PROJECT_ROOT.resolve()):
+            raise RuntimeError(
+                f"model_paths.yaml runtime_paths.{key} must be shared outside the repository "
+                "so sibling checkouts use the same Qwen process lease/lock."
+            )
+        return resolved
     if path.is_absolute():
         raise RuntimeError(f"model_paths.yaml runtime_paths.{key} must be repository-relative.")
     resolved = (PROJECT_ROOT / path).resolve()
@@ -324,6 +334,7 @@ def _required_model_path_config(key: str) -> Path:
 DIRECTOR_VLLM_CACHE_ROOT = _required_model_path_config("director_vllm_cache_root")
 DIRECTOR_VLLM_LOG_PATH = _required_model_path_config("director_vllm_log_path")
 DIRECTOR_VLLM_LEASE_PATH = _required_model_path_config("director_vllm_lease_path")
+DIRECTOR_VLLM_STARTUP_LOCK_PATH = _required_model_path_config("director_vllm_startup_lock_path")
 
 if DIRECTOR_STORY_SCENES != 12 or DIRECTOR_SHOTS_PER_SCENE != 3:
     raise RuntimeError("Production topology must remain exactly 12 scenes x 3 shots.")

@@ -51,6 +51,7 @@ from planner.config import (
     DIRECTOR_VLLM_CACHE_ROOT,
     DIRECTOR_VLLM_LOG_PATH,
     DIRECTOR_VLLM_LEASE_PATH,
+    DIRECTOR_VLLM_STARTUP_LOCK_PATH,
     director_enabled,
 )
 
@@ -247,9 +248,15 @@ _LAST_QWEN_MODEL_IDENTITY: dict[str, str] = {}
 
 
 @contextmanager
-def _h3_vllm_startup_lock(project_root: Path | str):
-    """Serialize vLLM startup/reuse across notebook prewarm and Gradio processes."""
-    lock_path = Path(project_root).resolve() / ".qwen_vllm_startup.lock"
+def _h3_vllm_startup_lock(project_root: Path | str | None = None):
+    """Serialize Qwen startup/reuse across every checkout in this Kaggle session.
+
+    ``project_root`` is intentionally not used: process ownership and startup
+    serialization are session-wide, not properties of a particular git clone.
+    The absolute lock path is configured in model_paths.yaml.
+    """
+    del project_root
+    lock_path = Path(DIRECTOR_VLLM_STARTUP_LOCK_PATH).expanduser().resolve()
     lock_path.parent.mkdir(parents=True, exist_ok=True)
     with lock_path.open("a+") as handle:
         try:
@@ -265,9 +272,6 @@ def _h3_vllm_startup_lock(project_root: Path | str):
                 fcntl.flock(handle.fileno(), fcntl.LOCK_UN)
             except ImportError:  # pragma: no cover
                 pass
-
-
-@contextmanager
 
 
 def _h3_pid_alive(pid: int) -> bool:
@@ -332,23 +336,26 @@ def _h3_lease_path() -> Path:
     return Path(DIRECTOR_VLLM_LEASE_PATH).expanduser().resolve()
 
 
-def _h3_read_managed_vllm_lease() -> dict | None:
-    """Read and verify a lease written only after this application spawns vLLM."""
-    path = _h3_lease_path()
+def _h3_validate_vllm_lease_file(path: Path) -> dict | None:
+    """Validate one lease against the live Linux process, independently of checkout."""
     try:
         lease = json.loads(path.read_text(encoding="utf-8"))
+        if int(lease.get("version", 0)) != 1 or not str(lease.get("owner_id", "")):
+            return None
         pid = int(lease["pid"])
         pgid = int(lease["pgid"])
         start_ticks = int(lease["pid_start_ticks"])
         expected_model = str(lease["model_name"])
         expected_port = int(lease["port"])
+        if pid <= 1 or not expected_model or expected_port <= 0:
+            return None
         current_start_ticks = _h3_proc_start_ticks(pid)
         if current_start_ticks is None or current_start_ticks != start_ticks:
             return None
         if not _h3_pid_alive(pid):
             return None
-        # Popen(start_new_session=True) gives the server a unique session and
-        # process group whose leader PID equals the PID. Never kill arbitrary groups.
+        # start_new_session=True gives our vLLM child a unique session/process group.
+        # The recorded project_root is informational and must never gate ownership.
         if pgid != pid or os.getpgid(pid) != pgid:
             return None
         cmd_args = Path(f"/proc/{pid}/cmdline").read_bytes().decode("utf-8", "replace").split("\0")
@@ -366,6 +373,80 @@ def _h3_read_managed_vllm_lease() -> dict | None:
         return lease
     except (OSError, ValueError, KeyError, TypeError, ProcessLookupError):
         return None
+
+
+def _h3_legacy_lease_paths(primary: Path) -> list[Path]:
+    """Find pre-session-wide leases left by older checkouts, without naming a clone."""
+    candidates: list[Path] = []
+    shared_root = primary.parent
+    try:
+        children = sorted(shared_root.iterdir(), key=lambda item: item.name)
+    except OSError:
+        return candidates
+    for child in children:
+        if child == primary or child.is_symlink() or not child.is_dir():
+            continue
+        candidate = child / primary.name
+        if candidate.is_file():
+            candidates.append(candidate)
+    return candidates
+
+
+def _h3_promote_legacy_lease(source: Path, target: Path, lease: dict) -> None:
+    """Atomically migrate a verified legacy lease to the session-wide path."""
+    target.parent.mkdir(parents=True, exist_ok=True)
+    current = _h3_validate_vllm_lease_file(target)
+    if current is not None:
+        if current.get("owner_id") != lease.get("owner_id"):
+            raise RuntimeError(
+                "A different valid Qwen ownership lease already exists at the shared path; "
+                "refusing to replace it."
+            )
+        return
+    temporary = target.with_name(f".{target.name}.{os.getpid()}.{time.time_ns()}.tmp")
+    temporary.write_text(json.dumps(lease, sort_keys=True), encoding="utf-8")
+    os.chmod(temporary, 0o600)
+    os.replace(temporary, target)
+    # Remove only the exact verified legacy marker after the shared copy is durable.
+    try:
+        current_source = json.loads(source.read_text(encoding="utf-8"))
+        if current_source.get("owner_id") == lease.get("owner_id"):
+            source.unlink(missing_ok=True)
+    except (OSError, json.JSONDecodeError):
+        pass
+
+
+def _h3_read_managed_vllm_lease() -> dict | None:
+    """Read the session-wide lease, migrating a verified old checkout lease if needed."""
+    path = _h3_lease_path()
+    current = _h3_validate_vllm_lease_file(path)
+    if current is not None:
+        return current
+
+    # Older builds stored qwen_vllm_owner.json inside the repository. Discover
+    # such files by their fixed filename under the shared /kaggle/working root;
+    # do not depend on or hardcode any previous checkout's directory name.
+    verified: list[tuple[Path, dict]] = []
+    for candidate in _h3_legacy_lease_paths(path):
+        lease = _h3_validate_vllm_lease_file(candidate)
+        if lease is not None:
+            verified.append((candidate, lease))
+    owner_ids = {str(lease.get("owner_id", "")) for _, lease in verified}
+    if len(owner_ids) > 1:
+        raise RuntimeError(
+            "Multiple distinct live Qwen ownership leases were found under the shared working directory. "
+            "Refusing to choose or terminate a process automatically."
+        )
+    if verified:
+        source, lease = verified[0]
+        _h3_promote_legacy_lease(source, path, lease)
+        print(
+            f"[QWEN] migrated verified process lease from legacy location {source} "
+            "to the session-wide ownership path",
+            flush=True,
+        )
+        return lease
+    return None
 
 
 def _h3_write_managed_vllm_lease(
@@ -524,13 +605,27 @@ def _h3_kill_stray_vllm(
 
 
 def shutdown_qwen_before_render(director=None, project_root: Path | str | None = None) -> None:
-    """Release only app-owned Qwen resources before H3 takes over the GPUs.
+    """Serialize the GPU handoff and stop only a verified app-owned Qwen server.
 
-    Externally managed servers are never killed. If one is reachable, render
-    handoff fails with instructions to stop it explicitly outside this app.
-    A dead Popen leader with a zombie-only process group is already stopped; a
-    leader that exited while live descendants remain is reported and left alone.
+    The shared lock and ownership lease live outside the repository, so this
+    handoff works even when the server and renderer were started from different
+    checkouts in the same Kaggle session.
     """
+    root = Path(
+        project_root
+        or getattr(director, "project_root", None)
+        or _SHARED_VLLM_PROJECT_ROOT
+        or Path(__file__).resolve().parents[1]
+    )
+    with _SHARED_VLLM_LOCK, _h3_vllm_startup_lock(root):
+        _shutdown_qwen_before_render_locked(director=director, project_root=root)
+
+
+def _shutdown_qwen_before_render_locked(
+    director=None,
+    project_root: Path | str | None = None,
+) -> None:
+    """Internal implementation; caller must hold the session-wide startup lock."""
     global _SHARED_VLLM_PROCESS, _SHARED_VLLM_LOG_HANDLE, _SHARED_VLLM_TOKENIZER, _SHARED_VLLM_LEASE_OWNER
     root = Path(project_root or getattr(director, "project_root", None) or _SHARED_VLLM_PROJECT_ROOT or Path(__file__).resolve().parents[1])
     external_server = os.getenv("H3_DIRECTOR_VLLM_EXTERNAL", "0").strip().lower() in {"1", "true", "yes", "on"}
