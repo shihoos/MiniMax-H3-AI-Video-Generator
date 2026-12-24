@@ -33,17 +33,23 @@ from pipeline.production_checkpoint import ProductionCheckpoint
 from pipeline.retake_manager import RetakeManager
 from ui.shot_view_model import shot_choices, render_shot_card
 from ui.storyboard_cards import CARDS_CSS, character_cards, scene_cards, shot_detail_list
+from ui.spatial import SPATIAL_CSS, SPATIAL_JS, STARTER_STORIES, scene_orbit
 from ui.studio_panels import (
     STUDIO_CSS,
     gpu_snapshot,
     production_snapshot,
+    render_director_console,
     render_dock,
     render_header,
     estimate_duration,
     record_duration,
     render_shot_field,
 )
-from planner.model_staging import background_stage_status, start_background_stage
+from planner.model_staging import (
+    background_stage_status,
+    resolve_launch_path,
+    start_background_stage,
+)
 from planner.config import (
     GROQ_MODE,
     IMPORTED_JSON_MODE,
@@ -72,6 +78,25 @@ def _maybe_start_qwen_staging(mode_value: str) -> None:
             start_background_stage(DIRECTOR_MODEL_PATH, DIRECTOR_STAGE_ROOT, DIRECTOR_STAGE_THREADS)
     except Exception as exc:
         print(f"[STAGE] could not start background staging: {exc}", flush=True)
+
+
+def _director_console_html(mode_value: str) -> str:
+    """Collect real readiness checks for the Director Console panel."""
+    model_found = staged = False
+    try:
+        model_found = bool(DIRECTOR_MODEL_PATH) and Path(DIRECTOR_MODEL_PATH).is_dir()
+        if model_found and DIRECTOR_STAGE_LOCAL:
+            staged = resolve_launch_path(Path(DIRECTOR_MODEL_PATH).resolve(), DIRECTOR_STAGE_ROOT)[1] == "staged"
+    except OSError:
+        pass
+    return render_director_console(mode_value, {
+        "model_found": model_found,
+        "staged": staged,
+        "stage": background_stage_status(),
+        "groq_key": bool(os.getenv("GROQ_API_KEY", "").strip()),
+        "gpus": gpu_snapshot(),
+        "estimate": estimate_duration(TIMINGS_PATH, f"conversion:{mode_value}"),
+    })
 
 
 SESSIONS_ROOT = (
@@ -444,9 +469,9 @@ class ProductionController:
         )
 
         character_text = character_cards([c for c in characters if isinstance(c, dict)])
-        scene_text = scene_cards(
-            [c for c in scenes if isinstance(c, dict)], [c for c in shots if isinstance(c, dict)]
-        )
+        plan_scenes = [c for c in scenes if isinstance(c, dict)]
+        plan_shots = [c for c in shots if isinstance(c, dict)]
+        scene_text = scene_orbit(plan_scenes, plan_shots) + scene_cards(plan_scenes, plan_shots)
         shot_text = shot_detail_list([c for c in shots if isinstance(c, dict)])
 
         visual_language = (
@@ -1999,7 +2024,7 @@ def build_app(
     }
     """
 
-    css += STUDIO_CSS + CARDS_CSS
+    css += STUDIO_CSS + CARDS_CSS + SPATIAL_CSS
 
     initial_mode = initial_mode if initial_mode in {LOCAL_QWEN_MODE, GROQ_MODE, IMPORTED_JSON_MODE} else LOCAL_QWEN_MODE
     initial_is_groq = initial_mode == GROQ_MODE
@@ -2044,7 +2069,14 @@ def build_app(
 
     with gr.Blocks(title="MiniMax H3 Film Studio", elem_id="h3-film-studio") as demo:
         # Gradio 6 consumes theme/css from launch(); preserve the existing launch contract.
-        demo.h3_launch_options = {"theme": theme, "css": css}
+        # The whole design is dark. Force Gradio's dark theme so a light-mode OS/browser cannot render
+        # dark text on dark panels (Gradio only goes dark by itself when the OS asks for it).
+        demo.h3_launch_options = {
+            "theme": theme,
+            "css": css,
+            "js": SPATIAL_JS,
+            "head": '<meta name="color-scheme" content="dark">',
+        }
 
         with gr.Column(elem_classes=["h3-shell"]):
             gr.HTML(render_header())
@@ -2057,7 +2089,7 @@ def build_app(
             with gr.Tabs(elem_classes=["h3-tabs"]):
                 with gr.Tab("01 · Story", id="story"):
                     gr.Markdown("01 / STORY WORKSPACE", elem_classes=["h3-section-kicker"])
-                    gr.Markdown("Start with the story. Keep the story intact.", elem_classes=["h3-section-title"])
+                    gr.Markdown("What's your film?", elem_classes=["h3-section-title"])
                     gr.Markdown(
                         "Choose a source, edit the story or import a canonical plan. The production backend remains the same for every route.",
                         elem_classes=["h3-section-copy"],
@@ -2086,7 +2118,7 @@ def build_app(
                                 label=initial_story_label,
                                 value=initial_story or "",
                                 placeholder=initial_story_placeholder,
-                                lines=19,
+                                lines=23,
                                 visible=not initial_is_json,
                                 elem_classes=["h3-field", "h3-story-editor"],
                             )
@@ -2158,6 +2190,19 @@ def build_app(
                                 elem_classes=["h3-primary"],
                             )
                             groq_story_progress = gr.HTML(value="", elem_classes=["h3-progress-region"])
+                            director_console = gr.HTML(_director_console_html(initial_mode))
+
+                    with gr.Row(elem_classes=["h3-starters"], visible=not initial_is_json) as starter_row:
+                        for starter_name, starter_text in STARTER_STORIES:
+                            gr.Button(f"Try: {starter_name}", variant="secondary", size="sm").click(
+                                fn=lambda text=starter_text: (text, f"{len(text.split())} words"),
+                                inputs=None, outputs=[story, story_word_count],
+                                show_progress="hidden", api_visibility="private", queue=False,
+                            )
+                    mode.change(
+                        fn=lambda value: gr.update(visible=value != "imported_json"), inputs=[mode], outputs=[starter_row],
+                        show_progress="hidden", api_visibility="private", queue=False,
+                    )
 
                     story.input(
                         fn=lambda value: f"{len(str(value or '').split())} words",
@@ -2213,15 +2258,16 @@ def build_app(
                         api_visibility="private",
                     )
 
-                    with gr.Row(elem_classes=["h3-main-actions", "h3-actions"]):
-                        generate = gr.Button("Generate Storyboard · Convert & Validate", variant="primary", scale=3, elem_classes=["h3-primary"])
-                        regenerate = gr.Button("Retry conversion", variant="secondary", scale=1, elem_classes=["h3-secondary"])
-                    conversion_progress_panel = gr.HTML(value="", elem_classes=["h3-progress-region"])
-                    gr.Markdown(
-                        "Conversion creates the canonical plan and 36-shot storyboard. Review it before approving H3 rendering.",
-                        elem_classes=["h3-muted-note"],
-                    )
-                    status = gr.Markdown("Ready when you are. Choose an input mode and build your production storyboard.", elem_classes=["h3-status"])
+                    with gr.Column(elem_classes=["h3-launch"]):
+                        with gr.Row(elem_classes=["h3-main-actions", "h3-actions"]):
+                            generate = gr.Button("Generate Storyboard · Convert & Validate", variant="primary", scale=3, elem_classes=["h3-primary"])
+                            regenerate = gr.Button("Retry conversion", variant="secondary", scale=1, elem_classes=["h3-secondary"])
+                        conversion_progress_panel = gr.HTML(value="", elem_classes=["h3-progress-region"])
+                        gr.Markdown(
+                            "Conversion creates the canonical plan and 36-shot storyboard. Review it before approving H3 rendering.",
+                            elem_classes=["h3-muted-note"],
+                        )
+                        status = gr.Markdown("Ready when you are. Choose an input mode and build your production storyboard.", elem_classes=["h3-status"])
 
                     with gr.Accordion("Sessions & checkpoints · resume a saved production", open=False, elem_classes=["h3-accordion"]):
                         resume_id = gr.Textbox(
@@ -2231,6 +2277,9 @@ def build_app(
                         saved_draft = gr.Dropdown(
                             choices=controller._draft_choices(), label="Saved storyboard", value=None,
                             interactive=True, allow_custom_value=False, elem_classes=["h3-field"],
+                        )
+                        export_plan = gr.DownloadButton(
+                            "Download current production plan (JSON)", value=None, interactive=False, variant="secondary",
                         )
                         with gr.Row(elem_classes=["h3-actions"]):
                             resume_button = gr.Button("Resume production", variant="secondary", elem_classes=["h3-secondary"])
@@ -2469,6 +2518,14 @@ def build_app(
                 snap = production_snapshot(plan_path_value, controller._load_plan, ProductionCheckpoint(ROOT).load)
                 return render_dock(snap, gpu_snapshot(), background_stage_status()), render_shot_field(snap)
 
+            def _director_console_ui(mode_value: str):
+                return _director_console_html(mode_value)
+
+            for trigger in (dock_timer.tick, mode.change):
+                trigger(
+                    fn=_director_console_ui, inputs=[mode], outputs=[director_console],
+                    show_progress="hidden", api_visibility="private", queue=False,
+                )
             dock_timer.tick(
                 fn=_studio_panels_ui, inputs=[session_plan_path], outputs=[dock_html, shot_field],
                 show_progress="hidden", api_visibility="private", queue=False,
@@ -2499,6 +2556,33 @@ def build_app(
             refresh_live_preview.click(fn=controller.latest_live_preview, inputs=[session_plan_path], outputs=[live_preview, live_preview_status])
             live_preview_timer.tick(fn=controller.latest_live_preview, inputs=[session_plan_path], outputs=[live_preview, live_preview_status])
             load_timeline.click(fn=controller.timeline_table, inputs=[session_plan_path], outputs=[timeline_table, timeline_status])
+            def _autoload_timeline_ui(plan_path_value: str):
+                """Fill the timeline and shot picker as soon as a storyboard is attached."""
+                if not str(plan_path_value or "").strip():
+                    return gr.update(), gr.update(), gr.update(), gr.update()
+                try:
+                    table, message = controller.timeline_table(plan_path_value)
+                    choices, detail = controller.shot_options(plan_path_value)
+                except Exception as exc:
+                    return gr.update(), f"Timeline could not be loaded: {type(exc).__name__}: {exc}", gr.update(), gr.update()
+                return table, message, choices, detail
+
+            def _export_plan_ui(plan_path_value: str):
+                try:
+                    _plan, path = controller._load_plan(plan_path_value)
+                    return gr.update(value=str(path), interactive=True)
+                except Exception:
+                    return gr.update(value=None, interactive=False)
+
+            session_plan_path.change(
+                fn=_export_plan_ui, inputs=[session_plan_path], outputs=[export_plan],
+                show_progress="hidden", api_visibility="private", queue=False,
+            )
+            session_plan_path.change(
+                fn=_autoload_timeline_ui, inputs=[session_plan_path],
+                outputs=[timeline_table, timeline_status, shot_selector, shot_detail],
+                show_progress="hidden", api_visibility="private", queue=False,
+            )
             load_timeline.click(fn=controller.shot_options, inputs=[session_plan_path], outputs=[shot_selector, shot_detail])
             shot_selector.change(fn=controller.shot_detail, inputs=[session_plan_path, shot_selector], outputs=[shot_detail])
             shot_refresh.click(fn=controller.shot_detail, inputs=[session_plan_path, shot_selector], outputs=[shot_detail])

@@ -271,6 +271,70 @@ def render_shot_field(snap: dict[str, Any]) -> str:
     )
 
 
+def _ready_row(state: str, title: str, detail: str) -> str:
+    """state: ok | busy | warn | idle."""
+    return (
+        f'<li class="h3-ready is-{state}"><i aria-hidden="true"></i><div>'
+        f'<strong>{html.escape(title)}</strong><span>{html.escape(detail)}</span></div></li>'
+    )
+
+
+def render_director_console(mode: str, info: dict[str, Any]) -> str:
+    """Readiness panel under the mode help. Every row reflects a real check passed in by the caller."""
+    rows: list[str] = []
+    if mode == "local_qwen":
+        stage = info.get("stage") or {}
+        if not info.get("model_found"):
+            rows.append(_ready_row("warn", "Qwen checkpoint", "Not found at the configured path"))
+        elif stage.get("state") == "running":
+            total = stage.get("total_gib") or 0
+            pct = int(round(stage["done_gib"] / total * 100)) if total else 0
+            rows.append(_ready_row("busy", "Qwen checkpoint", f"Copying to fast local disk · {pct}%"))
+        elif info.get("staged"):
+            rows.append(_ready_row("ok", "Qwen checkpoint", "Ready on local disk"))
+        elif stage.get("state") == "failed":
+            rows.append(_ready_row("warn", "Qwen checkpoint", "Local copy failed · will load from input (slow)"))
+        else:
+            rows.append(_ready_row("idle", "Qwen checkpoint", "Found · loads from the input mount"))
+    elif mode == "groq":
+        ready = bool(info.get("groq_key"))
+        rows.append(_ready_row(
+            "ok" if ready else "warn", "Groq key",
+            "Found in environment" if ready else "Not in environment · type one above",
+        ))
+    else:
+        rows.append(_ready_row("idle", "Canonical JSON", "Paste a 12-scene plan in the editor"))
+
+    gpus = info.get("gpus") or []
+    if gpus:
+        free = sum(g["total_mib"] - g["used_mib"] for g in gpus) / 1024
+        rows.append(_ready_row("ok", f"{len(gpus)} GPU{'s' if len(gpus) != 1 else ''} detected", f"{free:.1f} GB free in total"))
+    else:
+        rows.append(_ready_row("warn", "GPU", "None detected by nvidia-smi"))
+
+    if mode != "imported_json":
+        estimate = info.get("estimate")
+        if estimate:
+            seconds, runs = estimate
+            detail = f"About {_fmt_duration(seconds)} · median of last {runs} run{'s' if runs != 1 else ''}"
+            rows.append(_ready_row("ok", "Conversion time", detail))
+        else:
+            rows.append(_ready_row("idle", "Conversion time", "No estimate yet · measured on your first run"))
+
+    return (
+        '<div class="h3-console">'
+        '<div class="h3-console-h">Readiness</div>'
+        f'<ul class="h3-ready-list">{"".join(rows)}</ul>'
+        '<div class="h3-console-h">What you get</div>'
+        '<div class="h3-stats">'
+        '<div><b>12</b><span>scenes</span></div><div><b>36</b><span>shots</span></div><div><b>1</b><span>final film</span></div>'
+        '</div>'
+        '<div class="h3-console-h">Next steps</div>'
+        '<ol class="h3-next"><li>Review the storyboard</li><li>Tune the timeline</li><li>Approve the render</li></ol>'
+        '</div>'
+    )
+
+
 def render_header() -> str:
     return (
         "<header class='h3-topbar'><div class='h3-brand'><span class='h3-logo'>H3</span>"
@@ -281,6 +345,13 @@ def render_header() -> str:
 
 
 STUDIO_CSS = """
+html, body, .gradio-container { color-scheme: dark; }
+.h3-dock-wrap, .h3-dock-wrap *, .h3-field3d, .h3-field3d * { --body-text-color: #f4f5f7; }
+.h3-step-label { color: inherit !important; }
+.h3-dock .h3-step { color: #aab3c4 !important; } .h3-dock .h3-step.is-done { color: #c9f5ec !important; }
+.h3-dock .h3-step.is-active { color: #ffffff !important; } .h3-dock .h3-step.is-error { color: #ffe2da !important; }
+.h3-dock-text strong { color: #f4f5f7 !important; } .h3-dock-text span { color: var(--h3-muted) !important; }
+.h3-dock-count { color: #f4f5f7 !important; } .h3-dock-pct { color: var(--h3-live) !important; }
 /* ---- Studio mix: spatial glass depth + control-room clarity (loaded after base CSS) ---- */
 :root { --h3-live: #5eead4; --h3-live-2: #8b7cff; --h3-fail: #f2a18e; --h3-muted: #a7b0c0; }
 .h3-topbar { padding: 4px 4px 0; }
@@ -363,4 +434,51 @@ STUDIO_CSS = """
   .h3-strip i.is-active, .h3-cell.is-active { animation: none; }
   .h3-field-plane { transform: none; }
 }
+
+/* ---- one dark surface system: stops Gradio's default navy/grey boxes showing through ---- */
+.dark, :root .dark, body.dark {
+  --body-background-fill: #07080b; --background-fill-primary: #0d1017; --background-fill-secondary: #0d1017;
+  --block-background-fill: transparent; --block-border-color: rgba(255,255,255,.09); --border-color-primary: rgba(255,255,255,.11);
+  --input-background-fill: #0a0d13; --block-label-background-fill: transparent; --block-label-text-color: #9fb0c6;
+  --block-title-background-fill: transparent; --block-title-text-color: #c9d3e2; --panel-background-fill: transparent;
+}
+html, body, gradio-app { background: #07080b !important; }
+.h3-stepper li { margin: 0 !important; }
+.h3-mode-picker { padding: 14px !important; border: 1px solid rgba(255,255,255,.09) !important; border-radius: 16px !important; background: #0d1017 !important; }
+.h3-story-card { display: flex; flex-direction: column; }
+
+.h3-console { display: flex; flex-direction: column; gap: 10px; }
+.h3-console-h { font: 700 11px 'Space Grotesk', Inter, sans-serif; letter-spacing: .14em; text-transform: uppercase; color: #8d9ab0; margin-top: 8px; }
+.h3-ready-list { list-style: none; margin: 0 !important; padding: 0 !important; display: flex; flex-direction: column; gap: 8px; }
+.h3-ready { display: flex; gap: 12px; align-items: center; margin: 0 !important; padding: 11px 13px; border-radius: 12px;
+  border: 1px solid rgba(255,255,255,.09); background: rgba(255,255,255,.03); }
+.h3-ready i { width: 10px; height: 10px; flex: none; border-radius: 50%; background: #6b7688; }
+.h3-ready.is-ok i { background: #2dd4bf; box-shadow: 0 0 10px rgba(45,212,191,.7); }
+.h3-ready.is-busy i { background: #8b7cff; animation: h3-pulse 1.2s ease-in-out infinite; }
+.h3-ready.is-warn i { background: #f0cb88; }
+.h3-ready div { display: flex; flex-direction: column; min-width: 0; }
+.h3-ready strong { font-size: 13px; color: #f1f4f8 !important; }
+.h3-ready span { font-size: 12px; color: #a7b0c0; overflow-wrap: anywhere; }
+.h3-stats { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 8px; }
+.h3-stats div { text-align: center; padding: 12px 6px; border-radius: 12px; border: 1px solid rgba(255,255,255,.09);
+  background: linear-gradient(165deg, rgba(139,124,255,.14), rgba(94,234,212,.04)); }
+.h3-stats b { display: block; font: 800 24px 'Space Grotesk', Inter, sans-serif; color: #f4f5f7; }
+.h3-stats span { font-size: 11px; color: #a7b0c0; }
+.h3-next { margin: 0 !important; padding-left: 20px !important; }
+.h3-next li { color: #c4ccd8; font-size: 13px; margin: 3px 0 !important; }
+
+.h3-launch { padding: 16px !important; gap: 12px !important; border-radius: 18px !important; border: 1px solid rgba(230,188,115,.24) !important;
+  background: linear-gradient(170deg, rgba(230,188,115,.07), rgba(13,16,23,.96) 55%) !important; box-shadow: 0 18px 40px rgba(0,0,0,.35); }
+.h3-launch .h3-main-actions { padding: 0 !important; border: 0 !important; background: transparent !important; }
+.h3-launch .h3-main-actions button { min-height: 58px !important; font-size: 15px !important; border-radius: 13px !important; }
+.h3-launch .h3-status { min-height: 0; border: 0 !important; border-left: 3px solid #5eead4 !important; border-radius: 8px !important; background: rgba(255,255,255,.035) !important; }
+.h3-launch .h3-muted-note { text-align: center; }
+.h3-progress-region:not(:has(*:not(.prose):not(.wrap):not(.html-container))) { display: none !important; }
+.h3-accordion { margin-top: 10px; background: #0d1017 !important; }
+/* Gradio puts elem_classes on both wrapper and inner block: draw the box once */
+.h3-status .h3-status, .h3-mode-help .h3-mode-help { border: 0 !important; background: transparent !important; padding: 0 !important; min-height: 0 !important; }
+.h3-launch .h3-status .h3-status { border: 0 !important; }
+.h3-status:not(:has(p, li, h1, h2, h3, table, pre)) { display: none !important; }
+.h3-logo { flex: none; }
+@media (max-width: 700px) { .h3-dock-wrap { position: static !important; } }
 """

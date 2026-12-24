@@ -126,15 +126,16 @@ def scene_cards(scenes: list[dict[str, Any]], shots: list[dict[str, Any]]) -> st
             f'<h4>{_e(_text(scene.get("title")) or _text(scene.get("location")))}</h4>'
             f'<span class="h3-scene-rt">{scene_runtime:g}s</span></header>'
             f'<p>{_e(_text(scene.get("description")))}</p>'
+            f'<div class="h3-chips">{_chips(scene.get("characters", []), "is-char")}'
+            f'{_chips(scene.get("key_props", []), "is-prop")}{_chips(scene.get("environment_details", []))}</div>'
+            f'<div class="h3-tiles">{tiles or "<div class=h3-empty>No shots for this scene.</div>"}</div>'
+            '<details class="h3-scene-more"><summary>Location, light, mood and continuity</summary>'
             '<div class="h3-metas">'
             f'{_meta("Location", scene.get("location"))}{_meta("Time", scene.get("time_of_day"))}'
             f'{_meta("Weather", scene.get("weather"))}{_meta("Mood", scene.get("mood"))}'
             f'{_meta("Lighting", scene.get("lighting"))}{_meta("Colour", scene.get("color_temperature"))}'
             f'{_meta("Atmosphere", scene.get("atmosphere"))}</div>'
-            f'<div class="h3-chips">{_chips(scene.get("characters", []), "is-char")}'
-            f'{_chips(scene.get("key_props", []), "is-prop")}{_chips(scene.get("environment_details", []))}</div>'
-            f'{_meta("Continuity", scene.get("continuity_notes"))}'
-            f'<div class="h3-tiles">{tiles or "<div class=h3-empty>No shots for this scene.</div>"}</div></article>'
+            f'{_meta("Continuity", scene.get("continuity_notes"))}</details></article>'
         )
     orphans = [s for sid, group in by_scene.items() if sid not in seen for s in group]
     if orphans:
@@ -228,4 +229,9 @@ CARDS_CSS = """
 .h3-direction { margin: 10px 0 14px; } .h3-direction span { font-size: 10px; letter-spacing: .08em; text-transform: uppercase; color: #a7b0c0; }
 .h3-direction p { margin: 4px 0 0; font-size: 13px; line-height: 1.6; color: #dfe4ee; }
 .h3-direction pre { margin: 4px 0 0; padding: 10px; border-radius: 8px; background: #05070d; color: #b9c1d6; font-size: 11px; white-space: pre-wrap; overflow-wrap: anywhere; }
+.h3-scene-more { margin-top: 10px; }
+.h3-scene-more summary { cursor: pointer; font-size: 12px; font-weight: 600; color: #9fb0c6; }
+.h3-scene-more .h3-metas { margin-top: 10px; }
+.h3-tiles { grid-template-columns: repeat(3, minmax(0, 1fr)) !important; }
+@media (max-width: 700px) { .h3-tiles { grid-template-columns: minmax(0, 1fr) !important; } }
 """
