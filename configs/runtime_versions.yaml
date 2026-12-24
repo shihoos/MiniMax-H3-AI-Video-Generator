@@ -99,6 +99,10 @@ director:
     # verbose canonical outline.
     overview_max_completion: 6000
     shot_batch_max_completion: 4200
+    # true = the three shot batches are requested together (they cover different scenes and only read the
+    # overview), and vLLM runs with 3 decode slots. false = one after another. Env override:
+    # H3_DIRECTOR_PARALLEL_SHOT_BATCHES=0|1.
+    parallel_shot_batches: true
 storyboard:
   host: 0.0.0.0
   port: 8765
