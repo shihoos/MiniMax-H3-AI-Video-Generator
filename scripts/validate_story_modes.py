@@ -230,6 +230,10 @@ def test_story_director_rejects_dialogue_not_grounded_in_source_quotes():
 def test_qwen_conversion_uses_four_calls_and_no_repair_agent():
     backend = FakeDirectorBackend()
     plan = StoryDirector(backend=backend).convert_story("Mara crosses a storm-lit depot.")
+    # Shot batches may run concurrently, so compare them in batch order rather than arrival order.
+    batches = sorted(zip(backend.calls[1:], backend.users[1:]))
+    backend.calls[1:] = [name for name, _user in batches]
+    backend.users[1:] = [user for _name, user in batches]
     _assert(len(backend.calls) == 4 and backend.calls[0] == "story_director_overview"
             and backend.calls[1:] == [
                 "story_director_shots_1", "story_director_shots_2", "story_director_shots_3",
