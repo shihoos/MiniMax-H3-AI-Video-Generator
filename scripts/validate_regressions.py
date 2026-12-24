@@ -12,6 +12,7 @@ import os
 import subprocess
 import sys
 import tempfile
+import time
 from pathlib import Path
 from types import SimpleNamespace
 from unittest import mock
@@ -841,6 +842,85 @@ def test_assembly_mode_selection_and_logging() -> None:
     print("PASS: assembly stream-copy fast path preserved with diagnostic logging")
 
 
+
+def test_qwen_session_wide_lease_migration_and_handoff() -> None:
+    """A lease from any old checkout must be discoverable and stoppable safely."""
+    import signal
+    import planner.qwen_director_runtime as qwen_runtime
+
+    with tempfile.TemporaryDirectory(prefix="h3-qwen-lease-") as temporary:
+        shared_root = Path(temporary) / "working"
+        old_checkout = shared_root / "arbitrary-old-checkout-name"
+        old_checkout.mkdir(parents=True)
+        primary_lease = shared_root / "qwen_vllm_owner.json"
+        legacy_lease = old_checkout / "qwen_vllm_owner.json"
+        shared_lock = shared_root / "qwen_vllm_startup.lock"
+
+        fake_server = subprocess.Popen(
+            [
+                sys.executable,
+                "-c",
+                "import time; time.sleep(30)",
+                "vllm.entrypoints.cli.main",
+                "serve",
+                "qwen3-14b-awq",
+                "--port",
+                "8000",
+            ],
+            start_new_session=True,
+        )
+        try:
+            # Ensure /proc has the final argv before writing its test lease.
+            time.sleep(0.1)
+            start_ticks = qwen_runtime._h3_proc_start_ticks(fake_server.pid)
+            check(start_ticks is not None, "fake managed server must expose Linux start ticks")
+            legacy = {
+                "version": 1,
+                "owner_id": f"test-owner-{fake_server.pid}",
+                "pid": fake_server.pid,
+                "pgid": os.getpgid(fake_server.pid),
+                "pid_start_ticks": start_ticks,
+                "model_name": "qwen3-14b-awq",
+                "port": 8000,
+                "log_path": str(old_checkout / "qwen3_vllm_server.log"),
+                "project_root": str(old_checkout),
+                "created_at": time.time(),
+            }
+            legacy_lease.write_text(json.dumps(legacy), encoding="utf-8")
+
+            with (
+                mock.patch.object(qwen_runtime, "DIRECTOR_VLLM_LEASE_PATH", primary_lease),
+                mock.patch.object(qwen_runtime, "DIRECTOR_VLLM_STARTUP_LOCK_PATH", shared_lock),
+                mock.patch.object(qwen_runtime, "_SHARED_VLLM_PROCESS", None),
+            ):
+                recovered = qwen_runtime._h3_read_managed_vllm_lease()
+                check(recovered is not None, "verified old-checkout lease must be recovered")
+                check(recovered["owner_id"] == legacy["owner_id"], "recovered lease identity must be unchanged")
+                check(primary_lease.is_file(), "lease must be promoted to the shared session path")
+                check(not legacy_lease.exists(), "legacy marker must be removed only after verified promotion")
+                check(qwen_runtime._h3_find_vllm_pids() == [fake_server.pid], "shared lease must resolve the original PID")
+
+                different_checkout = Path(temporary) / "different-current-checkout"
+                different_checkout.mkdir()
+                qwen_runtime.shutdown_qwen_before_render(project_root=different_checkout)
+                fake_server.wait(timeout=5)
+                check(qwen_runtime._h3_pid_alive(fake_server.pid) is False, "GPU handoff must stop only the lease-verified old server")
+                check(not primary_lease.exists(), "successful handoff must remove the exact shared owner lease")
+                check(shared_lock.is_file(), "startup and shutdown must use the configured session-wide lock")
+                check(
+                    not (different_checkout / ".qwen_vllm_startup.lock").exists(),
+                    "the current checkout must not create a private startup lock",
+                )
+        finally:
+            if fake_server.poll() is None:
+                os.killpg(fake_server.pid, signal.SIGTERM)
+                try:
+                    fake_server.wait(timeout=5)
+                except subprocess.TimeoutExpired:
+                    os.killpg(fake_server.pid, signal.SIGKILL)
+                    fake_server.wait(timeout=5)
+
+
 def test_three_yaml_path_ownership() -> None:
     import yaml
     import planner.config as cfg
@@ -866,15 +946,32 @@ def test_three_yaml_path_ownership() -> None:
     expected_runtime_paths = {
         "director_vllm_cache_root": ("vllm_cache", cfg.DIRECTOR_VLLM_CACHE_ROOT),
         "director_vllm_log_path": ("qwen3_vllm_server.log", cfg.DIRECTOR_VLLM_LOG_PATH),
-        "director_vllm_lease_path": ("qwen_vllm_owner.json", cfg.DIRECTOR_VLLM_LEASE_PATH),
     }
     for key, (expected, resolved) in expected_runtime_paths.items():
         check(runtime_paths.get(key) == expected, f"{key} must be configured at the repository root")
         check(resolved == (ROOT / expected).resolve(), f"{key} must resolve against PROJECT_ROOT")
+    check(
+        runtime_paths.get("director_vllm_lease_path") == "/kaggle/working/qwen_vllm_owner.json"
+        and cfg.DIRECTOR_VLLM_LEASE_PATH == Path("/kaggle/working/qwen_vllm_owner.json"),
+        "Qwen ownership lease must be shared across repository checkouts",
+    )
+    check(
+        runtime_paths.get("director_vllm_startup_lock_path") == "/kaggle/working/qwen_vllm_startup.lock"
+        and cfg.DIRECTOR_VLLM_STARTUP_LOCK_PATH == Path("/kaggle/working/qwen_vllm_startup.lock"),
+        "Qwen startup lock must be shared across repository checkouts",
+    )
+    import planner.qwen_director_runtime as qwen_runtime
+    check(qwen_runtime._h3_pid_alive(os.getpid()) is True, "current process must be recognised as alive")
+    check(qwen_runtime._h3_pid_alive(2**30) is False, "missing process must be recognised as dead")
+    check(
+        qwen_runtime.DIRECTOR_VLLM_STARTUP_LOCK_PATH == cfg.DIRECTOR_VLLM_STARTUP_LOCK_PATH,
+        "Qwen runtime must use the shared configured startup lock",
+    )
     import kaggle.bootstrap as bootstrap
     check(bootstrap.VLLM_CACHE_ROOT == (ROOT / "vllm_cache").resolve(), "bootstrap cache path must resolve inside repository")
     check(bootstrap.VLLM_SERVER_LOG_PATH == (ROOT / "qwen3_vllm_server.log").resolve(), "bootstrap log path must resolve inside repository")
-    check(bootstrap.VLLM_LEASE_PATH == (ROOT / "qwen_vllm_owner.json").resolve(), "bootstrap owner path must resolve inside repository")
+    check(bootstrap.VLLM_LEASE_PATH == Path("/kaggle/working/qwen_vllm_owner.json"), "bootstrap owner path must be session-shared")
+    check(bootstrap.VLLM_STARTUP_LOCK_PATH == Path("/kaggle/working/qwen_vllm_startup.lock"), "bootstrap startup lock must be session-shared")
     original_runtime_paths = cfg._configured_runtime_paths
     try:
         for unsafe in ("../outside", "/tmp/outside"):
@@ -1171,6 +1268,8 @@ def main() -> None:
     test_hardware_lock_sha_single_source()
     test_h3_gpu_ids_positional_worker_ports()
     test_assembly_mode_selection_and_logging()
+    test_qwen_session_wide_lease_migration_and_handoff()
+    print("PASS: session-wide Qwen lease migration and cross-checkout GPU handoff")
     test_three_yaml_path_ownership()
     test_verify_sage_layout_accepts_source_checkout()
     test_director_env_installation_is_transactional()

@@ -581,12 +581,11 @@ def _validate_runtime_configuration_contract(runtime: dict, model_paths: dict) -
         raise RuntimeError("model_paths.yaml runtime_paths.director_vllm_env_dir must be absolute.")
     if Path(env_dir).resolve().is_relative_to(ROOT.resolve()):
         raise RuntimeError("model_paths.yaml runtime_paths.director_vllm_env_dir must remain outside the repository.")
-    expected_runtime_files = {
+    expected_repository_runtime_files = {
         "director_vllm_cache_root": "vllm_cache",
         "director_vllm_log_path": "qwen3_vllm_server.log",
-        "director_vllm_lease_path": "qwen_vllm_owner.json",
     }
-    for key, expected in expected_runtime_files.items():
+    for key, expected in expected_repository_runtime_files.items():
         configured_path = str(runtime_paths.get(key, "") or "").strip()
         configured = Path(configured_path).expanduser() if configured_path else Path()
         resolved = (ROOT / configured).resolve() if configured_path else ROOT
@@ -597,6 +596,19 @@ def _validate_runtime_configuration_contract(runtime: dict, model_paths: dict) -
         ):
             raise RuntimeError(
                 f"model_paths.yaml runtime_paths.{key} must be the repository-root path {expected!r}."
+            )
+    for key, expected in {
+        "director_vllm_lease_path": "/kaggle/working/qwen_vllm_owner.json",
+        "director_vllm_startup_lock_path": "/kaggle/working/qwen_vllm_startup.lock",
+    }.items():
+        configured_path = str(runtime_paths.get(key, "") or "").strip()
+        configured = Path(configured_path).expanduser() if configured_path else Path()
+        if (
+            configured_path != expected or not configured.is_absolute()
+            or configured.resolve().is_relative_to(ROOT.resolve())
+        ):
+            raise RuntimeError(
+                f"model_paths.yaml runtime_paths.{key} must be the session-shared path {expected!r}."
             )
     production = dict(runtime.get("production", {}) or {})
     groq_story = dict(runtime.get("groq", {}) or {}).get("story_generation", {}) or {}

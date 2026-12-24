@@ -1317,12 +1317,11 @@ def validate_director_runtime_manifest() -> None:
         and not Path(env_dir).resolve().is_relative_to(ROOT.resolve()),
         "model_paths.yaml runtime_paths.director_vllm_env_dir must remain absolute and outside the repository.",
     )
-    expected_runtime_files = {
+    expected_repository_runtime_files = {
         "director_vllm_cache_root": "vllm_cache",
         "director_vllm_log_path": "qwen3_vllm_server.log",
-        "director_vllm_lease_path": "qwen_vllm_owner.json",
     }
-    for key, expected in expected_runtime_files.items():
+    for key, expected in expected_repository_runtime_files.items():
         value = str(runtime_paths.get(key, "")).strip()
         configured = Path(value).expanduser() if value else Path()
         resolved = (ROOT / configured).resolve() if value else ROOT
@@ -1330,6 +1329,17 @@ def validate_director_runtime_manifest() -> None:
             value == expected and not configured.is_absolute()
             and resolved.is_relative_to(ROOT.resolve()) and resolved.parent == ROOT.resolve(),
             f"model_paths.yaml runtime_paths.{key} must be the repository-root path {expected!r}.",
+        )
+    for key, expected in {
+        "director_vllm_lease_path": "/kaggle/working/qwen_vllm_owner.json",
+        "director_vllm_startup_lock_path": "/kaggle/working/qwen_vllm_startup.lock",
+    }.items():
+        value = str(runtime_paths.get(key, "")).strip()
+        configured = Path(value).expanduser() if value else Path()
+        require(
+            value == expected and configured.is_absolute()
+            and not configured.resolve().is_relative_to(ROOT.resolve()),
+            f"model_paths.yaml runtime_paths.{key} must be the session-shared path {expected!r}.",
         )
     require(
         not any(key in director_runtime for key in (
