@@ -172,6 +172,8 @@ DIRECTOR_VLLM_SEED = int(os.getenv("H3_DIRECTOR_VLLM_SEED", "0"))
 # every subsequent Director mode. The shared process/session below separates
 # request-client lifetime from GPU model lifetime.
 _SHARED_VLLM_LOCK = threading.RLock()
+# Shot batches may be requested from several threads; they share one tokenizer.
+_TOKENIZER_LOCK = threading.Lock()
 _SHARED_VLLM_PROCESS: subprocess.Popen | None = None
 _SHARED_VLLM_LOG_HANDLE = None
 _SHARED_VLLM_LOG_PATH: Path | None = None
@@ -1999,12 +2001,13 @@ class QwenDirectorRuntimeMixin:
             {"role": "user", "content": str(user_prompt or "")},
         ]
         try:
-            encoded = tokenizer.apply_chat_template(
-                messages,
-                tokenize=True,
-                add_generation_prompt=True,
-                enable_thinking=bool(enable_thinking),
-            )
+            with _TOKENIZER_LOCK:
+                encoded = tokenizer.apply_chat_template(
+                    messages,
+                    tokenize=True,
+                    add_generation_prompt=True,
+                    enable_thinking=bool(enable_thinking),
+                )
             # Some tokenizer versions return a plain list[int]; others return a BatchEncoding
             # mapping with input_ids and attention_mask. len(BatchEncoding) counts mapping keys
             # (often 2), not tokens. Always count the actual input_ids payload.
@@ -2257,12 +2260,13 @@ class QwenDirectorRuntimeMixin:
         if tokenizer is None:
             raise RuntimeError("Qwen director tokenizer is not loaded for context validation.")
         try:
-            prompt_ids = tokenizer.apply_chat_template(
-                messages,
-                tokenize=True,
-                add_generation_prompt=True,
-                enable_thinking=bool(enable_thinking),
-            )
+            with _TOKENIZER_LOCK:
+                prompt_ids = tokenizer.apply_chat_template(
+                    messages,
+                    tokenize=True,
+                    add_generation_prompt=True,
+                    enable_thinking=bool(enable_thinking),
+                )
             prompt_token_count = len(prompt_ids)
         except Exception as exc:
             raise RuntimeError(

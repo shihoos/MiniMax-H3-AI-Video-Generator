@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import json
 import re
+import time
 from typing import Any, Callable
 
 import requests
@@ -31,6 +32,18 @@ class GroqAPIError(RuntimeError):
         super().__init__(
             f"Groq request failed with HTTP {self.status_code}: {self.response_text[:2000]}"
         )
+
+
+# Waiting for Groq's per-minute quota to refill is not a story retry: the same request is simply sent again.
+_MAX_QUOTA_ATTEMPTS = 6
+_MAX_QUOTA_WAIT_SECONDS = 120.0
+_MIN_FITTED_COMPLETION = 1200
+
+
+def _tokens_over_limit(body: str) -> int:
+    """How far one request is above the tokens-per-minute limit (0 if it would fit in an empty minute)."""
+    match = re.search(r"tokens per minute.*?Limit (\d+).*?Requested (\d+)", str(body), re.IGNORECASE | re.DOTALL)
+    return max(0, int(match.group(2)) - int(match.group(1))) if match else 0
 
 
 class GroqProvider:
@@ -75,22 +88,57 @@ class GroqProvider:
             payload["seed"] = int(seed)
         if response_format is not None:
             payload["response_format"] = response_format
-        try:
-            response = requests.post(
-                f"{self.base_url}/chat/completions",
-                headers={
-                    "Authorization": f"Bearer {self.api_key}",
-                    "Content-Type": "application/json",
-                },
-                json=payload,
-                timeout=self.timeout,
-            )
-        except requests.Timeout as exc:
-            raise RuntimeError("Groq request timed out.") from exc
-        except requests.RequestException as exc:
-            raise RuntimeError(f"Groq request failed: {exc}") from exc
+        if response_format is not None and "gpt-oss" in self.model:
+            # Reasoning tokens share the completion budget; keep them small for structured conversion.
+            payload["reasoning_effort"] = "low"
+
+        for attempt in range(1, _MAX_QUOTA_ATTEMPTS + 1):
+            try:
+                response = requests.post(
+                    f"{self.base_url}/chat/completions",
+                    headers={
+                        "Authorization": f"Bearer {self.api_key}",
+                        "Content-Type": "application/json",
+                    },
+                    json=payload,
+                    timeout=self.timeout,
+                )
+            except requests.Timeout as exc:
+                raise RuntimeError("Groq request timed out.") from exc
+            except requests.RequestException as exc:
+                raise RuntimeError(f"Groq request failed: {exc}") from exc
+            if response.status_code not in (413, 429):
+                break
+
+            over = _tokens_over_limit(getattr(response, "text", ""))
+            if over:
+                # Too big for the account's per-minute limit however long we wait: ask for a shorter answer.
+                fitted = int(payload["max_completion_tokens"]) - over - 200
+                if fitted < min(_MIN_FITTED_COMPLETION, int(max_completion_tokens)):
+                    raise RuntimeError(
+                        "This story is too long for your Groq per-minute token limit. Switch to Local Qwen to "
+                        "convert it, shorten it, or raise the limit in the Groq console."
+                    )
+                print(f"[GROQ] request over the per-minute limit; completion cap lowered to {fitted}", flush=True)
+                payload["max_completion_tokens"] = fitted
+                continue
+            if response.status_code == 413:
+                break
+
+            try:
+                wait = float((getattr(response, "headers", None) or {}).get("retry-after", ""))
+            except (TypeError, ValueError):
+                wait = 30.0
+            if attempt == _MAX_QUOTA_ATTEMPTS or wait > _MAX_QUOTA_WAIT_SECONDS:
+                raise RuntimeError(
+                    f"Groq rate limit reached (retry in about {wait:.0f}s). If this is the daily limit, "
+                    "switch to Local Qwen to convert the story."
+                )
+            print(f"[GROQ] per-minute limit reached; waiting {wait:.0f}s for quota", flush=True)
+            time.sleep(wait + 1.0)
+
         if response.status_code == 429:
-            raise RuntimeError("Groq rate limit reached; wait and retry. No automatic story repair loop is used.")
+            raise RuntimeError("Groq rate limit reached; wait and retry.")
         if response.status_code >= 400:
             raise GroqAPIError(response.status_code, response.text)
         try:

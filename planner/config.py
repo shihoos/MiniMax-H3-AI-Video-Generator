@@ -269,6 +269,14 @@ DIRECTOR_OVERVIEW_MAX_TOKENS = int(_conversion.get("overview_max_completion", 60
 DIRECTOR_SHOT_BATCH_MAX_TOKENS = int(_conversion.get("shot_batch_max_completion", 4200))
 DIRECTOR_SHOT_TEMPERATURE = float(_conversion.get("temperature", 0.2))
 DIRECTOR_SHOT_TOP_P = float(_conversion.get("top_p", 0.85))
+_parallel_env = os.getenv("H3_DIRECTOR_PARALLEL_SHOT_BATCHES", "").strip().lower()
+if _parallel_env and _parallel_env not in {"0", "1", "false", "true", "no", "yes", "off", "on"}:
+    raise RuntimeError("H3_DIRECTOR_PARALLEL_SHOT_BATCHES must be a boolean value.")
+DIRECTOR_PARALLEL_SHOT_BATCHES = (
+    _parallel_env in {"1", "true", "yes", "on"}
+    if _parallel_env
+    else bool(_conversion.get("parallel_shot_batches", False))
+)
 
 _configured_runtime_paths = dict(MODEL_PATHS.get("runtime_paths", {}) or {})
 _configured_dataset_roots = dict(MODEL_PATHS.get("dataset_roots", {}) or {})
@@ -418,6 +426,9 @@ DIRECTOR_VLLM_MAX_NUM_SEQS = int(
         str(RUNTIME["director"].get("max_num_seqs", 1)),
     )
 )
+if DIRECTOR_PARALLEL_SHOT_BATCHES:
+    # One decode slot for each of the three concurrent shot batches.
+    DIRECTOR_VLLM_MAX_NUM_SEQS = max(DIRECTOR_VLLM_MAX_NUM_SEQS, 3)
 
 _director_generation_config = str(RUNTIME["director"].get("generation_config", "") or "").strip()
 if not _director_generation_config:

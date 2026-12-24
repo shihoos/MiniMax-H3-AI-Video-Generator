@@ -8,6 +8,7 @@ or runs a repair/retry agent.
 from __future__ import annotations
 
 import json
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from typing import Annotated, Any, Callable
 
@@ -15,6 +16,7 @@ from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 from planner.config import (
     DIRECTOR_OVERVIEW_MAX_TOKENS,
+    DIRECTOR_PARALLEL_SHOT_BATCHES,
     DIRECTOR_SHOT_BATCH_MAX_TOKENS,
     DIRECTOR_SHOT_TEMPERATURE,
     DIRECTOR_SHOT_TOP_P,
@@ -191,7 +193,8 @@ class StoryDirector:
             "writing or reviewing the story. The input contains only four consecutive scenes, compact source beats, "
             "exact source dialogue quotes, and the canonical cast. Return exactly three shots per scene (12 total). "
             "Use only supplied story facts; do not invent plot events, dialogue, props, or characters. Keep dialogue "
-            "verbatim from the supplied quotes. Use stable character_ids. action_character_ids must be a subset of "
+            "verbatim from the supplied quotes. Narration is never dialogue: when a scene has no dialogue_quotes, "
+            "every one of its dialogue_events lists must be []. Use stable character_ids. action_character_ids must be a subset of "
             "character_ids; it may be empty when nobody acts. Use [] for a truly character-free environment/object shot. "
             "A shot is 124 frames / about 5.17 seconds: keep a dialogue event to about 10 spoken words and at most two "
             "short events. If a source line is longer, divide the exact text across consecutive shots and set the "
@@ -263,13 +266,38 @@ class StoryDirector:
         )
 
     @staticmethod
+    def _comparable(text: str) -> str:
+        """Ignore typography only: curly/straight quotes, surrounding quote marks, spacing and letter case."""
+        value = str(text).translate(str.maketrans({"\u2018": "'", "\u2019": "'", "\u201c": '"', "\u201d": '"'}))
+        return " ".join(value.split()).strip("\"' ").casefold()
+
+    @staticmethod
+    def _drop_ungrounded_dialogue(shot: ShotDraft, scene: DirectorSceneOverview) -> ShotDraft:
+        """Remove lines the story never said (usually narration put into dialogue) instead of losing the run."""
+        kept = []
+        for event in shot.dialogue_events:
+            try:
+                StoryDirector._validate_dialogue_sources(shot.model_copy(update={"dialogue_events": [event]}), scene)
+            except ValueError:
+                print(
+                    f"[DIRECTOR] shot {shot.shot_id}: removed a line that is not one of the story's quotes: "
+                    f"{event.text!r}",
+                    flush=True,
+                )
+                continue
+            kept.append(event)
+        if len(kept) == len(shot.dialogue_events):
+            return shot
+        return shot.model_copy(update={"dialogue_events": kept})
+
+    @staticmethod
     def _validate_dialogue_sources(shot: ShotDraft, scene: DirectorSceneOverview) -> None:
         """Reject invented/reworded dialogue; allow exact contiguous fragments for shot-length splits."""
         if not shot.dialogue_events:
             return
-        source_quotes = [" ".join(str(quote).split()) for quote in scene.dialogue_quotes if str(quote).strip()]
+        source_quotes = [StoryDirector._comparable(quote) for quote in scene.dialogue_quotes if str(quote).strip()]
         for event in shot.dialogue_events:
-            dialogue = " ".join(str(event.text).split())
+            dialogue = StoryDirector._comparable(event.text)
             if not dialogue or not any(dialogue in quote for quote in source_quotes):
                 raise ValueError(
                     f"Qwen shot {shot.shot_id!r} contains dialogue not copied from a supplied source quote: "
@@ -368,8 +396,9 @@ class StoryDirector:
         known_character_ids = {item.character_id for item in characters}
         all_shots: list[ProductionShot] = []
 
+        # The batches cover different scenes and only read the overview, so they can be requested together.
+        batch_specs = []
         for batch_index, scene_numbers in enumerate(self.BATCHES, 1):
-            progress("Planning shots", f"scenes {scene_numbers[0]:02d}-{scene_numbers[-1]:02d}")
             scene_payloads = []
             for number in scene_numbers:
                 scene = scenes[number - 1]
@@ -384,7 +413,11 @@ class StoryDirector:
                 "characters": [item.model_dump(mode="json") for item in characters],
                 "scenes": scene_payloads,
             }
-            batch_raw = self._call_json(
+            batch_specs.append((batch_index, scene_numbers, scene_payloads, payload))
+
+        def request_batch(spec):
+            batch_index, _scene_numbers, _scene_payloads, payload = spec
+            return self._call_json(
                 backend,
                 self._shot_system_prompt(),
                 json.dumps(payload, ensure_ascii=False),
@@ -393,6 +426,20 @@ class StoryDirector:
                 max_completion=DIRECTOR_SHOT_BATCH_MAX_TOKENS,
                 minimum_completion=1200,
             )
+
+        parallel_results = None
+        if DIRECTOR_PARALLEL_SHOT_BATCHES:
+            progress("Planning shots", "scenes 01-12, three batches at once")
+            with ThreadPoolExecutor(max_workers=len(batch_specs), thread_name_prefix="h3-shot-batch") as pool:
+                parallel_results = list(pool.map(request_batch, batch_specs))
+
+        for position, spec in enumerate(batch_specs):
+            batch_index, scene_numbers, scene_payloads, _payload = spec
+            if parallel_results is None:
+                progress("Planning shots", f"scenes {scene_numbers[0]:02d}-{scene_numbers[-1]:02d}")
+                batch_raw = request_batch(spec)
+            else:
+                batch_raw = parallel_results[position]
             batch = ProductionShotBatch.model_validate(batch_raw)
             expected_scene_ids = {scene["scene_id"] for scene in scene_payloads}
             counts = {scene_id: 0 for scene_id in expected_scene_ids}
@@ -419,7 +466,7 @@ class StoryDirector:
                 source_scene = source_by_scene.get(draft.scene_id)
                 if source_scene is None:
                     raise ValueError(f"Qwen shot references unknown source scene {draft.scene_id!r}.")
-                self._validate_dialogue_sources(draft, source_scene)
+                draft = self._drop_ungrounded_dialogue(draft, source_scene)
                 data = draft.model_dump(mode="python")
                 data["character_ids"] = list(dict.fromkeys(resolve(cid) for cid in data["character_ids"]))
                 resolved_action_ids = list(dict.fromkeys(resolve(cid) for cid in data["action_character_ids"]))
