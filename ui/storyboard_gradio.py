@@ -35,6 +35,7 @@ from ui.shot_view_model import shot_choices, render_shot_card
 from ui.storyboard_cards import CARDS_CSS, character_cards, scene_cards, shot_detail_list
 from ui.spatial import SPATIAL_CSS, SPATIAL_JS, STARTER_STORIES, scene_orbit
 from ui.studio_panels import (
+    looks_like_instructions,
     STUDIO_CSS,
     gpu_snapshot,
     production_snapshot,
@@ -572,7 +573,7 @@ class ProductionController:
     def generate_groq_story(self, instruction: str, api_key: str = "", progress_callback=None) -> str:
         instruction = str(instruction or "").strip()
         if not instruction:
-            raise ValueError("Enter a Groq story instruction first.")
+            raise ValueError("The Groq brief (step 1) is empty. Paste your story instructions there, not into the Story box.")
         from planner.groq_provider import GroqProvider
         return GroqProvider(api_key=str(api_key or "") or None).generate_story(
             instruction, progress_callback=progress_callback,
@@ -746,6 +747,11 @@ class ProductionController:
                 production = parse_production_json(production_json)
                 story = production.story
             elif mode == GROQ_MODE:
+                if looks_like_instructions(story):
+                    raise RuntimeError(
+                        "The Story box holds writing instructions, not a finished story. Cut them, paste them into "
+                        "'Groq brief' (step 1), press 'Generate story draft', then convert the story it writes."
+                    )
                 if not story:
                     raise RuntimeError("Generate or paste the Groq story first, review it, then convert it.")
                 from planner.groq_provider import GroqProvider
@@ -756,6 +762,11 @@ class ProductionController:
                     ) if callable(progress_callback) else None,
                 )
             else:
+                if looks_like_instructions(story):
+                    raise RuntimeError(
+                        "The Story box holds writing instructions, not a finished story. Local Qwen only converts a "
+                        "finished story. Choose the Groq mode and paste them into 'Groq brief', or paste your story here."
+                    )
                 from planner.story_director import StoryDirector
                 production = StoryDirector().convert_story(
                     story,
@@ -1562,14 +1573,14 @@ def build_app(
         is_groq = mode_value == GROQ_MODE
         is_json = mode_value == IMPORTED_JSON_MODE
         if is_groq:
-            story_label = "Editable story · Groq generated or manually revised"
-            story_placeholder = "Generate a story with Groq, then edit the complete story here before conversion…"
+            story_label = "Step 3 · The finished story · Groq writes it here, you can edit it"
+            story_placeholder = "Leave empty. The story appears here after step 2. Do not paste instructions here."
             help_text = (
                 "**GROQ WORKFLOW**\n\n"
-                "1. Enter your creative brief.\n"
-                "2. Generate the story with Groq.\n"
-                "3. Edit the story in the editor.\n"
-                "4. Convert the edited story into the canonical production plan."
+                "1. Paste your instructions into the Groq brief.\n"
+                "2. Press Generate story draft.\n"
+                "3. Read and edit the story it writes.\n"
+                "4. Press Generate Storyboard."
             )
         elif is_json:
             story_label = "Completed story"
@@ -2030,14 +2041,14 @@ def build_app(
     initial_is_groq = initial_mode == GROQ_MODE
     initial_is_json = initial_mode == IMPORTED_JSON_MODE
     if initial_is_groq:
-        initial_story_label = "Editable story · Groq generated or manually revised"
-        initial_story_placeholder = "Generate a story with Groq, then edit the complete story here before conversion…"
+        initial_story_label = "Step 3 · The finished story · Groq writes it here, you can edit it"
+        initial_story_placeholder = "Leave empty. The story appears here after step 2. Do not paste instructions here."
         initial_mode_help = (
             "**GROQ WORKFLOW**\n\n"
-            "1. Enter your creative brief.\n"
-            "2. Generate the story with Groq.\n"
-            "3. Edit the story in the editor.\n"
-            "4. Convert the edited story into the canonical production plan."
+            "1. Paste your instructions into the Groq brief.\n"
+            "2. Press Generate story draft.\n"
+            "3. Read and edit the story it writes.\n"
+            "4. Press Generate Storyboard."
         )
     elif initial_is_json:
         initial_story_label = "Completed story"
@@ -2114,6 +2125,20 @@ def build_app(
                                     f"{len(str(initial_story or '').split())} words",
                                     elem_classes=["h3-word-count"],
                                 )
+                            instruction = gr.Textbox(
+                                label="Step 1 · Groq brief · paste your story instructions here",
+                                placeholder="Genre, premise, characters, setting, tone, ending…",
+                                lines=7,
+                                visible=initial_is_groq,
+                                elem_classes=["h3-field"],
+                            )
+                            generate_groq = gr.Button(
+                                "Step 2 · Generate story draft with Groq",
+                                variant="primary",
+                                visible=initial_is_groq,
+                                elem_classes=["h3-primary"],
+                            )
+                            groq_story_progress = gr.HTML(value="", elem_classes=["h3-progress-region"])
                             story = gr.Textbox(
                                 label=initial_story_label,
                                 value=initial_story or "",
@@ -2136,13 +2161,6 @@ def build_app(
                         with gr.Column(scale=5, elem_classes=["h3-card", "h3-source-card"]):
                             gr.Markdown("DIRECTOR CONSOLE", elem_classes=["h3-card-heading"])
                             mode_help = gr.Markdown(initial_mode_help, elem_classes=["h3-mode-help"])
-                            instruction = gr.Textbox(
-                                label="Groq story brief",
-                                placeholder="Genre, premise, characters, setting, tone, ending…",
-                                lines=5,
-                                visible=initial_is_groq,
-                                elem_classes=["h3-field"],
-                            )
                             groq_credentials_heading = gr.Markdown(
                                 "GROQ CREDENTIALS · SESSION OVERRIDE",
                                 elem_classes=["h3-card-heading"],
@@ -2183,20 +2201,17 @@ def build_app(
                                 visible=initial_is_groq,
                                 elem_classes=["h3-groq-status"],
                             )
-                            generate_groq = gr.Button(
-                                "Generate story draft with Groq",
-                                variant="primary",
-                                visible=initial_is_groq,
-                                elem_classes=["h3-primary"],
-                            )
-                            groq_story_progress = gr.HTML(value="", elem_classes=["h3-progress-region"])
                             director_console = gr.HTML(_director_console_html(initial_mode))
 
                     with gr.Row(elem_classes=["h3-starters"], visible=not initial_is_json) as starter_row:
                         for starter_name, starter_text in STARTER_STORIES:
+                            def _starter(mode_value: str, text: str = starter_text):
+                                if mode_value == GROQ_MODE:
+                                    return f"Write a complete cinematic short story from this premise: {text}", gr.update(), gr.update()
+                                return gr.update(), text, f"{len(text.split())} words"
+
                             gr.Button(f"Try: {starter_name}", variant="secondary", size="sm").click(
-                                fn=lambda text=starter_text: (text, f"{len(text.split())} words"),
-                                inputs=None, outputs=[story, story_word_count],
+                                fn=_starter, inputs=[mode], outputs=[instruction, story, story_word_count],
                                 show_progress="hidden", api_visibility="private", queue=False,
                             )
                     mode.change(

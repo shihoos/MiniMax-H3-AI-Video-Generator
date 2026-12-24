@@ -7,6 +7,7 @@ shots completed *while this process was watching* and is labelled as an estimate
 
 from __future__ import annotations
 
+import re
 import html
 import json
 import statistics
@@ -482,3 +483,16 @@ html, body, gradio-app { background: #07080b !important; }
 .h3-logo { flex: none; }
 @media (max-width: 700px) { .h3-dock-wrap { position: static !important; } }
 """
+
+
+_WRITING_ORDER = re.compile(r"(?im)^\W*(?:write|create|generate|develop)\b[^\n]{0,90}\bstory\b")
+_BRIEF_HEADINGS = re.compile(
+    r"(?im)^\W*(?:story generation|core premise|main characters|story requirements|output instructions|"
+    r"cinematic storytelling constraints)\b"
+)
+
+
+def looks_like_instructions(text: str) -> bool:
+    """True for a prompt that asks for a story, as opposed to the story itself."""
+    text = str(text or "")
+    return bool(_WRITING_ORDER.search(text[:600])) or len(_BRIEF_HEADINGS.findall(text)) >= 2
