@@ -8,7 +8,6 @@
         "recorded",
         "inner_monologue"
       ],
-      "title": "DeliveryType",
       "type": "string"
     },
     "ProductionCharacter": {
@@ -16,63 +15,56 @@
       "properties": {
         "character_id": {
           "minLength": 1,
-          "title": "Character Id",
           "type": "string"
         },
         "name": {
           "minLength": 1,
-          "title": "Name",
           "type": "string"
         },
         "aliases": {
           "items": {
             "type": "string"
           },
-          "title": "Aliases",
           "type": "array"
         },
         "description": {
           "default": "",
-          "title": "Description",
           "type": "string"
         },
         "role": {
           "default": "story character",
-          "title": "Role",
           "type": "string"
         },
         "personality": {
           "default": "",
-          "title": "Personality",
           "type": "string"
         },
         "voice_profile": {
           "additionalProperties": true,
-          "title": "Voice Profile",
           "type": "object"
+        },
+        "embodiment": {
+          "default": "",
+          "type": "string"
         },
         "appearance": {
           "additionalProperties": true,
-          "title": "Appearance",
           "type": "object"
         },
         "clothing": {
           "additionalProperties": true,
-          "title": "Clothing",
           "type": "object"
         },
         "distinctive_features": {
           "items": {
             "type": "string"
           },
-          "title": "Distinctive Features",
           "type": "array"
         },
         "continuity_rules": {
           "items": {
             "type": "string"
           },
-          "title": "Continuity Rules",
           "type": "array"
         }
       },
@@ -80,7 +72,6 @@
         "character_id",
         "name"
       ],
-      "title": "ProductionCharacter",
       "type": "object"
     },
     "ProductionDialogue": {
@@ -88,27 +79,22 @@
       "properties": {
         "dialogue_id": {
           "default": "",
-          "title": "Dialogue Id",
           "type": "string"
         },
         "source_dialogue_id": {
           "default": "",
-          "title": "Source Dialogue Id",
           "type": "string"
         },
         "speaker_id": {
           "minLength": 1,
-          "title": "Speaker Id",
           "type": "string"
         },
         "speaker": {
           "default": "",
-          "title": "Speaker",
           "type": "string"
         },
         "text": {
           "minLength": 1,
-          "title": "Text",
           "type": "string"
         },
         "delivery": {
@@ -117,12 +103,10 @@
         },
         "continues_from_previous_shot": {
           "default": false,
-          "title": "Continues From Previous Shot",
           "type": "boolean"
         },
         "continues_to_next_shot": {
           "default": false,
-          "title": "Continues To Next Shot",
           "type": "boolean"
         }
       },
@@ -130,7 +114,6 @@
         "speaker_id",
         "text"
       ],
-      "title": "ProductionDialogue",
       "type": "object"
     },
     "ProductionScene": {
@@ -138,74 +121,61 @@
       "properties": {
         "scene_id": {
           "minLength": 1,
-          "title": "Scene Id",
           "type": "string"
         },
         "scene_number": {
           "maximum": 12,
           "minimum": 1,
-          "title": "Scene Number",
           "type": "integer"
         },
         "location": {
           "default": "",
-          "title": "Location",
           "type": "string"
         },
         "time_of_day": {
           "default": "",
-          "title": "Time Of Day",
           "type": "string"
         },
         "weather": {
           "default": "",
-          "title": "Weather",
           "type": "string"
         },
         "description": {
           "default": "",
-          "title": "Description",
           "type": "string"
         },
         "character_ids": {
           "items": {
             "type": "string"
           },
-          "title": "Character Ids",
           "type": "array"
         },
         "continuity_notes": {
           "default": "",
-          "title": "Continuity Notes",
           "type": "string"
         },
         "atmosphere": {
           "default": "",
-          "title": "Atmosphere",
           "type": "string"
         },
         "mood": {
           "default": "",
-          "title": "Mood",
           "type": "string"
         },
         "transition_from_previous": {
           "default": "",
-          "title": "Transition From Previous",
           "type": "string"
         },
         "environment_details": {
           "items": {
             "type": "string"
           },
-          "title": "Environment Details",
           "type": "array"
         },
         "key_props": {
           "items": {
             "type": "string"
           },
-          "title": "Key Props",
           "type": "array"
         }
       },
@@ -213,7 +183,6 @@
         "scene_id",
         "scene_number"
       ],
-      "title": "ProductionScene",
       "type": "object"
     },
     "ProductionShot": {
@@ -221,159 +190,130 @@
       "properties": {
         "shot_id": {
           "minLength": 1,
-          "title": "Shot Id",
           "type": "string"
         },
         "scene_id": {
           "minLength": 1,
-          "title": "Scene Id",
           "type": "string"
         },
         "shot_number": {
           "maximum": 3,
           "minimum": 1,
-          "title": "Shot Number",
           "type": "integer"
         },
         "character_ids": {
           "items": {
             "type": "string"
           },
-          "title": "Character Ids",
           "type": "array"
         },
         "action_character_ids": {
           "items": {
             "type": "string"
           },
-          "title": "Action Character Ids",
           "type": "array"
         },
         "action": {
           "default": "",
-          "title": "Action",
           "type": "string"
         },
         "camera_shot": {
           "default": "",
-          "title": "Camera Shot",
           "type": "string"
         },
         "camera_angle": {
           "default": "",
-          "title": "Camera Angle",
           "type": "string"
         },
         "camera_movement": {
           "default": "",
-          "title": "Camera Movement",
           "type": "string"
         },
         "lens_and_depth_of_field": {
           "default": "",
-          "title": "Lens And Depth Of Field",
           "type": "string"
         },
         "composition_notes": {
           "default": "",
-          "title": "Composition Notes",
           "type": "string"
         },
         "lighting": {
           "default": "",
-          "title": "Lighting",
           "type": "string"
         },
         "color_temperature": {
           "default": "",
-          "title": "Color Temperature",
           "type": "string"
         },
         "mood": {
           "default": "",
-          "title": "Mood",
           "type": "string"
         },
         "visual_prompt": {
           "default": "",
-          "title": "Visual Prompt",
           "type": "string"
         },
         "background_description": {
           "default": "",
-          "title": "Background Description",
           "type": "string"
         },
         "dialogue_events": {
           "items": {
             "$ref": "#/$defs/ProductionDialogue"
           },
-          "title": "Dialogue Events",
           "type": "array"
         },
         "continuity_notes": {
           "default": "",
-          "title": "Continuity Notes",
           "type": "string"
         },
         "continuity_character_ids": {
           "items": {
             "type": "string"
           },
-          "title": "Continuity Character Ids",
           "type": "array"
         },
         "continuity_environment_refs": {
           "items": {
             "type": "string"
           },
-          "title": "Continuity Environment Refs",
           "type": "array"
         },
         "continuity_start_state": {
           "additionalProperties": true,
-          "title": "Continuity Start State",
           "type": "object"
         },
         "continuity_end_state": {
           "additionalProperties": true,
-          "title": "Continuity End State",
           "type": "object"
         },
         "duration_seconds": {
           "default": 5.166666666666667,
           "exclusiveMinimum": 0,
-          "title": "Duration Seconds",
           "type": "number"
         },
         "time_of_day": {
           "default": "",
-          "title": "Time Of Day",
           "type": "string"
         },
         "weather": {
           "default": "",
-          "title": "Weather",
           "type": "string"
         },
         "location": {
           "default": "",
-          "title": "Location",
           "type": "string"
         },
         "negative_prompt": {
           "default": "",
-          "title": "Negative Prompt",
           "type": "string"
         },
         "overall_soundscape": {
           "default": "",
-          "title": "Overall Soundscape",
           "type": "string"
         },
         "non_diegetic_music": {
           "default": "",
-          "title": "Non Diegetic Music",
           "type": "string"
         }
       },
@@ -382,7 +322,6 @@
         "scene_id",
         "shot_number"
       ],
-      "title": "ProductionShot",
       "type": "object"
     }
   },
@@ -390,41 +329,34 @@
   "properties": {
     "schema_version": {
       "default": "1.0",
-      "title": "Schema Version",
       "type": "string"
     },
     "title": {
       "default": "",
-      "title": "Title",
       "type": "string"
     },
     "story": {
       "default": "",
-      "title": "Story",
       "type": "string"
     },
     "characters": {
       "items": {
         "$ref": "#/$defs/ProductionCharacter"
       },
-      "title": "Characters",
       "type": "array"
     },
     "scenes": {
       "items": {
         "$ref": "#/$defs/ProductionScene"
       },
-      "title": "Scenes",
       "type": "array"
     },
     "shots": {
       "items": {
         "$ref": "#/$defs/ProductionShot"
       },
-      "title": "Shots",
       "type": "array"
     }
   },
-  "title": "ProductionPlan",
   "type": "object"
 }
