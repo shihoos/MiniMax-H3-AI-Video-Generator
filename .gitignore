@@ -206,4 +206,4 @@ data/production/*/production_manifest.json
 /qwen3_vllm_server.log
 /qwen_vllm_owner.json
 /qwen_vllm_owner.json.*.tmp
-/.qwen_vllm_startup.lock
+/qwen_vllm_startup.lock
