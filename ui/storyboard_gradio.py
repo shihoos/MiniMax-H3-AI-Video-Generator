@@ -804,6 +804,7 @@ class ProductionController:
                 input_mode=mode,
                 workflow_mode="auto",
                 profile="turbo",
+                upscale_enabled=True,
                 progress_callback=lambda stage, detail="": progress_callback(stage + (" · " + detail if detail else "")) if callable(progress_callback) else None,
             )
 
@@ -834,14 +835,6 @@ class ProductionController:
                 raise RuntimeError(
                     "Production planner produced no shots."
                 )
-
-            plan[
-                "profile"
-            ] = "turbo"
-
-            plan[
-                "upscale_enabled"
-            ] = True
 
             plan[
                 "approval"
