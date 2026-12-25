@@ -104,24 +104,28 @@ def main() -> None:
         root = Path(tmp)
         ledger = ContinuityLedger(root, "validation")
         ledger.apply(plan, plan["characters"])
-        ContinuityLedger.validate(plan)
 
-        boundary_plan = copy.deepcopy(plan)
-        boundary_plan["shots"] = [first, boundary_plan["shots"][3]]
-        ledger2 = ContinuityLedger(root, "validation_boundary")
-        ledger2.apply(boundary_plan, plan["characters"])
-        boundary_shot = boundary_plan["shots"][1]
-        assert boundary_shot["is_scene_boundary"] is True
-        assert boundary_shot["continuity_start_state"]["scene_boundary_reset"] is True
+        # Provider-authored states are recorded as written, even when neighbours disagree.
+        written = copy.deepcopy(second)
+        written["continuity_start_state"] = {"state_description": "different"}
+        kept = {"shots": [copy.deepcopy(first), written]}
+        ContinuityLedger(root, "validation_kept").apply(kept, plan["characters"])
+        assert kept["shots"][1]["continuity_start_state"] == {"state_description": "different"}
 
-        bad = copy.deepcopy(second)
-        bad["continuity_start_state"] = {"state_description": "wrong"}
-        try:
-            ContinuityLedger.validate_proposed({"shots": [first, bad]})
-        except Exception:
-            pass
-        else:
-            raise AssertionError("Continuity mismatch was not rejected.")
+        # A same-scene shot without a start state inherits the previous end state.
+        empty = copy.deepcopy(second)
+        empty["continuity_start_state"] = {}
+        carried = {"shots": [copy.deepcopy(first), empty]}
+        ContinuityLedger(root, "validation_carry").apply(carried, plan["characters"])
+        assert carried["shots"][1]["continuity_start_state"] == first["continuity_end_state"]
+
+        # A new scene inherits nothing.
+        other = copy.deepcopy(plan["shots"][3])
+        other["continuity_start_state"] = {}
+        boundary_plan = {"shots": [copy.deepcopy(first), other]}
+        ContinuityLedger(root, "validation_boundary").apply(boundary_plan, plan["characters"])
+        assert boundary_plan["shots"][1]["is_scene_boundary"] is True
+        assert boundary_plan["shots"][1]["continuity_start_state"] == {}
 
     assert DialogueTimeline.h3_legal_frames(5.0) == H3_FRAMES_PER_SHOT
     assert DialogueTimeline.h3_legal_frames(15.0) == 362

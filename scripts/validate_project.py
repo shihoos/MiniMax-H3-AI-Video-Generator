@@ -919,8 +919,8 @@ def validate_production_orchestrator_contract() -> None:
         "_enforce_production_contracts must not call Qwen continuity repair after unload.",
     )
     require(
-        "apply_field_level_fallback" in ast.unparse(enforce),
-        "Deterministic continuity fallback is missing from _enforce_production_contracts.",
+        "ledger.apply(plan, character_dicts)" in ast.unparse(enforce),
+        "Continuity must be recorded by _enforce_production_contracts.",
     )
 
     enforce_lines = [

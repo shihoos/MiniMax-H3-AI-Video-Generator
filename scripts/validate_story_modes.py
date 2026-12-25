@@ -12,7 +12,7 @@ if str(ROOT) not in sys.path:
 
 from planner.production_compiler import compile_production_plan
 from planner.production_schema import ProductionPlan, parse_production_json, production_json_schema
-from planner.story_director import DirectorDialogueDraft, DirectorSceneOverview, ShotDraft, StoryDirector
+from planner.story_director import StoryDirector
 
 
 def _assert(condition, message):
@@ -200,31 +200,38 @@ def test_qwen_vllm_runtime_helpers_are_implemented():
                 "base URL override without /v1 must be normalized")
 
 
-def test_story_director_rejects_dialogue_not_grounded_in_source_quotes():
-    scene = DirectorSceneOverview(
-        scene_id="scene_001",
-        scene_number=1,
-        source_beats=["Mara reaches the gate."],
-        dialogue_quotes=["We have to leave before dawn."],
-    )
-    valid_shot = ShotDraft(
-        shot_id="scene_001_shot_001",
-        scene_id="scene_001",
-        shot_number=1,
-        camera_shot="medium", camera_movement="static", lens_and_depth_of_field="35mm, deep focus",
-        lighting="cold light", mood="tense",
-        dialogue_events=[DirectorDialogueDraft(speaker_id="char_001", text="We have to leave")],
-    )
-    StoryDirector._validate_dialogue_sources(valid_shot, scene)
-    invalid_shot = valid_shot.model_copy(update={
-        "dialogue_events": [DirectorDialogueDraft(speaker_id="char_001", text="Run, the guards are coming!")]
-    })
-    try:
-        StoryDirector._validate_dialogue_sources(invalid_shot, scene)
-    except ValueError as exc:
-        _assert("not copied from a supplied source quote" in str(exc), "dialogue source failure should be explicit")
-    else:
-        raise AssertionError("invented dialogue must be rejected")
+def test_story_director_keeps_provider_output_unedited():
+    """No Python policing: a line outside the quotes and an off-screen actor both survive as written."""
+    long_line = "Run, the guards are coming! " * 3
+
+    class Backend(FakeDirectorBackend):
+        def _chat_json(self, system, user, **kwargs):
+            result = super()._chat_json(system, user, **kwargs)
+            if kwargs.get("call_name") == "story_director_shots_1":
+                shot = result["shots"][0]
+                shot["character_ids"] = []
+                shot["action"] = "x" * 400
+                shot["dialogue_events"] = [{"speaker_id": "char_001", "text": long_line.strip()}]
+                shot["end_state"] = "Mara holds the parcel by the gate."
+            return result
+
+    plan = StoryDirector(backend=Backend()).convert_story("Mara crosses a storm-lit depot.")
+    shot = plan.shots[0]
+    _assert(shot.dialogue_events[0].text == long_line.strip(), "dialogue must not be dropped or rewritten")
+    _assert(shot.action_character_ids == ["char_001"] and shot.character_ids == [], "rosters must stay as written")
+    _assert(len(shot.action) == 400, "long provider text must not be truncated or rejected")
+    _assert(shot.continuity_end_state == {"state_description": "Mara holds the parcel by the gate."},
+            "the end state must reach the plan")
+
+
+def test_groq_uses_small_sequential_shot_batches():
+    backend = FakeDirectorBackend()
+    backend.scenes_per_shot_batch = 2
+    backend.supports_parallel_batches = False
+    plan = StoryDirector(backend=backend).convert_story("Mara crosses a storm-lit depot.")
+    _assert(backend.calls == ["story_director_overview"] + [f"story_director_shots_{n}" for n in range(1, 7)],
+            f"unexpected calls: {backend.calls!r}")
+    _assert(len(plan.shots) == 36, "six small batches must still give 36 shots")
 
 
 def test_qwen_conversion_uses_four_calls_and_no_repair_agent():
@@ -251,9 +258,9 @@ def test_qwen_conversion_uses_four_calls_and_no_repair_agent():
         _assert(all(1 <= len(scene["source_beats"]) <= 3 for scene in batch_payload["scenes"]),
                 "each shot batch must preserve grounded source beats")
     from planner.config import DIRECTOR_OVERVIEW_MAX_TOKENS, DIRECTOR_SHOT_BATCH_MAX_TOKENS
-    _assert(DIRECTOR_OVERVIEW_MAX_TOKENS == 6000 and DIRECTOR_SHOT_BATCH_MAX_TOKENS == 4200,
+    _assert(DIRECTOR_OVERVIEW_MAX_TOKENS == 6000 and DIRECTOR_SHOT_BATCH_MAX_TOKENS == 5600,
             "overview and shot-batch completion caps must be configured independently")
-    _assert(backend.budgets == [6000, 4200, 4200, 4200],
+    _assert(backend.budgets == [6000, 5600, 5600, 5600],
             "each Qwen stage must receive its own hard completion cap")
 
 
@@ -309,12 +316,14 @@ def test_imported_json_is_normalized_and_environment_shots_stay_empty():
 def test_schema_rejects_inconsistent_character_membership_and_empty_direction():
     data = _fixture()
     data["scenes"][0]["character_ids"] = []
+    ProductionPlan.model_validate(data)  # scene rosters are the provider's business
+    data["shots"][0]["character_ids"] = ["nobody"]
     try:
         ProductionPlan.model_validate(data)
     except Exception:
         pass
     else:
-        raise AssertionError("shot character absent from parent scene must be rejected")
+        raise AssertionError("an unknown character id must be rejected")
     data = _fixture()
     data["shots"][0]["action"] = ""
     data["shots"][0]["visual_prompt"] = ""
@@ -379,13 +388,13 @@ def test_end_to_end_order_delivery_and_required_fields():
             _assert("." not in str(d), f"delivery leaked enum repr: {d!r}")
 
 
-def test_schema_rejects_missing_creative_fields_and_unknown_inperson_speaker():
+def test_schema_rejects_missing_creative_fields_only():
     data = _fixture()
     data["shots"][3]["lens_and_depth_of_field"] = ""
     _expect_fail(data, "missing H3 creative field must be rejected")
     data = _fixture()
     data["shots"][0]["dialogue_events"] = [{"speaker_id": "ghost", "text": "Hi.", "delivery": "in_person"}]
-    _expect_fail(data, "in_person speaker must be a registered character")
+    ProductionPlan.model_validate(data)  # who may speak is the provider's decision, not a gate
 
 
 def test_qwen_resolves_names_and_unions_scene_cast_and_unloads():
@@ -522,13 +531,14 @@ def main():
              test_qwen_client_availability_property,
              test_qwen_vllm_runtime_helpers_are_implemented,
              test_qwen_conversion_uses_four_calls_and_no_repair_agent,
-             test_story_director_rejects_dialogue_not_grounded_in_source_quotes,
+             test_story_director_keeps_provider_output_unedited,
+             test_groq_uses_small_sequential_shot_batches,
              test_production_compiler_produces_runtime_plan,
              test_runtime_contracts_accept_action_subset_and_remote_dialogue,
              test_imported_json_is_normalized_and_environment_shots_stay_empty,
              test_schema_rejects_inconsistent_character_membership_and_empty_direction,
              test_end_to_end_order_delivery_and_required_fields,
-             test_schema_rejects_missing_creative_fields_and_unknown_inperson_speaker,
+             test_schema_rejects_missing_creative_fields_only,
              test_qwen_resolves_names_and_unions_scene_cast_and_unloads,
              test_examples_match_the_canonical_schema,
              test_groq_flow_uses_story_budget_and_does_not_return_api_key,
