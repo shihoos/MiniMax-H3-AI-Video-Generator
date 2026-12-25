@@ -460,6 +460,7 @@ def main():
             input_mode=args.mode,
             workflow_mode="auto",
             profile=args.profile,
+            upscale_enabled=True if args.upscale else None,
         )
 
         plan_path = (
