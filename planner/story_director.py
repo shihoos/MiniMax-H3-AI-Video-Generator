@@ -154,9 +154,8 @@ class ShotDraft(_DirectorResponseModel):
     # The decoder must write these keys; Python still accepts a reply without them.
     model_config = ConfigDict(extra="forbid", str_strip_whitespace=True, json_schema_extra={"required": [
         "shot_id", "scene_id", "shot_number", "action", "visual_prompt", "camera_shot",
-        "action", "visual_prompt", "camera_shot", "camera_movement", "lens_and_depth_of_field",
-        "lighting", "mood", "camera_angle", "background_description", "overall_soundscape",
-        "non_diegetic_music", "start_state", "end_state",
+        "camera_movement", "lens_and_depth_of_field", "lighting", "mood", "camera_angle",
+        "background_description", "overall_soundscape", "non_diegetic_music", "start_state", "end_state",
     ]})
 
     shot_id: str = _text(72, required=True)

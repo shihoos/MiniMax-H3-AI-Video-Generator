@@ -376,18 +376,26 @@ def _h3_legacy_lease_paths(primary: Path) -> list[Path]:
     candidates: list[Path] = []
     # Older builds wrote the lease directly into the working directory.
     root_lease = shared_root / primary.name
-    if root_lease.is_file():
-        candidates.append(root_lease)
+    try:
+        if root_lease.is_file():
+            candidates.append(root_lease)
+    except OSError:
+        pass
     try:
         children = sorted(shared_root.iterdir(), key=lambda item: item.name)
     except OSError:
         return candidates
     for child in children:
-        if child == primary.parent or child.is_symlink() or not child.is_dir():
+        try:
+            if child == primary.parent or child.is_symlink() or not child.is_dir():
+                continue
+            candidate = child / primary.name
+            if candidate.is_file():
+                candidates.append(candidate)
+        except OSError:
+            # Ignore inaccessible unrelated directories; they cannot provide a
+            # lease that this process can safely validate or migrate.
             continue
-        candidate = child / primary.name
-        if candidate.is_file():
-            candidates.append(candidate)
     return candidates
 
 
