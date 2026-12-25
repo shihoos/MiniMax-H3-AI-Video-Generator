@@ -419,7 +419,13 @@ class StoryDirector:
             "different from its scene (for example an inserted reveal), set location, time_of_day and weather for that "
             "shot; otherwise leave them blank. props_start and props_end are short structured prop states such as "
             "'mug:on_console' or 'detector:in_hand'; carry held or stowed props forward across shots and do not invent "
-            "prop teleportation. Keep every text field concise and directly grounded in the supplied scene."
+            "prop teleportation. If continuity_from_previous_batch is present, the first shot of this batch "
+            "must continue from it: preserve the supplied character and prop states at the start of the shot. "
+            "Do not reset, relocate or teleport characters or props. If the original story explicitly describes a "
+            "state change, depict that transition in the shot's action and record the original state in start_state "
+            "and the resulting state in end_state. The original story always takes precedence over continuity "
+            "assumptions. A prop absent from the handoff was not destroyed or removed from the story. "
+            "Keep every text field concise and directly grounded in the supplied scene."
         )
 
     @staticmethod
@@ -578,6 +584,25 @@ class StoryDirector:
                 except Exception:
                     pass
 
+    @staticmethod
+    def _prop_name_key(value: Any) -> str:
+        words = re.findall(r"[a-z0-9]+", str(value or "").casefold())
+        words = [word for word in words if word not in {"the", "a", "an", "her", "his", "their"}]
+        return words[-1] if words else ""
+
+    @classmethod
+    def _prop_states(cls, values: Any) -> dict[str, str]:
+        result: dict[str, str] = {}
+        for raw in (values or []):
+            text = str(raw or "").strip()
+            if not text:
+                continue
+            name, separator, state = text.partition(":")
+            key = cls._prop_name_key(name)
+            if key:
+                result[key] = state.strip().casefold() if separator else "present"
+        return result
+
     def _convert(self, backend, story, title, progress_callback, brief: str = "") -> ProductionPlan:
         def progress(stage: str, detail: str = "") -> None:
             if callable(progress_callback):
@@ -666,6 +691,8 @@ class StoryDirector:
                 + ", ".join(missing_paragraphs[:12])
             )
         all_shots: list[ProductionShot] = []
+        tracked_props: dict[str, str] = {}
+        previous_handoff: dict[str, Any] | None = None
 
         # The batches cover different scenes and only read the overview, so they can be requested together.
         batch_specs = []
@@ -718,10 +745,16 @@ class StoryDirector:
             with ThreadPoolExecutor(max_workers=len(batch_specs), thread_name_prefix="h3-shot-batch") as pool:
                 parallel_results = list(pool.map(request_batch, batch_specs))
 
+        use_handoff = (
+            bool(getattr(backend, "supports_sequential_continuity", False))
+            and parallel_results is None
+        )
         raw_batches: list[tuple[str, dict]] = []
         for position, spec in enumerate(batch_specs):
-            batch_index, scene_numbers, scene_payloads, _payload = spec
+            batch_index, scene_numbers, scene_payloads, batch_payload = spec
             if parallel_results is None:
+                if use_handoff and previous_handoff is not None:
+                    batch_payload["continuity_from_previous_batch"] = previous_handoff
                 progress("Planning shots", f"scenes {scene_numbers[0]:02d}-{scene_numbers[-1]:02d}")
                 batch_raw = request_batch(spec)
             else:
@@ -749,6 +782,7 @@ class StoryDirector:
                         f"Qwen must return shot_number 1,2,3 exactly once for scene {scene_id!r}."
                     )
 
+            batch_shots: list[ProductionShot] = []
             for draft in batch.shots:
                 data = draft.model_dump(mode="python")
                 resolved_visible = [resolve(cid) for cid in data["character_ids"]]
@@ -816,7 +850,45 @@ class StoryDirector:
                 unknown = [cid for cid in data["character_ids"] if cid not in known_character_ids]
                 if unknown:
                     raise ValueError(f"Shot {data['shot_id']} references unregistered characters: {unknown}")
-                all_shots.append(ProductionShot.model_validate(data))
+                validated_shot = ProductionShot.model_validate(data)
+                all_shots.append(validated_shot)
+                batch_shots.append(validated_shot)
+
+            if use_handoff:
+                for shot in batch_shots:
+                    for key, state in self._prop_states(shot.continuity_props_start).items():
+                        tracked_props[key] = state
+                    for key, state in self._prop_states(shot.continuity_props_end).items():
+                        tracked_props[key] = state
+                scene_numbers_map = {
+                    scene.scene_id: int(scene.scene_number) for scene in scenes
+                }
+                batch_shots.sort(
+                    key=lambda shot: (
+                        scene_numbers_map.get(shot.scene_id, 0),
+                        int(shot.shot_number),
+                    )
+                )
+                last_shot = batch_shots[-1] if batch_shots else None
+                previous_handoff = {
+                    "last_shot_id": last_shot.shot_id if last_shot else "",
+                    "end_state": str(
+                        ((last_shot.continuity_end_state or {}).get("state_description", ""))
+                        if last_shot else ""
+                    ),
+                    "character_ids": list(last_shot.character_ids) if last_shot else [],
+                    "location": last_shot.location if last_shot else "",
+                    "time_of_day": last_shot.time_of_day if last_shot else "",
+                    "weather": last_shot.weather if last_shot else "",
+                    "lighting": last_shot.lighting if last_shot else "",
+                    "prop_states": [
+                        f"{key}:{state}" for key, state in sorted(tracked_props.items())
+                    ],
+                    "boundary_note": (
+                        "Missing props are not destroyed or removed; preserve last-known states "
+                        "unless the original story explicitly changes them."
+                    ),
+                }
 
         scene_order = {scene.scene_id: int(scene.scene_number) for scene in scenes}
         all_shots.sort(key=lambda shot: (scene_order.get(shot.scene_id, 0), int(shot.shot_number)))

@@ -100,6 +100,7 @@ class GroqProvider:
 
     # Requested together, the batches would only queue behind the same per-minute quota and use up retries.
     supports_parallel_batches = False
+    supports_sequential_continuity = True
     scenes_per_shot_batch = 2
 
     def __init__(self, api_key: str | None = None) -> None:

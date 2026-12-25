@@ -825,6 +825,56 @@ def test_source_paragraph_grounding_and_validation_gaps():
                 f"sentence splitter must keep abbreviations intact: {sample!r}")
 
 
+def test_groq_sequential_continuity_handoff():
+    from planner.groq_provider import GroqProvider
+    _assert(GroqProvider.supports_sequential_continuity is True
+            and GroqProvider.supports_parallel_batches is False,
+            "Groq must be marked as a sequential backend with continuity handoff")
+
+    class HandoffBackend(FakeDirectorBackend):
+        scenes_per_shot_batch = 2
+        supports_parallel_batches = False
+        supports_sequential_continuity = True
+
+        def __init__(self):
+            super().__init__()
+            self.batch_payloads = []
+
+        def _chat_json(self, system, user, **kwargs):
+            payload = json.loads(user)
+            result = super()._chat_json(system, user, **kwargs)
+            if kwargs.get("call_name") != "story_director_overview":
+                self.batch_payloads.append(payload)
+                index = len(self.batch_payloads)
+                shots = result["shots"]
+                if index == 1:
+                    shots[-1]["props_start"] = []
+                    shots[-1]["props_end"] = ["mug:left_on_console", "detector:in_hand"]
+                    shots[-1]["end_state"] = "Mara leaves the mug on the console and holds the detector."
+                elif index == 2:
+                    shots[-1]["props_end"] = ["detector:in_hand"]
+                    shots[-1]["end_state"] = "Mara enters the tunnel holding the detector."
+            return result
+
+    story = "\n\n".join(f"Paragraph {i}." for i in range(1, 13))
+    backend = HandoffBackend()
+    StoryDirector(backend=backend).convert_story(story)
+    _assert(len(backend.batch_payloads) == 6, "six Groq batches must be produced")
+    _assert("continuity_from_previous_batch" not in backend.batch_payloads[0],
+            "first batch must not receive a handoff")
+    handoff2 = backend.batch_payloads[1].get("continuity_from_previous_batch")
+    _assert(isinstance(handoff2, dict)
+            and "leaves the mug" in str(handoff2.get("end_state", ""))
+            and "mug:left_on_console" in (handoff2.get("prop_states") or [])
+            and "detector:in_hand" in (handoff2.get("prop_states") or []),
+            "second batch must receive the previous batch's real end state and prop states")
+    handoff3 = backend.batch_payloads[2].get("continuity_from_previous_batch")
+    _assert(isinstance(handoff3, dict)
+            and "enters the tunnel" in str(handoff3.get("end_state", ""))
+            and "mug:left_on_console" in (handoff3.get("prop_states") or []),
+            "later handoff must retain last-known prop state even when the prior batch omitted it")
+
+
 def main():
     tests = [test_production_schema_is_shared_and_provider_compatible,
              test_qwen_client_availability_property,
@@ -843,7 +893,8 @@ def main():
              test_examples_match_the_canonical_schema,
              test_groq_flow_uses_story_budget_and_does_not_return_api_key,
              test_groq_api_uses_current_token_parameter_and_scoped_schema_fallback,
-             test_source_paragraph_grounding_and_validation_gaps]
+             test_source_paragraph_grounding_and_validation_gaps,
+             test_groq_sequential_continuity_handoff]
     for test in tests:
         test()
     print(f"Story mode validation PASSED ({len(tests)} checks).")
