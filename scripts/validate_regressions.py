@@ -852,9 +852,11 @@ def test_qwen_session_wide_lease_migration_and_handoff() -> None:
         shared_root = Path(temporary) / "working"
         old_checkout = shared_root / "arbitrary-old-checkout-name"
         old_checkout.mkdir(parents=True)
-        primary_lease = shared_root / "qwen_vllm_owner.json"
+        current_checkout = shared_root / "current-checkout"
+        current_checkout.mkdir()
+        primary_lease = current_checkout / "qwen_vllm_owner.json"
         legacy_lease = old_checkout / "qwen_vllm_owner.json"
-        shared_lock = shared_root / "qwen_vllm_startup.lock"
+        shared_lock = current_checkout / "qwen_vllm_startup.lock"
 
         fake_server = subprocess.Popen(
             [
@@ -950,16 +952,14 @@ def test_three_yaml_path_ownership() -> None:
     for key, (expected, resolved) in expected_runtime_paths.items():
         check(runtime_paths.get(key) == expected, f"{key} must be configured at the repository root")
         check(resolved == (ROOT / expected).resolve(), f"{key} must resolve against PROJECT_ROOT")
-    check(
-        runtime_paths.get("director_vllm_lease_path") == "/kaggle/working/qwen_vllm_owner.json"
-        and cfg.DIRECTOR_VLLM_LEASE_PATH == Path("/kaggle/working/qwen_vllm_owner.json"),
-        "Qwen ownership lease must be shared across repository checkouts",
-    )
-    check(
-        runtime_paths.get("director_vllm_startup_lock_path") == "/kaggle/working/qwen_vllm_startup.lock"
-        and cfg.DIRECTOR_VLLM_STARTUP_LOCK_PATH == Path("/kaggle/working/qwen_vllm_startup.lock"),
-        "Qwen startup lock must be shared across repository checkouts",
-    )
+    for key, expected, resolved in (
+        ("director_vllm_lease_path", "qwen_vllm_owner.json", cfg.DIRECTOR_VLLM_LEASE_PATH),
+        ("director_vllm_startup_lock_path", "qwen_vllm_startup.lock", cfg.DIRECTOR_VLLM_STARTUP_LOCK_PATH),
+    ):
+        check(
+            runtime_paths.get(key) == expected and resolved == (ROOT / expected).resolve(),
+            f"{key} must be at the repository root",
+        )
     import planner.qwen_director_runtime as qwen_runtime
     check(qwen_runtime._h3_pid_alive(os.getpid()) is True, "current process must be recognised as alive")
     check(qwen_runtime._h3_pid_alive(2**30) is False, "missing process must be recognised as dead")
@@ -970,8 +970,8 @@ def test_three_yaml_path_ownership() -> None:
     import kaggle.bootstrap as bootstrap
     check(bootstrap.VLLM_CACHE_ROOT == (ROOT / "vllm_cache").resolve(), "bootstrap cache path must resolve inside repository")
     check(bootstrap.VLLM_SERVER_LOG_PATH == (ROOT / "qwen3_vllm_server.log").resolve(), "bootstrap log path must resolve inside repository")
-    check(bootstrap.VLLM_LEASE_PATH == Path("/kaggle/working/qwen_vllm_owner.json"), "bootstrap owner path must be session-shared")
-    check(bootstrap.VLLM_STARTUP_LOCK_PATH == Path("/kaggle/working/qwen_vllm_startup.lock"), "bootstrap startup lock must be session-shared")
+    check(bootstrap.VLLM_LEASE_PATH == (ROOT / "qwen_vllm_owner.json").resolve(), "bootstrap owner path must be inside repository")
+    check(bootstrap.VLLM_STARTUP_LOCK_PATH == (ROOT / "qwen_vllm_startup.lock").resolve(), "bootstrap startup lock must be inside repository")
     original_runtime_paths = cfg._configured_runtime_paths
     try:
         for unsafe in ("../outside", "/tmp/outside"):
@@ -991,7 +991,7 @@ def test_three_yaml_path_ownership() -> None:
     import kaggle.verify_kaggle_layout as layout
     check(layout.COMFY == cfg.COMFYUI_ROOT, "layout verifier COMFY path must derive from model_paths.yaml")
     ignored = (ROOT / ".gitignore").read_text(encoding="utf-8")
-    for entry in ("/vllm_cache/", "/qwen3_vllm_server.log", "/qwen_vllm_owner.json", "/.qwen_vllm_startup.lock"):
+    for entry in ("/vllm_cache/", "/qwen3_vllm_server.log", "/qwen_vllm_owner.json", "/qwen_vllm_startup.lock"):
         check(entry in ignored, f".gitignore must exclude {entry}")
     for relative in ("kaggle/bootstrap.py", "kaggle/verify_kaggle_layout.py"):
         source = (ROOT / relative).read_text(encoding="utf-8")

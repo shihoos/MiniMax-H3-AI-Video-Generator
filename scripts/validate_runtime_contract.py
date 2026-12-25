@@ -598,17 +598,16 @@ def _validate_runtime_configuration_contract(runtime: dict, model_paths: dict) -
                 f"model_paths.yaml runtime_paths.{key} must be the repository-root path {expected!r}."
             )
     for key, expected in {
-        "director_vllm_lease_path": "/kaggle/working/qwen_vllm_owner.json",
-        "director_vllm_startup_lock_path": "/kaggle/working/qwen_vllm_startup.lock",
+        "director_vllm_lease_path": "qwen_vllm_owner.json",
+        "director_vllm_startup_lock_path": "qwen_vllm_startup.lock",
     }.items():
         configured_path = str(runtime_paths.get(key, "") or "").strip()
         configured = Path(configured_path).expanduser() if configured_path else Path()
         if (
-            configured_path != expected or not configured.is_absolute()
-            or configured.resolve().is_relative_to(ROOT.resolve())
+            configured_path != expected or configured.is_absolute()
         ):
             raise RuntimeError(
-                f"model_paths.yaml runtime_paths.{key} must be the session-shared path {expected!r}."
+                f"model_paths.yaml runtime_paths.{key} must be the repository-root path {expected!r}."
             )
     production = dict(runtime.get("production", {}) or {})
     groq_story = dict(runtime.get("groq", {}) or {}).get("story_generation", {}) or {}

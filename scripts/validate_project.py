@@ -1331,15 +1331,14 @@ def validate_director_runtime_manifest() -> None:
             f"model_paths.yaml runtime_paths.{key} must be the repository-root path {expected!r}.",
         )
     for key, expected in {
-        "director_vllm_lease_path": "/kaggle/working/qwen_vllm_owner.json",
-        "director_vllm_startup_lock_path": "/kaggle/working/qwen_vllm_startup.lock",
+        "director_vllm_lease_path": "qwen_vllm_owner.json",
+        "director_vllm_startup_lock_path": "qwen_vllm_startup.lock",
     }.items():
         value = str(runtime_paths.get(key, "")).strip()
         configured = Path(value).expanduser() if value else Path()
         require(
-            value == expected and configured.is_absolute()
-            and not configured.resolve().is_relative_to(ROOT.resolve()),
-            f"model_paths.yaml runtime_paths.{key} must be the session-shared path {expected!r}.",
+            value == expected and not configured.is_absolute(),
+            f"model_paths.yaml runtime_paths.{key} must be the repository-root path {expected!r}.",
         )
     require(
         not any(key in director_runtime for key in (
