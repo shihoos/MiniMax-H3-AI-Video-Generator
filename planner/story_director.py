@@ -195,6 +195,7 @@ class ShotDraft(_DirectorResponseModel):
     dialogue_events: list[DirectorDialogueDraft] = _items(2)
     continuity_notes: str = _text(160)
     end_state: str = _text(100, required=True)
+    source_paragraphs: list[_Name] = _items(40)
     props_start: list[_Line] = _items(8)
     props_end: list[_Line] = _items(8)
     location: str = _text(100)
@@ -336,7 +337,9 @@ class StoryDirector:
             "camera_angle, composition_notes, color_temperature, "
             "overall_soundscape, non_diegetic_music, start_state and end_state (positions, held objects and condition when the "
             "shot ends). If no non-diegetic music is intended, write the explicit value 'None' rather than leaving it blank. "
-            "Use the supplied source_passages as the primary source of story facts. If a shot takes place somewhere "
+            "Use the supplied source_passages as the primary source of story facts. Every shot must list in "
+            "source_paragraphs the paragraph IDs (from its scene's source_paragraphs) it depicts; together the "
+            "scene's three shots must cover all of that scene's source_paragraphs. If a shot takes place somewhere "
             "different from its scene (for example an inserted reveal), set location, time_of_day and weather for that "
             "shot; otherwise leave them blank. props_start and props_end are short structured prop states such as "
             "'mug:on_console' or 'detector:in_hand'; carry held or stowed props forward across shots and do not invent "
@@ -544,6 +547,55 @@ class StoryDirector:
                 raise ValueError(
                     f"Scene {source.scene_id} references unknown source paragraphs: {unknown_paragraphs}"
                 )
+        strict_mapping = len(story_paragraphs) >= PRODUCTION_SCENE_COUNT
+        scene_paragraph_map = {
+            scene.scene_id: [
+                str(pid).strip()
+                for pid in (scene.source_paragraphs or [])
+                if str(pid).strip()
+            ]
+            for scene in scenes
+        }
+        if strict_mapping or any(scene_paragraph_map.values()):
+            seen_paragraphs: dict[str, str] = {}
+            previous_max = 0
+            for scene in sorted(scenes, key=lambda item: int(item.scene_number)):
+                ids = scene_paragraph_map.get(scene.scene_id, [])
+                if not ids:
+                    raise ValueError(f"Scene {scene.scene_id} has no source paragraph assignment.")
+                if len(ids) != len(set(ids)):
+                    raise ValueError(f"Scene {scene.scene_id} repeats a source paragraph id.")
+                numbers: list[int] = []
+                for pid in ids:
+                    if not (pid.startswith("P") and pid[1:].isdigit()):
+                        raise ValueError(
+                            f"Scene {scene.scene_id} has invalid source paragraph id {pid!r}."
+                        )
+                    numbers.append(int(pid[1:]))
+                    prior = seen_paragraphs.get(pid)
+                    if prior and prior != scene.scene_id:
+                        raise ValueError(
+                            f"Source paragraph {pid} is assigned to multiple scenes ({prior}, {scene.scene_id})."
+                        )
+                    seen_paragraphs[pid] = scene.scene_id
+                if numbers != sorted(numbers):
+                    raise ValueError(
+                        f"Scene {scene.scene_id} source paragraphs are not in story order."
+                    )
+                if previous_max and numbers[0] <= previous_max:
+                    raise ValueError(
+                        f"Scene {scene.scene_id} source paragraphs are out of chronological order "
+                        "relative to earlier scenes."
+                    )
+                previous_max = max(numbers)
+            missing_paragraphs = [
+                pid for pid, _text_value in story_paragraphs if pid not in seen_paragraphs
+            ]
+            if missing_paragraphs:
+                raise ValueError(
+                    "Overview did not assign every story paragraph to a scene: "
+                    + ", ".join(missing_paragraphs[:12])
+                )
         all_shots: list[ProductionShot] = []
 
         # The batches cover different scenes and only read the overview, so they can be requested together.
@@ -659,6 +711,26 @@ class StoryDirector:
                     for prop in (data.pop("props_end", []) or [])
                     if str(prop).strip()
                 ]
+                allowed_shot_paragraphs = scene_paragraph_map.get(data["scene_id"], [])
+                shot_paragraphs = list(dict.fromkeys(
+                    str(pid).strip()
+                    for pid in (data.get("source_paragraphs", []) or [])
+                    if str(pid).strip()
+                ))
+                if allowed_shot_paragraphs:
+                    invalid_shot_paragraphs = [
+                        pid for pid in shot_paragraphs if pid not in allowed_shot_paragraphs
+                    ]
+                    if invalid_shot_paragraphs:
+                        raise ValueError(
+                            f"Shot {data['shot_id']} references source paragraphs outside its scene: "
+                            f"{invalid_shot_paragraphs}"
+                        )
+                    if not shot_paragraphs:
+                        raise ValueError(
+                            f"Shot {data['shot_id']} must reference at least one source paragraph."
+                        )
+                data["source_paragraphs"] = shot_paragraphs
                 spoken = []
                 for event in data["dialogue_events"]:
                     event["speaker_id"] = resolve(event["speaker_id"])
@@ -689,6 +761,20 @@ class StoryDirector:
                     if cid in known_character_ids and cid not in cast:
                         cast.append(cid)
             scene.character_ids = list(dict.fromkeys(cast))
+        if strict_mapping or any(scene_paragraph_map.values()):
+            for scene in scenes:
+                required = set(scene_paragraph_map.get(scene.scene_id, []))
+                if not required:
+                    continue
+                covered: set[str] = set()
+                for shot in shots_by_scene.get(scene.scene_id, []):
+                    covered.update(shot.source_paragraphs)
+                missing = sorted(required - covered)
+                if missing:
+                    raise ValueError(
+                        f"Scene {scene.scene_id} shots do not cover source paragraphs: "
+                        + ", ".join(missing)
+                    )
         self._write_raw_responses(overview_raw, raw_batches, backend)
         plan = ProductionPlan(
             title=overview.title or title or " ".join(story.split()[:6]),

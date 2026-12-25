@@ -618,6 +618,84 @@ def test_examples_match_the_canonical_schema():
     request = json.loads((ROOT / "examples" / "user_story_request.json").read_text(encoding="utf-8"))
     _assert(request["input_mode"] in {"local_qwen", "groq", "imported_json"}, "example request has an invalid input_mode")
 
+def test_source_paragraph_grounding_and_validation_gaps():
+    from pipeline.production_orchestrator import ProductionOrchestrator
+
+    story = "\n\n".join(f"Story paragraph {i} text." for i in range(1, 5))
+    characters = [
+        {"character_id": "c1", "name": "Mara", "embodiment": "physical"},
+        {"character_id": "c2", "name": "SOL", "embodiment": "voice_only"},
+    ]
+
+    def plan_for(scene_paragraphs, shot_paragraphs, key_props=None, shot_start_props=None, scene_cast=None):
+        scenes = []
+        shots = []
+        for index, paragraphs in enumerate(scene_paragraphs, start=1):
+            scene_id = f"s{index}"
+            scenes.append({
+                "scene_id": scene_id,
+                "scene_number": index,
+                "character_ids": (scene_cast or {}).get(scene_id, ["c1"]),
+                "key_props": (key_props or {}).get(scene_id, []),
+                "source_paragraphs": paragraphs,
+            })
+            shots.append({
+                "shot_id": f"{scene_id}_shot1",
+                "scene_id": scene_id,
+                "order": index,
+                "character_ids": {"s1": ["c1"]}.get(scene_id, ["c1"]),
+                "source_paragraphs": (shot_paragraphs or {}).get(scene_id, paragraphs),
+                "continuity_props_start": (shot_start_props or {}).get(scene_id, []),
+                "continuity_props_end": (shot_start_props or {}).get(scene_id, []),
+            })
+        return {
+            "input_mode": "groq",
+            "story": story,
+            "characters": characters,
+            "scenes": scenes,
+            "shots": shots,
+        }
+
+    codes = lambda result: {finding.get("code") for finding in result.get("findings", [])}
+
+    reversed_plan = plan_for([["P1"], ["P3"], ["P2", "P4"]], {})
+    _assert("chronology_conflict" in codes(ProductionOrchestrator._semantic_review(reversed_plan)),
+            "reversed source paragraph order must fail chronology review")
+
+    missing_plan = plan_for([["P1"], ["P2"], ["P3"]], {})
+    _assert("unmapped_source_paragraphs" in codes(ProductionOrchestrator._semantic_review(missing_plan)),
+            "unassigned story paragraphs must fail coverage review")
+
+    shot_missing_plan = plan_for([["P1", "P2"]], {"s1": ["P1"]})
+    _assert("missing_source_paragraph" in codes(ProductionOrchestrator._semantic_review(shot_missing_plan)),
+            "scene paragraphs not covered by shots must fail coverage review")
+
+    mug_plan = plan_for([["P1", "P2"]], {}, key_props={"s1": ["detector"]},
+                        shot_start_props={"s1": ["mug:in_hand"]})
+    _assert("prop_not_in_source" in codes(ProductionOrchestrator._semantic_review(mug_plan)),
+            "a prop absent from the source passages must fail prop review")
+
+    cast_plan = plan_for([["P1"]], {}, scene_cast={"s1": ["c2"]})
+    cast_plan["shots"][0]["character_ids"] = ["c1"]
+    _assert("scene_cast_mismatch" in codes(ProductionOrchestrator._semantic_review(cast_plan)),
+            "shot visible characters missing from scene cast must fail review")
+
+    empty_plan = plan_for([[], [], []], {})
+    _assert("missing_source_paragraph_mapping" in codes(ProductionOrchestrator._semantic_review(empty_plan)),
+            "generated plans with no paragraph mapping must fail review")
+
+    twelve_paragraph_story = "\n\n".join(f"Paragraph {i}." for i in range(1, 13))
+    backend = FakeDirectorBackend()
+    try:
+        StoryDirector(backend=backend).convert_story(twelve_paragraph_story)
+    except ValueError as exc:
+        _assert("source paragraph" in str(exc).lower(), "invalid overview must report paragraph mapping")
+    else:
+        raise AssertionError("overview without full paragraph mapping must fail before shot batches")
+    _assert(backend.calls == ["story_director_overview"],
+            "invalid overview must stop before any shot-generation call")
+
+
 def main():
     tests = [test_production_schema_is_shared_and_provider_compatible,
              test_qwen_client_availability_property,
@@ -635,7 +713,8 @@ def main():
              test_qwen_resolves_names_and_unions_scene_cast_and_unloads,
              test_examples_match_the_canonical_schema,
              test_groq_flow_uses_story_budget_and_does_not_return_api_key,
-             test_groq_api_uses_current_token_parameter_and_scoped_schema_fallback]
+             test_groq_api_uses_current_token_parameter_and_scoped_schema_fallback,
+             test_source_paragraph_grounding_and_validation_gaps]
     for test in tests:
         test()
     print(f"Story mode validation PASSED ({len(tests)} checks).")

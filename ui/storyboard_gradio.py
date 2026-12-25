@@ -1325,7 +1325,27 @@ class ProductionController:
                     return f"### {job_status.upper()}\nThis production already has a `{job_status}` render job.{suffix}", None, str(plan_path)
 
                 semantic = plan.get("semantic_review", {}) or {}
-                if str(semantic.get("status", "") or "").strip().lower() == "fail":
+                semantic_status = str(semantic.get("status", "") or "").strip().lower()
+                input_mode_value = str(plan.get("input_mode", "") or "").strip().lower()
+                if input_mode_value in {"groq", "local_qwen"}:
+                    if semantic_status != "pass":
+                        findings = semantic.get("findings", []) or []
+                        messages = []
+                        for finding in findings[:6]:
+                            if isinstance(finding, dict):
+                                messages.append(str(finding.get("message") or finding.get("code") or finding))
+                            else:
+                                messages.append(str(finding))
+                        detail = "; ".join(messages) or (
+                            "Semantic review has not passed for this generated storyboard."
+                        )
+                        return (
+                            "### BLOCKED\nSemantic review must pass before rendering this generated storyboard.\n\n"
+                            f"{detail}",
+                            None,
+                            str(plan_path),
+                        )
+                elif semantic_status == "fail":
                     findings = semantic.get("findings", []) or []
                     messages = []
                     for finding in findings[:6]:

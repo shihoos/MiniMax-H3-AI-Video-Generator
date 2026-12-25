@@ -1119,40 +1119,109 @@ class ProductionOrchestrator:
             [item for item in (plan.get("shots", []) or []) if isinstance(item, dict)],
             key=lambda shot: int(shot.get("order", 0) or 0),
         )
+        mode = str(
+            plan.get("input_mode") or plan.get("production_source") or ""
+        ).strip().lower()
+        provider_mode = mode in {"groq", "local_qwen"}
 
-        paragraph_sets: list[tuple[dict, list[str]]] = []
+        try:
+            from planner.story_director import split_story_paragraphs
+            story_paragraphs = split_story_paragraphs(str(plan.get("story", "") or ""))
+        except Exception:
+            story_paragraphs = []
+        paragraph_text = {pid: text for pid, text in story_paragraphs}
+        total_paragraphs = len(story_paragraphs)
+
+        def _paragraph_number(value: str) -> int | None:
+            if value.startswith("P") and value[1:].isdigit():
+                return int(value[1:])
+            return None
+
+        scene_paragraph_ids: dict[str, list[str]] = {}
         any_paragraphs = False
         for scene in scenes:
-            pids = [
+            scene_id = str(scene.get("scene_id", "") or "")
+            ids = [
                 str(pid).strip()
                 for pid in (scene.get("source_paragraphs", []) or [])
                 if str(pid).strip()
             ]
-            paragraph_sets.append((scene, pids))
-            if pids:
+            scene_paragraph_ids[scene_id] = ids
+            if ids:
                 any_paragraphs = True
+
+        require_mapping = provider_mode or any_paragraphs
         covered_paragraphs: set[str] = set()
-        if any_paragraphs:
-            try:
-                from planner.story_director import split_story_paragraphs
-                total_paragraphs = len(split_story_paragraphs(str(plan.get("story", "") or "")))
-            except Exception:
-                total_paragraphs = 0
-            for scene, pids in paragraph_sets:
-                if not pids:
+        if require_mapping:
+            if not any_paragraphs:
+                findings.append({
+                    "code": "missing_source_paragraph_mapping",
+                    "severity": "high",
+                    "message": "No scene has a source paragraph mapping.",
+                })
+            seen_paragraphs: dict[str, str] = {}
+            previous_max = 0
+            for scene in sorted(
+                scenes,
+                key=lambda item: int(item.get("scene_number", 0) or 0),
+            ):
+                scene_id = str(scene.get("scene_id", "") or "")
+                ids = scene_paragraph_ids.get(scene_id, [])
+                if not ids:
                     findings.append({
                         "code": "scene_missing_source",
                         "severity": "medium",
-                        "message": f"Scene {scene.get('scene_id', '')} has no source paragraph mapping.",
+                        "message": f"Scene {scene_id} has no source paragraph mapping.",
                     })
-                for pid in pids:
-                    covered_paragraphs.add(pid)
-                    if not (pid.startswith("P") and pid[1:].isdigit()):
+                    continue
+                if len(ids) != len(set(ids)):
+                    findings.append({
+                        "code": "duplicate_source_paragraph",
+                        "severity": "medium",
+                        "message": f"Scene {scene_id} repeats a source paragraph id.",
+                    })
+                numbers: list[int] = []
+                for pid in ids:
+                    number = _paragraph_number(pid)
+                    if number is None:
                         findings.append({
                             "code": "invalid_source_paragraph",
                             "severity": "medium",
-                            "message": f"Scene {scene.get('scene_id', '')} has invalid paragraph id {pid!r}.",
+                            "message": f"Scene {scene_id} has invalid paragraph id {pid!r}.",
                         })
+                    else:
+                        numbers.append(number)
+                    covered_paragraphs.add(pid)
+                    prior = seen_paragraphs.get(pid)
+                    if prior and prior != scene_id:
+                        findings.append({
+                            "code": "duplicate_paragraph_assignment",
+                            "severity": "medium",
+                            "message": (
+                                f"Source paragraph {pid} is assigned to multiple scenes "
+                                f"({prior}, {scene_id})."
+                            ),
+                        })
+                    seen_paragraphs[pid] = scene_id
+                if numbers and numbers != sorted(numbers):
+                    findings.append({
+                        "code": "unordered_source_paragraphs",
+                        "severity": "medium",
+                        "message": f"Scene {scene_id} source paragraphs are not in story order.",
+                    })
+                if numbers:
+                    first = numbers[0]
+                    last = max(numbers)
+                    if previous_max and first <= previous_max:
+                        findings.append({
+                            "code": "chronology_conflict",
+                            "severity": "high",
+                            "message": (
+                                f"Scene {scene_id} is assigned earlier source paragraphs than "
+                                "the preceding scene."
+                            ),
+                        })
+                    previous_max = max(previous_max, last)
             if total_paragraphs:
                 missing = [
                     f"P{index}"
@@ -1163,31 +1232,49 @@ class ProductionOrchestrator:
                     findings.append({
                         "code": "unmapped_source_paragraphs",
                         "severity": "high",
-                        "message": "Source paragraphs not mapped to any scene: " + ", ".join(missing[:12]),
-                    })
-            last_paragraph = 0
-            for scene, pids in sorted(
-                paragraph_sets,
-                key=lambda item: int(item[0].get("scene_number", 0) or 0),
-            ):
-                numbers = [
-                    int(pid[1:])
-                    for pid in pids
-                    if pid.startswith("P") and pid[1:].isdigit()
-                ]
-                if not numbers:
-                    continue
-                first = min(numbers)
-                if last_paragraph and first < last_paragraph:
-                    findings.append({
-                        "code": "chronology_conflict",
-                        "severity": "high",
                         "message": (
-                            f"Scene {scene.get('scene_id', '')} is assigned earlier source paragraphs "
-                            "than the preceding scene."
+                            "Source paragraphs not mapped to any scene: "
+                            + ", ".join(missing[:12])
                         ),
                     })
-                last_paragraph = max(last_paragraph, first)
+
+        if require_mapping:
+            shots_by_scene: dict[str, list[dict]] = {}
+            for shot in shots:
+                shots_by_scene.setdefault(
+                    str(shot.get("scene_id", "") or ""), []
+                ).append(shot)
+            for scene in scenes:
+                scene_id = str(scene.get("scene_id", "") or "")
+                required = set(scene_paragraph_ids.get(scene_id, []))
+                if not required:
+                    continue
+                shot_coverage: set[str] = set()
+                for shot in shots_by_scene.get(scene_id, []):
+                    for pid in (shot.get("source_paragraphs", []) or []):
+                        pid = str(pid).strip()
+                        if not pid:
+                            continue
+                        shot_coverage.add(pid)
+                        if pid not in required:
+                            findings.append({
+                                "code": "shot_paragraph_outside_scene",
+                                "severity": "medium",
+                                "message": (
+                                    f"Shot {shot.get('shot_id', '')} references paragraph {pid} "
+                                    f"not assigned to scene {scene_id}."
+                                ),
+                            })
+                missing = sorted(required - shot_coverage)
+                if missing:
+                    findings.append({
+                        "code": "missing_source_paragraph",
+                        "severity": "high",
+                        "message": (
+                            f"Scene {scene_id} shots do not cover source paragraphs: "
+                            + ", ".join(missing)
+                        ),
+                    })
 
         voice_only_ids = {
             cid
@@ -1232,22 +1319,67 @@ class ProductionOrchestrator:
                     result[key] = state.strip().casefold() if separator else "present"
             return result
 
+        def _scene_source_text(scene_id: str) -> str:
+            return " ".join(
+                paragraph_text.get(pid, "")
+                for pid in scene_paragraph_ids.get(scene_id, [])
+            ).casefold()
+
+        scene_key_props = {
+            str(scene.get("scene_id", "") or ""): {
+                str(prop).strip().casefold()
+                for prop in (scene.get("key_props", []) or [])
+                if str(prop).strip()
+            }
+            for scene in scenes
+        }
         previous_end: dict[str, str] = {}
         for shot in shots:
+            scene_id = str(shot.get("scene_id", "") or "")
             start = _prop_states(shot.get("continuity_props_start"))
             end = _prop_states(shot.get("continuity_props_end"))
-            for name, state in start.items():
-                if name in previous_end and previous_end[name] != state:
+            source_text = _scene_source_text(scene_id)
+            key_props = scene_key_props.get(scene_id, set())
+            for name in set(start) | set(end):
+                if (
+                    name not in previous_end
+                    and name not in key_props
+                    and name not in source_text
+                ):
                     findings.append({
-                        "code": "prop_continuity_conflict",
+                        "code": "prop_not_in_source",
                         "severity": "medium",
                         "message": (
-                            f"Prop {name!r} changes from {previous_end[name]!r} to {state!r} "
-                            f"at shot {shot.get('shot_id', '')} without an explicit transition."
+                            f"Prop {name!r} appears at shot {shot.get('shot_id', '')} "
+                            "but is not in its source paragraphs or scene key props."
                         ),
                     })
+            for name, state in start.items():
+                if name in previous_end and previous_end[name] != state:
+                    if name not in source_text:
+                        findings.append({
+                            "code": "prop_continuity_conflict",
+                            "severity": "medium",
+                            "message": (
+                                f"Prop {name!r} changes from {previous_end[name]!r} to {state!r} "
+                                f"at shot {shot.get('shot_id', '')} without source support."
+                            ),
+                        })
+            for name in previous_end:
+                if name not in start and name not in end:
+                    if name not in source_text and name not in key_props:
+                        findings.append({
+                            "code": "prop_disappeared",
+                            "severity": "medium",
+                            "message": (
+                                f"Prop {name!r} is present before shot {shot.get('shot_id', '')} "
+                                "and then disappears from the tracked state."
+                            ),
+                        })
             if end:
                 previous_end = end
+            elif start:
+                previous_end = start
 
         return {
             "status": "fail" if findings else "pass",

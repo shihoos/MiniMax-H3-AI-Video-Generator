@@ -133,6 +133,7 @@ class ProductionShot(ProductionModel):
     continuity_environment_refs: list[str] = Field(default_factory=list)
     continuity_props_start: list[str] = Field(default_factory=list)
     continuity_props_end: list[str] = Field(default_factory=list)
+    source_paragraphs: list[str] = Field(default_factory=list)
     continuity_start_state: dict[str, Any]
     continuity_end_state: dict[str, Any]
     duration_seconds: float = Field(default=124 / 24, gt=0)
@@ -244,6 +245,16 @@ class ProductionPlan(ProductionModel):
                     f"{action_outside_visible}"
                 )
             scene_cast = set(scene_by_id[shot.scene_id].character_ids)
+            if shot.source_paragraphs:
+                scene_paragraphs = set(scene_by_id[shot.scene_id].source_paragraphs or [])
+                unknown_paragraphs = [
+                    pid for pid in shot.source_paragraphs if pid not in scene_paragraphs
+                ]
+                if unknown_paragraphs:
+                    raise ValueError(
+                        f"shot {shot.shot_id} references source paragraphs outside its scene: "
+                        f"{unknown_paragraphs}"
+                    )
             cast_missing_from_scene = [
                 cid for cid in shot.character_ids if cid not in scene_cast
             ]
