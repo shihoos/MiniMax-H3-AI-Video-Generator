@@ -30,6 +30,8 @@ def clean_provider_schema(schema: dict[str, Any]) -> dict[str, Any]:
     def clean(node: Any) -> Any:
         if isinstance(node, dict):
             node.pop("uniqueItems", None)
+            if isinstance(node.get("title"), str):
+                node.pop("title")  # auto-generated labels only cost prompt tokens
             for value in list(node.values()):
                 clean(value)
         elif isinstance(node, list):
@@ -65,6 +67,7 @@ class ProductionCharacter(ProductionModel):
     role: str = "story character"
     personality: str = ""
     voice_profile: dict[str, Any] = Field(default_factory=dict)
+    embodiment: str = ""
     appearance: dict[str, Any] = Field(default_factory=dict)
     clothing: dict[str, Any] = Field(default_factory=dict)
     distinctive_features: list[str] = Field(default_factory=list)

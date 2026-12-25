@@ -184,7 +184,9 @@ class GroqProvider:
             "You are a professional screenwriter. Write one complete cinematic short story in prose. "
             f"Target {int(target_words)} words; never return fewer than {int(min_words)} words. "
             "Return only the finished story, with no outline, notes, title or markdown. Keep a clear causal "
-            "plot, developed scenes and a complete resolution."
+            "plot, developed scenes and a complete resolution. Follow every constraint in the request exactly: "
+            "use only the characters it names or allows, never add another named or speaking character, and keep "
+            "ages, appearance and who is only a voice. Put spoken lines in quotation marks, short and natural."
         )
         text = self._post(
             [{"role": "system", "content": system}, {"role": "user", "content": str(instruction)}],
@@ -325,11 +327,12 @@ class GroqProvider:
         *,
         title: str = "",
         progress_callback: Callable[[str, str], None] | None = None,
+        brief: str = "",
     ) -> ProductionPlan:
         from planner.story_director import StoryDirector
 
         if callable(progress_callback):
             progress_callback("Groq conversion", "building production JSON")
         return StoryDirector(backend=self).convert_story(
-            story, title=title, progress_callback=progress_callback,
+            story, title=title, progress_callback=progress_callback, brief=brief,
         )

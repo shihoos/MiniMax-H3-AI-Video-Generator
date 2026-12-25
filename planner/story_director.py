@@ -8,6 +8,7 @@ or runs a repair/retry agent.
 from __future__ import annotations
 
 import json
+import re
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from typing import Annotated, Any, Callable
@@ -68,10 +69,39 @@ class DirectorCharacterOverview(_DirectorResponseModel):
     description: str = _text(160)
     personality: str = _text(80)
     voice: str = _text(100)
+    embodiment: str = _text(12)  # "physical" or "voice_only"
+    age_range: str = _text(24)
+    facial_features: str = _text(80)
+    hair: str = _text(48)
+    body_build: str = _text(48)
+    skin_tone: str = _text(32)
     appearance_summary: str = _text(160)
     clothing_summary: str = _text(120)
     distinctive_features: list[_Line] = _items(2)
     continuity_rules: list[_Line] = _items(2)
+
+
+_SPEECH_TAG = (r"(?:said|says|asked|whispered|replied|announced|ordered|commanded|reported|shouted|"
+               r"muttered|breathed|added|answered|called|murmured)")
+
+
+def spoken_words(text: str) -> str:
+    """Keep only what is said aloud: drop quote marks and "she said" narration around a line."""
+    line = " ".join(str(text or "").split())
+    if re.fullmatch(rf"(?i)(?:he|she|they) {_SPEECH_TAG}[.!]?", line):
+        return ""
+    quoted = re.findall(r'[“"]([^“”"]+)[”"]', line)
+    outside = re.sub(r'[“"][^“”"]+[”"]', " ", line)
+    narrated = line[:1] in '“"' or re.search(rf'(?i){_SPEECH_TAG}\s*,\s*[“"]', line)
+    if quoted and narrated and re.search(rf"(?i)\b{_SPEECH_TAG}\b", outside):
+        line = " ".join(quoted)
+    else:
+        tail = re.search(rf'[”"]\s*[^“”"]*\b{_SPEECH_TAG}\b[^“”"]*$', line, re.IGNORECASE)
+        if tail:
+            line = line[:tail.start()]
+    line = re.sub(rf"(?i),\s*(?:he|she|they) {_SPEECH_TAG}\s*[.,]\s*", ". ", line)
+    line = line.strip().strip('“”"').strip()
+    return line[:-1] + "." if line.endswith(",") else line
 
 
 class DirectorSceneOverview(_DirectorResponseModel):
@@ -148,7 +178,8 @@ class ShotDraft(_DirectorResponseModel):
     # The decoder must write these keys; Python still accepts a reply without them.
     model_config = ConfigDict(extra="forbid", str_strip_whitespace=True, json_schema_extra={"required": [
         "shot_id", "scene_id", "shot_number", "action", "visual_prompt", "camera_shot",
-        "camera_movement", "lens_and_depth_of_field", "lighting", "mood",
+        "camera_movement", "lens_and_depth_of_field", "lighting", "mood", "camera_angle",
+        "background_description", "overall_soundscape", "non_diegetic_music", "start_state", "end_state",
     ]})
 
     shot_id: str = _text(72, required=True)
@@ -159,6 +190,9 @@ class ShotDraft(_DirectorResponseModel):
     action: str = _text(260)
     visual_prompt: str = _text(620)
     background_description: str = _text(120)
+    composition_notes: str = _text(80)
+    color_temperature: str = _text(32)
+    start_state: str = _text(100)
     camera_shot: str = _text(56, required=True)
     camera_angle: str = _text(56)
     camera_movement: str = _text(72, required=True)
@@ -203,6 +237,17 @@ class StoryDirector:
         return self.backend
 
     @staticmethod
+    def _overview_payload(story: str, brief: str) -> dict:
+        """The story, plus the author's brief when both fit in one request."""
+        brief = str(brief or "").strip()[:2500]
+        room = 12500 - len(story)  # characters; keeps the request inside a per-minute token limit
+        if not brief or room < 300:
+            if brief:
+                print("[DIRECTOR] story is too long to send the brief with it; extracting from the story only", flush=True)
+            return {"story": story}
+        return {"author_brief": brief[:room], "story": story}
+
+    @staticmethod
     def _overview_system_prompt() -> str:
         return (
             "You convert an already-written story into a compact production outline. You are NOT the story writer, "
@@ -211,12 +256,16 @@ class StoryDirector:
             "invent, remove, combine, or reorder events. Keep every field concise and within its schema limit; "
             "do not repeat the same fact across description, beats, and continuity. "
             "For each scene, provide 1-3 concise source_beats (maximum 120 characters each), using more only for distinct story actions. "
-            "Copy every spoken line, up to 6 per scene, verbatim into dialogue_quotes (maximum 320 characters each); "
+            "When author_brief is present, obey its facts about who exists, ages, appearance and who is only a voice. "
+            "Copy every spoken line, up to 6 per scene, into dialogue_quotes as 'Name: words said' "
+            "(maximum 320 characters each), with no quotation marks and no narration such as 'she said'; "
             "use [] when the scene has no spoken dialogue. Never summarize dialogue or invent quotes. "
             "Use stable character_id values "
             "throughout. Visual appearance and clothing summaries should be short reusable identity anchors, not prose. "
             "Give the story a short title. For every character who speaks, including a narrator, describe the voice "
-            "(human or AI, tone, accent) in voice. For each scene give its location, weather, environment_details, "
+            "(human or AI, tone, accent) in voice. Set embodiment to voice_only for anyone never seen (an AI, radio "
+            "or recorded voice) and physical otherwise; for physical characters fill age_range, facial_features, "
+            "hair, body_build, skin_tone and clothing_summary. For each scene give its location, weather, environment_details, "
             "key_props and, after the first scene, transition_from_previous."
         )
 
@@ -249,14 +298,18 @@ class StoryDirector:
             "writing or reviewing the story. The input contains only four consecutive scenes, compact source beats, "
             "exact source dialogue quotes, and the canonical cast. Return exactly three shots per scene (12 total). "
             "Use only supplied story facts; do not invent plot events, dialogue, props, or characters. Keep dialogue "
-            "verbatim from the supplied quotes. Narration is never dialogue: when a scene has no dialogue_quotes, "
+            "verbatim from the supplied quotes: text holds only the words said aloud, never quotation marks, the "
+            "speaker's name or 'she said'. Every shot needs both action and visual_prompt, and they must agree with "
+            "character_ids: list everyone visible, and never list a voice_only character as visible. start_state "
+            "continues the previous shot's end_state inside a scene. Narration is never dialogue: when a scene has no dialogue_quotes, "
             "every one of its dialogue_events lists must be []. Use stable character_ids. character_ids lists who is on screen "
             "and action_character_ids who performs the action; use [] for a character-free environment/object shot. "
             "A shot is 124 frames / about 5.17 seconds: keep a dialogue event to about 10 spoken words and at most two "
             "short events. If a source line is longer, divide the exact text across consecutive shots and set the "
             "continuation flags. Fill camera_shot, camera_movement, lens_and_depth_of_field, lighting, and mood. "
             "Also fill background_description (what is behind the subject, consistent within the scene), "
-            "overall_soundscape, non_diegetic_music and end_state (positions, held objects and condition when the "
+            "camera_angle, composition_notes, color_temperature, "
+            "overall_soundscape, non_diegetic_music, start_state and end_state (positions, held objects and condition when the "
             "shot ends). Keep every text field concise and directly grounded in the supplied scene."
         )
 
@@ -360,7 +413,12 @@ class StoryDirector:
                 role=item.role,
                 personality=item.personality,
                 voice_profile={"description": item.voice} if item.voice else {},
-                appearance={"summary": item.appearance_summary} if item.appearance_summary else {},
+                embodiment="voice_only" if "voice" in item.embodiment.lower() else "physical",
+                appearance={key: value for key, value in (
+                    ("summary", item.appearance_summary), ("age_range", item.age_range),
+                    ("facial_features", item.facial_features), ("hair", item.hair),
+                    ("body_build", item.body_build), ("skin_tone", item.skin_tone),
+                ) if value},
                 clothing={"summary": item.clothing_summary} if item.clothing_summary else {},
                 distinctive_features=item.distinctive_features,
                 continuity_rules=item.continuity_rules,
@@ -394,13 +452,14 @@ class StoryDirector:
         *,
         title: str = "",
         progress_callback: Callable[[str, str], None] | None = None,
+        brief: str = "",
     ) -> ProductionPlan:
         story = str(story or "").strip()
         if not story:
             raise ValueError("A completed story is required for local-Qwen conversion.")
         backend = self._backend()
         try:
-            return self._convert(backend, story, title, progress_callback)
+            return self._convert(backend, story, title, progress_callback, brief)
         finally:
             unload = getattr(backend, "unload", None) or getattr(backend, "close", None)
             if callable(unload):
@@ -409,7 +468,7 @@ class StoryDirector:
                 except Exception:
                     pass
 
-    def _convert(self, backend, story, title, progress_callback) -> ProductionPlan:
+    def _convert(self, backend, story, title, progress_callback, brief: str = "") -> ProductionPlan:
         def progress(stage: str, detail: str = "") -> None:
             if callable(progress_callback):
                 progress_callback(stage, detail)
@@ -422,7 +481,7 @@ class StoryDirector:
         overview_raw = self._call_json(
             backend,
             self._overview_system_prompt(),
-            json.dumps({"story": story}, ensure_ascii=False),
+            json.dumps(self._overview_payload(story, brief), ensure_ascii=False),
             clean_provider_schema(ProductionOverview.model_json_schema()),
             "story_director_overview",
             max_completion=DIRECTOR_OVERVIEW_MAX_TOKENS,
@@ -523,8 +582,16 @@ class StoryDirector:
                 data["action_character_ids"] = list(
                     dict.fromkeys(resolve(cid) for cid in data["action_character_ids"])
                 )
+                spoken = []
                 for event in data["dialogue_events"]:
                     event["speaker_id"] = resolve(event["speaker_id"])
+                    event["text"] = spoken_words(event["text"])
+                    if event["text"]:
+                        spoken.append(event)
+                data["dialogue_events"] = spoken
+                start_state = data.pop("start_state")
+                if start_state:
+                    data["continuity_start_state"] = {"state_description": start_state}
                 end_state = data.pop("end_state")
                 if end_state:
                     data["continuity_end_state"] = {"state_description": end_state}
