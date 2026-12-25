@@ -1150,6 +1150,7 @@ class ProductionOrchestrator:
         input_mode: str = IMPORTED_JSON_MODE,
         workflow_mode: str = WORKFLOW_AUTO,
         profile: str = "turbo",
+        upscale_enabled: bool | None = None,
         progress_callback=None,
         _compiled_plan: bool = False,
     ) -> dict:
@@ -1218,6 +1219,11 @@ class ProductionOrchestrator:
         plan.setdefault("profile", profile)
         plan.setdefault("workflow_mode", workflow_mode)
         plan.setdefault("story", str(getattr(production, "story", "") or ""))
+        # Render options are part of the plan digest, so they must be final before the first checkpoint.
+        if upscale_enabled is not None:
+            plan["upscale_enabled"] = bool(upscale_enabled)
+        else:
+            plan.setdefault("upscale_enabled", profile == "upscale")
         base_plan = deepcopy(plan)
 
         checkpoint_store = self._checkpoint_store()
