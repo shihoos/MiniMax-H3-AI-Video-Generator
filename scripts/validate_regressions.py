@@ -657,7 +657,7 @@ def test_ui_groq_visibility_wiring() -> None:
     )
     check("_progress_panel_html" in source and "h3-spinner" in source, "story operations need a visible animated progress indicator")
     check('gr.update(value="Processing…", interactive=False)' in source, "conversion buttons must disable during storyboard generation")
-    check("_stream_groq_story_ui" in source and "progress_callback=progress_callback" in source, "Groq story generation must show progress while the provider request runs")
+    check("generate_groq_production" in source and "progress_callback=progress_callback" in source, "Groq story generation must show progress while the provider request runs")
     check("job_status_timer.tick(" in source and "ProductionCheckpoint(ROOT).load(production_id)" in source, "render status must auto-poll persisted checkpoint shot counts")
     check("story.input(" in source and "story_word_count" in source, "story editor must update its word counter while typing")
     print("PASS: Groq UI visibility, busy states, word count and render monitoring")
