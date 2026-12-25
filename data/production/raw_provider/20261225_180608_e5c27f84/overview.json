@@ -1,0 +1,271 @@
+{
+  "title": "Depot",
+  "characters": [
+    {
+      "character_id": "char_001",
+      "name": "Mara",
+      "aliases": [],
+      "role": "Protagonist",
+      "description": "A courier.",
+      "personality": "determined",
+      "appearance_summary": "Short dark hair; weathered face.",
+      "clothing_summary": "Dark courier jacket.",
+      "distinctive_features": [],
+      "continuity_rules": []
+    }
+  ],
+  "scenes": [
+    {
+      "scene_id": "scene_001",
+      "scene_number": 1,
+      "location": "depot",
+      "time_of_day": "night",
+      "weather": "rain",
+      "description": "Mara crosses the depot in scene 1.",
+      "character_ids": [
+        "char_001"
+      ],
+      "continuity_notes": "",
+      "atmosphere": "rain on metal roofing",
+      "mood": "tense",
+      "environment_details": [],
+      "key_props": [],
+      "source_beats": [
+        "Mara enters the depot in scene 1.",
+        "Mara crosses the depot marker in scene 1."
+      ],
+      "dialogue_quotes": []
+    },
+    {
+      "scene_id": "scene_002",
+      "scene_number": 2,
+      "location": "depot",
+      "time_of_day": "night",
+      "weather": "rain",
+      "description": "Mara crosses the depot in scene 2.",
+      "character_ids": [
+        "char_001"
+      ],
+      "continuity_notes": "",
+      "atmosphere": "rain on metal roofing",
+      "mood": "tense",
+      "environment_details": [],
+      "key_props": [],
+      "source_beats": [
+        "Mara enters the depot in scene 2.",
+        "Mara crosses the depot marker in scene 2."
+      ],
+      "dialogue_quotes": []
+    },
+    {
+      "scene_id": "scene_003",
+      "scene_number": 3,
+      "location": "depot",
+      "time_of_day": "night",
+      "weather": "rain",
+      "description": "Mara crosses the depot in scene 3.",
+      "character_ids": [
+        "char_001"
+      ],
+      "continuity_notes": "",
+      "atmosphere": "rain on metal roofing",
+      "mood": "tense",
+      "environment_details": [],
+      "key_props": [],
+      "source_beats": [
+        "Mara enters the depot in scene 3.",
+        "Mara crosses the depot marker in scene 3."
+      ],
+      "dialogue_quotes": []
+    },
+    {
+      "scene_id": "scene_004",
+      "scene_number": 4,
+      "location": "depot",
+      "time_of_day": "night",
+      "weather": "rain",
+      "description": "Mara crosses the depot in scene 4.",
+      "character_ids": [
+        "char_001"
+      ],
+      "continuity_notes": "",
+      "atmosphere": "rain on metal roofing",
+      "mood": "tense",
+      "environment_details": [],
+      "key_props": [],
+      "source_beats": [
+        "Mara enters the depot in scene 4.",
+        "Mara crosses the depot marker in scene 4."
+      ],
+      "dialogue_quotes": []
+    },
+    {
+      "scene_id": "scene_005",
+      "scene_number": 5,
+      "location": "depot",
+      "time_of_day": "night",
+      "weather": "rain",
+      "description": "Mara crosses the depot in scene 5.",
+      "character_ids": [
+        "char_001"
+      ],
+      "continuity_notes": "",
+      "atmosphere": "rain on metal roofing",
+      "mood": "tense",
+      "environment_details": [],
+      "key_props": [],
+      "source_beats": [
+        "Mara enters the depot in scene 5.",
+        "Mara crosses the depot marker in scene 5."
+      ],
+      "dialogue_quotes": []
+    },
+    {
+      "scene_id": "scene_006",
+      "scene_number": 6,
+      "location": "depot",
+      "time_of_day": "night",
+      "weather": "rain",
+      "description": "Mara crosses the depot in scene 6.",
+      "character_ids": [
+        "char_001"
+      ],
+      "continuity_notes": "",
+      "atmosphere": "rain on metal roofing",
+      "mood": "tense",
+      "environment_details": [],
+      "key_props": [],
+      "source_beats": [
+        "Mara enters the depot in scene 6.",
+        "Mara crosses the depot marker in scene 6."
+      ],
+      "dialogue_quotes": []
+    },
+    {
+      "scene_id": "scene_007",
+      "scene_number": 7,
+      "location": "depot",
+      "time_of_day": "night",
+      "weather": "rain",
+      "description": "Mara crosses the depot in scene 7.",
+      "character_ids": [
+        "char_001"
+      ],
+      "continuity_notes": "",
+      "atmosphere": "rain on metal roofing",
+      "mood": "tense",
+      "environment_details": [],
+      "key_props": [],
+      "source_beats": [
+        "Mara enters the depot in scene 7.",
+        "Mara crosses the depot marker in scene 7."
+      ],
+      "dialogue_quotes": []
+    },
+    {
+      "scene_id": "scene_008",
+      "scene_number": 8,
+      "location": "depot",
+      "time_of_day": "night",
+      "weather": "rain",
+      "description": "Mara crosses the depot in scene 8.",
+      "character_ids": [
+        "char_001"
+      ],
+      "continuity_notes": "",
+      "atmosphere": "rain on metal roofing",
+      "mood": "tense",
+      "environment_details": [],
+      "key_props": [],
+      "source_beats": [
+        "Mara enters the depot in scene 8.",
+        "Mara crosses the depot marker in scene 8."
+      ],
+      "dialogue_quotes": []
+    },
+    {
+      "scene_id": "scene_009",
+      "scene_number": 9,
+      "location": "depot",
+      "time_of_day": "night",
+      "weather": "rain",
+      "description": "Mara crosses the depot in scene 9.",
+      "character_ids": [
+        "char_001"
+      ],
+      "continuity_notes": "",
+      "atmosphere": "rain on metal roofing",
+      "mood": "tense",
+      "environment_details": [],
+      "key_props": [],
+      "source_beats": [
+        "Mara enters the depot in scene 9.",
+        "Mara crosses the depot marker in scene 9."
+      ],
+      "dialogue_quotes": []
+    },
+    {
+      "scene_id": "scene_010",
+      "scene_number": 10,
+      "location": "depot",
+      "time_of_day": "night",
+      "weather": "rain",
+      "description": "Mara crosses the depot in scene 10.",
+      "character_ids": [
+        "char_001"
+      ],
+      "continuity_notes": "",
+      "atmosphere": "rain on metal roofing",
+      "mood": "tense",
+      "environment_details": [],
+      "key_props": [],
+      "source_beats": [
+        "Mara enters the depot in scene 10.",
+        "Mara crosses the depot marker in scene 10."
+      ],
+      "dialogue_quotes": []
+    },
+    {
+      "scene_id": "scene_011",
+      "scene_number": 11,
+      "location": "depot",
+      "time_of_day": "night",
+      "weather": "rain",
+      "description": "Mara crosses the depot in scene 11.",
+      "character_ids": [
+        "char_001"
+      ],
+      "continuity_notes": "",
+      "atmosphere": "rain on metal roofing",
+      "mood": "tense",
+      "environment_details": [],
+      "key_props": [],
+      "source_beats": [
+        "Mara enters the depot in scene 11.",
+        "Mara crosses the depot marker in scene 11."
+      ],
+      "dialogue_quotes": []
+    },
+    {
+      "scene_id": "scene_012",
+      "scene_number": 12,
+      "location": "depot",
+      "time_of_day": "night",
+      "weather": "rain",
+      "description": "Mara crosses the depot in scene 12.",
+      "character_ids": [
+        "char_001"
+      ],
+      "continuity_notes": "",
+      "atmosphere": "rain on metal roofing",
+      "mood": "tense",
+      "environment_details": [],
+      "key_props": [],
+      "source_beats": [
+        "Mara enters the depot in scene 12.",
+        "Mara crosses the depot marker in scene 12."
+      ],
+      "dialogue_quotes": []
+    }
+  ]
+}

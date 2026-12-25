@@ -1,0 +1,160 @@
+{
+  "shots": [
+    {
+      "shot_id": "scene_003_shot_001",
+      "scene_id": "scene_003",
+      "shot_number": 1,
+      "character_ids": [
+        "char_001"
+      ],
+      "action_character_ids": [
+        "char_001"
+      ],
+      "action": "Mara crosses depot marker 3-1.",
+      "visual_prompt": "Mara at depot marker 3-1 under cold light.",
+      "background_description": "Rain-streaked depot wall and industrial lamps.",
+      "overall_soundscape": "Rainfall, distant machinery and footsteps.",
+      "non_diegetic_music": "None.",
+      "camera_shot": "wide",
+      "camera_angle": "eye level",
+      "camera_movement": "static",
+      "lens_and_depth_of_field": "normal lens",
+      "lighting": "cold light",
+      "mood": "tense",
+      "dialogue_events": [],
+      "continuity_notes": "",
+      "start_state": "Mara begins shot 1 at marker 0.",
+      "end_state": "Mara ends shot 1 at marker 1."
+    },
+    {
+      "shot_id": "scene_003_shot_002",
+      "scene_id": "scene_003",
+      "shot_number": 2,
+      "character_ids": [
+        "char_001"
+      ],
+      "action_character_ids": [
+        "char_001"
+      ],
+      "action": "Mara crosses depot marker 3-2.",
+      "visual_prompt": "Mara at depot marker 3-2 under cold light.",
+      "background_description": "Rain-streaked depot wall and industrial lamps.",
+      "overall_soundscape": "Rainfall, distant machinery and footsteps.",
+      "non_diegetic_music": "None.",
+      "camera_shot": "medium",
+      "camera_angle": "eye level",
+      "camera_movement": "static",
+      "lens_and_depth_of_field": "normal lens",
+      "lighting": "cold light",
+      "mood": "tense",
+      "dialogue_events": [],
+      "continuity_notes": "",
+      "start_state": "Mara begins shot 2 at marker 1.",
+      "end_state": "Mara ends shot 2 at marker 2."
+    },
+    {
+      "shot_id": "scene_003_shot_003",
+      "scene_id": "scene_003",
+      "shot_number": 3,
+      "character_ids": [
+        "char_001"
+      ],
+      "action_character_ids": [
+        "char_001"
+      ],
+      "action": "Mara crosses depot marker 3-3.",
+      "visual_prompt": "Mara at depot marker 3-3 under cold light.",
+      "background_description": "Rain-streaked depot wall and industrial lamps.",
+      "overall_soundscape": "Rainfall, distant machinery and footsteps.",
+      "non_diegetic_music": "None.",
+      "camera_shot": "close-up",
+      "camera_angle": "eye level",
+      "camera_movement": "static",
+      "lens_and_depth_of_field": "normal lens",
+      "lighting": "cold light",
+      "mood": "tense",
+      "dialogue_events": [],
+      "continuity_notes": "",
+      "start_state": "Mara begins shot 3 at marker 2.",
+      "end_state": "Mara ends shot 3 at marker 3."
+    },
+    {
+      "shot_id": "scene_004_shot_001",
+      "scene_id": "scene_004",
+      "shot_number": 1,
+      "character_ids": [
+        "char_001"
+      ],
+      "action_character_ids": [
+        "char_001"
+      ],
+      "action": "Mara crosses depot marker 4-1.",
+      "visual_prompt": "Mara at depot marker 4-1 under cold light.",
+      "background_description": "Rain-streaked depot wall and industrial lamps.",
+      "overall_soundscape": "Rainfall, distant machinery and footsteps.",
+      "non_diegetic_music": "None.",
+      "camera_shot": "wide",
+      "camera_angle": "eye level",
+      "camera_movement": "static",
+      "lens_and_depth_of_field": "normal lens",
+      "lighting": "cold light",
+      "mood": "tense",
+      "dialogue_events": [],
+      "continuity_notes": "",
+      "start_state": "Mara begins shot 1 at marker 0.",
+      "end_state": "Mara ends shot 1 at marker 1."
+    },
+    {
+      "shot_id": "scene_004_shot_002",
+      "scene_id": "scene_004",
+      "shot_number": 2,
+      "character_ids": [
+        "char_001"
+      ],
+      "action_character_ids": [
+        "char_001"
+      ],
+      "action": "Mara crosses depot marker 4-2.",
+      "visual_prompt": "Mara at depot marker 4-2 under cold light.",
+      "background_description": "Rain-streaked depot wall and industrial lamps.",
+      "overall_soundscape": "Rainfall, distant machinery and footsteps.",
+      "non_diegetic_music": "None.",
+      "camera_shot": "medium",
+      "camera_angle": "eye level",
+      "camera_movement": "static",
+      "lens_and_depth_of_field": "normal lens",
+      "lighting": "cold light",
+      "mood": "tense",
+      "dialogue_events": [],
+      "continuity_notes": "",
+      "start_state": "Mara begins shot 2 at marker 1.",
+      "end_state": "Mara ends shot 2 at marker 2."
+    },
+    {
+      "shot_id": "scene_004_shot_003",
+      "scene_id": "scene_004",
+      "shot_number": 3,
+      "character_ids": [
+        "char_001"
+      ],
+      "action_character_ids": [
+        "char_001"
+      ],
+      "action": "Mara crosses depot marker 4-3.",
+      "visual_prompt": "Mara at depot marker 4-3 under cold light.",
+      "background_description": "Rain-streaked depot wall and industrial lamps.",
+      "overall_soundscape": "Rainfall, distant machinery and footsteps.",
+      "non_diegetic_music": "None.",
+      "camera_shot": "close-up",
+      "camera_angle": "eye level",
+      "camera_movement": "static",
+      "lens_and_depth_of_field": "normal lens",
+      "lighting": "cold light",
+      "mood": "tense",
+      "dialogue_events": [],
+      "continuity_notes": "",
+      "start_state": "Mara begins shot 3 at marker 2.",
+      "end_state": "Mara ends shot 3 at marker 3."
+    }
+  ]
+}
