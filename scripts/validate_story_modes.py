@@ -787,6 +787,28 @@ def test_source_paragraph_grounding_and_validation_gaps():
         ProductionOrchestrator._semantic_review(out_of_range_plan)),
         "paragraph IDs outside the story passage range must fail review")
 
+    p0_plan = plan_for([["P0"], ["P2"], ["P3"], ["P4"]], {})
+    _assert("source_paragraph_out_of_range" in codes(
+        ProductionOrchestrator._semantic_review(p0_plan)),
+        "P0 must be rejected as an out-of-range source paragraph")
+
+    schema_data = _fixture()
+    schema_data["scenes"][0]["source_paragraphs"] = ["P0"]
+    try:
+        ProductionPlan.model_validate(schema_data)
+    except Exception:
+        pass
+    else:
+        raise AssertionError("schema must reject P0 source paragraph ids")
+
+    alias_plan = plan_for([["P1"], ["P2"], ["P3"], ["P4"]], {},
+                          key_props={"s1": ["mug"], "s2": ["mug"]})
+    alias_plan["shots"][0]["continuity_props_end"] = ["coffee mug:left_on_console"]
+    alias_plan["shots"][1]["continuity_props_start"] = ["mug:left_on_console"]
+    alias_plan["shots"][1]["continuity_props_end"] = ["mug:left_on_console"]
+    _assert(ProductionOrchestrator._semantic_review(alias_plan)["status"] == "pass",
+            "common prop aliases such as coffee mug and mug must share continuity")
+
     from planner.story_director import split_sentences
     sentence_samples = (
         ("Dr. Mara enters. Mr. Hale waits. At 3 p.m. the alarm rings.",

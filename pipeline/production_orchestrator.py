@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import re
 import threading
 from datetime import datetime
 from copy import deepcopy
@@ -1190,13 +1191,13 @@ class ProductionOrchestrator:
                             "message": f"Scene {scene_id} has invalid paragraph id {pid!r}.",
                         })
                     else:
-                        if total_paragraphs and number > total_paragraphs:
+                        if number < 1 or (total_paragraphs and number > total_paragraphs):
                             findings.append({
                                 "code": "source_paragraph_out_of_range",
                                 "severity": "high",
                                 "message": (
                                     f"Scene {scene_id} references paragraph {pid}, "
-                                    f"but the story has only {total_paragraphs} passages."
+                                    f"but the story has {total_paragraphs} passages."
                                 ),
                             })
                         numbers.append(number)
@@ -1308,6 +1309,14 @@ class ProductionOrchestrator:
                     ),
                 })
 
+        def _prop_name_key(value: Any) -> str:
+            words = re.findall(r"[a-z0-9]+", str(value or "").casefold())
+            words = [
+                word for word in words
+                if word not in {"the", "a", "an", "her", "his", "their"}
+            ]
+            return words[-1] if words else ""
+
         def _prop_states(values: Any) -> dict[str, str]:
             result: dict[str, str] = {}
             for raw in (values or []):
@@ -1315,7 +1324,7 @@ class ProductionOrchestrator:
                 if not text:
                     continue
                 name, separator, state = text.partition(":")
-                key = name.strip().casefold()
+                key = _prop_name_key(name)
                 if key:
                     result[key] = state.strip().casefold() if separator else "present"
             return result
@@ -1328,9 +1337,9 @@ class ProductionOrchestrator:
 
         scene_key_props = {
             str(scene.get("scene_id", "") or ""): {
-                str(prop).strip().casefold()
+                _prop_name_key(prop)
                 for prop in (scene.get("key_props", []) or [])
-                if str(prop).strip()
+                if _prop_name_key(prop)
             }
             for scene in scenes
         }

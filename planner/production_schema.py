@@ -42,6 +42,19 @@ def clean_provider_schema(schema: dict[str, Any]) -> dict[str, Any]:
     return clean(cleaned)
 
 
+def _validate_source_paragraph_ids(value: list[str]) -> list[str]:
+    cleaned: list[str] = []
+    for item in value or []:
+        pid = str(item or "").strip()
+        if not pid:
+            continue
+        if not (pid.startswith("P") and pid[1:].isdigit()) or int(pid[1:]) < 1:
+            raise ValueError(f"invalid source paragraph id {pid!r}; expected P1, P2, ...")
+        if pid not in cleaned:
+            cleaned.append(pid)
+    return cleaned
+
+
 class DeliveryType(str, Enum):
     IN_PERSON = "in_person"
     REMOTE = "remote"
@@ -98,6 +111,11 @@ class ProductionScene(ProductionModel):
     key_props: list[str] = Field(default_factory=list)
     source_paragraphs: list[str] = Field(default_factory=list)
 
+    @field_validator("source_paragraphs")
+    @classmethod
+    def validate_source_paragraphs(cls, value: list[str]) -> list[str]:
+        return _validate_source_paragraph_ids(value)
+
 
 class ProductionDialogue(ProductionModel):
     dialogue_id: str = ""
@@ -134,6 +152,11 @@ class ProductionShot(ProductionModel):
     continuity_props_start: list[str] = Field(default_factory=list)
     continuity_props_end: list[str] = Field(default_factory=list)
     source_paragraphs: list[str] = Field(default_factory=list)
+
+    @field_validator("source_paragraphs")
+    @classmethod
+    def validate_source_paragraphs(cls, value: list[str]) -> list[str]:
+        return _validate_source_paragraph_ids(value)
     continuity_start_state: dict[str, Any]
     continuity_end_state: dict[str, Any]
     duration_seconds: float = Field(default=124 / 24, gt=0)

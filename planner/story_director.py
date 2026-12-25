@@ -641,7 +641,7 @@ class StoryDirector:
                 raise ValueError(f"Scene {scene.scene_id} repeats a source paragraph id.")
             numbers: list[int] = []
             for pid in ids:
-                if not (pid.startswith("P") and pid[1:].isdigit()):
+                if not (pid.startswith("P") and pid[1:].isdigit()) or int(pid[1:]) < 1:
                     raise ValueError(
                         f"Scene {scene.scene_id} has invalid source paragraph id {pid!r}."
                     )
