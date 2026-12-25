@@ -61,12 +61,73 @@ _Name = Annotated[str, Field(json_schema_extra={"maxLength": 48})]
 _Line = Annotated[str, Field(json_schema_extra={"maxLength": 120})]
 
 
+_SENTENCE_ABBREVIATIONS = {
+    "dr", "mr", "mrs", "ms", "prof", "sr", "jr", "st", "vs", "etc", "eg", "ie",
+    "no", "fig", "mt", "capt", "lt", "sgt", "col", "gen", "rev", "hon",
+    "jan", "feb", "mar", "apr", "jun", "jul", "aug", "sep", "sept", "oct", "nov", "dec",
+    "am", "pm", "u.s", "u.k", "e.g", "i.e",
+}
+
+
+def split_sentences(text: str) -> list[str]:
+    """Split prose into sentences without breaking common abbreviations, initials, decimals or times."""
+    value = str(text or "").strip()
+    if not value:
+        return []
+    sentences: list[str] = []
+    start = 0
+    index = 0
+    length = len(value)
+    while index < length:
+        char = value[index]
+        if char not in ".!?":
+            index += 1
+            continue
+        terminal = index
+        while terminal + 1 < length and value[terminal + 1] in ".!?":
+            terminal += 1
+        end = terminal + 1
+        while end < length and value[end] in "\"'\u201d\u2019":
+            end += 1
+        if end >= length or not value[end].isspace():
+            index = terminal + 1
+            continue
+        boundary = True
+        if char == ".":
+            prefix = value[max(start, index - 24):index + 1]
+            token_match = re.search(r"([A-Za-z0-9]+(?:\.[A-Za-z])*\.)$", prefix)
+            token = token_match.group(1) if token_match else ""
+            normalized = token.rstrip(".").replace(".", "").lower()
+            if token and normalized in _SENTENCE_ABBREVIATIONS:
+                boundary = False
+            elif token and re.fullmatch(r"[A-Za-z]\.", token):
+                boundary = False
+            elif token and re.fullmatch(r"(?:[A-Za-z]\.)+", token):
+                boundary = False
+            elif index > 0 and index + 1 < length and value[index - 1].isdigit() and value[index + 1].isdigit():
+                boundary = False
+        if boundary:
+            piece = value[start:end].strip()
+            if piece:
+                sentences.append(piece)
+            start = end
+            while start < length and value[start].isspace():
+                start += 1
+            index = start
+        else:
+            index = terminal + 1
+    tail = value[start:].strip()
+    if tail:
+        sentences.append(tail)
+    return sentences or [value]
+
+
 def split_story_paragraphs(story: str) -> list[tuple[str, str]]:
     """Split the original story into stable, numbered source passages.
 
     Blank-line paragraphs are preferred. When a story has fewer paragraphs than
-    the 12-scene topology, sentences are used as additional source passages so
-    the mapping does not require an arbitrary minimum paragraph count.
+    the 12-scene topology, abbreviation-aware sentences are used as additional
+    source passages so the mapping does not require an arbitrary minimum.
     """
     text = str(story or "").replace("\r\n", "\n").replace("\r", "\n").strip()
     if not text:
@@ -77,11 +138,7 @@ def split_story_paragraphs(story: str) -> list[tuple[str, str]]:
     if len(raw) < PRODUCTION_SCENE_COUNT:
         sentence_parts: list[str] = []
         for part in raw:
-            sentences = [
-                sentence.strip()
-                for sentence in re.split(r"(?<=[.!?])\s+", part)
-                if sentence.strip()
-            ]
+            sentences = split_sentences(part)
             sentence_parts.extend(sentences or [part])
         if len(sentence_parts) > len(raw):
             raw = sentence_parts
@@ -328,7 +385,9 @@ class StoryDirector:
             "hair, body_build, skin_tone and clothing_summary. For each scene give its location, weather, environment_details, "
             "key_props and, after the first scene, transition_from_previous. "
             "The story is numbered as paragraphs [P1], [P2], ... For every scene, list the exact paragraph IDs it adapts "
-            "in source_paragraphs. Assign every paragraph to a scene, keep scenes in story order, and do not invent passages. "
+            "in source_paragraphs. When there are fewer source passages than scenes, the same source passage may be assigned "
+            "to multiple adjacent scenes where necessary. Every scene must have at least one source passage. Assign every "
+            "paragraph to at least one scene, preserve chronological order, and never invent source paragraph IDs. "
             "distinctive_features must contain only permanent physical traits (scar, tattoo, glasses, etc.); "
             "never put a held or temporary prop such as a mug, journal or tool there. continuity_rules must be stable, "
             "story-wide rules only."

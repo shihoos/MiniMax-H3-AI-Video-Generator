@@ -1190,6 +1190,15 @@ class ProductionOrchestrator:
                             "message": f"Scene {scene_id} has invalid paragraph id {pid!r}.",
                         })
                     else:
+                        if total_paragraphs and number > total_paragraphs:
+                            findings.append({
+                                "code": "source_paragraph_out_of_range",
+                                "severity": "high",
+                                "message": (
+                                    f"Scene {scene_id} references paragraph {pid}, "
+                                    f"but the story has only {total_paragraphs} passages."
+                                ),
+                            })
                         numbers.append(number)
                     covered_paragraphs.add(pid)
                     # Adjacent scenes may share a paragraph when the story has
@@ -1325,7 +1334,7 @@ class ProductionOrchestrator:
             }
             for scene in scenes
         }
-        previous_end: dict[str, str] = {}
+        known_prop_states: dict[str, str] = {}
         for shot in shots:
             scene_id = str(shot.get("scene_id", "") or "")
             start = _prop_states(shot.get("continuity_props_start"))
@@ -1334,7 +1343,7 @@ class ProductionOrchestrator:
             key_props = scene_key_props.get(scene_id, set())
             for name in set(start) | set(end):
                 if (
-                    name not in previous_end
+                    name not in known_prop_states
                     and name not in key_props
                     and name not in source_text
                 ):
@@ -1347,44 +1356,39 @@ class ProductionOrchestrator:
                         ),
                     })
             for name, state in start.items():
-                if name in previous_end and previous_end[name] != state:
-                    if name not in source_text:
-                        findings.append({
-                            "code": "prop_continuity_conflict",
-                            "severity": "medium",
-                            "message": (
-                                f"Prop {name!r} changes from {previous_end[name]!r} to {state!r} "
-                                f"at shot {shot.get('shot_id', '')} without source support."
-                            ),
-                        })
-            for name, previous_state in previous_end.items():
-                if name in end and name not in start and end[name] != previous_state:
-                    if name not in source_text:
-                        findings.append({
-                            "code": "prop_transition_missing_start_state",
-                            "severity": "medium",
-                            "message": (
-                                f"Prop {name!r} changes from {previous_state!r} to {end[name]!r} "
-                                f"at shot {shot.get('shot_id', '')} without a matching start state."
-                            ),
-                        })
-            for name in previous_end:
-                if name not in start and name not in end:
-                    # Only flag a drop when this scene's source or key props still
-                    # require the object; otherwise it may simply be left behind.
-                    if name in source_text or name in key_props:
-                        findings.append({
-                            "code": "prop_disappeared",
-                            "severity": "medium",
-                            "message": (
-                                f"Prop {name!r} is required by this scene but missing from "
-                                f"shot {shot.get('shot_id', '')} tracked state."
-                            ),
-                        })
-            if end:
-                previous_end = end
-            elif start:
-                previous_end = start
+                if name in known_prop_states and known_prop_states[name] != state:
+                    findings.append({
+                        "code": "prop_continuity_conflict",
+                        "severity": "medium",
+                        "message": (
+                            f"Prop {name!r} starts at {state!r} but the previous known state "
+                            f"was {known_prop_states[name]!r} at shot {shot.get('shot_id', '')}."
+                        ),
+                    })
+            for name, state in end.items():
+                if name in start:
+                    continue
+                if name in known_prop_states and known_prop_states[name] != state:
+                    findings.append({
+                        "code": "prop_transition_missing_start_state",
+                        "severity": "medium",
+                        "message": (
+                            f"Prop {name!r} changes from {known_prop_states[name]!r} to {state!r} "
+                            f"at shot {shot.get('shot_id', '')} without a matching start state."
+                        ),
+                    })
+            for name in key_props:
+                if name in known_prop_states and name not in start and name not in end:
+                    findings.append({
+                        "code": "prop_disappeared",
+                        "severity": "medium",
+                        "message": (
+                            f"Prop {name!r} is required by this scene but missing from "
+                            f"shot {shot.get('shot_id', '')} tracked state."
+                        ),
+                    })
+            known_prop_states.update(start)
+            known_prop_states.update(end)
 
         return {
             "status": "fail" if findings else "pass",

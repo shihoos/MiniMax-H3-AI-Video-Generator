@@ -766,6 +766,42 @@ def test_source_paragraph_grounding_and_validation_gaps():
     _assert(len(short_plan.shots) == PRODUCTION_SHOT_COUNT,
             "short stories with fewer paragraphs must still convert using shared paragraph mapping")
 
+    three_scene_plan = plan_for([["P1"], ["P2"], ["P3"], ["P4"]], {},
+                                key_props={"s1": ["mug"], "s3": ["mug"]})
+    three_scene_plan["shots"][0]["continuity_props_end"] = ["mug:left_on_console"]
+    three_scene_plan["shots"][2]["continuity_props_end"] = ["mug:in_hand"]
+    _assert("prop_transition_missing_start_state" in codes(
+        ProductionOrchestrator._semantic_review(three_scene_plan)),
+        "a prop that reappears with a changed state after a gap must fail review")
+
+    allowed_change_plan = plan_for([["P1"], ["P2"], ["P3"], ["P4"]], {},
+                                   key_props={"s1": ["mug"], "s3": ["mug"]})
+    allowed_change_plan["shots"][0]["continuity_props_end"] = ["mug:left_on_console"]
+    allowed_change_plan["shots"][2]["continuity_props_start"] = ["mug:left_on_console"]
+    allowed_change_plan["shots"][2]["continuity_props_end"] = ["mug:in_hand"]
+    _assert(ProductionOrchestrator._semantic_review(allowed_change_plan)["status"] == "pass",
+            "a state change with a matching start state must be allowed")
+
+    out_of_range_plan = plan_for([["P999"], ["P2"], ["P3"], ["P4"]], {})
+    _assert("source_paragraph_out_of_range" in codes(
+        ProductionOrchestrator._semantic_review(out_of_range_plan)),
+        "paragraph IDs outside the story passage range must fail review")
+
+    from planner.story_director import split_sentences
+    sentence_samples = (
+        ("Dr. Mara enters. Mr. Hale waits. At 3 p.m. the alarm rings.",
+         ["Dr. Mara enters.", "Mr. Hale waits.", "At 3 p.m. the alarm rings."]),
+        ("Value is 3.14 today. Done.",
+         ["Value is 3.14 today.", "Done."]),
+        ("J. R. Smith arrives. He waits.",
+         ["J. R. Smith arrives.", "He waits."]),
+        ("The U.S. Navy waits. Done.",
+         ["The U.S. Navy waits.", "Done."]),
+    )
+    for sample, expected in sentence_samples:
+        _assert(split_sentences(sample) == expected,
+                f"sentence splitter must keep abbreviations intact: {sample!r}")
+
 
 def main():
     tests = [test_production_schema_is_shared_and_provider_compatible,
