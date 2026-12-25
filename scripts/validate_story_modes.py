@@ -113,6 +113,7 @@ def _director_overview_fixture():
             f"Mara crosses the depot marker in scene {item['scene_number']}.",
         ],
         "dialogue_quotes": [],
+        "source_paragraphs": ["P1"],
     } for item in base["scenes"]]
     return {"title": "Depot", "characters": characters, "scenes": scenes}
 
@@ -130,7 +131,24 @@ def _director_shots_for_scenes(scene_ids):
     for draft, shot in zip(result, selected):
         draft["start_state"] = shot["continuity_start_state"]["state_description"]
         draft["end_state"] = shot["continuity_end_state"]["state_description"]
+        draft["source_paragraphs"] = ["P1"]
     return result
+
+
+def _distribute_paragraph_ids(paragraph_ids, count):
+    if not paragraph_ids:
+        return [[] for _ in range(count)]
+    if len(paragraph_ids) >= count:
+        result = []
+        for index in range(count):
+            start = (index * len(paragraph_ids)) // count
+            end = ((index + 1) * len(paragraph_ids)) // count
+            result.append(paragraph_ids[start:end])
+        return result
+    return [
+        [paragraph_ids[(index * len(paragraph_ids)) // count]]
+        for index in range(count)
+    ]
 
 
 class FakeDirectorBackend:
@@ -151,9 +169,22 @@ class FakeDirectorBackend:
         self.budgets.append(kwargs.get("max_completion"))
         payload = json.loads(user)
         if kwargs.get("call_name") == "story_director_overview":
-            return _director_overview_fixture()
+            fixture = _director_overview_fixture()
+            import re as _re
+            paragraph_ids = _re.findall(r"\[(P\d+)\]", str(payload.get("story", "")))
+            if paragraph_ids:
+                chunks = _distribute_paragraph_ids(paragraph_ids, len(fixture["scenes"]))
+                for scene, chunk in zip(fixture["scenes"], chunks):
+                    scene["source_paragraphs"] = chunk
+            return fixture
         requested = {scene["scene_id"] for scene in payload["scenes"]}
         shots = _director_shots_for_scenes(requested)
+        scene_paragraphs = {
+            scene["scene_id"]: scene.get("source_paragraphs", ["P1"])
+            for scene in payload["scenes"]
+        }
+        for shot in shots:
+            shot["source_paragraphs"] = scene_paragraphs.get(shot["scene_id"], ["P1"])
         return {"shots": shots}
 
 
@@ -472,8 +503,13 @@ def test_qwen_resolves_names_and_unions_scene_cast_and_unloads():
             payload = json.loads(user)
             if kw["call_name"].endswith("overview"):
                 d = copy.deepcopy(_director_overview_fixture())
-                for sc in d["scenes"]:
+                import re as _re
+                paragraph_ids = _re.findall(r"\[(P\d+)\]", str(payload.get("story", "")))
+                chunks = _distribute_paragraph_ids(paragraph_ids, len(d["scenes"]))
+                for index, sc in enumerate(d["scenes"]):
                     sc["character_ids"] = ["Mara"]  # name instead of id
+                    if paragraph_ids:
+                        sc["source_paragraphs"] = chunks[index]
                 return {"title": "T", "characters": d["characters"], "scenes": d["scenes"]}
             out = []
             for sc in payload["scenes"]:
@@ -484,6 +520,7 @@ def test_qwen_resolves_names_and_unions_scene_cast_and_unloads():
                     draft = {k: shot[k] for k in ("shot_id","scene_id","shot_number","character_ids","action_character_ids","action","visual_prompt","background_description","overall_soundscape","non_diegetic_music","camera_shot","camera_angle","camera_movement","lens_and_depth_of_field","lighting","mood","dialogue_events","continuity_notes")}
                     draft["start_state"] = shot["continuity_start_state"]["state_description"]
                     draft["end_state"] = shot["continuity_end_state"]["state_description"]
+                    draft["source_paragraphs"] = sc.get("source_paragraphs", ["P1"])
                     out.append(draft)
             return {"shots": out}
 
@@ -684,16 +721,50 @@ def test_source_paragraph_grounding_and_validation_gaps():
     _assert("missing_source_paragraph_mapping" in codes(ProductionOrchestrator._semantic_review(empty_plan)),
             "generated plans with no paragraph mapping must fail review")
 
+    transition_plan = plan_for([["P1"], ["P2"]], {}, key_props={"s1": ["mug"], "s2": ["mug"]},
+                               shot_start_props={"s1": ["mug:left_on_console"], "s2": []})
+    transition_plan["shots"][0]["continuity_props_end"] = ["mug:left_on_console"]
+    transition_plan["shots"][1]["continuity_props_start"] = []
+    transition_plan["shots"][1]["continuity_props_end"] = ["mug:in_hand"]
+    _assert("prop_transition_missing_start_state" in codes(
+        ProductionOrchestrator._semantic_review(transition_plan)),
+        "prop changing without a matching start state must fail review")
+
+    left_behind_plan = plan_for([["P1"], ["P2"], ["P3"], ["P4"]], {},
+                                key_props={"s1": ["mug"]})
+    left_behind_plan["shots"][0]["continuity_props_start"] = ["mug:on_console"]
+    left_behind_plan["shots"][0]["continuity_props_end"] = ["mug:left_on_console"]
+    left_behind_plan["shots"][1]["continuity_props_start"] = []
+    left_behind_plan["shots"][1]["continuity_props_end"] = []
+    _assert(ProductionOrchestrator._semantic_review(left_behind_plan)["status"] == "pass",
+            "a prop left behind and no longer required must not fail review")
+
     twelve_paragraph_story = "\n\n".join(f"Paragraph {i}." for i in range(1, 13))
-    backend = FakeDirectorBackend()
+
+    class BadMappingBackend:
+        scenes_per_shot_batch = 0
+        supports_parallel_batches = True
+        def __init__(self):
+            self.calls = []
+        def _chat_json(self, system, user, **kwargs):
+            self.calls.append(kwargs.get("call_name", ""))
+            if kwargs.get("call_name") == "story_director_overview":
+                return _director_overview_fixture()
+            raise AssertionError("shot generation must not be called after invalid overview")
+
+    backend = BadMappingBackend()
     try:
         StoryDirector(backend=backend).convert_story(twelve_paragraph_story)
     except ValueError as exc:
-        _assert("source paragraph" in str(exc).lower(), "invalid overview must report paragraph mapping")
+        _assert("paragraph" in str(exc).lower(), "invalid overview must report paragraph mapping")
     else:
         raise AssertionError("overview without full paragraph mapping must fail before shot batches")
     _assert(backend.calls == ["story_director_overview"],
             "invalid overview must stop before any shot-generation call")
+    short_story = "Mara enters the depot. She crosses the marker. The storm rises."
+    short_plan = StoryDirector(backend=FakeDirectorBackend()).convert_story(short_story)
+    _assert(len(short_plan.shots) == PRODUCTION_SHOT_COUNT,
+            "short stories with fewer paragraphs must still convert using shared paragraph mapping")
 
 
 def main():

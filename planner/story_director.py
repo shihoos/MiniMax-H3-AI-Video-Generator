@@ -8,6 +8,7 @@ or runs a repair/retry agent.
 from __future__ import annotations
 
 import json
+import re
 import uuid
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime
@@ -61,13 +62,29 @@ _Line = Annotated[str, Field(json_schema_extra={"maxLength": 120})]
 
 
 def split_story_paragraphs(story: str) -> list[tuple[str, str]]:
-    """Split the original story into stable, numbered source paragraphs."""
+    """Split the original story into stable, numbered source passages.
+
+    Blank-line paragraphs are preferred. When a story has fewer paragraphs than
+    the 12-scene topology, sentences are used as additional source passages so
+    the mapping does not require an arbitrary minimum paragraph count.
+    """
     text = str(story or "").replace("\r\n", "\n").replace("\r", "\n").strip()
     if not text:
         return []
     raw = [part.strip() for part in text.split("\n\n") if part.strip()]
     if len(raw) == 1:
         raw = [part.strip() for part in text.split("\n") if part.strip()] or raw
+    if len(raw) < PRODUCTION_SCENE_COUNT:
+        sentence_parts: list[str] = []
+        for part in raw:
+            sentences = [
+                sentence.strip()
+                for sentence in re.split(r"(?<=[.!?])\s+", part)
+                if sentence.strip()
+            ]
+            sentence_parts.extend(sentences or [part])
+        if len(sentence_parts) > len(raw):
+            raw = sentence_parts
     return [(f"P{index}", part) for index, part in enumerate(raw, start=1)]
 
 
@@ -547,7 +564,6 @@ class StoryDirector:
                 raise ValueError(
                     f"Scene {source.scene_id} references unknown source paragraphs: {unknown_paragraphs}"
                 )
-        strict_mapping = len(story_paragraphs) >= PRODUCTION_SCENE_COUNT
         scene_paragraph_map = {
             scene.scene_id: [
                 str(pid).strip()
@@ -556,46 +572,40 @@ class StoryDirector:
             ]
             for scene in scenes
         }
-        if strict_mapping or any(scene_paragraph_map.values()):
-            seen_paragraphs: dict[str, str] = {}
-            previous_max = 0
-            for scene in sorted(scenes, key=lambda item: int(item.scene_number)):
-                ids = scene_paragraph_map.get(scene.scene_id, [])
-                if not ids:
-                    raise ValueError(f"Scene {scene.scene_id} has no source paragraph assignment.")
-                if len(ids) != len(set(ids)):
-                    raise ValueError(f"Scene {scene.scene_id} repeats a source paragraph id.")
-                numbers: list[int] = []
-                for pid in ids:
-                    if not (pid.startswith("P") and pid[1:].isdigit()):
-                        raise ValueError(
-                            f"Scene {scene.scene_id} has invalid source paragraph id {pid!r}."
-                        )
-                    numbers.append(int(pid[1:]))
-                    prior = seen_paragraphs.get(pid)
-                    if prior and prior != scene.scene_id:
-                        raise ValueError(
-                            f"Source paragraph {pid} is assigned to multiple scenes ({prior}, {scene.scene_id})."
-                        )
-                    seen_paragraphs[pid] = scene.scene_id
-                if numbers != sorted(numbers):
+        seen_paragraphs: dict[str, str] = {}
+        previous_max = 0
+        for scene in sorted(scenes, key=lambda item: int(item.scene_number)):
+            ids = scene_paragraph_map.get(scene.scene_id, [])
+            if not ids:
+                raise ValueError(f"Scene {scene.scene_id} has no source paragraph assignment.")
+            if len(ids) != len(set(ids)):
+                raise ValueError(f"Scene {scene.scene_id} repeats a source paragraph id.")
+            numbers: list[int] = []
+            for pid in ids:
+                if not (pid.startswith("P") and pid[1:].isdigit()):
                     raise ValueError(
-                        f"Scene {scene.scene_id} source paragraphs are not in story order."
+                        f"Scene {scene.scene_id} has invalid source paragraph id {pid!r}."
                     )
-                if previous_max and numbers[0] <= previous_max:
-                    raise ValueError(
-                        f"Scene {scene.scene_id} source paragraphs are out of chronological order "
-                        "relative to earlier scenes."
-                    )
-                previous_max = max(numbers)
-            missing_paragraphs = [
-                pid for pid, _text_value in story_paragraphs if pid not in seen_paragraphs
-            ]
-            if missing_paragraphs:
+                numbers.append(int(pid[1:]))
+                seen_paragraphs.setdefault(pid, scene.scene_id)
+            if numbers != sorted(numbers):
                 raise ValueError(
-                    "Overview did not assign every story paragraph to a scene: "
-                    + ", ".join(missing_paragraphs[:12])
+                    f"Scene {scene.scene_id} source paragraphs are not in story order."
                 )
+            if previous_max and numbers[0] < previous_max:
+                raise ValueError(
+                    f"Scene {scene.scene_id} source paragraphs are out of chronological order "
+                    "relative to earlier scenes."
+                )
+            previous_max = max(previous_max, max(numbers))
+        missing_paragraphs = [
+            pid for pid, _text_value in story_paragraphs if pid not in seen_paragraphs
+        ]
+        if missing_paragraphs:
+            raise ValueError(
+                "Overview did not assign every story paragraph to a scene: "
+                + ", ".join(missing_paragraphs[:12])
+            )
         all_shots: list[ProductionShot] = []
 
         # The batches cover different scenes and only read the overview, so they can be requested together.
@@ -761,7 +771,7 @@ class StoryDirector:
                     if cid in known_character_ids and cid not in cast:
                         cast.append(cid)
             scene.character_ids = list(dict.fromkeys(cast))
-        if strict_mapping or any(scene_paragraph_map.values()):
+        if scene_paragraph_map:
             for scene in scenes:
                 required = set(scene_paragraph_map.get(scene.scene_id, []))
                 if not required:

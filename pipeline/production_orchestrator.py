@@ -1192,17 +1192,9 @@ class ProductionOrchestrator:
                     else:
                         numbers.append(number)
                     covered_paragraphs.add(pid)
-                    prior = seen_paragraphs.get(pid)
-                    if prior and prior != scene_id:
-                        findings.append({
-                            "code": "duplicate_paragraph_assignment",
-                            "severity": "medium",
-                            "message": (
-                                f"Source paragraph {pid} is assigned to multiple scenes "
-                                f"({prior}, {scene_id})."
-                            ),
-                        })
-                    seen_paragraphs[pid] = scene_id
+                    # Adjacent scenes may share a paragraph when the story has
+                    # fewer paragraphs than scenes; coverage still requires it.
+                    seen_paragraphs.setdefault(pid, scene_id)
                 if numbers and numbers != sorted(numbers):
                     findings.append({
                         "code": "unordered_source_paragraphs",
@@ -1212,7 +1204,7 @@ class ProductionOrchestrator:
                 if numbers:
                     first = numbers[0]
                     last = max(numbers)
-                    if previous_max and first <= previous_max:
+                    if previous_max and first < previous_max:
                         findings.append({
                             "code": "chronology_conflict",
                             "severity": "high",
@@ -1365,15 +1357,28 @@ class ProductionOrchestrator:
                                 f"at shot {shot.get('shot_id', '')} without source support."
                             ),
                         })
+            for name, previous_state in previous_end.items():
+                if name in end and name not in start and end[name] != previous_state:
+                    if name not in source_text:
+                        findings.append({
+                            "code": "prop_transition_missing_start_state",
+                            "severity": "medium",
+                            "message": (
+                                f"Prop {name!r} changes from {previous_state!r} to {end[name]!r} "
+                                f"at shot {shot.get('shot_id', '')} without a matching start state."
+                            ),
+                        })
             for name in previous_end:
                 if name not in start and name not in end:
-                    if name not in source_text and name not in key_props:
+                    # Only flag a drop when this scene's source or key props still
+                    # require the object; otherwise it may simply be left behind.
+                    if name in source_text or name in key_props:
                         findings.append({
                             "code": "prop_disappeared",
                             "severity": "medium",
                             "message": (
-                                f"Prop {name!r} is present before shot {shot.get('shot_id', '')} "
-                                "and then disappears from the tracked state."
+                                f"Prop {name!r} is required by this scene but missing from "
+                                f"shot {shot.get('shot_id', '')} tracked state."
                             ),
                         })
             if end:
