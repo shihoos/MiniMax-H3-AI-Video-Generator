@@ -155,7 +155,8 @@ class ShotDraft(_DirectorResponseModel):
     model_config = ConfigDict(extra="forbid", str_strip_whitespace=True, json_schema_extra={"required": [
         "shot_id", "scene_id", "shot_number", "action", "visual_prompt", "camera_shot",
         "camera_movement", "lens_and_depth_of_field", "lighting", "mood", "camera_angle",
-        "background_description", "overall_soundscape", "non_diegetic_music", "start_state", "end_state",
+        "background_description", "overall_soundscape",
+        "non_diegetic_music", "start_state", "end_state",
     ]})
 
     shot_id: str = _text(72, required=True)
@@ -437,7 +438,7 @@ class StoryDirector:
             json.dumps(self._overview_payload(story, brief), ensure_ascii=False),
             clean_provider_schema(ProductionOverview.model_json_schema()),
             "story_director_overview",
-            max_completion=int(getattr(backend, "overview_max_completion_tokens", DIRECTOR_OVERVIEW_MAX_TOKENS)),
+            max_completion=DIRECTOR_OVERVIEW_MAX_TOKENS,
             minimum_completion=1200,
         )
         overview = ProductionOverview.model_validate(overview_raw)

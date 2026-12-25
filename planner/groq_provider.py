@@ -270,7 +270,13 @@ class GroqProvider:
             schema_text = "\nReturn only a JSON object matching this schema:\n" + json.dumps(
                 response_schema, ensure_ascii=False, separators=(",", ":")
             )
+        # Native JSON Schema mode sends the schema through response_format;
+        # only the JSON-object fallback needs the schema repeated in the prompt.
         messages = [
+            {"role": "system", "content": str(system_prompt)},
+            {"role": "user", "content": str(user_prompt)},
+        ]
+        fallback_messages = [
             {"role": "system", "content": str(system_prompt) + schema_text},
             {"role": "user", "content": str(user_prompt)},
         ]
@@ -343,7 +349,7 @@ class GroqProvider:
                 raise
             response_format = {"type": "json_object"}
             content = self._post(
-                messages,
+                fallback_messages,
                 response_format=response_format,
                 max_completion_tokens=completion_budget,
                 temperature=effective_temperature,
