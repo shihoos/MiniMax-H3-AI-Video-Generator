@@ -53,7 +53,8 @@ def validate_controller_contract() -> None:
     require("job_completed = False" in worker_source, "Queue worker must distinguish DB completion from post-completion persistence errors.")
 
     execute_source = ast.get_source_segment(text, methods["_execute_approved_plan"]) or ""
-    require("self._lock.acquire(timeout=3600.0)" in execute_source, "Execution must acquire the bounded controller lock.")
+    require("self._render_lock.acquire(timeout=3600.0)" in execute_source, "Execution must acquire the bounded render lock.")
+    require("self._render_lock.release()" in execute_source, "Execution must release the render lock.")
     require("self._plan_store.lock(plan_path)" in execute_source, "Execution must lock plan persistence at plan boundaries.")
     require("render_plan_sha = ProductionCheckpoint.plan_digest(plan)" in execute_source, "Execution must fingerprint the render plan before rendering.")
     require("Production plan changed while rendering" in execute_source, "Execution must reject stale-plan finalization.")

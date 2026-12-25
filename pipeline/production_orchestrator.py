@@ -1103,6 +1103,202 @@ class ProductionOrchestrator:
         plan["shot_count"] = len(plan.get("shots", []) or [])
         plan["preview_ready"] = True
 
+    @staticmethod
+    def _reorder_scenes_by_source_events(plan: dict) -> None:
+        """Deterministically align scene order with the ordered source-event ledger.
+
+        Provider scene numbering can drift from the story's causal order. When an
+        ordered event ledger exists, the first event mapped to each scene anchors
+        that scene's chronology. Only anchored scenes move, so scenes without an
+        anchor keep their existing slots.
+        """
+        events = [
+            item for item in (plan.get("source_events", []) or [])
+            if isinstance(item, dict)
+        ]
+        if not events:
+            return
+        anchors: dict[str, int] = {}
+        for event in sorted(
+            events,
+            key=lambda item: (int(item.get("order", 0) or 0), str(item.get("event_id", ""))),
+        ):
+            scene_id = str(event.get("scene_id", "") or "").strip()
+            if scene_id and scene_id not in anchors:
+                anchors[scene_id] = int(event.get("order", 0) or 0)
+        scenes = sorted(
+            [item for item in (plan.get("scenes", []) or []) if isinstance(item, dict)],
+            key=lambda scene: int(scene.get("scene_number", 0) or 0),
+        )
+        if not scenes:
+            return
+        anchored_indices = [
+            index
+            for index, scene in enumerate(scenes)
+            if str(scene.get("scene_id", "") or "").strip() in anchors
+        ]
+        if len(anchored_indices) < 2:
+            return
+        ordered_anchored = sorted(
+            [scenes[index] for index in anchored_indices],
+            key=lambda scene: (
+                anchors[str(scene.get("scene_id", "") or "").strip()],
+                int(scene.get("scene_number", 0) or 0),
+            ),
+        )
+        reordered = list(scenes)
+        for index, scene in zip(anchored_indices, ordered_anchored):
+            reordered[index] = scene
+        for number, scene in enumerate(reordered, start=1):
+            scene["scene_number"] = number
+            scene["order"] = number
+        plan["scenes"] = reordered
+        scene_number_by_id = {
+            str(scene.get("scene_id", "") or ""): int(scene.get("scene_number", 0) or 0)
+            for scene in reordered
+        }
+        shots = [
+            item for item in (plan.get("shots", []) or []) if isinstance(item, dict)
+        ]
+        shots.sort(
+            key=lambda shot: (
+                scene_number_by_id.get(str(shot.get("scene_id", "") or ""), 10**9),
+                int(shot.get("shot_number", 0) or 0),
+            )
+        )
+        for order, shot in enumerate(shots, start=1):
+            shot["order"] = order
+        plan["shots"] = shots
+
+    @staticmethod
+    def _semantic_review(plan: dict) -> dict:
+        """Read-only storyboard review; findings block approval but never rewrite content."""
+        findings: list[dict] = []
+        characters = {
+            str(item.get("character_id", "")): item
+            for item in (plan.get("characters", []) or [])
+            if isinstance(item, dict)
+        }
+        scenes = [item for item in (plan.get("scenes", []) or []) if isinstance(item, dict)]
+        scene_by_id = {
+            str(item.get("scene_id", "")): item for item in scenes
+        }
+        scene_number = {
+            str(item.get("scene_id", "")): int(item.get("scene_number", 0) or 0)
+            for item in scenes
+        }
+        shots = sorted(
+            [item for item in (plan.get("shots", []) or []) if isinstance(item, dict)],
+            key=lambda shot: int(shot.get("order", 0) or 0),
+        )
+        events = [
+            item for item in (plan.get("source_events", []) or [])
+            if isinstance(item, dict)
+        ]
+        covered_event_ids: set[str] = set()
+        for shot in shots:
+            for event_id in (shot.get("source_event_ids", []) or []):
+                event_id = str(event_id or "").strip()
+                if event_id:
+                    covered_event_ids.add(event_id)
+        for event in events:
+            event_id = str(event.get("event_id", "") or "").strip()
+            if event_id and event_id not in covered_event_ids:
+                findings.append({
+                    "code": "missing_source_event",
+                    "severity": "high",
+                    "message": (
+                        f"Source event {event_id} is not represented by any shot: "
+                        f"{event.get('summary', '')}"
+                    ),
+                })
+
+        last_scene_number = 0
+        for event in sorted(events, key=lambda item: int(item.get("order", 0) or 0)):
+            scene_id = str(event.get("scene_id", "") or "")
+            number = scene_number.get(scene_id, 0)
+            if number and last_scene_number and number < last_scene_number:
+                findings.append({
+                    "code": "chronology_conflict",
+                    "severity": "high",
+                    "message": (
+                        f"Source event {event.get('event_id', '')} is mapped to scene "
+                        f"{scene_id} after a later scene in the event ledger."
+                    ),
+                })
+            last_scene_number = max(last_scene_number, number)
+
+        voice_only_ids = {
+            cid
+            for cid, item in characters.items()
+            if str(item.get("embodiment", "") or "").strip().lower() == "voice_only"
+        }
+        for shot in shots:
+            scene = scene_by_id.get(str(shot.get("scene_id", "") or ""))
+            visible = [
+                str(cid) for cid in (shot.get("character_ids", []) or [])
+            ]
+            if scene is not None:
+                scene_cast = {
+                    str(cid) for cid in (scene.get("character_ids", []) or [])
+                }
+                missing = [cid for cid in visible if cid not in scene_cast]
+                if missing:
+                    findings.append({
+                        "code": "scene_cast_mismatch",
+                        "severity": "medium",
+                        "message": (
+                            f"Shot {shot.get('shot_id', '')} visible characters are missing from "
+                            f"scene {shot.get('scene_id', '')} cast: {missing}"
+                        ),
+                    })
+            wrong_voice = [cid for cid in visible if cid in voice_only_ids]
+            if wrong_voice:
+                findings.append({
+                    "code": "voice_only_visible",
+                    "severity": "medium",
+                    "message": (
+                        f"Shot {shot.get('shot_id', '')} lists voice-only characters as visible: "
+                        f"{wrong_voice}"
+                    ),
+                })
+
+        def _prop_states(values: Any) -> dict[str, str]:
+            result: dict[str, str] = {}
+            for raw in (values or []):
+                text = str(raw or "").strip()
+                if not text:
+                    continue
+                name, separator, state = text.partition(":")
+                key = name.strip().casefold()
+                if key:
+                    result[key] = state.strip().casefold() if separator else "present"
+            return result
+
+        previous_end: dict[str, str] = {}
+        for shot in shots:
+            start = _prop_states(shot.get("continuity_props_start"))
+            end = _prop_states(shot.get("continuity_props_end"))
+            for name, state in start.items():
+                if name in previous_end and previous_end[name] != state:
+                    findings.append({
+                        "code": "prop_continuity_conflict",
+                        "severity": "medium",
+                        "message": (
+                            f"Prop {name!r} changes from {previous_end[name]!r} to {state!r} "
+                            f"at shot {shot.get('shot_id', '')} without an explicit transition."
+                        ),
+                    })
+            if end:
+                previous_end = end
+
+        return {
+            "status": "fail" if findings else "pass",
+            "findings": findings,
+            "event_count": len(events),
+            "covered_event_count": len(covered_event_ids),
+        }
+
     def _enforce_production_contracts(
         self,
         plan: dict,
@@ -1176,6 +1372,7 @@ class ProductionOrchestrator:
             progress("Preparing production", "compiling canonical JSON")
             plan = compile_production_plan(production, input_mode=input_mode)
 
+        self._reorder_scenes_by_source_events(plan)
         production_id = str(production_id or plan.get("production_id") or "").strip() or self._new_session_id()
         plan["production_id"] = production_id
         plan["input_mode"] = str(input_mode or IMPORTED_JSON_MODE)
@@ -1314,6 +1511,8 @@ class ProductionOrchestrator:
             failure_stage = "production_timeline"
             ProductionTimeline(plan).build()
             ProductionTimeline.validate(plan)
+            failure_stage = "semantic_review"
+            plan["semantic_review"] = self._semantic_review(plan)
             failure_stage = "plan_metadata"
             self._finalize_plan_metadata(plan, characters)
             plan["delivery_width"] = DELIVERY_WIDTH

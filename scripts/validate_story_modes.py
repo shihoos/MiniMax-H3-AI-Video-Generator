@@ -246,7 +246,8 @@ def test_story_director_keeps_provider_output_unedited():
     plan = StoryDirector(backend=Backend()).convert_story("Mara crosses a storm-lit depot.")
     shot = plan.shots[0]
     _assert(shot.dialogue_events[0].text == long_line.strip(), "dialogue must not be dropped or rewritten")
-    _assert(shot.action_character_ids == ["char_001"] and shot.character_ids == [], "rosters must stay as written")
+    _assert(shot.action_character_ids == ["char_001"] and shot.character_ids == ["char_001"],
+            "physical action actors must be normalized into the visible roster")
     _assert(len(shot.action) == 400, "long provider text must not be truncated or rejected")
     _assert(shot.continuity_end_state == {"state_description": "Mara holds the parcel by the gate."},
             "the end state must reach the plan")
@@ -371,7 +372,13 @@ def test_imported_json_is_normalized_and_environment_shots_stay_empty():
 def test_schema_rejects_inconsistent_character_membership_and_empty_direction():
     data = _fixture()
     data["scenes"][0]["character_ids"] = []
-    ProductionPlan.model_validate(data)  # scene rosters are the provider's business
+    try:
+        ProductionPlan.model_validate(data)
+    except Exception:
+        pass
+    else:
+        raise AssertionError("shot visible characters must be present in the scene roster")
+    data = _fixture()
     data["shots"][0]["character_ids"] = ["nobody"]
     try:
         ProductionPlan.model_validate(data)

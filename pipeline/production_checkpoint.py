@@ -50,6 +50,7 @@ class ProductionCheckpoint:
 
     _update_locks: dict[str, threading.RLock] = {}
     _update_locks_guard = threading.Lock()
+    _held = threading.local()
 
     def __init__(self, project_root: Path | str):
         self.project_root = Path(project_root).resolve()
@@ -486,13 +487,28 @@ class ProductionCheckpoint:
     def _process_lock(self, session_id: str) -> Iterator[None]:
         lock_path = self._lock_path(session_id)
         thread_lock = self._lock_for(self.path(session_id))
+        key = str(lock_path.resolve())
+        depths = getattr(type(self)._held, "depths", None)
+        if depths is None:
+            depths = {}
+            type(self)._held.depths = depths
+        depth = int(depths.get(key, 0))
         with thread_lock:
+            if depth > 0:
+                depths[key] = depth + 1
+                try:
+                    yield
+                finally:
+                    depths[key] = depth
+                return
             handle = lock_path.open("a+b")
             try:
                 if fcntl is not None:
                     fcntl.flock(handle.fileno(), fcntl.LOCK_EX)
+                depths[key] = 1
                 yield
             finally:
+                depths.pop(key, None)
                 if fcntl is not None:
                     try:
                         fcntl.flock(handle.fileno(), fcntl.LOCK_UN)

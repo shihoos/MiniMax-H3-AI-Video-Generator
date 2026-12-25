@@ -707,7 +707,13 @@ class DialogueTimeline:
                 previous_dialogue=previous,
             )
             shot["dialogue_events"] = events
-            shot["speaking_characters"] = [event["speaker_name"] for event in events]
+            shot["speaking_characters"] = list(
+                dict.fromkeys(
+                    str(event["speaker_name"])
+                    for event in events
+                    if str(event.get("speaker_name", "") or "").strip()
+                )
+            )
             default_language = str(
                 shot.get("dialogue_language")
                 or shot.get("language")

@@ -8,7 +8,9 @@ or runs a repair/retry agent.
 from __future__ import annotations
 
 import json
+import uuid
 from concurrent.futures import ThreadPoolExecutor
+from datetime import datetime
 from pathlib import Path
 from typing import Annotated, Any, Callable
 
@@ -29,6 +31,7 @@ from planner.production_schema import (
     ProductionPlan,
     ProductionScene,
     ProductionShot,
+    ProductionSourceEvent,
     clean_provider_schema,
 )
 
@@ -100,6 +103,18 @@ class DirectorSceneOverview(_DirectorResponseModel):
     dialogue_quotes: list[Annotated[str, Field(json_schema_extra={"maxLength": 320})]] = _items(6)
 
 
+class DirectorSourceEvent(_DirectorResponseModel):
+    """One ordered story event with its source passage and scene mapping."""
+
+    event_id: str = _text(48, required=True)
+    order: int = Field(ge=1, le=64)
+    summary: str = _text(180, required=True)
+    source_passage: str = _text(420)
+    scene_id: str = _text(48, required=True)
+    character_ids: list[_Name] = _items(12)
+    props: list[_Name] = _items(6)
+
+
 class ProductionOverview(_DirectorResponseModel):
     """First conversion call: compact cast and scene records, never full plans."""
 
@@ -107,6 +122,7 @@ class ProductionOverview(_DirectorResponseModel):
     characters: list[DirectorCharacterOverview] = _items(24)
     scenes: list[DirectorSceneOverview] = Field(default_factory=list, min_length=PRODUCTION_SCENE_COUNT,
                                                 max_length=PRODUCTION_SCENE_COUNT)
+    source_events: list[DirectorSourceEvent] = _items(48)
 
     @model_validator(mode="after")
     def validate_overview_graph(self):
@@ -128,10 +144,24 @@ class ProductionOverview(_DirectorResponseModel):
         for character in self.characters:
             known.add(character.name.casefold())
             known.update(alias.casefold() for alias in character.aliases)
+        scene_id_set = set(scene_ids)
         for scene in self.scenes:
             unknown = [cid for cid in scene.character_ids if cid.casefold() not in known]
             if unknown:
                 raise ValueError(f"scene {scene.scene_id} references unknown character_ids: {unknown}")
+        event_ids = [event.event_id for event in self.source_events]
+        if len(event_ids) != len(set(event_ids)):
+            raise ValueError("source_events event_id values must be unique")
+        for event in self.source_events:
+            if event.scene_id not in scene_id_set:
+                raise ValueError(
+                    f"source event {event.event_id} references unknown scene_id {event.scene_id}"
+                )
+            unknown = [cid for cid in event.character_ids if cid.casefold() not in known]
+            if unknown:
+                raise ValueError(
+                    f"source event {event.event_id} references unknown character_ids: {unknown}"
+                )
         return self
 
 
@@ -156,7 +186,7 @@ class ShotDraft(_DirectorResponseModel):
         "shot_id", "scene_id", "shot_number", "action", "visual_prompt", "camera_shot",
         "camera_movement", "lens_and_depth_of_field", "lighting", "mood", "camera_angle",
         "background_description", "overall_soundscape",
-        "non_diegetic_music", "start_state", "end_state",
+        "non_diegetic_music", "start_state", "end_state", "source_event_ids",
     ]})
 
     shot_id: str = _text(72, required=True)
@@ -181,6 +211,12 @@ class ShotDraft(_DirectorResponseModel):
     dialogue_events: list[DirectorDialogueDraft] = _items(2)
     continuity_notes: str = _text(160)
     end_state: str = _text(100, required=True)
+    source_event_ids: list[_Name] = _items(8)
+    props_start: list[_Line] = _items(8)
+    props_end: list[_Line] = _items(8)
+    location: str = _text(100)
+    time_of_day: str = _text(40)
+    weather: str = _text(48)
 
 
 class ProductionShotBatch(_DirectorResponseModel):
@@ -214,6 +250,48 @@ class StoryDirector:
         return self.backend
 
     @staticmethod
+    @staticmethod
+    def _write_raw_responses(
+        overview_raw: dict,
+        batch_responses: list[tuple[str, dict]],
+        backend: Any,
+    ) -> None:
+        """Best-effort audit artifact for diagnosing provider-side content errors."""
+        try:
+            root = (
+                Path(__file__).resolve().parents[1]
+                / "data"
+                / "production"
+                / "raw_provider"
+            )
+            folder = root / (
+                datetime.now().strftime("%Y%m%d_%H%M%S")
+                + "_"
+                + uuid.uuid4().hex[:8]
+            )
+            folder.mkdir(parents=True, exist_ok=True)
+            (folder / "overview.json").write_text(
+                json.dumps(overview_raw, ensure_ascii=False, indent=2),
+                encoding="utf-8",
+            )
+            for name, payload in batch_responses:
+                (folder / f"{name}.json").write_text(
+                    json.dumps(payload, ensure_ascii=False, indent=2),
+                    encoding="utf-8",
+                )
+            (folder / "meta.json").write_text(
+                json.dumps(
+                    {"backend": type(backend).__name__, "created_at": datetime.now().isoformat()},
+                    ensure_ascii=False,
+                    indent=2,
+                ),
+                encoding="utf-8",
+            )
+        except Exception:
+            # Raw-response persistence must never break conversion.
+            pass
+
+    @staticmethod
     def _overview_payload(story: str, brief: str) -> dict:
         """Keep the author brief as an independent constraint, regardless of story length."""
         brief = str(brief or "").strip()
@@ -241,7 +319,14 @@ class StoryDirector:
             "(human or AI, tone, accent) in voice. Set embodiment to voice_only for anyone never seen (an AI, radio "
             "or recorded voice) and physical otherwise; for physical characters fill age_range, facial_features, "
             "hair, body_build, skin_tone and clothing_summary. For each scene give its location, weather, environment_details, "
-            "key_props and, after the first scene, transition_from_previous."
+            "key_props and, after the first scene, transition_from_previous. "
+            "Also extract an ordered source_events ledger covering every major story event from beginning to end. "
+            "Each event needs a stable event_id, order (1..N), a short summary, the source passage it comes from "
+            "(verbatim or minimally trimmed, maximum 420 characters), the scene_id it maps to, involved character_ids, "
+            "and any props involved. Do not invent events or drop main causal beats; the danger, decision and consequence "
+            "must each appear. distinctive_features must contain only permanent physical traits (scar, tattoo, glasses, etc.); "
+            "never put a held or temporary prop such as a mug, journal or tool there. continuity_rules must be stable, "
+            "story-wide rules only."
         )
 
     @staticmethod
@@ -264,7 +349,12 @@ class StoryDirector:
             "camera_angle, composition_notes, color_temperature, "
             "overall_soundscape, non_diegetic_music, start_state and end_state (positions, held objects and condition when the "
             "shot ends). If no non-diegetic music is intended, write the explicit value 'None' rather than leaving it blank. "
-            "Keep every text field concise and directly grounded in the supplied scene."
+            "source_event_ids lists the supplied source_events this shot depicts (only ids from the supplied events for "
+            "these scenes); every supplied event must appear in at least one shot. If a shot takes place somewhere "
+            "different from its scene (for example an inserted reveal), set location, time_of_day and weather for that "
+            "shot; otherwise leave them blank. props_start and props_end are short structured prop states such as "
+            "'mug:on_console' or 'detector:in_hand'; carry held or stowed props forward across shots and do not invent "
+            "prop teleportation. Keep every text field concise and directly grounded in the supplied scene."
         )
 
     @staticmethod
@@ -452,6 +542,29 @@ class StoryDirector:
 
         source_by_scene = {item.scene_id: item for item in overview.scenes}
         known_character_ids = {item.character_id for item in characters}
+        embodiment_by_id = {
+            item.character_id: str(item.embodiment or "").strip().lower()
+            for item in characters
+        }
+        source_events: list[ProductionSourceEvent] = []
+        for event in sorted(overview.source_events, key=lambda item: (int(item.order), item.event_id)):
+            event_characters = [
+                resolve(cid)
+                for cid in event.character_ids
+            ]
+            source_events.append(ProductionSourceEvent(
+                event_id=event.event_id,
+                order=int(event.order),
+                summary=event.summary,
+                source_passage=event.source_passage,
+                scene_id=event.scene_id,
+                character_ids=list(dict.fromkeys(
+                    cid for cid in event_characters if cid in known_character_ids
+                )),
+                props=list(dict.fromkeys(
+                    str(prop).strip() for prop in event.props if str(prop).strip()
+                )),
+            ))
         all_shots: list[ProductionShot] = []
 
         # The batches cover different scenes and only read the overview, so they can be requested together.
@@ -466,9 +579,16 @@ class StoryDirector:
                 scene_payload["dialogue_quotes"] = source.dialogue_quotes
                 scene_payloads.append(scene_payload)
 
+            batch_scene_ids = {scene["scene_id"] for scene in scene_payloads}
             payload = {
                 "dialogue_limit": "about 10 spoken words per event; 124 frames / approximately 5.17 seconds per shot",
+                "author_brief": str(brief or ""),
                 "characters": [item.model_dump(mode="json") for item in characters],
+                "source_events": [
+                    event.model_dump(mode="json")
+                    for event in source_events
+                    if event.scene_id in batch_scene_ids
+                ],
                 "scenes": scene_payloads,
             }
             batch_specs.append((batch_index, scene_numbers, scene_payloads, payload))
@@ -500,6 +620,7 @@ class StoryDirector:
             with ThreadPoolExecutor(max_workers=len(batch_specs), thread_name_prefix="h3-shot-batch") as pool:
                 parallel_results = list(pool.map(request_batch, batch_specs))
 
+        raw_batches: list[tuple[str, dict]] = []
         for position, spec in enumerate(batch_specs):
             batch_index, scene_numbers, scene_payloads, _payload = spec
             if parallel_results is None:
@@ -507,6 +628,7 @@ class StoryDirector:
                 batch_raw = request_batch(spec)
             else:
                 batch_raw = parallel_results[position]
+            raw_batches.append((f"shots_{batch_index}", batch_raw))
             batch = self._batch_model(len(scene_numbers)).model_validate(batch_raw)
             expected_scene_ids = {scene["scene_id"] for scene in scene_payloads}
             counts = {scene_id: 0 for scene_id in expected_scene_ids}
@@ -531,10 +653,56 @@ class StoryDirector:
 
             for draft in batch.shots:
                 data = draft.model_dump(mode="python")
-                data["character_ids"] = list(dict.fromkeys(resolve(cid) for cid in data["character_ids"]))
-                data["action_character_ids"] = list(
-                    dict.fromkeys(resolve(cid) for cid in data["action_character_ids"])
-                )
+                resolved_visible = [resolve(cid) for cid in data["character_ids"]]
+                resolved_action = [resolve(cid) for cid in data["action_character_ids"]]
+                visible = [
+                    cid
+                    for cid in dict.fromkeys(resolved_visible)
+                    if embodiment_by_id.get(cid, "") != "voice_only"
+                ]
+                for cid in resolved_action:
+                    if embodiment_by_id.get(cid, "") == "voice_only":
+                        continue
+                    if cid not in visible:
+                        visible.append(cid)
+                action = [
+                    cid
+                    for cid in dict.fromkeys(resolved_action)
+                    if embodiment_by_id.get(cid, "") != "voice_only" and cid in visible
+                ]
+                data["character_ids"] = visible
+                data["action_character_ids"] = action
+                data["continuity_props_start"] = [
+                    str(prop).strip()
+                    for prop in (data.pop("props_start", []) or [])
+                    if str(prop).strip()
+                ]
+                data["continuity_props_end"] = [
+                    str(prop).strip()
+                    for prop in (data.pop("props_end", []) or [])
+                    if str(prop).strip()
+                ]
+                if source_events:
+                    allowed_event_ids = {
+                        event.event_id
+                        for event in source_events
+                        if event.scene_id == data["scene_id"]
+                    }
+                    requested_event_ids = list(dict.fromkeys(
+                        str(eid).strip()
+                        for eid in (data.get("source_event_ids", []) or [])
+                        if str(eid).strip()
+                    ))
+                    invalid_events = [
+                        event_id
+                        for event_id in requested_event_ids
+                        if event_id not in allowed_event_ids
+                    ]
+                    if invalid_events:
+                        raise ValueError(
+                            f"Shot {data['shot_id']} references source events outside its scene: {invalid_events}"
+                        )
+                    data["source_event_ids"] = requested_event_ids
                 spoken = []
                 for event in data["dialogue_events"]:
                     event["speaker_id"] = resolve(event["speaker_id"])
@@ -555,12 +723,24 @@ class StoryDirector:
 
         scene_order = {scene.scene_id: int(scene.scene_number) for scene in scenes}
         all_shots.sort(key=lambda shot: (scene_order.get(shot.scene_id, 0), int(shot.shot_number)))
+        shots_by_scene: dict[str, list[ProductionShot]] = {}
+        for shot in all_shots:
+            shots_by_scene.setdefault(shot.scene_id, []).append(shot)
+        for scene in scenes:
+            cast = list(scene.character_ids)
+            for shot in shots_by_scene.get(scene.scene_id, []):
+                for cid in (*shot.character_ids, *shot.action_character_ids):
+                    if cid in known_character_ids and cid not in cast:
+                        cast.append(cid)
+            scene.character_ids = list(dict.fromkeys(cast))
+        self._write_raw_responses(overview_raw, raw_batches, backend)
         plan = ProductionPlan(
             title=overview.title or title or " ".join(story.split()[:6]),
             story=story,
             characters=characters,
             scenes=scenes,
             shots=all_shots,
+            source_events=source_events,
         )
         progress("Production JSON ready", f"{len(plan.scenes)} scenes, {len(plan.shots)} shots")
         return plan

@@ -130,6 +130,9 @@ class ProductionShot(ProductionModel):
     continuity_notes: str = ""
     continuity_character_ids: list[str] = Field(default_factory=list)
     continuity_environment_refs: list[str] = Field(default_factory=list)
+    continuity_props_start: list[str] = Field(default_factory=list)
+    continuity_props_end: list[str] = Field(default_factory=list)
+    source_event_ids: list[str] = Field(default_factory=list)
     continuity_start_state: dict[str, Any]
     continuity_end_state: dict[str, Any]
     duration_seconds: float = Field(default=124 / 24, gt=0)
@@ -161,6 +164,18 @@ class ProductionShot(ProductionModel):
         return self
 
 
+class ProductionSourceEvent(ProductionModel):
+    """Ordered story event extracted from the source story for coverage review."""
+
+    event_id: str = Field(min_length=1)
+    order: int = Field(ge=1)
+    summary: str = Field(min_length=1)
+    source_passage: str = ""
+    scene_id: str = ""
+    character_ids: list[str] = Field(default_factory=list)
+    props: list[str] = Field(default_factory=list)
+
+
 class ProductionPlan(ProductionModel):
     schema_version: str = PRODUCTION_SCHEMA_VERSION
     title: str = ""
@@ -168,6 +183,7 @@ class ProductionPlan(ProductionModel):
     characters: list[ProductionCharacter] = Field(default_factory=list)
     scenes: list[ProductionScene] = Field(default_factory=list)
     shots: list[ProductionShot] = Field(default_factory=list)
+    source_events: list[ProductionSourceEvent] = Field(default_factory=list)
 
     @model_validator(mode="after")
     def validate_production_graph(self):
@@ -194,10 +210,33 @@ class ProductionPlan(ProductionModel):
         if sorted(scene_order) != list(range(1, PRODUCTION_SCENE_COUNT + 1)):
             raise ValueError("scene_number values must be exactly 1..12")
         known_scenes = set(scene_ids)
+        character_by_id = {character.character_id: character for character in self.characters}
+        scene_by_id = {scene.scene_id: scene for scene in self.scenes}
+        voice_only_ids = {
+            cid
+            for cid, character in character_by_id.items()
+            if str(character.embodiment or "").strip().lower() == "voice_only"
+        }
         for scene in self.scenes:
             unknown = [cid for cid in scene.character_ids if cid not in known_characters]
             if unknown:
                 raise ValueError(f"scene {scene.scene_id} references unknown character_ids {unknown}")
+        event_ids = [event.event_id for event in self.source_events]
+        if len(event_ids) != len(set(event_ids)):
+            raise ValueError("source event_ids must be unique")
+        for event in self.source_events:
+            if event.scene_id and event.scene_id not in known_scenes:
+                raise ValueError(
+                    f"source event {event.event_id} references unknown scene_id {event.scene_id}"
+                )
+            unknown_event_characters = [
+                cid for cid in event.character_ids if cid not in known_characters
+            ]
+            if unknown_event_characters:
+                raise ValueError(
+                    f"source event {event.event_id} references unknown character_ids {unknown_event_characters}"
+                )
+        known_event_ids = set(event_ids)
         per_scene: dict[str, set[int]] = {sid: set() for sid in scene_ids}
         for shot in self.shots:
             if shot.scene_id not in known_scenes:
@@ -214,6 +253,41 @@ class ProductionPlan(ProductionModel):
             if shot.shot_number in per_scene[shot.scene_id]:
                 raise ValueError(f"scene {shot.scene_id} repeats shot_number {shot.shot_number}")
             per_scene[shot.scene_id].add(shot.shot_number)
+
+            visible_voice_only = [cid for cid in shot.character_ids if cid in voice_only_ids]
+            if visible_voice_only:
+                raise ValueError(
+                    f"shot {shot.shot_id} lists voice_only characters as visible: {visible_voice_only}"
+                )
+            action_voice_only = [cid for cid in shot.action_character_ids if cid in voice_only_ids]
+            if action_voice_only:
+                raise ValueError(
+                    f"shot {shot.shot_id} lists voice_only characters as action actors: {action_voice_only}"
+                )
+            action_outside_visible = [
+                cid for cid in shot.action_character_ids if cid not in shot.character_ids
+            ]
+            if action_outside_visible:
+                raise ValueError(
+                    f"shot {shot.shot_id} action_character_ids must be included in character_ids: "
+                    f"{action_outside_visible}"
+                )
+            scene_cast = set(scene_by_id[shot.scene_id].character_ids)
+            cast_missing_from_scene = [
+                cid for cid in shot.character_ids if cid not in scene_cast
+            ]
+            if cast_missing_from_scene:
+                raise ValueError(
+                    f"shot {shot.shot_id} visible characters are missing from scene "
+                    f"{shot.scene_id} character_ids: {cast_missing_from_scene}"
+                )
+            unknown_events = [
+                event_id for event_id in shot.source_event_ids if event_id not in known_event_ids
+            ]
+            if unknown_events:
+                raise ValueError(
+                    f"shot {shot.shot_id} references unknown source_event_ids {unknown_events}"
+                )
         for scene_id, numbers in per_scene.items():
             if numbers != {1, 2, 3}:
                 raise ValueError(f"scene {scene_id} must have shot_number values 1,2,3")

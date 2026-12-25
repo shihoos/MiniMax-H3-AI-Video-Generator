@@ -132,6 +132,7 @@ class ProductionController:
         self._lock = (
             threading.Lock()
         )
+        self._render_lock = threading.Lock()
         self._job_queue = ProductionJobQueue(
             ROOT / "data" / "production" / "jobs.sqlite3"
         )
@@ -527,6 +528,15 @@ class ProductionController:
                 "predates the visual language feature)."
             )
 
+        semantic = plan.get("semantic_review", {}) or {}
+        semantic_text = ""
+        if semantic:
+            semantic_status = str(semantic.get("status", "") or "").upper()
+            semantic_findings = semantic.get("findings", []) or []
+            semantic_text = (
+                f"\n\n**Semantic review:** {semantic_status}"
+                f" ({len(semantic_findings)} finding(s))"
+            )
         summary = (
             "### STORYBOARD READY\n\n"
             f"#### {html.escape(' '.join(str(plan.get('title', '') or 'Untitled story').split()))}\n\n"
@@ -545,6 +555,7 @@ class ProductionController:
             f"{plan.get('delivery_width', 1280)}×"
             f"{plan.get('delivery_height', 720)} @ "
             f"{plan.get('delivery_fps', 24)} FPS"
+            f"{semantic_text}"
             f"{visual_language_text}"
         )
         approval = (
@@ -1313,6 +1324,23 @@ class ProductionController:
                     suffix = f" Job ID: `{job_id}`" if job_id else ""
                     return f"### {job_status.upper()}\nThis production already has a `{job_status}` render job.{suffix}", None, str(plan_path)
 
+                semantic = plan.get("semantic_review", {}) or {}
+                if str(semantic.get("status", "") or "").strip().lower() == "fail":
+                    findings = semantic.get("findings", []) or []
+                    messages = []
+                    for finding in findings[:6]:
+                        if isinstance(finding, dict):
+                            messages.append(str(finding.get("message") or finding.get("code") or finding))
+                        else:
+                            messages.append(str(finding))
+                    detail = "; ".join(messages) or "Semantic review reported unresolved storyboard issues."
+                    return (
+                        "### BLOCKED\nSemantic review failed; correct the storyboard before rendering.\n\n"
+                        f"{detail}",
+                        None,
+                        str(plan_path),
+                    )
+
                 production_id = str(plan.get("production_id", plan_path.parent.name)).strip()
                 if not production_id:
                     raise RuntimeError("Production ID is missing from the storyboard plan.")
@@ -1385,9 +1413,9 @@ class ProductionController:
 
             try:
                 self._job_queue.reconcile_plan_states(self._plan_store)
-                def _heartbeat():
-                    while not heartbeat_stop.wait(30.0):
-                        if not self._job_queue.heartbeat(job_id, worker_token):
+                def _heartbeat(stop=heartbeat_stop, jid=job_id, token=worker_token):
+                    while not stop.wait(30.0):
+                        if not self._job_queue.heartbeat(jid, token):
                             break
 
                 heartbeat_thread = threading.Thread(
@@ -1400,7 +1428,10 @@ class ProductionController:
                 status_message, final_video, _ = self._execute_approved_plan(
                     str(job["plan_path"])
                 )
-                if not str(status_message).startswith("### VIDEO GENERATION COMPLETE"):
+                if not (
+                    str(status_message).startswith("### VIDEO GENERATION COMPLETE")
+                    or str(status_message).startswith("### COMPLETE")
+                ):
                     raise RuntimeError(str(status_message))
 
                 with self._lock:
@@ -1419,7 +1450,7 @@ class ProductionController:
                         job_completed = True
                         plan["job_status"] = "completed"
                         ProductionPlanStore.atomic_save_unlocked(plan_path, plan)
-                        self._job_queue.reconcile_plan_states(self._plan_store)
+                self._job_queue.reconcile_plan_states(self._plan_store)
             except Exception as exc:
                 if not job_completed:
                     try:
@@ -1459,8 +1490,8 @@ class ProductionController:
 
     def _execute_approved_plan(self, plan_path_value: str):
         plan_path = Path(plan_path_value).resolve()
-        if not self._lock.acquire(timeout=3600.0):
-            return "### ERROR\nLock acquisition timed out after 1 hour.", None, plan_path_value
+        if not self._render_lock.acquire(timeout=3600.0):
+            return "### ERROR\nRender lock acquisition timed out after 1 hour.", None, plan_path_value
 
         runtime_workers = None
         try:
@@ -1550,7 +1581,7 @@ class ProductionController:
             if runtime_workers is not None:
                 from execution.h3_runtime import H3Runtime
                 H3Runtime.stop_workers(runtime_workers)
-            self._lock.release()
+            self._render_lock.release()
 
 
 

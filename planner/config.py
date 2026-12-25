@@ -37,7 +37,7 @@ class _GroqStoryRuntimeModel(_RuntimeSectionModel):
 
 
 class _GroqConversionRuntimeModel(_RuntimeSectionModel):
-    max_completion_tokens: int = Field(default=5400, ge=1)
+    max_completion_tokens: int = Field(default=5600, ge=1)
     temperature: float = Field(default=0.2, ge=0.0, le=2.0)
 
 

@@ -279,6 +279,24 @@
           },
           "type": "array"
         },
+        "continuity_props_start": {
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "continuity_props_end": {
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "source_event_ids": {
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
         "continuity_start_state": {
           "additionalProperties": true,
           "type": "object"
@@ -336,6 +354,50 @@
         "non_diegetic_music"
       ],
       "type": "object"
+    },
+    "ProductionSourceEvent": {
+      "additionalProperties": false,
+      "description": "Ordered story event extracted from the source story for coverage review.",
+      "properties": {
+        "event_id": {
+          "minLength": 1,
+          "type": "string"
+        },
+        "order": {
+          "minimum": 1,
+          "type": "integer"
+        },
+        "summary": {
+          "minLength": 1,
+          "type": "string"
+        },
+        "source_passage": {
+          "default": "",
+          "type": "string"
+        },
+        "scene_id": {
+          "default": "",
+          "type": "string"
+        },
+        "character_ids": {
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "props": {
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        }
+      },
+      "required": [
+        "event_id",
+        "order",
+        "summary"
+      ],
+      "type": "object"
     }
   },
   "additionalProperties": false,
@@ -367,6 +429,12 @@
     "shots": {
       "items": {
         "$ref": "#/$defs/ProductionShot"
+      },
+      "type": "array"
+    },
+    "source_events": {
+      "items": {
+        "$ref": "#/$defs/ProductionSourceEvent"
       },
       "type": "array"
     }

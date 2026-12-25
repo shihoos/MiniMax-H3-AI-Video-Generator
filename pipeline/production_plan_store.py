@@ -19,6 +19,7 @@ class ProductionPlanStore:
 
     _locks: dict[str, threading.RLock] = {}
     _locks_guard = threading.Lock()
+    _held = threading.local()
 
     @classmethod
     def _thread_lock_for(cls, path: Path) -> threading.RLock:
@@ -39,14 +40,31 @@ class ProductionPlanStore:
     def lock(cls, path: Path | str) -> Iterator[Path]:
         target = Path(path).resolve()
         target.parent.mkdir(parents=True, exist_ok=True)
+        key = str(target)
+        depths = getattr(cls._held, "depths", None)
+        if depths is None:
+            depths = {}
+            cls._held.depths = depths
+        depth = int(depths.get(key, 0))
         with cls._thread_lock_for(target):
+            if depth > 0:
+                # Reentrant acquisition from the same thread: a second flock on
+                # a fresh file descriptor would self-deadlock, so reuse the lock.
+                depths[key] = depth + 1
+                try:
+                    yield target
+                finally:
+                    depths[key] = depth
+                return
             lock_path = cls._lock_path(target)
             handle = lock_path.open("a+b")
             try:
                 if fcntl is not None:
                     fcntl.flock(handle.fileno(), fcntl.LOCK_EX)
+                depths[key] = 1
                 yield target
             finally:
+                depths.pop(key, None)
                 if fcntl is not None:
                     try:
                         fcntl.flock(handle.fileno(), fcntl.LOCK_UN)
