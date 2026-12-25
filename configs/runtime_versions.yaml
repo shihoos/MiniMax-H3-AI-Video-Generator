@@ -44,7 +44,7 @@ groq:
   conversion:
     # Fallback only for direct Groq JSON calls that do not provide a stage cap.
     # StoryDirector supplies tighter per-stage limits for overview and shot batches.
-    max_completion_tokens: 4400
+    max_completion_tokens: 5600
     temperature: 0.2
 director:
   vllm_version: 0.35.0
@@ -98,7 +98,7 @@ director:
     # produced. The compact schema is intentionally much smaller than the old
     # verbose canonical outline.
     overview_max_completion: 6000
-    shot_batch_max_completion: 4200
+    shot_batch_max_completion: 5600
     # true = the three shot batches are requested together (they cover different scenes and only read the
     # overview), and vLLM runs with 3 decode slots. false = one after another. Env override:
     # H3_DIRECTOR_PARALLEL_SHOT_BATCHES=0|1.
