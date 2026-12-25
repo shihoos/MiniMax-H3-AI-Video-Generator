@@ -437,7 +437,7 @@ class StoryDirector:
             json.dumps(self._overview_payload(story, brief), ensure_ascii=False),
             clean_provider_schema(ProductionOverview.model_json_schema()),
             "story_director_overview",
-            max_completion=DIRECTOR_OVERVIEW_MAX_TOKENS,
+            max_completion=int(getattr(backend, "overview_max_completion_tokens", DIRECTOR_OVERVIEW_MAX_TOKENS)),
             minimum_completion=1200,
         )
         overview = ProductionOverview.model_validate(overview_raw)

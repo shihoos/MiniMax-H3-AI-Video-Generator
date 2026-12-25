@@ -37,13 +37,38 @@ class GroqAPIError(RuntimeError):
 # Waiting for Groq's per-minute quota to refill is not a story retry: the same request is simply sent again.
 _MAX_QUOTA_ATTEMPTS = 6
 _MAX_QUOTA_WAIT_SECONDS = 120.0
-_MIN_FITTED_COMPLETION = 1200
 
 
-def _tokens_over_limit(body: str) -> int:
-    """How far one request is above the tokens-per-minute limit (0 if it would fit in an empty minute)."""
-    match = re.search(r"tokens per minute.*?Limit (\d+).*?Requested (\d+)", str(body), re.IGNORECASE | re.DOTALL)
-    return max(0, int(match.group(2)) - int(match.group(1))) if match else 0
+def _request_exceeds_minute_limit(body: str) -> tuple[int, int] | None:
+    """Return (limit, requested) only when this single request cannot fit in an empty minute."""
+    message = str(body or "")
+    if not re.search(r"(?:input |output )?tokens per minute|\bTPM\b|\bITPM\b|\bOTPM\b", message, re.IGNORECASE):
+        return None
+    match = re.search(
+        r"Limit\s*([\d,]+).*?Requested\s*([\d,]+)",
+        message,
+        re.IGNORECASE | re.DOTALL,
+    )
+    if not match:
+        return None
+    limit = int(match.group(1).replace(",", ""))
+    requested = int(match.group(2).replace(",", ""))
+    return (limit, requested) if requested > limit else None
+
+
+def _rate_limit_wait(headers: Any) -> float:
+    """Read Groq's retry-after first, then its token-window reset header."""
+    values = {str(key).lower(): str(value).strip() for key, value in (headers or {}).items()}
+    for name in ("retry-after", "x-ratelimit-reset-tokens"):
+        raw = values.get(name, "")
+        if not raw:
+            continue
+        match = re.match(r"^([0-9]+(?:\.[0-9]+)?)\s*(ms|s|m)?", raw, re.IGNORECASE)
+        if match:
+            amount = float(match.group(1))
+            unit = (match.group(2) or "s").lower()
+            return amount / 1000.0 if unit == "ms" else amount * 60.0 if unit == "m" else amount
+    return 30.0
 
 
 class GroqProvider:
@@ -52,6 +77,10 @@ class GroqProvider:
     # Requested together, the batches would only queue behind the same per-minute quota and use up retries.
     supports_parallel_batches = False
     scenes_per_shot_batch = 2
+    # Groq's completion allowance is shared with the prompt under TPM limits.
+    # Keep the 12-scene overview below the account's usual per-minute ceiling.
+    # Qwen continues to use its larger runtime-configured budget.
+    overview_max_completion_tokens = 4200
 
     def __init__(self, api_key: str | None = None) -> None:
         self.api_key = (
@@ -114,31 +143,33 @@ class GroqProvider:
             if response.status_code not in (413, 429):
                 break
 
-            over = _tokens_over_limit(getattr(response, "text", ""))
-            if over:
-                # Too big for the account's per-minute limit however long we wait: ask for a shorter answer.
-                fitted = int(payload["max_completion_tokens"]) - over - 200
-                if fitted < min(_MIN_FITTED_COMPLETION, int(max_completion_tokens)):
-                    raise RuntimeError(
-                        "This story is too long for your Groq per-minute token limit. Switch to Local Qwen to "
-                        "convert it, shorten it, or raise the limit in the Groq console."
-                    )
-                print(f"[GROQ] request over the per-minute limit; completion cap lowered to {fitted}", flush=True)
-                payload["max_completion_tokens"] = fitted
-                continue
             if response.status_code == 413:
                 break
 
-            try:
-                wait = float((getattr(response, "headers", None) or {}).get("retry-after", ""))
-            except (TypeError, ValueError):
-                wait = 30.0
+            error_text = str(getattr(response, "text", "") or "")
+            lower_error = error_text.lower()
+            if any(marker in lower_error for marker in ("requests per day", "tokens per day", "daily limit", "rpd", "tpd")):
+                raise RuntimeError(
+                    "Groq's daily quota for this model is exhausted. Wait for the daily reset or use Local Qwen."
+                )
+
+            oversized = _request_exceeds_minute_limit(error_text)
+            if oversized is not None:
+                limit, requested = oversized
+                raise RuntimeError(
+                    f"This Groq request needs {requested:,} tokens, exceeding the per-minute limit of "
+                    f"{limit:,} even when the quota is empty. The application kept the requested completion "
+                    "budget unchanged to avoid truncating production JSON. Reduce the prompt/request size, "
+                    "use Local Qwen, or use a Groq plan with a higher token limit."
+                )
+
+            wait = _rate_limit_wait(getattr(response, "headers", None))
             if attempt == _MAX_QUOTA_ATTEMPTS or wait > _MAX_QUOTA_WAIT_SECONDS:
                 raise RuntimeError(
-                    f"Groq rate limit reached (retry in about {wait:.0f}s). If this is the daily limit, "
-                    "switch to Local Qwen to convert the story."
+                    f"Groq per-minute rate limit remains active (retry in about {wait:.0f}s). "
+                    "The original request budget was preserved; use Local Qwen if the quota does not reset."
                 )
-            print(f"[GROQ] per-minute limit reached; waiting {wait:.0f}s for quota", flush=True)
+            print(f"[GROQ] per-minute limit reached; waiting {wait:.0f}s for quota (completion budget unchanged)", flush=True)
             time.sleep(wait + 1.0)
 
         if response.status_code == 429:
@@ -231,7 +262,13 @@ class GroqProvider:
             schema_text = "\nReturn only a JSON object matching this schema:\n" + json.dumps(
                 response_schema, ensure_ascii=False, separators=(",", ":")
             )
+        # Native JSON Schema mode already sends the schema through response_format.
+        # Repeating the whole schema in the system prompt needlessly consumes TPM.
         messages = [
+            {"role": "system", "content": str(system_prompt)},
+            {"role": "user", "content": str(user_prompt)},
+        ]
+        fallback_messages = [
             {"role": "system", "content": str(system_prompt) + schema_text},
             {"role": "user", "content": str(user_prompt)},
         ]
@@ -304,7 +341,7 @@ class GroqProvider:
                 raise
             response_format = {"type": "json_object"}
             content = self._post(
-                messages,
+                fallback_messages,
                 response_format=response_format,
                 max_completion_tokens=completion_budget,
                 temperature=effective_temperature,
