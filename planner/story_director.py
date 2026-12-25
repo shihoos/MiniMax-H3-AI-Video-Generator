@@ -145,6 +145,12 @@ class DirectorDialogueDraft(_DirectorResponseModel):
 class ShotDraft(_DirectorResponseModel):
     """Lean shot direction. Renderer-owned defaults are filled by ProductionShot."""
 
+    # The decoder must write these keys; Python still accepts a reply without them.
+    model_config = ConfigDict(extra="forbid", str_strip_whitespace=True, json_schema_extra={"required": [
+        "shot_id", "scene_id", "shot_number", "action", "visual_prompt", "camera_shot",
+        "camera_movement", "lens_and_depth_of_field", "lighting", "mood",
+    ]})
+
     shot_id: str = _text(72, required=True)
     scene_id: str = _text(48, required=True)
     shot_number: int = Field(ge=1, le=PRODUCTION_SHOTS_PER_SCENE)
@@ -213,6 +219,28 @@ class StoryDirector:
             "(human or AI, tone, accent) in voice. For each scene give its location, weather, environment_details, "
             "key_props and, after the first scene, transition_from_previous."
         )
+
+    @staticmethod
+    def _fill_shot_direction(data: dict, scene: ProductionScene) -> None:
+        """Complete a shot the model left blank from its own scene instead of failing the whole film."""
+        def first(*values) -> str:
+            return next((str(value).strip() for value in values if str(value or "").strip()), "")
+
+        if not first(data.get("action"), data.get("visual_prompt")):
+            data["action"] = first(
+                (data.get("continuity_end_state") or {}).get("state_description"),
+                data.get("continuity_notes"), scene.description, data.get("background_description"),
+                scene.location, "The scene continues.",
+            )
+        defaults = {
+            "camera_shot": "medium shot",
+            "camera_movement": "static camera",
+            "lens_and_depth_of_field": "35mm lens, natural depth of field",
+            "lighting": first(scene.atmosphere, "natural light matching the scene"),
+            "mood": first(scene.mood, scene.atmosphere, "grounded"),
+        }
+        for key, value in defaults.items():
+            data[key] = first(data.get(key), value)
 
     @staticmethod
     def _shot_system_prompt() -> str:
@@ -453,6 +481,7 @@ class StoryDirector:
                 minimum_completion=1200,
             )
 
+        scenes_by_id = {scene.scene_id: scene for scene in scenes}
         parallel_results = None
         if DIRECTOR_PARALLEL_SHOT_BATCHES and getattr(backend, "supports_parallel_batches", True):
             progress("Planning shots", "scenes 01-12, three batches at once")
@@ -502,6 +531,7 @@ class StoryDirector:
                 unknown = [cid for cid in data["character_ids"] if cid not in known_character_ids]
                 if unknown:
                     raise ValueError(f"Shot {data['shot_id']} references unregistered characters: {unknown}")
+                self._fill_shot_direction(data, scenes_by_id[data["scene_id"]])
                 all_shots.append(ProductionShot.model_validate(data))
 
         scene_order = {scene.scene_id: int(scene.scene_number) for scene in scenes}

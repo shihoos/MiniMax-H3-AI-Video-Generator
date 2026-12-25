@@ -391,6 +391,50 @@ def _h3_legacy_lease_paths(primary: Path) -> list[Path]:
     return candidates
 
 
+def _h3_adopt_own_server(primary: Path) -> dict | None:
+    """Re-create the lease for a server this app started whose owner file was lost.
+
+    Only a process-group leader run by the app's private Director environment on
+    the Director port qualifies, so an unrelated vLLM server is never touched.
+    """
+    if os.getenv("H3_DIRECTOR_VLLM_EXTERNAL", "0").strip().lower() in {"1", "true", "yes", "on"}:
+        return None
+    interpreter = str(Path(DIRECTOR_VLLM_ENV_DIR) / "bin" / "python")
+    for entry in Path("/proc").glob("[0-9]*"):
+        try:
+            args = (entry / "cmdline").read_bytes().decode("utf-8", "replace").split("\0")
+            pid = int(entry.name)
+            if args[0] != interpreter or "vllm.entrypoints.cli.main" not in args or "serve" not in args:
+                continue
+            port = int(args[args.index("--port") + 1])
+            model_name = args[args.index("--served-model-name") + 1]
+            start_ticks = _h3_proc_start_ticks(pid)
+            if port != int(DIRECTOR_VLLM_PORT) or os.getpgid(pid) != pid or start_ticks is None:
+                continue
+        except (OSError, ValueError, IndexError):
+            continue
+        lease = {
+            "version": 1,
+            "owner_id": hashlib.sha256(f"{pid}:{start_ticks}:{model_name}:{port}".encode("utf-8")).hexdigest(),
+            "pid": pid,
+            "pgid": pid,
+            "pid_start_ticks": start_ticks,
+            "model_name": model_name,
+            "port": port,
+            "log_path": str(Path(DIRECTOR_VLLM_LOG_PATH).resolve()),
+            "project_root": str(primary.parent),
+            "created_at": time.time(),
+        }
+        primary.parent.mkdir(parents=True, exist_ok=True)
+        temporary = primary.with_name(f".{primary.name}.{os.getpid()}.tmp")
+        temporary.write_text(json.dumps(lease, sort_keys=True), encoding="utf-8")
+        os.chmod(temporary, 0o600)
+        os.replace(temporary, primary)
+        print(f"[QWEN] recovered the owner file for this app's vLLM server pid={pid}", flush=True)
+        return lease
+    return None
+
+
 def _h3_promote_legacy_lease(source: Path, target: Path, lease: dict) -> None:
     """Atomically migrate a verified legacy lease to the session-wide path."""
     target.parent.mkdir(parents=True, exist_ok=True)
@@ -444,7 +488,7 @@ def _h3_read_managed_vllm_lease() -> dict | None:
             flush=True,
         )
         return lease
-    return None
+    return _h3_adopt_own_server(path)
 
 
 def _h3_write_managed_vllm_lease(
