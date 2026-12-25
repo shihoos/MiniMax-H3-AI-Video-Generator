@@ -548,16 +548,13 @@ class Shot:
         if self.background_description:
             description = description.rstrip() + "\nBackground: " + self.background_description
 
-        cinematography = (
-            f"Shot: {self.camera_shot}; "
-            f"Angle: {self.camera_angle}; "
-            f"Movement: {self.camera_movement}; "
-            f"Lens/DOF: {self.lens_and_depth_of_field}; "
-            f"Composition: {self.composition_notes}; "
-            f"Lighting: {self.lighting}; "
-            f"Color temperature: {self.color_temperature}; "
-            f"Mood: {self.mood}."
-        )
+        cinematography = "; ".join(
+            f"{label}: {value.strip().rstrip('.')}" for label, value in (
+                ("Shot", self.camera_shot), ("Angle", self.camera_angle), ("Movement", self.camera_movement),
+                ("Lens/DOF", self.lens_and_depth_of_field), ("Composition", self.composition_notes),
+                ("Lighting", self.lighting), ("Color temperature", self.color_temperature), ("Mood", self.mood),
+            ) if value.strip()
+        ) + "."
 
         boundary_note = (
             "This is a scene boundary. Do not carry environment, lighting, props, spatial state, "

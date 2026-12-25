@@ -405,61 +405,39 @@ class Character:
         ).hexdigest()
 
     def identity_lock_text(self) -> str:
+        """Serialize only the identity facts the director or imported JSON supplied."""
+        if self.embodiment == "voice_only":
+            voice = str(self.voice_profile.get("description", "") or "").strip()
+            return f"{self.name} is heard only: never show a face or body for {self.name}." + (
+                f" Voice: {voice}." if voice else "")
         identity = self.build_identity_profile()
-
-        def stringify(value: Any) -> str:
-            if isinstance(value, list):
-                return ", ".join(
-                    str(item)
-                    for item in value
-                )
-
-            if isinstance(value, dict):
-                return ", ".join(
-                    f"{key}: {item}"
-                    for key, item in value.items()
-                )
-
-            return str(
-                value or ""
-            ).strip()
-
-        return " ".join(
-            (
-                f"IMMUTABLE CHARACTER IDENTITY: {self.name}.",
-                "Preserve face geometry and facial proportions.",
-                "Preserve hairstyle and hairline.",
-                "Preserve body structure and body proportions.",
-                "Preserve skin tone.",
-                "Preserve stable identity-bearing features.",
-                (
-                    "Facial features: "
-                    f"{stringify(identity['facial_features'])}."
-                ),
-                f"Hair: {stringify(identity['hair'])}.",
-                f"Body: {stringify(identity['body_build'])}.",
-                (
-                    "Body proportions: "
-                    f"{stringify(identity['body_proportions'])}."
-                ),
-                f"Skin tone: {stringify(identity['skin_tone'])}.",
-                f"Age range: {stringify(identity['age_range'])}.",
-                (
-                    "Stable identity marks: "
-                    f"{stringify(identity['stable_identity_marks'])}."
-                ),
-            )
-        )
+        facts = []
+        for label, key in (("Age", "age_range"), ("Face", "facial_features"), ("Hair", "hair"),
+                           ("Build", "body_build"), ("Proportions", "body_proportions"),
+                           ("Skin tone", "skin_tone"), ("Identity marks", "stable_identity_marks")):
+            value = identity.get(key)
+            value = ", ".join(str(item) for item in value) if isinstance(value, list) else str(value or "").strip()
+            if value:
+                facts.append(f"{label}: {value.rstrip('.')}.")
+        summary = str((self.appearance or {}).get("summary", "") or "").strip()
+        if summary:
+            facts.insert(0, summary.rstrip(".") + ".")
+        return " ".join([f"{self.name}: keep the same face, hair and body in every shot.", *facts])
 
     def story_state_text(self) -> str:
-        state = self.build_story_state_profile()
+        def words(value: Any) -> str:
+            if isinstance(value, dict):
+                return ", ".join(str(item) for item in value.values() if item)
+            if isinstance(value, list):
+                return ", ".join(str(item) for item in value if item)
+            return str(value or "").strip()
 
-        return (
-            f"CURRENT STORY STATE FOR {self.name}: "
-            f"clothing={state['clothing']}; "
-            f"distinctive_features={state['distinctive_features']}; "
-            f"character_state={state['character_state']}."
-        )
+        if self.embodiment == "voice_only":
+            return ""
+        parts = [f"{label} {words(value).rstrip('.')}" for label, value in (
+            ("wears", self.clothing), ("has", self.distinctive_features), ("condition:", self.character_state),
+        ) if words(value)]
+        return f"{self.name} " + "; ".join(parts) + "." if parts else ""
 
     def to_dict(self) -> dict:
         images = self.normalized_reference_paths()
