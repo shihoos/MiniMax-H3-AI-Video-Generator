@@ -134,18 +134,22 @@ SPATIAL_JS = """() => {
     }, { passive: true });
   }
 
-  // Story draft survives a reload (this browser only).
-  const storyBox = () => document.querySelector('.h3-story-editor textarea');
+  // Each mode's story survives a reload separately (this browser only).
+  const drafts = [['.h3-story-editor textarea', 'h3-story-draft'], ['.h3-groq-story textarea', 'h3-groq-story-draft']];
   document.addEventListener('input', (e) => {
-    if (e.target === storyBox()) { try { localStorage.setItem('h3-story-draft', e.target.value); } catch (_) {} }
+    for (const [selector, key] of drafts) {
+      if (e.target.matches && e.target.matches(selector)) { try { localStorage.setItem(key, e.target.value); } catch (_) {} }
+    }
   });
-  let restored = false, wasRendering = false;
+  const restored = new Set();
+  let wasRendering = false;
   function sync() {
-    const box = storyBox();
-    if (box && !restored) {
-      restored = true;
+    for (const [selector, key] of drafts) {
+      const box = document.querySelector(selector);
+      if (!box || restored.has(key)) continue;
+      restored.add(key);
       try {
-        const saved = localStorage.getItem('h3-story-draft');
+        const saved = localStorage.getItem(key);
         if (saved && !box.value.trim()) { box.value = saved; box.dispatchEvent(new Event('input', { bubbles: true })); }
       } catch (_) {}
     }
@@ -237,7 +241,7 @@ gradio-app:after { content: ""; position: fixed; left: -50%; width: 200%; bottom
 .h3-mode-picker label span { font-size: 16px !important; font-weight: 700; color: #fff !important; line-height: 1.35; margin: 0 !important; }
 .h3-mode-picker label span:after { display: block; margin-top: 6px; font-size: 12.5px; font-weight: 450; color: #c6ccea; }
 .h3-mode-picker label:nth-of-type(1) span:after { content: "Your finished story, directed privately on this machine."; }
-.h3-mode-picker label:nth-of-type(2) span:after { content: "Give a brief, get a draft, edit it, then convert."; }
+.h3-mode-picker label:nth-of-type(2) span:after { content: "One prompt gives you the story and the finished preview."; }
 .h3-mode-picker label:nth-of-type(3) span:after { content: "Paste a ready 12-scene production plan."; }
 .h3-starters { justify-content: center !important; gap: 10px !important; flex-wrap: wrap; align-items: center; }
 .h3-starters button { flex: 0 0 auto !important; min-width: 0 !important; }

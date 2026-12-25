@@ -340,7 +340,7 @@ def render_header() -> str:
     return (
         "<header class='h3-topbar'><div class='h3-brand'><span class='h3-logo'>H3</span>"
         "<div><div class='h3-brand-name'>MiniMax H3 Film Studio</div>"
-        "<div class='h3-brand-sub'>Story → storyboard → timeline → final film · Groq writes, local Qwen directs</div>"
+        "<div class='h3-brand-sub'>Story → storyboard → timeline → final film · Groq or local Qwen, each on its own</div>"
         "</div></div></header>"
     )
 

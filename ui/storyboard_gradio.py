@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import html
 import json
+import re
 import os
 import sys
 import threading
@@ -105,6 +106,22 @@ SESSIONS_ROOT = (
     / "data"
     / "production"
     / "sessions"
+)
+
+
+LOCAL_STORY_LABEL = "Completed story · Local Qwen · editable"
+LOCAL_STORY_PLACEHOLDER = (
+    "Paste or write your completed story here. You can edit it before asking local Qwen to convert it "
+    "into a production plan…"
+)
+GROQ_STORY_LABEL = "Step 3 · Groq's story · written for you, edit it if you like"
+GROQ_STORY_PLACEHOLDER = "Leave empty. Groq writes the story here. Do not paste instructions here."
+GROQ_HELP = (
+    "**GROQ WORKFLOW**\n\n"
+    "1. Paste your prompt into the Groq brief.\n"
+    "2. Press Write story + production preview. Groq writes the story, cast, scenes, shots and dialogue.\n"
+    "3. Review it in the Storyboard tab. It is saved under its story title.\n"
+    "4. Only if you edit the story, press Generate Storyboard to rebuild the preview."
 )
 
 
@@ -240,10 +257,12 @@ class ProductionController:
             )
         )
 
-        return (
-            f"{label} — "
-            f"{production_id}"
-        )
+        title = " ".join(str(plan.get("title", "") or "").split())[:70] or "Untitled story"
+        stamp = re.search(r"(\d{8}_\d{6})_([0-9a-f]+)$", production_id)
+        if not stamp:
+            return f"{title} · {label} · {production_id}"
+        saved = datetime.strptime(stamp.group(1), "%Y%m%d_%H%M%S").strftime("%d %b %H:%M")
+        return f"{title} · {label} · {saved} · {stamp.group(2)[-6:]}"
 
     @classmethod
     def _saved_drafts(
@@ -510,6 +529,7 @@ class ProductionController:
 
         summary = (
             "### STORYBOARD READY\n\n"
+            f"#### {html.escape(' '.join(str(plan.get('title', '') or 'Untitled story').split()))}\n\n"
             f"**Production ID:** `{production_id}`\n\n"
             f"**Mode:** `{mode}`\n\n"
             f"**Characters:** {len(characters)}\n\n"
@@ -707,7 +727,7 @@ class ProductionController:
             )
         if mode == GROQ_MODE and not story:
             return (
-                "### ERROR\nClick Generate Story first, review/edit the story, then convert it.",
+                "### ERROR\nThere is no Groq story yet. Enter a prompt in step 1 and press step 2.",
                 "", "", "", "", None, "", self._draft_choices(), {},
             )
         if mode == LOCAL_QWEN_MODE and not story:
@@ -750,10 +770,10 @@ class ProductionController:
                 if looks_like_instructions(story):
                     raise RuntimeError(
                         "The Story box holds writing instructions, not a finished story. Cut them, paste them into "
-                        "'Groq brief' (step 1), press 'Generate story draft', then convert the story it writes."
+                        "'Groq brief' (step 1), press 'Write story + production preview'."
                     )
                 if not story:
-                    raise RuntimeError("Generate or paste the Groq story first, review it, then convert it.")
+                    raise RuntimeError("There is no Groq story yet. Enter a prompt in step 1 and press step 2.")
                 from planner.groq_provider import GroqProvider
                 production = GroqProvider(api_key=str(api_key or "") or None).convert_story(
                     story,
@@ -1568,38 +1588,28 @@ def build_app(
         allow_custom_value=False,
         )
 
-    def _mode_visibility_ui(mode_value: str):
+    def _mode_visibility_ui(mode_value: str, local_story: str = "", groq_story_value: str = ""):
         mode_value = str(mode_value or LOCAL_QWEN_MODE)
         is_groq = mode_value == GROQ_MODE
         is_json = mode_value == IMPORTED_JSON_MODE
         if is_groq:
-            story_label = "Step 3 · The finished story · Groq writes it here, you can edit it"
-            story_placeholder = "Leave empty. The story appears here after step 2. Do not paste instructions here."
-            help_text = (
-                "**GROQ WORKFLOW**\n\n"
-                "1. Paste your instructions into the Groq brief.\n"
-                "2. Press Generate story draft.\n"
-                "3. Read and edit the story it writes.\n"
-                "4. Press Generate Storyboard."
-            )
+            help_text = GROQ_HELP
         elif is_json:
-            story_label = "Completed story"
-            story_placeholder = "Paste or edit your completed story here…"
             help_text = (
                 "**JSON IMPORT**\n\n"
                 "Paste the canonical production JSON below. The same production finalizer, "
                 "validation and H3 rendering pipeline will be used."
             )
         else:
-            story_label = "Editable completed story · Local Qwen"
-            story_placeholder = "Paste or write your completed story here. You can edit it before asking local Qwen to convert it into a production plan…"
             help_text = (
                 "**LOCAL QWEN WORKFLOW**\n\n"
                 "Paste or write your completed story, edit it here, then convert it with your local "
                 "Qwen Director. Qwen converts the story; it does not write the story."
             )
+        words = len(str((groq_story_value if is_groq else local_story) or "").split())
         return (
-            gr.update(visible=not is_json, label=story_label, placeholder=story_placeholder),
+            gr.update(visible=not (is_groq or is_json)),  # Local Qwen story
+            gr.update(visible=is_groq),  # Groq story
             gr.update(visible=is_groq),  # Groq brief
             gr.update(visible=is_groq),  # session key
             gr.update(visible=is_groq),  # show/hide key button
@@ -1610,7 +1620,7 @@ def build_app(
             gr.update(value=help_text, visible=True),
             gr.update(visible=is_groq),  # Groq credentials heading
             gr.update(visible=is_groq),  # Groq credentials note
-            gr.update(visible=not is_json),  # story word count
+            gr.update(value=f"{words} words", visible=not is_json),  # story word count
         )
 
     def _elapsed_label(started_at: float) -> str:
@@ -1638,7 +1648,10 @@ def build_app(
         raw = str(message or "Preparing production operation")
         stage, separator, detail = raw.partition(" · ")
         if not separator:
-            detail = "The operation is running; the provider does not expose token-level streaming for this request."
+            detail = (
+                "The operation is running; the provider does not expose token-level streaming for this request."
+                if state == "running" else ""
+            )
         state = state if state in {"running", "complete", "error"} else "running"
         labels = {"running": "IN PROGRESS", "complete": "COMPLETED", "error": "NEEDS ATTENTION"}
         indicator = (
@@ -1664,7 +1677,10 @@ def build_app(
         instruction_value: str = "",
         production_json_value: str = "",
         api_key_value: str = "",
+        groq_story_value: str = "",
     ):
+        if mode_value == GROQ_MODE:
+            story_value = groq_story_value
         # Keep the existing synchronous production controller in a worker thread.
         # Heartbeats update a visible spinner and elapsed timer without inventing
         # model-token percentages or changing the underlying runtime architecture.
@@ -1703,7 +1719,7 @@ def build_app(
         idle_generate = gr.update(value="Generate Storyboard · Convert & Validate", interactive=True)
         idle_retry = gr.update(value="Retry conversion", interactive=True)
         busy_groq = gr.update(value="Wait for conversion…", interactive=False)
-        idle_groq = gr.update(value="Generate story draft with Groq", interactive=True)
+        idle_groq = gr.update(value="Step 2 · Write story + production preview with Groq", interactive=True)
 
         yield (
             progress_frame(), "", "", "", "", None, "",
@@ -1771,7 +1787,7 @@ def build_app(
 
         threading.Thread(target=worker, name="groq-story-generation", daemon=True).start()
         busy_button = gr.update(value="Generating story…", interactive=False)
-        idle_button = gr.update(value="Generate story draft with Groq", interactive=True)
+        idle_button = gr.update(value="Step 2 · Write story + production preview with Groq", interactive=True)
         busy_convert = gr.update(value="Wait for story draft…", interactive=False)
         idle_generate = gr.update(value="Generate Storyboard · Convert & Validate", interactive=True)
         idle_retry = gr.update(value="Retry conversion", interactive=True)
@@ -1795,7 +1811,7 @@ def build_app(
             state = "error"
         else:
             story_result = str(result_holder.get("story") or "")
-            message = "Groq story draft generated. Review and edit it before conversion."
+            message = "Groq story written · now building the production preview"
             state = "complete"
         yield (
             story_result, f"{len(story_result.split())} words",
@@ -1808,6 +1824,7 @@ def build_app(
         instruction_value: str = "",
         production_json_value: str = "",
         api_key_value: str = "",
+        groq_story_value: str = "",
     ):
         yield from _stream_generation_ui(
             story_value,
@@ -1815,7 +1832,28 @@ def build_app(
             instruction_value,
             production_json_value,
             api_key_value,
+            groq_story_value,
         )
+
+    def _stream_groq_full_ui(instruction_value: str, api_key_value: str = "", current_story: str = ""):
+        """Groq does the whole job from one prompt: story, then production JSON and preview."""
+        unchanged = [gr.update() for _ in range(9)]
+        if controller._lock.locked():
+            busy = _progress_panel_html(
+                "Another generation or render is running · try again when it finishes", time.monotonic(), "error",
+            )
+            yield (gr.update(), gr.update(), busy, *unchanged, gr.update(), gr.update(), gr.update(), gr.update())
+            return
+        story_frame = None
+        for story_frame in _stream_groq_story_ui(instruction_value, api_key_value, current_story):
+            text, words, panel, groq_button, generate_button, retry_button = story_frame
+            yield (text, words, panel, *unchanged, gr.update(), generate_button, retry_button, groq_button)
+        if story_frame is None or "is-error" in story_frame[2]:
+            return
+        for frame in _stream_generation_ui(
+            "", GROQ_MODE, instruction_value, "", api_key_value, story_frame[0],
+        ):
+            yield (gr.update(), gr.update(), frame[9], *frame)
 
     def preview_latest_ui(
         mode_value: str,
@@ -2041,26 +2079,14 @@ def build_app(
     initial_is_groq = initial_mode == GROQ_MODE
     initial_is_json = initial_mode == IMPORTED_JSON_MODE
     if initial_is_groq:
-        initial_story_label = "Step 3 · The finished story · Groq writes it here, you can edit it"
-        initial_story_placeholder = "Leave empty. The story appears here after step 2. Do not paste instructions here."
-        initial_mode_help = (
-            "**GROQ WORKFLOW**\n\n"
-            "1. Paste your instructions into the Groq brief.\n"
-            "2. Press Generate story draft.\n"
-            "3. Read and edit the story it writes.\n"
-            "4. Press Generate Storyboard."
-        )
+        initial_mode_help = GROQ_HELP
     elif initial_is_json:
-        initial_story_label = "Completed story"
-        initial_story_placeholder = "Paste or edit your completed story here…"
         initial_mode_help = (
             "**JSON IMPORT**\n\n"
             "Paste the canonical production JSON below. The same production finalizer, "
             "validation and H3 rendering pipeline will be used."
         )
     else:
-        initial_story_label = "Editable completed story · Local Qwen"
-        initial_story_placeholder = "Paste or write your completed story here. You can edit it before asking local Qwen to convert it into a production plan…"
         initial_mode_help = (
             "**LOCAL QWEN WORKFLOW**\n\n"
             "Paste or write your completed story, edit it here, then convert it with your local "
@@ -2133,19 +2159,27 @@ def build_app(
                                 elem_classes=["h3-field"],
                             )
                             generate_groq = gr.Button(
-                                "Step 2 · Generate story draft with Groq",
+                                "Step 2 · Write story + production preview with Groq",
                                 variant="primary",
                                 visible=initial_is_groq,
                                 elem_classes=["h3-primary"],
                             )
                             groq_story_progress = gr.HTML(value="", elem_classes=["h3-progress-region"])
                             story = gr.Textbox(
-                                label=initial_story_label,
-                                value=initial_story or "",
-                                placeholder=initial_story_placeholder,
+                                label=LOCAL_STORY_LABEL,
+                                value="" if initial_is_groq else (initial_story or ""),
+                                placeholder=LOCAL_STORY_PLACEHOLDER,
                                 lines=23,
-                                visible=not initial_is_json,
+                                visible=not (initial_is_json or initial_is_groq),
                                 elem_classes=["h3-field", "h3-story-editor"],
+                            )
+                            groq_story = gr.Textbox(
+                                label=GROQ_STORY_LABEL,
+                                value=(initial_story or "") if initial_is_groq else "",
+                                placeholder=GROQ_STORY_PLACEHOLDER,
+                                lines=23,
+                                visible=initial_is_groq,
+                                elem_classes=["h3-field", "h3-groq-story"],
                             )
                             gr.Markdown(
                                 "Your narrative remains the source of truth. The selected director converts it into a canonical production plan without rewriting the story.",
@@ -2223,13 +2257,17 @@ def build_app(
                         fn=lambda value: f"{len(str(value or '').split())} words",
                         inputs=[story], outputs=[story_word_count], show_progress="hidden",
                     )
+                    groq_story.input(
+                        fn=lambda value: f"{len(str(value or '').split())} words",
+                        inputs=[groq_story], outputs=[story_word_count], show_progress="hidden",
+                    )
 
                     mode.change(fn=_maybe_start_qwen_staging, inputs=[mode], outputs=None, show_progress="hidden", api_visibility="private", queue=False)
                     mode.change(
                         fn=_mode_visibility_ui,
-                        inputs=[mode],
+                        inputs=[mode, story, groq_story],
                         outputs=[
-                            story, instruction, groq_api_key, groq_key_toggle,
+                            story, groq_story, instruction, groq_api_key, groq_key_toggle,
                             test_groq, generate_groq, groq_connection_status,
                             production_json, mode_help,
                             groq_credentials_heading, groq_credentials_note, story_word_count,
@@ -2284,7 +2322,7 @@ def build_app(
                         )
                         status = gr.Markdown("Ready when you are. Choose an input mode and build your production storyboard.", elem_classes=["h3-status"])
 
-                    with gr.Accordion("Sessions & checkpoints · resume a saved production", open=False, elem_classes=["h3-accordion"]):
+                    with gr.Accordion("Saved previews · reload by story title · resume a production", open=True, elem_classes=["h3-accordion"]):
                         resume_id = gr.Textbox(
                             label="Production ID", value="", placeholder="production_YYYYMMDD_…", lines=1,
                             elem_classes=["h3-field"],
@@ -2413,6 +2451,8 @@ def build_app(
                     gr.Markdown("Job status refreshes automatically every 4 seconds while queued or running.", elem_classes=["h3-muted-note"])
 
             session_plan_path = gr.Textbox(value="", visible=False, interactive=False)
+            # A reloaded page must list everything saved since the app started.
+            demo.load(fn=refresh_saved_drafts_ui, inputs=[saved_draft], outputs=[saved_draft], api_visibility="private")
 
             generation_outputs = [status, characters, scenes, shots, result_status, final_video, session_plan_path, saved_draft, provider_metrics_panel]
 
@@ -2491,21 +2531,21 @@ def build_app(
                 monitor_html, active = _job_monitor_markup(stored_path, message)
                 return message, video, stored_path, monitor_html, gr.update(active=active)
 
-            generate_groq.click(
-                fn=_stream_groq_story_ui,
-                inputs=[instruction, groq_api_key, story],
-                outputs=[story, story_word_count, groq_story_progress, generate_groq, generate, regenerate],
-                show_progress="hidden", api_visibility="private",
-            )
             generation_ui_outputs = generation_outputs + [
                 conversion_progress_panel, generate, regenerate, generate_groq,
             ]
+            generate_groq.click(
+                fn=_stream_groq_full_ui,
+                inputs=[instruction, groq_api_key, groq_story],
+                outputs=[groq_story, story_word_count, groq_story_progress] + generation_ui_outputs,
+                show_progress="hidden", api_visibility="private",
+            )
             generate.click(
-                fn=generate_storyboard_ui, inputs=[story, mode, instruction, production_json, groq_api_key],
+                fn=generate_storyboard_ui, inputs=[story, mode, instruction, production_json, groq_api_key, groq_story],
                 outputs=generation_ui_outputs, show_progress="hidden", api_visibility="private",
             )
             regenerate.click(
-                fn=regenerate_storyboard_ui, inputs=[story, mode, instruction, production_json, groq_api_key],
+                fn=regenerate_storyboard_ui, inputs=[story, mode, instruction, production_json, groq_api_key, groq_story],
                 outputs=generation_ui_outputs, show_progress="hidden", api_visibility="private",
             )
             resume_button.click(fn=controller.resume_production, inputs=[resume_id], outputs=generation_outputs)
