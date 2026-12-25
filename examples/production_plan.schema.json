@@ -46,6 +46,11 @@
           "title": "Personality",
           "type": "string"
         },
+        "voice_profile": {
+          "additionalProperties": true,
+          "title": "Voice Profile",
+          "type": "object"
+        },
         "appearance": {
           "additionalProperties": true,
           "title": "Appearance",
@@ -184,6 +189,11 @@
           "title": "Mood",
           "type": "string"
         },
+        "transition_from_previous": {
+          "default": "",
+          "title": "Transition From Previous",
+          "type": "string"
+        },
         "environment_details": {
           "items": {
             "type": "string"
@@ -287,6 +297,11 @@
         "visual_prompt": {
           "default": "",
           "title": "Visual Prompt",
+          "type": "string"
+        },
+        "background_description": {
+          "default": "",
+          "title": "Background Description",
           "type": "string"
         },
         "dialogue_events": {
