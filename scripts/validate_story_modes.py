@@ -122,6 +122,7 @@ class FakeDirectorBackend:
     # Optional hints StoryDirector reads from a backend; declared so tests can override them.
     scenes_per_shot_batch: int = 0
     supports_parallel_batches: bool = True
+    overview_max_completion_tokens: int
 
     def __init__(self):
         self.calls = []
