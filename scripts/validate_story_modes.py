@@ -261,10 +261,12 @@ def test_groq_uses_small_sequential_shot_batches():
     backend = FakeDirectorBackend()
     backend.scenes_per_shot_batch = 2
     backend.supports_parallel_batches = False
+    backend.overview_max_completion_tokens = 4200
     plan = StoryDirector(backend=backend).convert_story("Mara crosses a storm-lit depot.")
     _assert(backend.calls == ["story_director_overview"] + [f"story_director_shots_{n}" for n in range(1, 7)],
             f"unexpected calls: {backend.calls!r}")
     _assert(len(plan.shots) == 36, "six small batches must still give 36 shots")
+    _assert(backend.budgets[0] == 4200, "Groq overview must use its smaller TPM-aware completion ceiling")
 
 
 def test_qwen_conversion_uses_four_calls_and_no_repair_agent():
@@ -518,7 +520,13 @@ def test_groq_api_uses_current_token_parameter_and_scoped_schema_fallback():
         result = provider._chat_json("system", "user", response_schema={"type": "object"})
     _assert(result == {"ok": True}, "unsupported schema should be eligible for JSON-object fallback")
     _assert(post.call_count == 2, "unsupported JSON Schema should make exactly one JSON-object fallback")
+    first_payload = post.call_args_list[0].kwargs["json"]
+    _assert(first_payload["response_format"]["type"] == "json_schema", "primary request must use native JSON Schema mode")
+    _assert('"type":"object"' not in first_payload["messages"][0]["content"],
+            "native JSON Schema must not be duplicated in the system prompt")
     fallback_payload = post.call_args.kwargs["json"]
+    _assert('"type":"object"' in fallback_payload["messages"][0]["content"],
+            "JSON-object fallback must retain the schema instruction in the prompt")
     _assert(fallback_payload["response_format"] == {"type": "json_object"},
             "fallback must use JSON-object mode")
     _assert(fallback_payload["max_completion_tokens"] == GROQ_CONVERSION_MAX_COMPLETION_TOKENS,
@@ -553,6 +561,36 @@ def test_groq_api_uses_current_token_parameter_and_scoped_schema_fallback():
         else:
             raise AssertionError("unrelated HTTP 400 must not be hidden by JSON fallback")
     _assert(post.call_count == 1, "unrelated HTTP 400 must not trigger a second request")
+
+    # A transient TPM 429 must retry the exact same completion budget and body.
+    rate_limited = SimpleNamespace(
+        status_code=429,
+        text='Rate limit reached on tokens per minute (TPM): Limit 8000, Used 7900, Requested 500.',
+        headers={"retry-after": "0"},
+    )
+    with mock.patch(
+        "planner.groq_provider.requests.post", side_effect=[rate_limited, ok]
+    ) as post, mock.patch("planner.groq_provider.time.sleep"):
+        result = provider._post([{"role": "user", "content": "ping"}], max_completion_tokens=77)
+    _assert(result == "OK" and post.call_count == 2, "transient TPM limit should retry after reset")
+    first_payload, second_payload = [call.kwargs["json"] for call in post.call_args_list]
+    _assert(first_payload == second_payload, "TPM retry must preserve the exact request and completion budget")
+    _assert(second_payload["max_completion_tokens"] == 77, "TPM handling must never lower max_completion_tokens")
+
+    # A single request larger than the entire TPM window cannot be fixed by waiting.
+    intrinsically_oversized = SimpleNamespace(
+        status_code=429,
+        text='Rate limit reached on tokens per minute (TPM): Limit 8000, Used 0, Requested 9000.',
+        headers={"retry-after": "1"},
+    )
+    with mock.patch("planner.groq_provider.requests.post", return_value=intrinsically_oversized) as post:
+        try:
+            provider._post([{"role": "user", "content": "ping"}], max_completion_tokens=77)
+        except RuntimeError as exc:
+            _assert("exceeding the per-minute limit" in str(exc), "oversized request must explain the actual limit")
+        else:
+            raise AssertionError("a request larger than the whole TPM window must fail explicitly")
+    _assert(post.call_count == 1, "an intrinsically oversized request must not be retried")
 
 
 def test_examples_match_the_canonical_schema():
