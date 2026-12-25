@@ -207,3 +207,6 @@ data/production/*/production_manifest.json
 /qwen_vllm_owner.json
 /qwen_vllm_owner.json.*.tmp
 /qwen_vllm_startup.lock
+
+# Provider raw response audit artifacts (runtime-generated)
+data/production/raw_provider/
