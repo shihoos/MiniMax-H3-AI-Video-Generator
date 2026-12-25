@@ -309,20 +309,10 @@ def _required_model_path_config(key: str) -> Path:
     if not value:
         raise RuntimeError(f"model_paths.yaml runtime_paths.{key} is required.")
     path = Path(value).expanduser()
-    if key in {
-        "director_vllm_env_dir",
-        "director_vllm_lease_path",
-        "director_vllm_startup_lock_path",
-    }:
+    if key == "director_vllm_env_dir":
         if not path.is_absolute():
             raise RuntimeError(f"model_paths.yaml runtime_paths.{key} must be absolute.")
-        resolved = path.resolve()
-        if key != "director_vllm_env_dir" and resolved.is_relative_to(PROJECT_ROOT.resolve()):
-            raise RuntimeError(
-                f"model_paths.yaml runtime_paths.{key} must be shared outside the repository "
-                "so sibling checkouts use the same Qwen process lease/lock."
-            )
-        return resolved
+        return path.resolve()
     if path.is_absolute():
         raise RuntimeError(f"model_paths.yaml runtime_paths.{key} must be repository-relative.")
     resolved = (PROJECT_ROOT / path).resolve()

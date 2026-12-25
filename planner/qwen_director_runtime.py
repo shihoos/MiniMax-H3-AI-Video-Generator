@@ -249,12 +249,7 @@ _LAST_QWEN_MODEL_IDENTITY: dict[str, str] = {}
 
 @contextmanager
 def _h3_vllm_startup_lock(project_root: Path | str | None = None):
-    """Serialize Qwen startup/reuse across every checkout in this Kaggle session.
-
-    ``project_root`` is intentionally not used: process ownership and startup
-    serialization are session-wide, not properties of a particular git clone.
-    The absolute lock path is configured in model_paths.yaml.
-    """
+    """Serialize Qwen startup/reuse using the lock file configured in model_paths.yaml."""
     del project_root
     lock_path = Path(DIRECTOR_VLLM_STARTUP_LOCK_PATH).expanduser().resolve()
     lock_path.parent.mkdir(parents=True, exist_ok=True)
@@ -376,15 +371,19 @@ def _h3_validate_vllm_lease_file(path: Path) -> dict | None:
 
 
 def _h3_legacy_lease_paths(primary: Path) -> list[Path]:
-    """Find pre-session-wide leases left by older checkouts, without naming a clone."""
+    """Find leases left in the parent directory or in other checkouts, without naming a clone."""
+    shared_root = primary.parent.parent
     candidates: list[Path] = []
-    shared_root = primary.parent
+    # Older builds wrote the lease directly into the working directory.
+    root_lease = shared_root / primary.name
+    if root_lease.is_file():
+        candidates.append(root_lease)
     try:
         children = sorted(shared_root.iterdir(), key=lambda item: item.name)
     except OSError:
         return candidates
     for child in children:
-        if child == primary or child.is_symlink() or not child.is_dir():
+        if child == primary.parent or child.is_symlink() or not child.is_dir():
             continue
         candidate = child / primary.name
         if candidate.is_file():
@@ -423,9 +422,8 @@ def _h3_read_managed_vllm_lease() -> dict | None:
     if current is not None:
         return current
 
-    # Older builds stored qwen_vllm_owner.json inside the repository. Discover
-    # such files by their fixed filename under the shared /kaggle/working root;
-    # do not depend on or hardcode any previous checkout's directory name.
+    # A server started by an older build or another checkout recorded its lease
+    # elsewhere under the working directory; adopt it so it can be stopped.
     verified: list[tuple[Path, dict]] = []
     for candidate in _h3_legacy_lease_paths(path):
         lease = _h3_validate_vllm_lease_file(candidate)
