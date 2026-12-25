@@ -43,6 +43,9 @@ def fixture_plan() -> ProductionPlan:
                 "lens_and_depth_of_field": "deep focus", "composition_notes": "leading lines",
                 "lighting": "cool overhead light", "color_temperature": "cool", "mood": "urgent",
                 "visual_prompt": "Alex moves through the scene.",
+                "background_description": "Station walls and overhead lights behind Alex.",
+                "overall_soundscape": "Footsteps, distant station announcements and room tone.",
+                "non_diegetic_music": "None.",
                 "dialogue_events": [{
                     "speaker_id": "char_alex", "speaker": "Alex",
                     "text": '"We have to go now."', "delivery": "in_person",
@@ -112,12 +115,12 @@ def main() -> None:
         ContinuityLedger(root, "validation_kept").apply(kept, plan["characters"])
         assert kept["shots"][1]["continuity_start_state"] == {"state_description": "different"}
 
-        # A same-scene shot without a start state inherits the previous end state.
+        # A same-scene shot without a provider-authored start state remains empty.
         empty = copy.deepcopy(second)
         empty["continuity_start_state"] = {}
         carried = {"shots": [copy.deepcopy(first), empty]}
         ContinuityLedger(root, "validation_carry").apply(carried, plan["characters"])
-        assert carried["shots"][1]["continuity_start_state"] == first["continuity_end_state"]
+        assert carried["shots"][1]["continuity_start_state"] == {}
 
         # A new scene inherits nothing.
         other = copy.deepcopy(plan["shots"][3])

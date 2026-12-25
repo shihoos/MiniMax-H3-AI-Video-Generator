@@ -922,6 +922,46 @@ def test_qwen_session_wide_lease_migration_and_handoff() -> None:
                     os.killpg(fake_server.pid, signal.SIGKILL)
                     fake_server.wait(timeout=5)
 
+    # A vLLM process may reserve both GPUs before binding its TCP port. Detect
+    # that unowned startup process and block H3, but never signal it.
+    with tempfile.TemporaryDirectory(prefix="h3-qwen-unowned-") as temporary:
+        root = Path(temporary)
+        lease_path = root / "qwen_vllm_owner.json"
+        lock_path = root / "qwen_vllm_startup.lock"
+        unowned = subprocess.Popen(
+            [
+                sys.executable, "-c", "import time; time.sleep(30)",
+                "vllm.entrypoints.cli.main", "serve", "qwen3-14b-awq", "--port", "8000",
+            ],
+            start_new_session=True,
+        )
+        try:
+            time.sleep(0.1)
+            with (
+                mock.patch.object(qwen_runtime, "DIRECTOR_VLLM_LEASE_PATH", lease_path),
+                mock.patch.object(qwen_runtime, "DIRECTOR_VLLM_STARTUP_LOCK_PATH", lock_path),
+                mock.patch.object(qwen_runtime, "DIRECTOR_VLLM_PORT", 8000),
+                mock.patch.object(qwen_runtime, "DIRECTOR_VLLM_HOST", "127.0.0.1"),
+                mock.patch.object(qwen_runtime, "_SHARED_VLLM_PROCESS", None),
+                mock.patch.object(qwen_runtime, "_h3_probe_host", return_value=False),
+            ):
+                try:
+                    qwen_runtime.shutdown_qwen_before_render(project_root=root)
+                except RuntimeError as exc:
+                    check("unowned" in str(exc).lower() or "still starting" in str(exc).lower(),
+                          f"unowned vLLM block should explain the GPU conflict: {exc}")
+                else:
+                    raise AssertionError("H3 handoff must block an unowned vLLM process before its port opens")
+                check(unowned.poll() is None, "unowned vLLM process must never be terminated by H3 handoff")
+        finally:
+            if unowned.poll() is None:
+                os.killpg(unowned.pid, signal.SIGTERM)
+                try:
+                    unowned.wait(timeout=5)
+                except subprocess.TimeoutExpired:
+                    os.killpg(unowned.pid, signal.SIGKILL)
+                    unowned.wait(timeout=5)
+
 
 def test_three_yaml_path_ownership() -> None:
     import yaml

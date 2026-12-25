@@ -53,8 +53,12 @@ def _fixture():
                 "lens_and_depth_of_field": "normal lens", "composition_notes": "clear",
                 "lighting": "cold light", "color_temperature": "cool", "mood": "tense",
                 "visual_prompt": f"Mara at depot marker {scene_number}-{shot_number} under cold light.",
+                "background_description": "Rain-streaked depot wall and industrial lamps.",
+                "overall_soundscape": "Rainfall, distant machinery and footsteps.",
+                "non_diegetic_music": "None.",
                 "dialogue_events": [], "continuity_notes": "",
-                "continuity_start_state": {}, "continuity_end_state": {},
+                "continuity_start_state": {"state_description": f"Mara begins shot {shot_number} at marker {shot_number - 1}."},
+                "continuity_end_state": {"state_description": f"Mara ends shot {shot_number} at marker {shot_number}."},
                 "duration_seconds": 124 / 24, "location": "depot",
             })
     return {"title": "Depot", "story": "Mara crosses a storm-lit depot.", "characters": characters,
@@ -103,10 +107,15 @@ def _director_shots_for_scenes(scene_ids):
     selected = [shot for shot in base["shots"] if shot["scene_id"] in set(scene_ids)]
     fields = (
         "shot_id", "scene_id", "shot_number", "character_ids", "action_character_ids",
-        "action", "visual_prompt", "camera_shot", "camera_angle", "camera_movement",
-        "lens_and_depth_of_field", "lighting", "mood", "dialogue_events", "continuity_notes",
+        "action", "visual_prompt", "background_description", "overall_soundscape", "non_diegetic_music",
+        "camera_shot", "camera_angle", "camera_movement", "lens_and_depth_of_field", "lighting", "mood",
+        "dialogue_events", "continuity_notes",
     )
-    return [{key: shot[key] for key in fields} for shot in selected]
+    result = [{key: shot[key] for key in fields} for shot in selected]
+    for draft, shot in zip(result, selected):
+        draft["start_state"] = shot["continuity_start_state"]["state_description"]
+        draft["end_state"] = shot["continuity_end_state"]["state_description"]
+    return result
 
 
 class FakeDirectorBackend:
@@ -227,6 +236,26 @@ def test_story_director_keeps_provider_output_unedited():
     _assert(shot.continuity_end_state == {"state_description": "Mara holds the parcel by the gate."},
             "the end state must reach the plan")
 
+
+
+def test_author_brief_is_never_dropped_for_long_story():
+    story = "S" * 12602
+    brief = "Exactly two characters; SOL is voice-only; Mara is 31."
+    payload = StoryDirector._overview_payload(story, brief)
+    _assert(payload["story"] == story, "overview must preserve the complete story")
+    _assert(payload["author_brief"] == brief, "long stories must not cause the author brief to be dropped")
+    from planner.story_director import ShotDraft
+    incomplete = {
+        "shot_id": "shot_001", "scene_id": "scene_001", "shot_number": 1,
+        "camera_shot": "wide", "camera_movement": "static", "lens_and_depth_of_field": "35mm",
+        "lighting": "storm light", "mood": "tense", "camera_angle": "eye level",
+    }
+    try:
+        ShotDraft.model_validate(incomplete)
+    except Exception:
+        pass
+    else:
+        raise AssertionError("ShotDraft accepted missing mandatory creative fields")
 
 def test_groq_uses_small_sequential_shot_batches():
     backend = FakeDirectorBackend()
@@ -422,7 +451,10 @@ def test_qwen_resolves_names_and_unions_scene_cast_and_unloads():
                     shot = copy.deepcopy(next(x for x in base["shots"] if x["shot_id"] == f"{sc['scene_id']}_shot_{n:03d}"))
                     shot["character_ids"] = ["Mara"]
                     shot["action_character_ids"] = ["Mara"]
-                    out.append({k: shot[k] for k in ("shot_id","scene_id","shot_number","character_ids","action_character_ids","action","visual_prompt","camera_shot","camera_angle","camera_movement","lens_and_depth_of_field","lighting","mood","dialogue_events","continuity_notes")})
+                    draft = {k: shot[k] for k in ("shot_id","scene_id","shot_number","character_ids","action_character_ids","action","visual_prompt","background_description","overall_soundscape","non_diegetic_music","camera_shot","camera_angle","camera_movement","lens_and_depth_of_field","lighting","mood","dialogue_events","continuity_notes")}
+                    draft["start_state"] = shot["continuity_start_state"]["state_description"]
+                    draft["end_state"] = shot["continuity_end_state"]["state_description"]
+                    out.append(draft)
             return {"shots": out}
 
     plan = StoryDirector(backend=Backend()).convert_story("Mara crosses a depot. " * 20)
@@ -536,6 +568,7 @@ def main():
              test_qwen_vllm_runtime_helpers_are_implemented,
              test_qwen_conversion_uses_four_calls_and_no_repair_agent,
              test_story_director_keeps_provider_output_unedited,
+             test_author_brief_is_never_dropped_for_long_story,
              test_groq_uses_small_sequential_shot_batches,
              test_production_compiler_produces_runtime_plan,
              test_runtime_contracts_accept_action_subset_and_remote_dialogue,
