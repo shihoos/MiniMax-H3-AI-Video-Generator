@@ -144,6 +144,7 @@ class ProductionOrchestrator:
                     or {}
                 ),
                 voice_profile=dict(value.get("voice_profile", {}) or {}),
+                embodiment=str(value.get("embodiment", "") or "uncertain"),
                 distinctive_features=list(
                     value.get(
                         "distinctive_features",
@@ -266,19 +267,6 @@ class ProductionOrchestrator:
     # ========================================================
     # SHOT REBINDING
     # ========================================================
-
-    @staticmethod
-    def _native_audio_policy(
-        soundscape: str,
-    ) -> str:
-
-        return (
-            f"{soundscape.strip()} "
-            "Native H3 audio policy: when no supplied "
-            "reference audio exists, generate suitable "
-            "scene ambience, dialogue and music natively "
-            "from the production context."
-        )
 
     def _rebind_shots(
         self,
@@ -723,11 +711,7 @@ class ProductionOrchestrator:
 
                 detailed_description=description,
 
-                overall_soundscape=(
-                    self._native_audio_policy(
-                        soundscape
-                    )
-                ),
+                overall_soundscape=soundscape,
 
                 non_diegetic_music=str(
                     raw.get(
@@ -1101,7 +1085,19 @@ class ProductionOrchestrator:
         characters: list[Character],
     ) -> None:
         """Refresh durable plan metadata after deterministic production passes."""
-        plan["characters"] = [character.to_dict() for character in characters]
+        # The saved plan keeps what rendering reads: no empty fields or derived copies.
+        plan["characters"] = [
+            {key: value for key, value in character.to_dict().items()
+             if key not in {"identity_profile", "story_state_profile"} and value not in (None, "", [], {})}
+            for character in characters
+        ]
+        for shot in plan.get("shots", []) or []:
+            for key in ("retention_analysis", "detailed_description", "negative_prompt", "color_temperature",
+                        "composition_notes", "continuity_character_ids", "continuity_environment_refs",
+                        "keyframe_images", "keyframe_positions", "extend_take_source_video", "reference_videos",
+                        "reference_audio", "reference_audio_paths"):
+                if shot.get(key) in (None, "", [], {}):
+                    shot.pop(key, None)
         plan["character_count"] = len(plan.get("characters", []) or [])
         plan["scene_count"] = len(plan.get("scenes", []) or [])
         plan["shot_count"] = len(plan.get("shots", []) or [])
@@ -1329,12 +1325,9 @@ class ProductionOrchestrator:
             except Exception as diagnostics_error:
                 plan["runtime_diagnostics_warning"] = str(diagnostics_error)
 
-            model_manifest = plan.get("model_manifest")
-            if not isinstance(model_manifest, dict):
-                model_manifest = self.manifest.default_model_manifest()
-            plan["model_manifest"] = deepcopy(model_manifest)
-            failure_stage = "production_manifest"
-            plan["production_manifest"] = self.manifest.build(plan)
+            # Audit data lives in runtime_diagnostics.json and production_manifest.json, not in the preview.
+            plan.pop("production_manifest", None)
+            plan.pop("model_manifest", None)
             plan["preview_ready"] = True
             plan["created_at"] = datetime.now().isoformat()
             plan["production_id"] = production_id
@@ -1342,8 +1335,9 @@ class ProductionOrchestrator:
             session_dir = checkpoint_store.session_dir(production_id)
             plan_path = session_dir / "story_preview.json"
             failure_stage = "storyboard_write"
-            self._write_storyboard(plan_path, plan)
             self.manifest.write(plan, session_dir / "production_manifest.json", require_context_ir_results=False)
+            plan.pop("runtime_diagnostics", None)
+            self._write_storyboard(plan_path, plan)
 
             failure_stage = "ready_checkpoint"
             try:
