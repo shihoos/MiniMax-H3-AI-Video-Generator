@@ -10,11 +10,7 @@ from planner.entity_resolver import EntityResolver
 
 
 class ContinuityLedger:
-    """Record continuity without judging or overwriting what the provider wrote.
-
-    A same-scene shot with no start state of its own inherits the previous end
-    state. A scene boundary inherits nothing.
-    """
+    """Record provider-authored continuity without inventing missing shot states."""
 
     @staticmethod
     def _ordered_shots(plan: dict) -> list[dict]:
@@ -64,28 +60,17 @@ class ContinuityLedger:
 
     @staticmethod
     def _state_for_shot(shot: dict, prefix: str) -> dict[str, Any]:
+        """Return only an explicitly supplied state; missing state stays missing."""
         explicit = shot.get(prefix)
-        if isinstance(explicit, dict) and explicit:
-            state = deepcopy(explicit)
-        else:
-            state = {
-                "location": str(shot.get("location", "") or ""),
-                "lighting": str(shot.get("lighting", "") or ""),
-                "characters": list(shot.get("characters", []) or []),
-                "character_ids": list(shot.get("character_ids", []) or []),
-                "camera_side": str(shot.get("camera_side", "") or ""),
-                "props": deepcopy(shot.get("props", []) or []),
-                "state_description": str(
-                    shot.get("continuity_start_state" if prefix.endswith("start_state") else "continuity_end_state", "") or ""
-                ).strip(),
-                "character_spatial_bboxes": deepcopy(shot.get("character_spatial_bboxes", {}) or {}),
-                "character_spatial_regions": deepcopy(shot.get("character_spatial_regions", {}) or {}),
-                "character_spatial_bboxes_start": deepcopy(shot.get("character_spatial_bboxes_start", {}) or {}),
-                "character_spatial_bboxes_end": deepcopy(shot.get("character_spatial_bboxes_end", {}) or {}),
-                "character_spatial_regions_start": deepcopy(shot.get("character_spatial_regions_start", {}) or {}),
-                "character_spatial_regions_end": deepcopy(shot.get("character_spatial_regions_end", {}) or {}),
-            }
-        return state
+        if isinstance(explicit, dict):
+            return deepcopy(explicit)
+        if isinstance(explicit, str) and explicit.strip():
+            try:
+                parsed = json.loads(explicit)
+            except json.JSONDecodeError:
+                return {"state_description": explicit.strip()}
+            return deepcopy(parsed) if isinstance(parsed, dict) else {"state_description": str(parsed)}
+        return {}
 
     @staticmethod
     def _identity_map_for_shot(shot: dict, fingerprint_map: dict[str, str], name_to_id: dict[str, str]) -> dict[str, str]:
@@ -141,15 +126,7 @@ class ContinuityLedger:
             proposed_end = self._state_for_shot(shot, "continuity_end_state")
             repaired = bool(shot.get("continuity_repair_applied", False))
             shot["is_scene_boundary"] = is_boundary
-            start = shot.get("continuity_start_state")
-            if not (isinstance(start, dict) and start):
-                start = {}
-                # Carry the previous end state only when everyone in that shot is still on screen.
-                if not is_boundary and previous and set(previous.get("character_ids", []) or []) <= set(
-                    shot.get("character_ids", []) or []
-                ):
-                    start = deepcopy(previous.get("continuity_end_state") or {})
-            start = deepcopy(start)
+            start = self._state_for_shot(shot, "continuity_start_state")
 
             shot["continuity_start_state"] = start
             shot["continuity_end_state"] = proposed_end
