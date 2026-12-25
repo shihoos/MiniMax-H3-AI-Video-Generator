@@ -2179,7 +2179,9 @@ class ProductionRunner:
                     "Final production manifest plan fingerprint drifted from the render plan: "
                     f"manifest={final_manifest.get('plan_sha256')} active={self._active_plan_sha256}"
                 )
-            production_plan["production_manifest"] = final_manifest
+            # The manifest and diagnostics have their own files; keep them out of the saved plan.
+            production_plan.pop("runtime_diagnostics", None)
+            production_plan.pop("production_manifest", None)
 
             self._update_render_checkpoint(
                 production_id,
