@@ -705,6 +705,7 @@ class ProductionController:
         instruction: str = "",
         production_json: str = "",
         api_key: str = "",
+        lock_held: bool = False,
     ):
 
         story = str(
@@ -736,7 +737,7 @@ class ProductionController:
                 "", "", "", "", None, "", self._draft_choices(), {},
             )
 
-        if not self._lock.acquire(
+        if not lock_held and not self._lock.acquire(
             blocking=False
         ):
 
@@ -928,6 +929,36 @@ class ProductionController:
 
         finally:
 
+            # A caller that already holds the operation lock releases it itself.
+            if not lock_held:
+                self._lock.release()
+
+    def generate_groq_production(
+        self,
+        instruction: str,
+        api_key: str = "",
+        progress_callback=None,
+        story_callback=None,
+    ):
+        """Write the Groq story and build its production preview as one locked operation."""
+        if not self._lock.acquire(blocking=False):
+            return (
+                "### BUSY\nAnother production operation is running.",
+                "", "", "", "", None, "", self._draft_choices(), {},
+            )
+        try:
+            def story_progress(stage: str, detail: str = ""):
+                if progress_callback:
+                    progress_callback(str(stage) + (" · " + str(detail) if detail else ""))
+
+            story = self.generate_groq_story(instruction, api_key, progress_callback=story_progress)
+            if story_callback:
+                story_callback(story)
+            return self.generate_storyboard(
+                story, GROQ_MODE, progress_callback=progress_callback,
+                instruction=instruction, api_key=api_key, lock_held=True,
+            )
+        finally:
             self._lock.release()
 
     def _current_preview_path(self, production_id: str) -> Path | None:
@@ -1678,6 +1709,7 @@ def build_app(
         production_json_value: str = "",
         api_key_value: str = "",
         groq_story_value: str = "",
+        operation=None,
     ):
         if mode_value == GROQ_MODE:
             story_value = groq_story_value
@@ -1689,7 +1721,9 @@ def build_app(
         progress_state = {"message": "Preparing production plan"}
         done = threading.Event()
         started_at = time.monotonic()
-        estimate = estimate_duration(TIMINGS_PATH, f"conversion:{mode_value}")
+        # Story writing plus conversion is timed separately from a conversion-only retry.
+        timing_key = f"conversion:{mode_value}" if operation is None else f"story+conversion:{mode_value}"
+        estimate = estimate_duration(TIMINGS_PATH, timing_key)
         if mode_value == LOCAL_QWEN_MODE:
             _maybe_start_qwen_staging(mode_value)
 
@@ -1703,6 +1737,9 @@ def build_app(
 
         def worker():
             try:
+                if operation is not None:
+                    result_holder["result"] = operation(progress_callback)
+                    return
                 result_holder["result"] = controller.generate_storyboard(
                     story_value, mode_value, progress_callback=progress_callback,
                     instruction=instruction_value, production_json=production_json_value, api_key=api_key_value,
@@ -1755,7 +1792,7 @@ def build_app(
         failed = any(token in headline.upper() for token in ("FAILED", "### ERROR", "### BUSY"))
         final_state = "error" if failed else "complete"
         if not failed:
-            record_duration(TIMINGS_PATH, f"conversion:{mode_value}", time.monotonic() - started_at)
+            record_duration(TIMINGS_PATH, timing_key, time.monotonic() - started_at)
         final_message = "Storyboard conversion finished" if not failed else "Storyboard conversion stopped; review the error details"
         yield tuple(result + [
             _progress_panel_html(final_message, started_at, final_state),
@@ -1763,60 +1800,6 @@ def build_app(
         ])
 
     generate_storyboard_ui = _stream_generation_ui
-
-    def _stream_groq_story_ui(instruction_value: str, api_key_value: str = "", current_story: str = ""):
-        result_holder = {}
-        error_holder = {}
-        progress_state = {"message": "Groq story · preparing provider request"}
-        done = threading.Event()
-        started_at = time.monotonic()
-
-        def progress_callback(stage: str, detail: str = ""):
-            progress_state["message"] = str(stage) + (" · " + str(detail) if detail else "")
-
-        def worker():
-            try:
-                result_holder["story"] = controller.generate_groq_story(
-                    instruction_value, api_key_value, progress_callback=progress_callback,
-                )
-            except Exception as exc:
-                error_holder["error"] = exc
-                error_holder["traceback"] = traceback.format_exc()
-            finally:
-                done.set()
-
-        threading.Thread(target=worker, name="groq-story-generation", daemon=True).start()
-        busy_button = gr.update(value="Generating story…", interactive=False)
-        idle_button = gr.update(value="Step 2 · Write story + production preview with Groq", interactive=True)
-        busy_convert = gr.update(value="Wait for story draft…", interactive=False)
-        idle_generate = gr.update(value="Generate Storyboard · Convert & Validate", interactive=True)
-        idle_retry = gr.update(value="Retry conversion", interactive=True)
-
-        yield (
-            gr.update(value=current_story), "",
-            _progress_panel_html(progress_state["message"], started_at, "running"), busy_button,
-            busy_convert, gr.update(value="Wait for story draft…", interactive=False),
-        )
-        while not done.wait(1.5):
-            yield (
-                gr.update(value=current_story), "",
-                _progress_panel_html(progress_state["message"], started_at, "running"), busy_button,
-                busy_convert, gr.update(value="Wait for story draft…", interactive=False),
-            )
-
-        if "error" in error_holder:
-            exc = error_holder["error"]
-            story_result = current_story
-            message = f"Groq story generation failed: {type(exc).__name__}: {exc}"
-            state = "error"
-        else:
-            story_result = str(result_holder.get("story") or "")
-            message = "Groq story written · now building the production preview"
-            state = "complete"
-        yield (
-            story_result, f"{len(story_result.split())} words",
-            _progress_panel_html(message, started_at, state), idle_button, idle_generate, idle_retry,
-        )
 
     def regenerate_storyboard_ui(
         story_value: str,
@@ -1837,23 +1820,39 @@ def build_app(
 
     def _stream_groq_full_ui(instruction_value: str, api_key_value: str = "", current_story: str = ""):
         """Groq does the whole job from one prompt: story, then production JSON and preview."""
-        unchanged = [gr.update() for _ in range(9)]
-        if controller._lock.locked():
-            busy = _progress_panel_html(
-                "Another generation or render is running · try again when it finishes", time.monotonic(), "error",
+        holder = {}
+        started_at = time.monotonic()
+
+        def operation(progress_callback):
+            progress_callback("Groq story · preparing provider request")
+            return controller.generate_groq_production(
+                instruction_value, api_key_value, progress_callback=progress_callback,
+                story_callback=lambda text: holder.__setitem__("story", text),
             )
-            yield (gr.update(), gr.update(), busy, *unchanged, gr.update(), gr.update(), gr.update(), gr.update())
-            return
-        story_frame = None
-        for story_frame in _stream_groq_story_ui(instruction_value, api_key_value, current_story):
-            text, words, panel, groq_button, generate_button, retry_button = story_frame
-            yield (text, words, panel, *unchanged, gr.update(), generate_button, retry_button, groq_button)
-        if story_frame is None or "is-error" in story_frame[2]:
-            return
+
         for frame in _stream_generation_ui(
-            "", GROQ_MODE, instruction_value, "", api_key_value, story_frame[0],
+            "", GROQ_MODE, instruction_value, "", api_key_value, current_story, operation=operation,
         ):
-            yield (gr.update(), gr.update(), frame[9], *frame)
+            headline = str(frame[0] or "")
+            done = "is-running" not in frame[9]
+            story_update, words = gr.update(), gr.update()
+            if "story" in holder:
+                if not holder.get("shown"):
+                    holder["shown"] = True
+                    story_update = holder["story"]
+                    words = f"{len(holder['story'].split())} words"
+                panel = _progress_panel_html(
+                    "Groq story written" if done else "Groq story written · now building the production preview",
+                    started_at, "complete",
+                )
+            elif done:
+                message = "Another generation or render is running · try again when it finishes"
+                if "BUSY" not in headline:
+                    message = "Groq story generation failed · see the error details"
+                panel = _progress_panel_html(message, started_at, "error")
+            else:
+                panel = _progress_panel_html("Groq is writing the story", started_at, "running")
+            yield (story_update, words, panel, *frame)
 
     def preview_latest_ui(
         mode_value: str,
