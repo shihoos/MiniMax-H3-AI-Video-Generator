@@ -1784,13 +1784,6 @@ class ProductionRunner:
         self._active_plan = production_plan
         self._active_profile = str(production_plan.get("profile", PROFILE_BASE) or PROFILE_BASE).strip().lower()
         manifest_path = self.project_root / "data" / "production" / production_id / "production_manifest.json"
-        # Pre-render manifest records the immutable source/model/workflow fingerprint;
-        # local Context-IR artifacts are persisted as each shot executes.
-        self.production_manifest.write(
-            production_plan,
-            manifest_path,
-            require_context_ir_results=False,
-        )
         production_plan["production_manifest_path"] = str(manifest_path)
         production_plan["context_ir_capture_root"] = str((self.project_root / "data" / "production" / production_id / "context_ir").resolve())
         Path(production_plan["context_ir_capture_root"]).mkdir(parents=True, exist_ok=True)
@@ -1800,6 +1793,13 @@ class ProductionRunner:
             production_plan, checkpoint
         )
         production_plan["plan_sha256"] = self._active_plan_sha256
+        # Pre-render manifest records the immutable source/model/workflow fingerprint;
+        # local Context-IR artifacts are persisted as each shot executes.
+        self.production_manifest.write(
+            production_plan,
+            manifest_path,
+            require_context_ir_results=False,
+        )
 
         profile = str(
             production_plan.get(
