@@ -1105,73 +1105,6 @@ class ProductionOrchestrator:
         plan["preview_ready"] = True
 
     @staticmethod
-    def _reorder_scenes_by_source_events(plan: dict) -> None:
-        """Deterministically align scene order with the ordered source-event ledger.
-
-        Provider scene numbering can drift from the story's causal order. When an
-        ordered event ledger exists, the first event mapped to each scene anchors
-        that scene's chronology. Only anchored scenes move, so scenes without an
-        anchor keep their existing slots.
-        """
-        events = [
-            item for item in (plan.get("source_events", []) or [])
-            if isinstance(item, dict)
-        ]
-        if not events:
-            return
-        anchors: dict[str, int] = {}
-        for event in sorted(
-            events,
-            key=lambda item: (int(item.get("order", 0) or 0), str(item.get("event_id", ""))),
-        ):
-            scene_id = str(event.get("scene_id", "") or "").strip()
-            if scene_id and scene_id not in anchors:
-                anchors[scene_id] = int(event.get("order", 0) or 0)
-        scenes = sorted(
-            [item for item in (plan.get("scenes", []) or []) if isinstance(item, dict)],
-            key=lambda scene: int(scene.get("scene_number", 0) or 0),
-        )
-        if not scenes:
-            return
-        anchored_indices = [
-            index
-            for index, scene in enumerate(scenes)
-            if str(scene.get("scene_id", "") or "").strip() in anchors
-        ]
-        if len(anchored_indices) < 2:
-            return
-        ordered_anchored = sorted(
-            [scenes[index] for index in anchored_indices],
-            key=lambda scene: (
-                anchors[str(scene.get("scene_id", "") or "").strip()],
-                int(scene.get("scene_number", 0) or 0),
-            ),
-        )
-        reordered = list(scenes)
-        for index, scene in zip(anchored_indices, ordered_anchored):
-            reordered[index] = scene
-        for number, scene in enumerate(reordered, start=1):
-            scene["scene_number"] = number
-            scene["order"] = number
-        plan["scenes"] = reordered
-        scene_number_by_id = {
-            str(scene.get("scene_id", "") or ""): int(scene.get("scene_number", 0) or 0)
-            for scene in reordered
-        }
-        shots = [
-            item for item in (plan.get("shots", []) or []) if isinstance(item, dict)
-        ]
-        shots.sort(
-            key=lambda shot: (
-                scene_number_by_id.get(str(shot.get("scene_id", "") or ""), 10**9),
-                int(shot.get("shot_number", 0) or 0),
-            )
-        )
-        for order, shot in enumerate(shots, start=1):
-            shot["order"] = order
-        plan["shots"] = shots
-
-    @staticmethod
     def _semantic_review(plan: dict) -> dict:
         """Read-only storyboard review; findings block approval but never rewrite content."""
         findings: list[dict] = []
@@ -1181,53 +1114,80 @@ class ProductionOrchestrator:
             if isinstance(item, dict)
         }
         scenes = [item for item in (plan.get("scenes", []) or []) if isinstance(item, dict)]
-        scene_by_id = {
-            str(item.get("scene_id", "")): item for item in scenes
-        }
-        scene_number = {
-            str(item.get("scene_id", "")): int(item.get("scene_number", 0) or 0)
-            for item in scenes
-        }
+        scene_by_id = {str(item.get("scene_id", "")): item for item in scenes}
         shots = sorted(
             [item for item in (plan.get("shots", []) or []) if isinstance(item, dict)],
             key=lambda shot: int(shot.get("order", 0) or 0),
         )
-        events = [
-            item for item in (plan.get("source_events", []) or [])
-            if isinstance(item, dict)
-        ]
-        covered_event_ids: set[str] = set()
-        for shot in shots:
-            for event_id in (shot.get("source_event_ids", []) or []):
-                event_id = str(event_id or "").strip()
-                if event_id:
-                    covered_event_ids.add(event_id)
-        for event in events:
-            event_id = str(event.get("event_id", "") or "").strip()
-            if event_id and event_id not in covered_event_ids:
-                findings.append({
-                    "code": "missing_source_event",
-                    "severity": "high",
-                    "message": (
-                        f"Source event {event_id} is not represented by any shot: "
-                        f"{event.get('summary', '')}"
-                    ),
-                })
 
-        last_scene_number = 0
-        for event in sorted(events, key=lambda item: int(item.get("order", 0) or 0)):
-            scene_id = str(event.get("scene_id", "") or "")
-            number = scene_number.get(scene_id, 0)
-            if number and last_scene_number and number < last_scene_number:
-                findings.append({
-                    "code": "chronology_conflict",
-                    "severity": "high",
-                    "message": (
-                        f"Source event {event.get('event_id', '')} is mapped to scene "
-                        f"{scene_id} after a later scene in the event ledger."
-                    ),
-                })
-            last_scene_number = max(last_scene_number, number)
+        paragraph_sets: list[tuple[dict, list[str]]] = []
+        any_paragraphs = False
+        for scene in scenes:
+            pids = [
+                str(pid).strip()
+                for pid in (scene.get("source_paragraphs", []) or [])
+                if str(pid).strip()
+            ]
+            paragraph_sets.append((scene, pids))
+            if pids:
+                any_paragraphs = True
+        covered_paragraphs: set[str] = set()
+        if any_paragraphs:
+            try:
+                from planner.story_director import split_story_paragraphs
+                total_paragraphs = len(split_story_paragraphs(str(plan.get("story", "") or "")))
+            except Exception:
+                total_paragraphs = 0
+            for scene, pids in paragraph_sets:
+                if not pids:
+                    findings.append({
+                        "code": "scene_missing_source",
+                        "severity": "medium",
+                        "message": f"Scene {scene.get('scene_id', '')} has no source paragraph mapping.",
+                    })
+                for pid in pids:
+                    covered_paragraphs.add(pid)
+                    if not (pid.startswith("P") and pid[1:].isdigit()):
+                        findings.append({
+                            "code": "invalid_source_paragraph",
+                            "severity": "medium",
+                            "message": f"Scene {scene.get('scene_id', '')} has invalid paragraph id {pid!r}.",
+                        })
+            if total_paragraphs:
+                missing = [
+                    f"P{index}"
+                    for index in range(1, total_paragraphs + 1)
+                    if f"P{index}" not in covered_paragraphs
+                ]
+                if missing:
+                    findings.append({
+                        "code": "unmapped_source_paragraphs",
+                        "severity": "high",
+                        "message": "Source paragraphs not mapped to any scene: " + ", ".join(missing[:12]),
+                    })
+            last_paragraph = 0
+            for scene, pids in sorted(
+                paragraph_sets,
+                key=lambda item: int(item[0].get("scene_number", 0) or 0),
+            ):
+                numbers = [
+                    int(pid[1:])
+                    for pid in pids
+                    if pid.startswith("P") and pid[1:].isdigit()
+                ]
+                if not numbers:
+                    continue
+                first = min(numbers)
+                if last_paragraph and first < last_paragraph:
+                    findings.append({
+                        "code": "chronology_conflict",
+                        "severity": "high",
+                        "message": (
+                            f"Scene {scene.get('scene_id', '')} is assigned earlier source paragraphs "
+                            "than the preceding scene."
+                        ),
+                    })
+                last_paragraph = max(last_paragraph, first)
 
         voice_only_ids = {
             cid
@@ -1236,13 +1196,9 @@ class ProductionOrchestrator:
         }
         for shot in shots:
             scene = scene_by_id.get(str(shot.get("scene_id", "") or ""))
-            visible = [
-                str(cid) for cid in (shot.get("character_ids", []) or [])
-            ]
+            visible = [str(cid) for cid in (shot.get("character_ids", []) or [])]
             if scene is not None:
-                scene_cast = {
-                    str(cid) for cid in (scene.get("character_ids", []) or [])
-                }
+                scene_cast = {str(cid) for cid in (scene.get("character_ids", []) or [])}
                 missing = [cid for cid in visible if cid not in scene_cast]
                 if missing:
                     findings.append({
@@ -1296,8 +1252,7 @@ class ProductionOrchestrator:
         return {
             "status": "fail" if findings else "pass",
             "findings": findings,
-            "event_count": len(events),
-            "covered_event_count": len(covered_event_ids),
+            "paragraph_count": len(covered_paragraphs),
         }
 
     def _enforce_production_contracts(
@@ -1373,7 +1328,6 @@ class ProductionOrchestrator:
             progress("Preparing production", "compiling canonical JSON")
             plan = compile_production_plan(production, input_mode=input_mode)
 
-        self._reorder_scenes_by_source_events(plan)
         production_id = str(production_id or plan.get("production_id") or "").strip() or self._new_session_id()
         plan["production_id"] = production_id
         plan["input_mode"] = str(input_mode or IMPORTED_JSON_MODE)

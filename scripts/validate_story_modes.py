@@ -258,7 +258,8 @@ def test_author_brief_is_never_dropped_for_long_story():
     story = "S" * 12602
     brief = "Exactly two characters; SOL is voice-only; Mara is 31."
     payload = StoryDirector._overview_payload(story, brief)
-    _assert(payload["story"] == story, "overview must preserve the complete story")
+    _assert(story in payload["story"] and payload["story"].startswith("[P1] "),
+            "overview must preserve the complete numbered story")
     _assert(payload["author_brief"] == brief, "long stories must not cause the author brief to be dropped")
     from planner.story_director import ShotDraft
     incomplete = {

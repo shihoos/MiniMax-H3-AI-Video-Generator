@@ -433,10 +433,10 @@ jobs:
               and isinstance(node.func.value, ast.Attribute)
               and isinstance(node.func.value.value, ast.Name)
               and node.func.value.value.id == "self"
-              and node.func.value.attr == "_lock"
+              and node.func.value.attr == "_render_lock"
           ]
           assert acquire_calls, (
-              "Production execution must acquire self._lock."
+              "Production execution must acquire self._render_lock."
           )
 
           bounded_acquires = [
@@ -457,7 +457,7 @@ jobs:
               isinstance(node, ast.Attribute)
               and node.attr == "release"
               for node in ast.walk(execute_fn)
-          ), "Production execution must release self._lock."
+          ), "Production execution must release self._render_lock."
 
           execute_body = ast.unparse(execute_fn)
           assert "blocking=False" not in execute_body

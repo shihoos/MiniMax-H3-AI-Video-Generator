@@ -31,7 +31,6 @@ from planner.production_schema import (
     ProductionPlan,
     ProductionScene,
     ProductionShot,
-    ProductionSourceEvent,
     clean_provider_schema,
 )
 
@@ -59,6 +58,17 @@ def _items(count: int) -> Any:
 
 _Name = Annotated[str, Field(json_schema_extra={"maxLength": 48})]
 _Line = Annotated[str, Field(json_schema_extra={"maxLength": 120})]
+
+
+def split_story_paragraphs(story: str) -> list[tuple[str, str]]:
+    """Split the original story into stable, numbered source paragraphs."""
+    text = str(story or "").replace("\r\n", "\n").replace("\r", "\n").strip()
+    if not text:
+        return []
+    raw = [part.strip() for part in text.split("\n\n") if part.strip()]
+    if len(raw) == 1:
+        raw = [part.strip() for part in text.split("\n") if part.strip()] or raw
+    return [(f"P{index}", part) for index, part in enumerate(raw, start=1)]
 
 
 class DirectorCharacterOverview(_DirectorResponseModel):
@@ -101,18 +111,7 @@ class DirectorSceneOverview(_DirectorResponseModel):
     key_props: list[_Name] = _items(3)
     source_beats: list[_Line] = _items(3)
     dialogue_quotes: list[Annotated[str, Field(json_schema_extra={"maxLength": 320})]] = _items(6)
-
-
-class DirectorSourceEvent(_DirectorResponseModel):
-    """One ordered story event with its source passage and scene mapping."""
-
-    event_id: str = _text(48, required=True)
-    order: int = Field(ge=1, le=64)
-    summary: str = _text(180, required=True)
-    source_passage: str = _text(420)
-    scene_id: str = _text(48, required=True)
-    character_ids: list[_Name] = _items(12)
-    props: list[_Name] = _items(6)
+    source_paragraphs: list[_Name] = _items(40)
 
 
 class ProductionOverview(_DirectorResponseModel):
@@ -122,7 +121,6 @@ class ProductionOverview(_DirectorResponseModel):
     characters: list[DirectorCharacterOverview] = _items(24)
     scenes: list[DirectorSceneOverview] = Field(default_factory=list, min_length=PRODUCTION_SCENE_COUNT,
                                                 max_length=PRODUCTION_SCENE_COUNT)
-    source_events: list[DirectorSourceEvent] = _items(48)
 
     @model_validator(mode="after")
     def validate_overview_graph(self):
@@ -144,24 +142,10 @@ class ProductionOverview(_DirectorResponseModel):
         for character in self.characters:
             known.add(character.name.casefold())
             known.update(alias.casefold() for alias in character.aliases)
-        scene_id_set = set(scene_ids)
         for scene in self.scenes:
             unknown = [cid for cid in scene.character_ids if cid.casefold() not in known]
             if unknown:
                 raise ValueError(f"scene {scene.scene_id} references unknown character_ids: {unknown}")
-        event_ids = [event.event_id for event in self.source_events]
-        if len(event_ids) != len(set(event_ids)):
-            raise ValueError("source_events event_id values must be unique")
-        for event in self.source_events:
-            if event.scene_id not in scene_id_set:
-                raise ValueError(
-                    f"source event {event.event_id} references unknown scene_id {event.scene_id}"
-                )
-            unknown = [cid for cid in event.character_ids if cid.casefold() not in known]
-            if unknown:
-                raise ValueError(
-                    f"source event {event.event_id} references unknown character_ids: {unknown}"
-                )
         return self
 
 
@@ -186,7 +170,7 @@ class ShotDraft(_DirectorResponseModel):
         "shot_id", "scene_id", "shot_number", "action", "visual_prompt", "camera_shot",
         "camera_movement", "lens_and_depth_of_field", "lighting", "mood", "camera_angle",
         "background_description", "overall_soundscape",
-        "non_diegetic_music", "start_state", "end_state", "source_event_ids",
+        "non_diegetic_music", "start_state", "end_state",
     ]})
 
     shot_id: str = _text(72, required=True)
@@ -211,7 +195,6 @@ class ShotDraft(_DirectorResponseModel):
     dialogue_events: list[DirectorDialogueDraft] = _items(2)
     continuity_notes: str = _text(160)
     end_state: str = _text(100, required=True)
-    source_event_ids: list[_Name] = _items(8)
     props_start: list[_Line] = _items(8)
     props_end: list[_Line] = _items(8)
     location: str = _text(100)
@@ -293,9 +276,15 @@ class StoryDirector:
 
     @staticmethod
     def _overview_payload(story: str, brief: str) -> dict:
-        """Keep the author brief as an independent constraint, regardless of story length."""
+        """Keep the complete story (with paragraph IDs) and the author brief as constraints."""
         brief = str(brief or "").strip()
-        payload = {"story": str(story or "")}
+        paragraphs = split_story_paragraphs(story)
+        numbered_story = (
+            "\n\n".join(f"[{pid}] {text}" for pid, text in paragraphs)
+            if paragraphs
+            else str(story or "")
+        )
+        payload = {"story": numbered_story}
         if brief:
             payload["author_brief"] = brief
         return payload
@@ -320,11 +309,9 @@ class StoryDirector:
             "or recorded voice) and physical otherwise; for physical characters fill age_range, facial_features, "
             "hair, body_build, skin_tone and clothing_summary. For each scene give its location, weather, environment_details, "
             "key_props and, after the first scene, transition_from_previous. "
-            "Also extract an ordered source_events ledger covering every major story event from beginning to end. "
-            "Each event needs a stable event_id, order (1..N), a short summary, the source passage it comes from "
-            "(verbatim or minimally trimmed, maximum 420 characters), the scene_id it maps to, involved character_ids, "
-            "and any props involved. Do not invent events or drop main causal beats; the danger, decision and consequence "
-            "must each appear. distinctive_features must contain only permanent physical traits (scar, tattoo, glasses, etc.); "
+            "The story is numbered as paragraphs [P1], [P2], ... For every scene, list the exact paragraph IDs it adapts "
+            "in source_paragraphs. Assign every paragraph to a scene, keep scenes in story order, and do not invent passages. "
+            "distinctive_features must contain only permanent physical traits (scar, tattoo, glasses, etc.); "
             "never put a held or temporary prop such as a mug, journal or tool there. continuity_rules must be stable, "
             "story-wide rules only."
         )
@@ -333,8 +320,8 @@ class StoryDirector:
     def _shot_system_prompt() -> str:
         return (
             "You are a cinematic shot director converting supplied scene evidence into production shots. You are NOT "
-            "writing or reviewing the story. The input contains only four consecutive scenes, compact source beats, "
-            "exact source dialogue quotes, and the canonical cast. Return exactly three shots per scene (12 total). "
+            "writing or reviewing the story. The input contains scenes, compact source beats, exact source dialogue quotes, "
+            "the actual original story passages for those scenes, and the canonical cast. Return exactly three shots per scene (12 total). "
             "Use only supplied story facts; do not invent plot events, dialogue, props, or characters. Keep dialogue "
             "verbatim from the supplied quotes: text holds only the words said aloud, never quotation marks, the "
             "speaker's name or 'she said'. Every shot needs both action and visual_prompt, and they must agree with "
@@ -349,8 +336,7 @@ class StoryDirector:
             "camera_angle, composition_notes, color_temperature, "
             "overall_soundscape, non_diegetic_music, start_state and end_state (positions, held objects and condition when the "
             "shot ends). If no non-diegetic music is intended, write the explicit value 'None' rather than leaving it blank. "
-            "source_event_ids lists the supplied source_events this shot depicts (only ids from the supplied events for "
-            "these scenes); every supplied event must appear in at least one shot. If a shot takes place somewhere "
+            "Use the supplied source_passages as the primary source of story facts. If a shot takes place somewhere "
             "different from its scene (for example an inserted reveal), set location, time_of_day and weather for that "
             "shot; otherwise leave them blank. props_start and props_end are short structured prop states such as "
             "'mug:on_console' or 'detector:in_hand'; carry held or stowed props forward across shots and do not invent "
@@ -487,6 +473,7 @@ class StoryDirector:
                 transition_from_previous=item.transition_from_previous,
                 environment_details=item.environment_details,
                 key_props=item.key_props,
+                source_paragraphs=list(item.source_paragraphs),
             ))
         return sorted(result, key=lambda scene: int(scene.scene_number))
 
@@ -546,25 +533,17 @@ class StoryDirector:
             item.character_id: str(item.embodiment or "").strip().lower()
             for item in characters
         }
-        source_events: list[ProductionSourceEvent] = []
-        for event in sorted(overview.source_events, key=lambda item: (int(item.order), item.event_id)):
-            event_characters = [
-                resolve(cid)
-                for cid in event.character_ids
+        story_paragraphs = split_story_paragraphs(story)
+        paragraph_text = {pid: text for pid, text in story_paragraphs}
+        valid_paragraph_ids = set(paragraph_text)
+        for source in overview.scenes:
+            unknown_paragraphs = [
+                pid for pid in source.source_paragraphs if pid not in valid_paragraph_ids
             ]
-            source_events.append(ProductionSourceEvent(
-                event_id=event.event_id,
-                order=int(event.order),
-                summary=event.summary,
-                source_passage=event.source_passage,
-                scene_id=event.scene_id,
-                character_ids=list(dict.fromkeys(
-                    cid for cid in event_characters if cid in known_character_ids
-                )),
-                props=list(dict.fromkeys(
-                    str(prop).strip() for prop in event.props if str(prop).strip()
-                )),
-            ))
+            if unknown_paragraphs:
+                raise ValueError(
+                    f"Scene {source.scene_id} references unknown source paragraphs: {unknown_paragraphs}"
+                )
         all_shots: list[ProductionShot] = []
 
         # The batches cover different scenes and only read the overview, so they can be requested together.
@@ -577,18 +556,16 @@ class StoryDirector:
                 scene_payload = scene.model_dump(mode="json")
                 scene_payload["source_beats"] = source.source_beats
                 scene_payload["dialogue_quotes"] = source.dialogue_quotes
+                scene_payload["source_passages"] = [
+                    {"id": pid, "text": paragraph_text.get(pid, "")}
+                    for pid in source.source_paragraphs
+                ]
                 scene_payloads.append(scene_payload)
 
-            batch_scene_ids = {scene["scene_id"] for scene in scene_payloads}
             payload = {
                 "dialogue_limit": "about 10 spoken words per event; 124 frames / approximately 5.17 seconds per shot",
                 "author_brief": str(brief or ""),
                 "characters": [item.model_dump(mode="json") for item in characters],
-                "source_events": [
-                    event.model_dump(mode="json")
-                    for event in source_events
-                    if event.scene_id in batch_scene_ids
-                ],
                 "scenes": scene_payloads,
             }
             batch_specs.append((batch_index, scene_numbers, scene_payloads, payload))
@@ -682,27 +659,6 @@ class StoryDirector:
                     for prop in (data.pop("props_end", []) or [])
                     if str(prop).strip()
                 ]
-                if source_events:
-                    allowed_event_ids = {
-                        event.event_id
-                        for event in source_events
-                        if event.scene_id == data["scene_id"]
-                    }
-                    requested_event_ids = list(dict.fromkeys(
-                        str(eid).strip()
-                        for eid in (data.get("source_event_ids", []) or [])
-                        if str(eid).strip()
-                    ))
-                    invalid_events = [
-                        event_id
-                        for event_id in requested_event_ids
-                        if event_id not in allowed_event_ids
-                    ]
-                    if invalid_events:
-                        raise ValueError(
-                            f"Shot {data['shot_id']} references source events outside its scene: {invalid_events}"
-                        )
-                    data["source_event_ids"] = requested_event_ids
                 spoken = []
                 for event in data["dialogue_events"]:
                     event["speaker_id"] = resolve(event["speaker_id"])
@@ -740,7 +696,6 @@ class StoryDirector:
             characters=characters,
             scenes=scenes,
             shots=all_shots,
-            source_events=source_events,
         )
         progress("Production JSON ready", f"{len(plan.scenes)} scenes, {len(plan.shots)} shots")
         return plan
