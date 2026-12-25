@@ -34,11 +34,22 @@ class GroqAPIError(RuntimeError):
         )
 
 
-# A 429 retry waits for Groq's quota window to reset and resends the exact
-# same request. Token budgets are supplied by planner.config from
-# configs/runtime_versions.yaml; this transport must never reduce them.
+# A 429 retry waits for Groq's quota window to reset and resends the same request.
+# Token budgets come from configs/runtime_versions.yaml. The one exception: a request
+# larger than a whole minute's limit can never be accepted, so its completion cap is
+# lowered just enough to fit.
 _MAX_QUOTA_ATTEMPTS = 6
 _MAX_QUOTA_WAIT_SECONDS = 120.0
+_MIN_FITTED_COMPLETION = 1200
+
+
+def _tokens_over_limit(body: str) -> int:
+    """How far one request is above the tokens-per-minute limit (0 if it fits in an empty minute)."""
+    match = re.search(r"tokens per minute.*?Limit ([\d,]+).*?Requested ([\d,]+)", str(body), re.IGNORECASE | re.DOTALL)
+    if not match:
+        return 0
+    limit, requested = (int(value.replace(",", "")) for value in match.groups())
+    return max(0, requested - limit)
 
 
 def _parse_quota_wait(value: Any) -> float | None:
@@ -157,6 +168,17 @@ class GroqProvider:
             if response.status_code not in (413, 429):
                 break
 
+            over = _tokens_over_limit(getattr(response, "text", ""))
+            if over:
+                fitted = int(payload["max_completion_tokens"]) - over - 200
+                if fitted < min(_MIN_FITTED_COMPLETION, effective_completion_tokens):
+                    raise RuntimeError(
+                        "This story is too long for your Groq per-minute token limit. Use Local Qwen, "
+                        "shorten the story, or raise the limit in the Groq console."
+                    )
+                print(f"[GROQ] request over the per-minute limit; completion cap lowered to {fitted}", flush=True)
+                payload["max_completion_tokens"] = fitted
+                continue
             if response.status_code == 413:
                 break
 
