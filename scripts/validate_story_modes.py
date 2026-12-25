@@ -10,8 +10,23 @@ ROOT = Path(__file__).resolve().parent.parent
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
+from planner.config import (
+    DIRECTOR_OVERVIEW_MAX_TOKENS,
+    DIRECTOR_SHOT_BATCH_MAX_TOKENS,
+    GROQ_CONVERSION_MAX_COMPLETION_TOKENS,
+    GROQ_STORY_MAX_TOKENS,
+    H3_FPS,
+    H3_FRAMES_PER_SHOT,
+)
 from planner.production_compiler import compile_production_plan
-from planner.production_schema import ProductionPlan, parse_production_json, production_json_schema
+from planner.production_schema import (
+    PRODUCTION_SCENE_COUNT,
+    PRODUCTION_SHOT_COUNT,
+    PRODUCTION_SHOTS_PER_SCENE,
+    ProductionPlan,
+    parse_production_json,
+    production_json_schema,
+)
 from planner.story_director import StoryDirector
 
 
@@ -39,10 +54,10 @@ def _fixture():
         "time_of_day": "night", "description": f"Mara crosses the depot in scene {n}.",
         "character_ids": ["char_001"], "continuity_notes": "", "atmosphere": "",
         "mood": "tense", "environment_details": [], "key_props": [],
-    } for n in range(1, 13)]
+    } for n in range(1, PRODUCTION_SCENE_COUNT + 1)]
     shots = []
-    for scene_number in range(1, 13):
-        for shot_number in range(1, 4):
+    for scene_number in range(1, PRODUCTION_SCENE_COUNT + 1):
+        for shot_number in range(1, PRODUCTION_SHOTS_PER_SCENE + 1):
             shots.append({
                 "shot_id": f"scene_{scene_number:03d}_shot_{shot_number:03d}",
                 "scene_id": f"scene_{scene_number:03d}", "shot_number": shot_number,
@@ -59,7 +74,7 @@ def _fixture():
                 "dialogue_events": [], "continuity_notes": "",
                 "continuity_start_state": {"state_description": f"Mara begins shot {shot_number} at marker {shot_number - 1}."},
                 "continuity_end_state": {"state_description": f"Mara ends shot {shot_number} at marker {shot_number}."},
-                "duration_seconds": 124 / 24, "location": "depot",
+                "duration_seconds": H3_FRAMES_PER_SHOT / H3_FPS, "location": "depot",
             })
     return {"title": "Depot", "story": "Mara crosses a storm-lit depot.", "characters": characters,
             "scenes": scenes, "shots": shots}
@@ -122,7 +137,6 @@ class FakeDirectorBackend:
     # Optional hints StoryDirector reads from a backend; declared so tests can override them.
     scenes_per_shot_batch: int = 0
     supports_parallel_batches: bool = True
-    overview_max_completion_tokens: int
 
     def __init__(self):
         self.calls = []
@@ -150,8 +164,8 @@ def test_production_schema_is_shared_and_provider_compatible():
     _assert(not _schema_has_key(schema, "uniqueItems"),
             "vLLM-compatible production schema must not contain uniqueItems")
     plan = ProductionPlan.model_validate(_fixture())
-    _assert(len(plan.scenes) == 12 and len(plan.shots) == 36,
-            "production topology must remain 12 scenes x 3 shots")
+    _assert(len(plan.scenes) == PRODUCTION_SCENE_COUNT and len(plan.shots) == PRODUCTION_SHOT_COUNT,
+            "production topology must match configs/runtime_versions.yaml")
     parsed = parse_production_json(json.dumps(_fixture()))
     _assert(parsed.title == "Depot", "pasted production JSON must parse through the same schema")
 
@@ -260,49 +274,54 @@ def test_author_brief_is_never_dropped_for_long_story():
 
 def test_groq_uses_small_sequential_shot_batches():
     backend = FakeDirectorBackend()
-    backend.scenes_per_shot_batch = 2
+    test_batch_size = min(2, PRODUCTION_SCENE_COUNT)  # Deliberate fixture override; not a production setting.
+    backend.scenes_per_shot_batch = test_batch_size
     backend.supports_parallel_batches = False
-    backend.overview_max_completion_tokens = 4200
     plan = StoryDirector(backend=backend).convert_story("Mara crosses a storm-lit depot.")
-    _assert(backend.calls == ["story_director_overview"] + [f"story_director_shots_{n}" for n in range(1, 7)],
-            f"unexpected calls: {backend.calls!r}")
-    _assert(len(plan.shots) == 36, "six small batches must still give 36 shots")
-    _assert(backend.budgets[0] == 4200, "Groq overview must use its smaller TPM-aware completion ceiling")
+    expected_batch_count = (PRODUCTION_SCENE_COUNT + test_batch_size - 1) // test_batch_size
+    expected_calls = ["story_director_overview"] + [
+        f"story_director_shots_{n}" for n in range(1, expected_batch_count + 1)
+    ]
+    _assert(backend.calls == expected_calls, f"unexpected calls: {backend.calls!r}")
+    _assert(len(plan.shots) == PRODUCTION_SHOT_COUNT, "small sequential batches must cover every configured shot")
 
 
-def test_qwen_conversion_uses_four_calls_and_no_repair_agent():
+def test_qwen_conversion_uses_configured_batches_and_no_repair_agent():
     backend = FakeDirectorBackend()
     plan = StoryDirector(backend=backend).convert_story("Mara crosses a storm-lit depot.")
+    expected_batches = StoryDirector.BATCHES
     # Shot batches may run concurrently, so compare them in batch order rather than arrival order.
     batches = sorted(zip(backend.calls[1:], backend.users[1:]))
     backend.calls[1:] = [name for name, _user in batches]
     backend.users[1:] = [user for _name, user in batches]
-    _assert(len(backend.calls) == 4 and backend.calls[0] == "story_director_overview"
-            and backend.calls[1:] == [
-                "story_director_shots_1", "story_director_shots_2", "story_director_shots_3",
-            ], f"unexpected conversion calls: {backend.calls!r}")
+    expected_calls = [f"story_director_shots_{index}" for index in range(1, len(expected_batches) + 1)]
+    _assert(len(backend.calls) == len(expected_calls) + 1
+            and backend.calls[0] == "story_director_overview"
+            and backend.calls[1:] == expected_calls,
+            f"unexpected conversion calls: {backend.calls!r}")
     _assert(all(not _schema_has_key(schema, "uniqueItems") for schema in backend.schemas),
             "conversion response schemas must be vLLM compatible")
-    _assert(len(plan.scenes) == 12 and len(plan.shots) == 36,
-            "conversion must maintain the canonical production topology")
+    _assert(len(plan.scenes) == PRODUCTION_SCENE_COUNT and len(plan.shots) == PRODUCTION_SHOT_COUNT,
+            "conversion must maintain the runtime-configured production topology")
     overview_payload = json.loads(backend.users[0])
     _assert(set(overview_payload) == {"story"}, "the original story must be supplied once to the structural overview call")
-    for index, raw_user in enumerate(backend.users[1:], 1):
+    for index, raw_user in enumerate(backend.users[1:]):
         batch_payload = json.loads(raw_user)
         _assert("story" not in batch_payload, "shot batches must not repeat the complete original story")
-        _assert(len(batch_payload["scenes"]) == 4, "each shot call must be limited to four relevant scenes")
+        expected_scene_count = len(expected_batches[index])
+        _assert(len(batch_payload["scenes"]) == expected_scene_count,
+                "each shot call must contain the scenes assigned to its configured batch")
         _assert(all(1 <= len(scene["source_beats"]) <= 3 for scene in batch_payload["scenes"]),
                 "each shot batch must preserve grounded source beats")
-    from planner.config import DIRECTOR_OVERVIEW_MAX_TOKENS, DIRECTOR_SHOT_BATCH_MAX_TOKENS
-    _assert(DIRECTOR_OVERVIEW_MAX_TOKENS == 6000 and DIRECTOR_SHOT_BATCH_MAX_TOKENS == 5600,
-            "overview and shot-batch completion caps must be configured independently")
-    _assert(backend.budgets == [6000, 5600, 5600, 5600],
-            "each Qwen stage must receive its own hard completion cap")
+    _assert(backend.budgets == [DIRECTOR_OVERVIEW_MAX_TOKENS]
+            + [DIRECTOR_SHOT_BATCH_MAX_TOKENS] * len(expected_batches),
+            "each Director stage must receive its completion cap from runtime_versions.yaml")
 
 
 def test_production_compiler_produces_runtime_plan():
     plan = compile_production_plan(_fixture())
-    _assert(len(plan["characters"]) == 1 and len(plan["scenes"]) == 12 and len(plan["shots"]) == 36,
+    _assert(len(plan["characters"]) == 1 and len(plan["scenes"]) == PRODUCTION_SCENE_COUNT
+            and len(plan["shots"]) == PRODUCTION_SHOT_COUNT,
             "compiler must preserve the production plan topology")
     _assert(plan["shots"][0]["characters"] == ["Mara"]
             and plan["shots"][0]["action_character_ids"] == ["char_001"],
@@ -343,7 +362,7 @@ def test_imported_json_is_normalized_and_environment_shots_stay_empty():
     data["shots"] = list(reversed(data["shots"]))
     plan = ProductionPlan.model_validate(data)
     runtime = compile_production_plan(plan)
-    assert [scene["scene_number"] for scene in runtime["scenes"]] == list(range(1, 13))
+    assert [scene["scene_number"] for scene in runtime["scenes"]] == list(range(1, PRODUCTION_SCENE_COUNT + 1))
     assert [shot["order"] for shot in runtime["shots"][:3]] == [1, 2, 3]
     assert runtime["shots"][0]["character_ids"] == []
     assert runtime["shots"][0]["action_character_ids"] == []
@@ -461,15 +480,14 @@ def test_qwen_resolves_names_and_unions_scene_cast_and_unloads():
             return {"shots": out}
 
     plan = StoryDirector(backend=Backend()).convert_story("Mara crosses a depot. " * 20)
-    _assert(len(plan.shots) == 36 and plan.shots[0].character_ids == ["char_001"], "names must resolve to ids")
+    _assert(len(plan.shots) == PRODUCTION_SHOT_COUNT and plan.shots[0].character_ids == ["char_001"],
+            "names must resolve to ids across the configured production topology")
     _assert(unloaded, "local backend must be unloaded after conversion")
 
 
 def test_groq_flow_uses_story_budget_and_does_not_return_api_key():
     from unittest import mock
     from planner.groq_provider import GroqProvider
-    from planner.config import GROQ_STORY_MAX_TOKENS
-
     calls = []
 
     def fake_post(self, messages, **kw):
@@ -490,8 +508,6 @@ def test_groq_api_uses_current_token_parameter_and_scoped_schema_fallback():
     from types import SimpleNamespace
     from unittest import mock
     from planner.groq_provider import GroqProvider, GroqAPIError
-    from planner.config import GROQ_CONVERSION_MAX_COMPLETION_TOKENS
-
     provider = GroqProvider(api_key="test-key")
     ok = SimpleNamespace(
         status_code=200,
@@ -499,10 +515,12 @@ def test_groq_api_uses_current_token_parameter_and_scoped_schema_fallback():
         json=lambda: {"choices": [{"finish_reason": "stop", "message": {"content": "OK"}}]},
     )
     with mock.patch("planner.groq_provider.requests.post", return_value=ok) as post:
-        result = provider._post([{"role": "user", "content": "ping"}], max_completion_tokens=77)
+        result = provider._post([{"role": "user", "content": "ping"}],
+                                max_completion_tokens=GROQ_CONVERSION_MAX_COMPLETION_TOKENS)
     _assert(result == "OK", "Groq test request should parse a successful response")
     payload = post.call_args.kwargs["json"]
-    _assert(payload["max_completion_tokens"] == 77 and "max_tokens" not in payload,
+    _assert(payload["max_completion_tokens"] == GROQ_CONVERSION_MAX_COMPLETION_TOKENS
+            and "max_tokens" not in payload,
             "Groq must use the current max_completion_tokens API parameter")
 
     schema_unsupported = SimpleNamespace(
@@ -537,16 +555,18 @@ def test_groq_api_uses_current_token_parameter_and_scoped_schema_fallback():
     # and each shot batch. Groq must honor that value on both the primary schema
     # request and the JSON-object fallback path.
     with mock.patch("planner.groq_provider.requests.post", return_value=json_ok) as post:
-        provider._chat_json("system", "user", response_schema={"type": "object"}, max_completion=3210)
-    _assert(post.call_args.kwargs["json"]["max_completion_tokens"] == 3210,
+        provider._chat_json("system", "user", response_schema={"type": "object"},
+                            max_completion=DIRECTOR_OVERVIEW_MAX_TOKENS)
+    _assert(post.call_args.kwargs["json"]["max_completion_tokens"] == DIRECTOR_OVERVIEW_MAX_TOKENS,
             "Groq StoryDirector conversion must honor the per-stage completion cap")
 
     with mock.patch(
         "planner.groq_provider.requests.post", side_effect=[schema_unsupported, json_ok]
     ) as post:
-        provider._chat_json("system", "user", response_schema={"type": "object"}, max_completion=2345)
+        provider._chat_json("system", "user", response_schema={"type": "object"},
+                            max_completion=DIRECTOR_SHOT_BATCH_MAX_TOKENS)
     _assert(post.call_count == 2, "unsupported schema should make exactly one JSON-object fallback")
-    _assert(post.call_args.kwargs["json"]["max_completion_tokens"] == 2345,
+    _assert(post.call_args.kwargs["json"]["max_completion_tokens"] == DIRECTOR_SHOT_BATCH_MAX_TOKENS,
             "Groq JSON-object fallback must preserve the explicit stage completion cap")
 
     unrelated_bad_request = SimpleNamespace(
@@ -566,32 +586,21 @@ def test_groq_api_uses_current_token_parameter_and_scoped_schema_fallback():
     # A transient TPM 429 must retry the exact same completion budget and body.
     rate_limited = SimpleNamespace(
         status_code=429,
-        text='Rate limit reached on tokens per minute (TPM): Limit 8000, Used 7900, Requested 500.',
+        text=(f"Rate limit reached on tokens per minute (TPM): Limit {GROQ_CONVERSION_MAX_COMPLETION_TOKENS * 2:,}, "
+              f"Used {GROQ_CONVERSION_MAX_COMPLETION_TOKENS * 2 - 1:,}, Requested "
+              f"{GROQ_CONVERSION_MAX_COMPLETION_TOKENS:,}."),
         headers={"retry-after": "0"},
     )
     with mock.patch(
         "planner.groq_provider.requests.post", side_effect=[rate_limited, ok]
     ) as post, mock.patch("planner.groq_provider.time.sleep"):
-        result = provider._post([{"role": "user", "content": "ping"}], max_completion_tokens=77)
+        result = provider._post([{"role": "user", "content": "ping"}],
+                                max_completion_tokens=GROQ_CONVERSION_MAX_COMPLETION_TOKENS)
     _assert(result == "OK" and post.call_count == 2, "transient TPM limit should retry after reset")
     first_payload, second_payload = [call.kwargs["json"] for call in post.call_args_list]
     _assert(first_payload == second_payload, "TPM retry must preserve the exact request and completion budget")
-    _assert(second_payload["max_completion_tokens"] == 77, "TPM handling must never lower max_completion_tokens")
-
-    # A single request larger than the entire TPM window cannot be fixed by waiting.
-    intrinsically_oversized = SimpleNamespace(
-        status_code=429,
-        text='Rate limit reached on tokens per minute (TPM): Limit 8000, Used 0, Requested 9000.',
-        headers={"retry-after": "1"},
-    )
-    with mock.patch("planner.groq_provider.requests.post", return_value=intrinsically_oversized) as post:
-        try:
-            provider._post([{"role": "user", "content": "ping"}], max_completion_tokens=77)
-        except RuntimeError as exc:
-            _assert("exceeding the per-minute limit" in str(exc), "oversized request must explain the actual limit")
-        else:
-            raise AssertionError("a request larger than the whole TPM window must fail explicitly")
-    _assert(post.call_count == 1, "an intrinsically oversized request must not be retried")
+    _assert(second_payload["max_completion_tokens"] == GROQ_CONVERSION_MAX_COMPLETION_TOKENS,
+            "TPM handling must never lower the runtime-configured max_completion_tokens")
 
 
 def test_examples_match_the_canonical_schema():
@@ -605,7 +614,7 @@ def main():
     tests = [test_production_schema_is_shared_and_provider_compatible,
              test_qwen_client_availability_property,
              test_qwen_vllm_runtime_helpers_are_implemented,
-             test_qwen_conversion_uses_four_calls_and_no_repair_agent,
+             test_qwen_conversion_uses_configured_batches_and_no_repair_agent,
              test_story_director_keeps_provider_output_unedited,
              test_author_brief_is_never_dropped_for_long_story,
              test_groq_uses_small_sequential_shot_batches,

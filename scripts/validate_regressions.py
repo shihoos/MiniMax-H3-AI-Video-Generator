@@ -462,12 +462,13 @@ def test_context_ir_version_single_source() -> None:
 
 
 def test_groq_conversion_parameters_honored() -> None:
+    from planner.config import DIRECTOR_OVERVIEW_MAX_TOKENS, DIRECTOR_SHOT_BATCH_MAX_TOKENS
     from planner.groq_provider import GroqProvider
 
     provider = GroqProvider(api_key="test-key-not-real")
     captured = {}
 
-    def fake_post(messages, *, response_format=None, max_completion_tokens=4096, temperature=0.7, top_p=None, seed=None):
+    def fake_post(messages, *, response_format=None, max_completion_tokens=None, temperature=0.7, top_p=None, seed=None):
         captured.update({
             "response_format": response_format,
             "max_completion_tokens": max_completion_tokens,
@@ -483,10 +484,10 @@ def test_groq_conversion_parameters_honored() -> None:
         "user",
         response_schema={"type": "object"},
         call_name="story_director_overview",
-        max_completion=900,
+        max_completion=DIRECTOR_OVERVIEW_MAX_TOKENS,
         temperature=0.33,
         top_p=0.55,
-        minimum_completion=100,
+        minimum_completion=min(DIRECTOR_OVERVIEW_MAX_TOKENS, DIRECTOR_SHOT_BATCH_MAX_TOKENS),
         seed=1234,
     )
     check(parsed == {"ok": True}, "unexpected Groq JSON result")
@@ -500,8 +501,8 @@ def test_groq_conversion_parameters_honored() -> None:
             "user",
             response_schema={"type": "object"},
             call_name="story_director_overview",
-            max_completion=50,
-            minimum_completion=100,
+            max_completion=DIRECTOR_OVERVIEW_MAX_TOKENS,
+            minimum_completion=DIRECTOR_OVERVIEW_MAX_TOKENS + 1,
         )
     except ValueError as exc:
         check("below the required minimum" in str(exc), f"unexpected minimum error: {exc}")

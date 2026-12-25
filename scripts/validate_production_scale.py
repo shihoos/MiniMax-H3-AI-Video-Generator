@@ -66,6 +66,7 @@ def main() -> None:
         check(ProductionCheckpoint.provider_fingerprint(ROOT, "groq") != ProductionCheckpoint.provider_fingerprint(ROOT, "local_qwen"),
               "Provider fingerprints must be mode-specific.")
 
+        from planner.config import DIRECTOR_SHOT_BATCH_MAX_TOKENS
         from planner.qwen_director_runtime import QwenDirectorRuntimeMixin
         class CacheProbe(QwenDirectorRuntimeMixin):
             _model_path = None
@@ -82,7 +83,7 @@ def main() -> None:
             response_schema={"type": "object"},
             temperature=0.6,
             top_p=0.9,
-            max_tokens=512,
+            max_tokens=DIRECTOR_SHOT_BATCH_MAX_TOKENS,
             json_mode=True,
             disable_thinking=True,
         )
