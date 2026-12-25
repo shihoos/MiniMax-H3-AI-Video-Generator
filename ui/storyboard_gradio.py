@@ -778,6 +778,7 @@ class ProductionController:
                 from planner.groq_provider import GroqProvider
                 production = GroqProvider(api_key=str(api_key or "") or None).convert_story(
                     story,
+                    brief=instruction,
                     progress_callback=lambda stage, detail="": progress_callback(
                         stage + (" · " + detail if detail else "")
                     ) if callable(progress_callback) else None,
