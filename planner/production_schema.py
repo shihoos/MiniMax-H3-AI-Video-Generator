@@ -115,41 +115,49 @@ class ProductionShot(ProductionModel):
     shot_number: int = Field(ge=1, le=PRODUCTION_SHOTS_PER_SCENE)
     character_ids: list[str] = Field(default_factory=list)
     action_character_ids: list[str] = Field(default_factory=list)
-    action: str = ""
-    camera_shot: str = ""
-    camera_angle: str = ""
-    camera_movement: str = ""
-    lens_and_depth_of_field: str = ""
+    action: str = Field(min_length=1)
+    camera_shot: str = Field(min_length=1)
+    camera_angle: str = Field(min_length=1)
+    camera_movement: str = Field(min_length=1)
+    lens_and_depth_of_field: str = Field(min_length=1)
     composition_notes: str = ""
-    lighting: str = ""
+    lighting: str = Field(min_length=1)
     color_temperature: str = ""
-    mood: str = ""
-    visual_prompt: str = ""
-    background_description: str = ""
+    mood: str = Field(min_length=1)
+    visual_prompt: str = Field(min_length=1)
+    background_description: str = Field(min_length=1)
     dialogue_events: list[ProductionDialogue] = Field(default_factory=list)
     continuity_notes: str = ""
     continuity_character_ids: list[str] = Field(default_factory=list)
     continuity_environment_refs: list[str] = Field(default_factory=list)
-    continuity_start_state: dict[str, Any] = Field(default_factory=dict)
-    continuity_end_state: dict[str, Any] = Field(default_factory=dict)
+    continuity_start_state: dict[str, Any]
+    continuity_end_state: dict[str, Any]
     duration_seconds: float = Field(default=124 / 24, gt=0)
     time_of_day: str = ""
     weather: str = ""
     location: str = ""
     negative_prompt: str = ""
-    overall_soundscape: str = ""
-    non_diegetic_music: str = ""
+    overall_soundscape: str = Field(min_length=1)
+    non_diegetic_music: str = Field(min_length=1)
+
+    @field_validator(
+        "action", "camera_shot", "camera_angle", "camera_movement", "lens_and_depth_of_field",
+        "lighting", "mood", "visual_prompt", "background_description", "overall_soundscape",
+        "non_diegetic_music",
+    )
+    @classmethod
+    def require_nonblank_creative_text(cls, value: str) -> str:
+        value = str(value).strip()
+        if not value:
+            raise ValueError("required H3 creative fields must not be empty; use an explicit value such as 'None' when applicable")
+        return value
 
     @model_validator(mode="after")
     def require_render_fields(self):
-        if not str(self.action or "").strip() and not str(self.visual_prompt or "").strip():
-            raise ValueError("shot requires at least one visual direction field: action or visual_prompt")
-        missing = [
-            name for name in ("camera_shot", "camera_movement", "lens_and_depth_of_field", "lighting", "mood")
-            if not str(getattr(self, name) or "").strip()
-        ]
-        if missing:
-            raise ValueError(f"shot {self.shot_id} is missing required H3 creative fields: {missing}")
+        if not self.continuity_start_state:
+            raise ValueError(f"shot {self.shot_id} is missing provider-authored continuity_start_state")
+        if not self.continuity_end_state:
+            raise ValueError(f"shot {self.shot_id} is missing provider-authored continuity_end_state")
         return self
 
 

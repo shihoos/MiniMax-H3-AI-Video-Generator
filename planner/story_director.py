@@ -8,7 +8,6 @@ or runs a repair/retry agent.
 from __future__ import annotations
 
 import json
-import re
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from typing import Annotated, Any, Callable
@@ -79,29 +78,6 @@ class DirectorCharacterOverview(_DirectorResponseModel):
     clothing_summary: str = _text(120)
     distinctive_features: list[_Line] = _items(2)
     continuity_rules: list[_Line] = _items(2)
-
-
-_SPEECH_TAG = (r"(?:said|says|asked|whispered|replied|announced|ordered|commanded|reported|shouted|"
-               r"muttered|breathed|added|answered|called|murmured)")
-
-
-def spoken_words(text: str) -> str:
-    """Keep only what is said aloud: drop quote marks and "she said" narration around a line."""
-    line = " ".join(str(text or "").split())
-    if re.fullmatch(rf"(?i)(?:he|she|they) {_SPEECH_TAG}[.!]?", line):
-        return ""
-    quoted = re.findall(r'[“"]([^“”"]+)[”"]', line)
-    outside = re.sub(r'[“"][^“”"]+[”"]', " ", line)
-    narrated = line[:1] in '“"' or re.search(rf'(?i){_SPEECH_TAG}\s*,\s*[“"]', line)
-    if quoted and narrated and re.search(rf"(?i)\b{_SPEECH_TAG}\b", outside):
-        line = " ".join(quoted)
-    else:
-        tail = re.search(rf'[”"]\s*[^“”"]*\b{_SPEECH_TAG}\b[^“”"]*$', line, re.IGNORECASE)
-        if tail:
-            line = line[:tail.start()]
-    line = re.sub(rf"(?i),\s*(?:he|she|they) {_SPEECH_TAG}\s*[.,]\s*", ". ", line)
-    line = line.strip().strip('“”"').strip()
-    return line[:-1] + "." if line.endswith(",") else line
 
 
 class DirectorSceneOverview(_DirectorResponseModel):
@@ -178,8 +154,9 @@ class ShotDraft(_DirectorResponseModel):
     # The decoder must write these keys; Python still accepts a reply without them.
     model_config = ConfigDict(extra="forbid", str_strip_whitespace=True, json_schema_extra={"required": [
         "shot_id", "scene_id", "shot_number", "action", "visual_prompt", "camera_shot",
-        "camera_movement", "lens_and_depth_of_field", "lighting", "mood", "camera_angle",
-        "background_description", "overall_soundscape", "non_diegetic_music", "start_state", "end_state",
+        "action", "visual_prompt", "camera_shot", "camera_movement", "lens_and_depth_of_field",
+        "lighting", "mood", "camera_angle", "background_description", "overall_soundscape",
+        "non_diegetic_music", "start_state", "end_state",
     ]})
 
     shot_id: str = _text(72, required=True)
@@ -187,23 +164,23 @@ class ShotDraft(_DirectorResponseModel):
     shot_number: int = Field(ge=1, le=PRODUCTION_SHOTS_PER_SCENE)
     character_ids: list[_Name] = _items(16)
     action_character_ids: list[_Name] = _items(16)
-    action: str = _text(260)
-    visual_prompt: str = _text(620)
-    background_description: str = _text(120)
+    action: str = _text(260, required=True)
+    visual_prompt: str = _text(620, required=True)
+    background_description: str = _text(120, required=True)
     composition_notes: str = _text(80)
     color_temperature: str = _text(32)
-    start_state: str = _text(100)
+    start_state: str = _text(100, required=True)
     camera_shot: str = _text(56, required=True)
-    camera_angle: str = _text(56)
+    camera_angle: str = _text(56, required=True)
     camera_movement: str = _text(72, required=True)
     lens_and_depth_of_field: str = _text(100, required=True)
     lighting: str = _text(110, required=True)
     mood: str = _text(64, required=True)
-    overall_soundscape: str = _text(80)
-    non_diegetic_music: str = _text(60)
+    overall_soundscape: str = _text(80, required=True)
+    non_diegetic_music: str = _text(60, required=True)
     dialogue_events: list[DirectorDialogueDraft] = _items(2)
     continuity_notes: str = _text(160)
-    end_state: str = _text(100)
+    end_state: str = _text(100, required=True)
 
 
 class ProductionShotBatch(_DirectorResponseModel):
@@ -238,14 +215,12 @@ class StoryDirector:
 
     @staticmethod
     def _overview_payload(story: str, brief: str) -> dict:
-        """The story, plus the author's brief when both fit in one request."""
-        brief = str(brief or "").strip()[:2500]
-        room = 12500 - len(story)  # characters; keeps the request inside a per-minute token limit
-        if not brief or room < 300:
-            if brief:
-                print("[DIRECTOR] story is too long to send the brief with it; extracting from the story only", flush=True)
-            return {"story": story}
-        return {"author_brief": brief[:room], "story": story}
+        """Keep the author brief as an independent constraint, regardless of story length."""
+        brief = str(brief or "").strip()
+        payload = {"story": str(story or "")}
+        if brief:
+            payload["author_brief"] = brief
+        return payload
 
     @staticmethod
     def _overview_system_prompt() -> str:
@@ -270,28 +245,6 @@ class StoryDirector:
         )
 
     @staticmethod
-    def _fill_shot_direction(data: dict, scene: ProductionScene) -> None:
-        """Complete a shot the model left blank from its own scene instead of failing the whole film."""
-        def first(*values) -> str:
-            return next((str(value).strip() for value in values if str(value or "").strip()), "")
-
-        if not first(data.get("action"), data.get("visual_prompt")):
-            data["action"] = first(
-                (data.get("continuity_end_state") or {}).get("state_description"),
-                data.get("continuity_notes"), scene.description, data.get("background_description"),
-                scene.location, "The scene continues.",
-            )
-        defaults = {
-            "camera_shot": "medium shot",
-            "camera_movement": "static camera",
-            "lens_and_depth_of_field": "35mm lens, natural depth of field",
-            "lighting": first(scene.atmosphere, "natural light matching the scene"),
-            "mood": first(scene.mood, scene.atmosphere, "grounded"),
-        }
-        for key, value in defaults.items():
-            data[key] = first(data.get(key), value)
-
-    @staticmethod
     def _shot_system_prompt() -> str:
         return (
             "You are a cinematic shot director converting supplied scene evidence into production shots. You are NOT "
@@ -310,7 +263,8 @@ class StoryDirector:
             "Also fill background_description (what is behind the subject, consistent within the scene), "
             "camera_angle, composition_notes, color_temperature, "
             "overall_soundscape, non_diegetic_music, start_state and end_state (positions, held objects and condition when the "
-            "shot ends). Keep every text field concise and directly grounded in the supplied scene."
+            "shot ends). If no non-diegetic music is intended, write the explicit value 'None' rather than leaving it blank. "
+            "Keep every text field concise and directly grounded in the supplied scene."
         )
 
     @staticmethod
@@ -540,7 +494,6 @@ class StoryDirector:
                 minimum_completion=1200,
             )
 
-        scenes_by_id = {scene.scene_id: scene for scene in scenes}
         parallel_results = None
         if DIRECTOR_PARALLEL_SHOT_BATCHES and getattr(backend, "supports_parallel_batches", True):
             progress("Planning shots", "scenes 01-12, three batches at once")
@@ -585,9 +538,9 @@ class StoryDirector:
                 spoken = []
                 for event in data["dialogue_events"]:
                     event["speaker_id"] = resolve(event["speaker_id"])
-                    event["text"] = spoken_words(event["text"])
-                    if event["text"]:
-                        spoken.append(event)
+                    # Dialogue is model-authored source content. Preserve it verbatim;
+                    # structural validation already rejects empty text.
+                    spoken.append(event)
                 data["dialogue_events"] = spoken
                 start_state = data.pop("start_state")
                 if start_state:
@@ -598,7 +551,6 @@ class StoryDirector:
                 unknown = [cid for cid in data["character_ids"] if cid not in known_character_ids]
                 if unknown:
                     raise ValueError(f"Shot {data['shot_id']} references unregistered characters: {unknown}")
-                self._fill_shot_direction(data, scenes_by_id[data["scene_id"]])
                 all_shots.append(ProductionShot.model_validate(data))
 
         scene_order = {scene.scene_id: int(scene.scene_number) for scene in scenes}

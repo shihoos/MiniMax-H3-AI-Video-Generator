@@ -391,50 +391,6 @@ def _h3_legacy_lease_paths(primary: Path) -> list[Path]:
     return candidates
 
 
-def _h3_adopt_own_server(primary: Path) -> dict | None:
-    """Re-create the lease for a server this app started whose owner file was lost.
-
-    Only a process-group leader run by the app's private Director environment on
-    the Director port qualifies, so an unrelated vLLM server is never touched.
-    """
-    if os.getenv("H3_DIRECTOR_VLLM_EXTERNAL", "0").strip().lower() in {"1", "true", "yes", "on"}:
-        return None
-    interpreter = str(Path(DIRECTOR_VLLM_ENV_DIR) / "bin" / "python")
-    for entry in Path("/proc").glob("[0-9]*"):
-        try:
-            args = (entry / "cmdline").read_bytes().decode("utf-8", "replace").split("\0")
-            pid = int(entry.name)
-            if args[0] != interpreter or "vllm.entrypoints.cli.main" not in args or "serve" not in args:
-                continue
-            port = int(args[args.index("--port") + 1])
-            model_name = args[args.index("--served-model-name") + 1]
-            start_ticks = _h3_proc_start_ticks(pid)
-            if port != int(DIRECTOR_VLLM_PORT) or os.getpgid(pid) != pid or start_ticks is None:
-                continue
-        except (OSError, ValueError, IndexError):
-            continue
-        lease = {
-            "version": 1,
-            "owner_id": hashlib.sha256(f"{pid}:{start_ticks}:{model_name}:{port}".encode("utf-8")).hexdigest(),
-            "pid": pid,
-            "pgid": pid,
-            "pid_start_ticks": start_ticks,
-            "model_name": model_name,
-            "port": port,
-            "log_path": str(Path(DIRECTOR_VLLM_LOG_PATH).resolve()),
-            "project_root": str(primary.parent),
-            "created_at": time.time(),
-        }
-        primary.parent.mkdir(parents=True, exist_ok=True)
-        temporary = primary.with_name(f".{primary.name}.{os.getpid()}.tmp")
-        temporary.write_text(json.dumps(lease, sort_keys=True), encoding="utf-8")
-        os.chmod(temporary, 0o600)
-        os.replace(temporary, primary)
-        print(f"[QWEN] recovered the owner file for this app's vLLM server pid={pid}", flush=True)
-        return lease
-    return None
-
-
 def _h3_promote_legacy_lease(source: Path, target: Path, lease: dict) -> None:
     """Atomically migrate a verified legacy lease to the session-wide path."""
     target.parent.mkdir(parents=True, exist_ok=True)
@@ -488,7 +444,9 @@ def _h3_read_managed_vllm_lease() -> dict | None:
             flush=True,
         )
         return lease
-    return _h3_adopt_own_server(path)
+    # A matching executable/command line is not proof that this application
+    # started the process. Without a persisted, validated lease it remains unowned.
+    return None
 
 
 def _h3_write_managed_vllm_lease(
@@ -556,6 +514,38 @@ def _h3_find_vllm_pids(project_root: Path | str | None = None) -> list[int]:
     """
     lease = _h3_read_managed_vllm_lease()
     return [int(lease["pid"])] if lease else []
+
+
+def _h3_find_vllm_processes(port: int | None = None) -> list[int]:
+    """Find local vLLM serve processes without claiming ownership.
+
+    When port is supplied, limit detection to that listener. With no port,
+    detect every local vLLM server because any of them may retain GPU memory.
+    This is detection only: callers must never signal these PIDs without a
+    separate persisted ownership lease that validates the exact process group.
+    """
+    matches: list[int] = []
+    for entry in Path("/proc").glob("[0-9]*"):
+        try:
+            pid = int(entry.name)
+            if pid == os.getpid():
+                continue
+            args = (entry / "cmdline").read_bytes().decode("utf-8", "replace").split("\0")
+            if not any("vllm.entrypoints.cli.main" in arg for arg in args) or "serve" not in args:
+                continue
+            actual_port = None
+            for index, arg in enumerate(args):
+                if arg == "--port" and index + 1 < len(args):
+                    actual_port = int(args[index + 1])
+                    break
+                if arg.startswith("--port="):
+                    actual_port = int(arg.split("=", 1)[1])
+                    break
+            if actual_port is not None and (port is None or actual_port == int(port)):
+                matches.append(pid)
+        except (OSError, ValueError, IndexError, ProcessLookupError):
+            continue
+    return sorted(set(matches))
 
 
 def _h3_kill_stray_vllm(
@@ -692,22 +682,26 @@ def _shutdown_qwen_before_render_locked(
             except Exception:
                 pass
         _SHARED_VLLM_TOKENIZER = None
+        unowned_pids = _h3_find_vllm_processes()
+        if unowned_pids or _h3_probe_host(DIRECTOR_VLLM_HOST, DIRECTOR_VLLM_PORT):
+            raise RuntimeError(
+                "The Qwen process leader exited, but a vLLM process or listener remains "
+                f"on the configured port (PIDs: {unowned_pids or 'not identifiable'}). "
+                "H3 rendering is blocked until it is stopped manually; no unowned process was terminated."
+            )
         return
 
     if process is None:
         stopped = _h3_kill_stray_vllm("freeing GPUs before H3 rendering", project_root=root)
         if stopped:
             _SHARED_VLLM_TOKENIZER = None
-            return
-        base_url = QwenDirectorRuntimeMixin._vllm_base_url().rsplit("/v1", 1)[0]
-        try:
-            response = requests.get(base_url + "/health", timeout=1.5)
-        except requests.RequestException:
-            response = None
-        if response is not None and response.status_code == 200:
+        unowned_pids = _h3_find_vllm_processes()
+        if unowned_pids or _h3_probe_host(DIRECTOR_VLLM_HOST, DIRECTOR_VLLM_PORT):
             source = "externally managed" if external_server else "unowned"
             raise RuntimeError(
-                f"H3 rendering cannot take over the GPUs while an {source} vLLM server is active. "
+                f"H3 rendering cannot take over the GPUs while an {source} vLLM server is active "
+                f"or still starting on {DIRECTOR_VLLM_HOST}:{DIRECTOR_VLLM_PORT} "
+                f"(PIDs: {unowned_pids or 'not identifiable'}). "
                 "Stop that server manually or restart Qwen through this application. "
                 "The application will not terminate a process without a valid ownership lease."
             )
@@ -729,6 +723,13 @@ def _shutdown_qwen_before_render_locked(
         except Exception:
             pass
     _SHARED_VLLM_TOKENIZER = None
+    remaining_pids = _h3_find_vllm_processes()
+    if remaining_pids or _h3_probe_host(DIRECTOR_VLLM_HOST, DIRECTOR_VLLM_PORT):
+        raise RuntimeError(
+            "The owned Qwen process group stopped, but another vLLM process or listener remains "
+            f"on the configured port (PIDs: {remaining_pids or 'not identifiable'}). "
+            "H3 rendering is blocked to protect both GPUs; inspect it manually."
+        )
 
 
 class QwenDirectorRuntimeMixin:
@@ -1542,6 +1543,19 @@ class QwenDirectorRuntimeMixin:
                     "H3_DIRECTOR_VLLM_BASE_URL is only valid with H3_DIRECTOR_VLLM_EXTERNAL=1. "
                     "An application-owned vLLM server binds to DIRECTOR_VLLM_HOST/DIRECTOR_VLLM_PORT."
                 )
+            if not external_server:
+                managed_pids = set(_h3_find_vllm_pids(self.project_root))
+                unowned_pids = [
+                    pid for pid in _h3_find_vllm_processes()
+                    if pid not in managed_pids
+                ]
+                if unowned_pids:
+                    session.close()
+                    raise RuntimeError(
+                        "A local vLLM server process is already loading or running "
+                        f"without a valid application ownership lease (PIDs: {unowned_pids}). "
+                        "Stop it manually or restart Qwen through this application; it will not be terminated automatically."
+                    )
             if not external_server and not self._vllm_server_log_path().exists() and _h3_find_vllm_pids(self.project_root):
                 # The project folder (and the server log inside it) was deleted and re-created while a server from
                 # the earlier run kept running. That server writes to a deleted file, so no log would ever appear.
