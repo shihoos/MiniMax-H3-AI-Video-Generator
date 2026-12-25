@@ -386,7 +386,7 @@ jobs:
           assert enforce is not None
           enforce_body = ast.unparse(enforce)
           assert "repair_continuity_violation" not in enforce_body
-          assert "apply_field_level_fallback" in enforce_body
+          assert "ledger.apply(plan, character_dicts)" in enforce_body
 
           # Manifest writes remain locked.
           assert "self._manifest_lock = threading.RLock()" in runner
