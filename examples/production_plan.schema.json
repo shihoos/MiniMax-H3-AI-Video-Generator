@@ -214,23 +214,23 @@
           "type": "array"
         },
         "action": {
-          "default": "",
+          "minLength": 1,
           "type": "string"
         },
         "camera_shot": {
-          "default": "",
+          "minLength": 1,
           "type": "string"
         },
         "camera_angle": {
-          "default": "",
+          "minLength": 1,
           "type": "string"
         },
         "camera_movement": {
-          "default": "",
+          "minLength": 1,
           "type": "string"
         },
         "lens_and_depth_of_field": {
-          "default": "",
+          "minLength": 1,
           "type": "string"
         },
         "composition_notes": {
@@ -238,7 +238,7 @@
           "type": "string"
         },
         "lighting": {
-          "default": "",
+          "minLength": 1,
           "type": "string"
         },
         "color_temperature": {
@@ -246,15 +246,15 @@
           "type": "string"
         },
         "mood": {
-          "default": "",
+          "minLength": 1,
           "type": "string"
         },
         "visual_prompt": {
-          "default": "",
+          "minLength": 1,
           "type": "string"
         },
         "background_description": {
-          "default": "",
+          "minLength": 1,
           "type": "string"
         },
         "dialogue_events": {
@@ -309,18 +309,31 @@
           "type": "string"
         },
         "overall_soundscape": {
-          "default": "",
+          "minLength": 1,
           "type": "string"
         },
         "non_diegetic_music": {
-          "default": "",
+          "minLength": 1,
           "type": "string"
         }
       },
       "required": [
         "shot_id",
         "scene_id",
-        "shot_number"
+        "shot_number",
+        "action",
+        "camera_shot",
+        "camera_angle",
+        "camera_movement",
+        "lens_and_depth_of_field",
+        "lighting",
+        "mood",
+        "visual_prompt",
+        "background_description",
+        "continuity_start_state",
+        "continuity_end_state",
+        "overall_soundscape",
+        "non_diegetic_music"
       ],
       "type": "object"
     }
