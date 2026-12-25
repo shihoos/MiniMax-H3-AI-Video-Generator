@@ -63,6 +63,7 @@ class Character:
 
     appearance: dict = field(default_factory=dict)
     clothing: dict = field(default_factory=dict)
+    voice_profile: dict = field(default_factory=dict)
     distinctive_features: list[str] = field(
         default_factory=list
     )
@@ -129,6 +130,10 @@ class Character:
         self.clothing = _as_dict(
             self.clothing,
             "clothing",
+        )
+        self.voice_profile = _as_dict(
+            self.voice_profile,
+            "voice_profile",
         )
         self.character_state = _as_dict(
             self.character_state,
@@ -472,6 +477,7 @@ class Character:
             "personality": self.personality,
             "appearance": self.appearance,
             "clothing": self.clothing,
+            "voice_profile": self.voice_profile,
             "distinctive_features": self.distinctive_features,
             "character_state": self.character_state,
             "continuity_rules": self.continuity_rules,

@@ -93,6 +93,7 @@ class Shot:
     mood: str = ""
 
     visual_prompt: str = ""
+    background_description: str = ""
 
     retention_analysis: str = ""
     detailed_description: str = ""
@@ -249,6 +250,7 @@ class Shot:
             "color_temperature",
             "mood",
             "visual_prompt",
+            "background_description",
             "retention_analysis",
             "detailed_description",
             "overall_soundscape",
@@ -543,6 +545,8 @@ class Shot:
             or self.action.strip()
             or "No additional visual direction provided."
         )
+        if self.background_description:
+            description = description.rstrip() + "\nBackground: " + self.background_description
 
         cinematography = (
             f"Shot: {self.camera_shot}; "
@@ -726,6 +730,7 @@ class Shot:
             "color_temperature": self.color_temperature,
             "mood": self.mood,
             "visual_prompt": self.visual_prompt,
+            "background_description": self.background_description,
             "retention_analysis": self.retention_analysis,
             "detailed_description": self.detailed_description,
             "overall_soundscape": self.overall_soundscape,
