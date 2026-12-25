@@ -61,21 +61,10 @@ def _repository_runtime_path(key: str) -> Path:
     return resolved
 
 
-def _shared_runtime_path(key: str) -> Path:
-    value = str(_BOOTSTRAP_RUNTIME_PATHS.get(key, "") or "").strip()
-    configured = Path(value).expanduser() if value else Path()
-    if not value or not configured.is_absolute():
-        raise RuntimeError(f"model_paths.yaml runtime_paths.{key} must be an absolute shared path.")
-    resolved = configured.resolve()
-    if resolved.is_relative_to(ROOT.resolve()):
-        raise RuntimeError(f"model_paths.yaml runtime_paths.{key} must be outside the repository.")
-    return resolved
-
-
 VLLM_CACHE_ROOT = _repository_runtime_path("director_vllm_cache_root")
 VLLM_SERVER_LOG_PATH = _repository_runtime_path("director_vllm_log_path")
-VLLM_LEASE_PATH = _shared_runtime_path("director_vllm_lease_path")
-VLLM_STARTUP_LOCK_PATH = _shared_runtime_path("director_vllm_startup_lock_path")
+VLLM_LEASE_PATH = _repository_runtime_path("director_vllm_lease_path")
+VLLM_STARTUP_LOCK_PATH = _repository_runtime_path("director_vllm_startup_lock_path")
 
 _kaggle_input_value = str(_BOOTSTRAP_DATASET_ROOTS.get("kaggle_input", "") or "").strip()
 if not _kaggle_input_value or not Path(_kaggle_input_value).is_absolute():
