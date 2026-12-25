@@ -43,7 +43,7 @@ from planner.config import (
 from planner.entity_resolver import EntityResolver
 
 from pipeline.dialogue_timeline import DialogueTimeline
-from pipeline.continuity_ledger import ContinuityLedger, ContinuityViolation
+from pipeline.continuity_ledger import ContinuityLedger
 from pipeline.storyboard_reference_builder import StoryboardReferenceBuilder
 from pipeline.seed_lineage import ensure_plan_lineage
 from pipeline.timeline import ProductionTimeline
@@ -143,6 +143,7 @@ class ProductionOrchestrator:
                     )
                     or {}
                 ),
+                voice_profile=dict(value.get("voice_profile", {}) or {}),
                 distinctive_features=list(
                     value.get(
                         "distinctive_features",
@@ -419,18 +420,6 @@ class ProductionOrchestrator:
                         names.append(character.name)
                         selected_ids.append(character.character_id)
 
-            if "character_ids" in scene and selected_ids:
-                scene_allowed_ids = {
-                    str(value or "").strip()
-                    for value in (scene.get("character_ids", []) or [])
-                    if str(value or "").strip()
-                }
-                outside_scene = [cid for cid in selected_ids if cid not in scene_allowed_ids]
-                if outside_scene:
-                    raise RuntimeError(
-                        f"Shot {raw.get('shot_id', index)} references character_id(s) "
-                        f"{outside_scene} absent from scene {scene_id} provider presence."
-                    )
             selected = [by_id[cid] for cid in selected_ids if cid in by_id]
 
             images = []
@@ -636,7 +625,7 @@ class ProductionOrchestrator:
                 action_character_ids=[
                     str(value).strip()
                     for value in (raw.get("action_character_ids", []) or [])
-                    if str(value).strip() in set(selected_ids)
+                    if str(value).strip()
                 ],
 
                 location=str(
@@ -722,6 +711,8 @@ class ProductionOrchestrator:
                         "",
                     )
                 ),
+
+                background_description=str(raw.get("background_description", "") or ""),
 
                 retention_analysis=str(
                     raw.get(
@@ -1105,85 +1096,11 @@ class ProductionOrchestrator:
         shot["h3_prompt"] = shot_obj.h3_prompt()
 
     @staticmethod
-    def _synchronize_scene_characters(
-        plan: dict,
-        characters: list[Character],
-    ) -> None:
-        """Keep each scene roster a superset of the final shot-level roster.
-
-        Shot-level entity binding is authoritative after production binding.
-        Scene metadata must therefore be synchronized from those final bindings
-        before persistence so a scene cannot claim no characters while its shots
-        reference canonical identities. Existing canonical scene members are
-        preserved even when they do not appear in a particular shot.
-        """
-        canonical_by_name = {
-            EntityResolver.normalize(character.name): character.name
-            for character in characters
-            if str(character.name or "").strip()
-        }
-        payloads = []
-        for character in characters:
-            payload = character.to_dict() if hasattr(character, "to_dict") else {}
-            payloads.append(payload)
-        alias_map = EntityResolver.character_display_alias_map(payloads)
-        def resolve_character_name(value) -> str | None:
-            resolved = EntityResolver.resolve_character_name(value, payloads, alias_map=alias_map)
-            if resolved:
-                return resolved
-            return canonical_by_name.get(EntityResolver.normalize(value))
-        desired_by_scene: dict[str, set[str]] = {}
-
-        def collect(scene_id: str, values, ids=None) -> None:
-            desired = desired_by_scene.setdefault(scene_id, set())
-            for value in (ids or []) if isinstance(ids, (list, tuple, set)) else []:
-                resolved_id = str(value or "").strip()
-                if resolved_id:
-                    desired.add("id:" + resolved_id)
-            for value in (values or []) if isinstance(values, (list, tuple, set)) else ([] if values is None else [values]):
-                canonical = resolve_character_name(value)
-                if canonical:
-                    desired.add("name:" + EntityResolver.normalize(canonical))
-
-        for scene in plan.get("scenes", []) or []:
-            if not isinstance(scene, dict):
-                continue
-            scene_id = str(scene.get("scene_id", "") or "").strip()
-            if scene_id:
-                collect(scene_id, scene.get("characters", []) or [], scene.get("character_ids", []) or [])
-
-        for shot in plan.get("shots", []) or []:
-            if not isinstance(shot, dict):
-                continue
-            scene_id = str(shot.get("scene_id", "") or "").strip()
-            if scene_id:
-                collect(scene_id, shot.get("characters", []) or [], shot.get("character_ids", []) or [])
-
-        for scene in plan.get("scenes", []) or []:
-            if not isinstance(scene, dict):
-                continue
-            scene_id = str(scene.get("scene_id", "") or "").strip()
-            desired = desired_by_scene.get(scene_id, set())
-            scene["characters"] = [
-                character.name
-                for character in characters
-                if EntityResolver.normalize(character.name) in desired
-                or "id:" + str(character.character_id) in desired
-            ]
-            scene["character_ids"] = [
-                character.character_id
-                for character in characters
-                if EntityResolver.normalize(character.name) in desired
-                or "id:" + str(character.character_id) in desired
-            ]
-
-    @staticmethod
     def _finalize_plan_metadata(
         plan: dict,
         characters: list[Character],
     ) -> None:
         """Refresh durable plan metadata after deterministic production passes."""
-        ProductionOrchestrator._synchronize_scene_characters(plan, characters)
         plan["characters"] = [character.to_dict() for character in characters]
         plan["character_count"] = len(plan.get("characters", []) or [])
         plan["scene_count"] = len(plan.get("scenes", []) or [])
@@ -1198,8 +1115,7 @@ class ProductionOrchestrator:
         """Run deterministic production contracts after the provider pass.
 
         The director is intentionally unloaded before this method is called.
-        Continuity repair therefore MUST remain deterministic here: never call
-        the local-Qwen converter from this stage.
+        Never call the local-Qwen converter from this stage.
         """
         character_dicts = [
             character.to_dict()
@@ -1227,20 +1143,8 @@ class ProductionOrchestrator:
             ),
         )
 
-        try:
-            ledger.apply(
-                plan,
-                character_dicts,
-            )
-            return plan
-        except ContinuityViolation:
-            # Deterministic field-level fallback only. The creative shot is
-            # never regenerated here, and the unloaded local-Qwen converter is never
-            # called from this post-director phase.
-            return ledger.apply_field_level_fallback(
-                plan,
-                character_dicts,
-            )
+        ledger.apply(plan, character_dicts)
+        return plan
 
     def create_production_plan_from_json(
         self,

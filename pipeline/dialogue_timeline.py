@@ -356,17 +356,6 @@ class DialogueTimeline:
             continues_prev = bool(raw.get("continues_from_previous_shot", False))
             continues_next = bool(raw.get("continues_to_next_shot", False))
 
-            if continues_prev and previous_dialogue is None:
-                raise ValueError(
-                    f"{shot.get('shot_id', '')}: dialogue cannot continue from a missing previous event."
-                )
-
-            if continues_prev and previous_dialogue is not None:
-                if speaker.get("character_id", "") != previous_dialogue.speaker_id:
-                    raise ValueError(
-                        f"{shot.get('shot_id', '')}: continued dialogue must use the previous shot's speaker."
-                    )
-
             estimate = self._estimate_duration(text, raw)
             speech_duration = float(estimate.seconds)
 

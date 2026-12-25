@@ -9,28 +9,11 @@ from schemas.character import Character
 from planner.entity_resolver import EntityResolver
 
 
-class ContinuityViolation(RuntimeError):
-    def __init__(self, message: str, *, shot_id: str = "", previous_shot_id: str = "", details: dict[str, Any] | None = None) -> None:
-        super().__init__(message)
-        self.shot_id = shot_id
-        self.previous_shot_id = previous_shot_id
-        self.details = dict(details or {})
-
-    def to_dict(self) -> dict[str, Any]:
-        return {
-            "message": str(self),
-            "shot_id": self.shot_id,
-            "previous_shot_id": self.previous_shot_id,
-            "details": deepcopy(self.details),
-        }
-
-
 class ContinuityLedger:
-    """Deterministic scene-aware continuity state machine.
+    """Record continuity without judging or overwriting what the provider wrote.
 
-    Same-scene shots inherit the previous end-state. A scene boundary flushes
-    environment/lighting/props/spatial state and previous-frame relay; only
-    canonical character identity survives the cut.
+    A same-scene shot with no start state of its own inherits the previous end
+    state. A scene boundary inherits nothing.
     """
 
     @staticmethod
@@ -124,76 +107,6 @@ class ContinuityLedger:
             return True
         return bool(shot.get("is_scene_boundary", False))
 
-    @classmethod
-    def validate_proposed(cls, plan: dict) -> None:
-        previous_by_scene: dict[str, dict[str, Any]] = {}
-        previous_by_order: dict[str, dict[str, Any]] = {}
-        for shot in cls._ordered_shots(plan):
-            scene_id = str(shot.get("scene_id", "")).strip()
-            previous = previous_by_scene.get(scene_id)
-            if cls._scene_boundary(shot, previous):
-                previous_by_scene[scene_id] = shot
-                continue
-            if not isinstance(shot.get("continuity_start_state") or {}, dict):
-                raise ContinuityViolation(
-                    f"{shot.get('shot_id', '')}: continuity_start_state must be a dictionary.",
-                    shot_id=str(shot.get("shot_id", "")),
-                    previous_shot_id=str(previous.get("shot_id", "") if previous else ""),
-                    details={"field": "continuity_start_state"},
-                )
-            if not isinstance(previous.get("continuity_end_state") or {}, dict):
-                raise ContinuityViolation(
-                    f"{previous.get('shot_id', '')}: continuity_end_state must be a dictionary.",
-                    shot_id=str(shot.get("shot_id", "")),
-                    previous_shot_id=str(previous.get("shot_id", "")),
-                    details={"field": "continuity_end_state"},
-                )
-            start = deepcopy(shot.get("continuity_start_state") or {})
-            end = deepcopy(previous.get("continuity_end_state") or {})
-            if start and end and start != end:
-                raise ContinuityViolation(
-                    f"Continuity mismatch: {previous.get('shot_id')} -> {shot.get('shot_id')}",
-                    shot_id=str(shot.get("shot_id", "")),
-                    previous_shot_id=str(previous.get("shot_id", "")),
-                    details={"expected_start_state": end, "proposed_start_state": start},
-                )
-            previous_ids = previous.get("identity_fingerprints") or {}
-            current_ids = shot.get("identity_fingerprints") or {}
-            for character, fingerprint in previous_ids.items():
-                if character in current_ids and fingerprint and current_ids.get(character) != fingerprint:
-                    raise ContinuityViolation(
-                        f"Identity fingerprint mismatch for {character}: {previous.get('shot_id')} -> {shot.get('shot_id')}",
-                        shot_id=str(shot.get("shot_id", "")),
-                        previous_shot_id=str(previous.get("shot_id", "")),
-                        details={"character": character, "expected_fingerprint": fingerprint, "proposed_fingerprint": current_ids.get(character)},
-                    )
-
-            previous_boxes = previous.get("character_spatial_bboxes_end") or previous.get("character_spatial_bboxes") or {}
-            current_start_boxes = shot.get("character_spatial_bboxes_start") or {}
-            for name, previous_box in previous_boxes.items():
-                if name in current_start_boxes and current_start_boxes[name] != previous_box:
-                    raise ContinuityViolation(
-                        f"Spatial continuity mismatch for {name}: {previous.get('shot_id')} -> {shot.get('shot_id')}",
-                        shot_id=str(shot.get("shot_id", "")),
-                        previous_shot_id=str(previous.get("shot_id", "")),
-                        details={"character": name, "expected_start_bbox": previous_box, "proposed_start_bbox": current_start_boxes[name]},
-                    )
-            previous_by_scene[scene_id] = shot
-            previous_by_order[str(shot.get("shot_id", ""))] = shot
-
-    @classmethod
-    def _scene_reset_state(cls, identity_fingerprints: dict[str, str]) -> dict[str, Any]:
-        return {
-            "scene_boundary_reset": True,
-            "environment": {},
-            "lighting": {},
-            "props": [],
-            "camera_side": "",
-            "character_spatial_bboxes": {},
-            "character_spatial_regions": {},
-            "canonical_character_identity_fingerprints": identity_fingerprints,
-        }
-
     def apply(self, plan: dict, characters: list[dict] | list[Character]) -> dict:
         fingerprint_map = self._identity_fingerprints(characters)
         name_to_id: dict[str, str] = {}
@@ -218,7 +131,6 @@ class ContinuityLedger:
                 if normalized:
                     name_to_id.setdefault(normalized, cid)
 
-        self.validate_proposed(plan)
         previous_by_scene: dict[str, dict[str, Any] | None] = {}
         self.entries = []
 
@@ -227,14 +139,17 @@ class ContinuityLedger:
             previous = previous_by_scene.get(scene_id)
             is_boundary = self._scene_boundary(shot, previous)
             proposed_end = self._state_for_shot(shot, "continuity_end_state")
-            if is_boundary:
-                start = self._scene_reset_state(self._identity_map_for_shot(shot, fingerprint_map, name_to_id))
-                repaired = bool(shot.get("continuity_repair_applied", False))
-                shot["is_scene_boundary"] = True
-            else:
-                start = deepcopy(previous.get("continuity_end_state") or {}) if previous else self._state_for_shot(shot, "continuity_start_state")
-                repaired = bool(shot.get("continuity_repair_applied", False))
-                shot["is_scene_boundary"] = False
+            repaired = bool(shot.get("continuity_repair_applied", False))
+            shot["is_scene_boundary"] = is_boundary
+            start = shot.get("continuity_start_state")
+            if not (isinstance(start, dict) and start):
+                start = {}
+                # Carry the previous end state only when everyone in that shot is still on screen.
+                if not is_boundary and previous and set(previous.get("character_ids", []) or []) <= set(
+                    shot.get("character_ids", []) or []
+                ):
+                    start = deepcopy(previous.get("continuity_end_state") or {})
+            start = deepcopy(start)
 
             shot["continuity_start_state"] = start
             shot["continuity_end_state"] = proposed_end
@@ -328,31 +243,3 @@ class ContinuityLedger:
         shot["observed_continuity_state"] = deepcopy(vision_state)
         shot["observed_state_authoritative"] = True
         return True
-
-    def apply_field_level_fallback(self, plan: dict, characters: list[dict] | list[Character]) -> dict:
-        """Repair only continuity-carrying fields after bounded continuity repair attempts."""
-        shots = self._ordered_shots(plan)
-        previous_by_scene: dict[str, dict[str, Any] | None] = {}
-        for shot in shots:
-            scene_id = str(shot.get("scene_id", "")).strip()
-            previous = previous_by_scene.get(scene_id)
-            if previous is not None and not bool(shot.get("is_scene_boundary", False)):
-                shot["continuity_start_state"] = deepcopy(previous.get("continuity_end_state") or {})
-                shot["character_spatial_bboxes_start"] = deepcopy(previous.get("character_spatial_bboxes_end") or previous.get("character_spatial_bboxes") or {})
-                shot["character_spatial_regions_start"] = deepcopy(previous.get("character_spatial_regions_end") or previous.get("character_spatial_regions") or {})
-                shot["continuity_repair_applied"] = True
-            previous_by_scene[scene_id] = shot
-        return self.apply(plan, characters)
-
-    @staticmethod
-    def validate(plan: dict) -> None:
-        previous_by_scene: dict[str, dict[str, Any]] = {}
-        for shot in ContinuityLedger._ordered_shots(plan):
-            scene_id = str(shot.get("scene_id", "")).strip()
-            previous = previous_by_scene.get(scene_id)
-            if previous is not None and not bool(shot.get("is_scene_boundary", False)):
-                if previous.get("continuity_end_state") != shot.get("continuity_start_state"):
-                    raise RuntimeError(
-                        f"Continuity mismatch: {previous.get('shot_id')} -> {shot.get('shot_id')}"
-                    )
-            previous_by_scene[scene_id] = shot

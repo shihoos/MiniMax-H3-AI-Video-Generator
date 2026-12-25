@@ -65,7 +65,7 @@ class H3ContextIRCompiler:
         return re.sub(r"\s+", " ", str(value or "").strip())
 
     @classmethod
-    def _list_text(cls, value: Any, limit: int = 8) -> str:
+    def _list_text(cls, value: Any) -> str:
         values: list[str] = []
         if isinstance(value, dict):
             iterable = value.values()
@@ -77,8 +77,6 @@ class H3ContextIRCompiler:
             text = cls._clean(item)
             if text and text not in values:
                 values.append(text)
-            if len(values) >= limit:
-                break
         return "; ".join(values)
 
     @classmethod
@@ -558,62 +556,38 @@ class H3ContextIRCompiler:
         shot: dict[str, Any],
         continuity: Any,
     ) -> list[tuple[str, str]]:
-        """Return typed, visibility-validated continuity entries for this shot.
-
-        Character-specific state_description requires a non-empty typed
-        character_ids list whose identities are all authorized visible IDs for
-        this shot. An empty/missing character_ids never authorizes character
-        prose. Environment/object continuity uses typed environment fields and
-        environment_state_description.
-        """
+        """Return the provider-authored continuity entries for this shot, unfiltered."""
         if not isinstance(continuity, dict):
             return []
-        visible_keys = cls._visible_identity_keys(plan, shot)
-        entries: list[tuple[str, Any]] = []
+        entries: list[tuple[str, str]] = []
         for key, label in (
             ("location", "location"),
             ("lighting", "lighting"),
             ("environment", "environment"),
             ("camera_side", "camera side"),
+            ("environment_state_description", "environment state"),
+            ("state_description", "state"),
         ):
             value = cls._clean(continuity.get(key))
             if value:
                 entries.append((label, value))
-        environment_state = cls._clean(continuity.get("environment_state_description"))
-        if environment_state:
-            entries.append(("environment state", environment_state))
-        state_description = cls._clean(continuity.get("state_description"))
-        if state_description:
-            state_refs = continuity.get("character_ids")
-            if isinstance(state_refs, list) and len(state_refs) > 0 and visible_keys:
-                state_keys: set[str] = set()
-                for ref in state_refs:
-                    state_keys |= cls._character_identity_keys(plan, ref)
-                if state_keys and state_keys.issubset(visible_keys):
-                    entries.append(("state", state_description))
         return entries
 
     @classmethod
     def _typed_continuity_notes(cls, plan: dict[str, Any], shot: dict[str, Any]) -> str:
-        notes = cls._clean(shot.get("continuity_notes"))
-        if not notes:
-            return ""
-        visible_keys = cls._visible_identity_keys(plan, shot)
-        char_ids = shot.get("continuity_character_ids")
-        env_refs = shot.get("continuity_environment_refs")
-        if isinstance(char_ids, list) and char_ids:
-            char_keys: set[str] = set()
-            for ref in char_ids:
-                char_keys |= cls._character_identity_keys(plan, ref)
-            if visible_keys and char_keys and char_keys.issubset(visible_keys):
-                return notes
-            return ""
-        if isinstance(char_ids, list) and not char_ids:
-            if isinstance(env_refs, list) and any(cls._clean(v) for v in env_refs):
-                return notes
-            return ""
-        if isinstance(env_refs, list) and any(cls._clean(v) for v in env_refs):
-            return notes
+        return cls._clean(shot.get("continuity_notes"))
+
+    @classmethod
+    def _voice_text(cls, plan: dict[str, Any], speaker_id: Any, speaker_name: Any) -> str:
+        wanted = {cls._clean(speaker_id), cls._clean(speaker_name)} - {""}
+        for character in plan.get("characters", []) or []:
+            if not isinstance(character, dict):
+                continue
+            if wanted & {cls._clean(character.get("character_id")), cls._clean(character.get("name"))}:
+                profile = character.get("voice_profile")
+                if not isinstance(profile, dict):
+                    return ""
+                return "; ".join(text for item in profile.values() if (text := cls._clean(item))).rstrip(".")
         return ""
 
     @classmethod
@@ -670,6 +644,9 @@ class H3ContextIRCompiler:
             timing = f" at {start:.2f} seconds" if end <= start else f" from {start:.2f} to {end:.2f} seconds"
             speaker_phrase = f"{speaker_name} ({speaker_id})" if speaker_name else f"({speaker_id})"
             continuation = " Continue this dialogue into the next shot." if bool(event.get("continues_to_next_shot", False)) else ""
+            voice = cls._voice_text(plan, event.get("speaker_id"), speaker_name)
+            if voice:
+                continuation = f" Voice: {voice}." + continuation
             visible_keys = cls._visible_identity_keys(plan, shot)
             speaker_keys = set()
             for ref in (event.get("speaker_id"), speaker_name):
@@ -733,12 +710,17 @@ class H3ContextIRCompiler:
         if camera:
             paragraphs.append(f"Camera and composition: {camera}.")
 
+        transition = cls._clean(scene.get("transition_from_previous"))
+        if transition and shot.get("is_scene_boundary"):
+            paragraphs.append(f"Scene transition: {transition}.")
+
         environment = ", ".join(
             x for x in (
                 cls._clean(shot.get("location")),
+                cls._clean(shot.get("background_description")),
                 cls._clean(scene.get("atmosphere")),
-                cls._list_text(scene.get("environment_details", []), 8),
-                cls._list_text(scene.get("key_props", []), 8),
+                cls._list_text(scene.get("environment_details", [])),
+                cls._list_text(scene.get("key_props", [])),
             ) if x
         )
         if environment:
@@ -760,11 +742,17 @@ class H3ContextIRCompiler:
                 f"{label.replace(' ', '_')}={value}"
                 for label, value in cls._continuity_entries(plan, shot, continuity)
             ]
-            props = cls._list_text(continuity.get("props", []), 8)
+            props = cls._list_text(continuity.get("props", []))
             if props:
                 continuity_items.append(f"props={props}")
             if continuity_items:
                 paragraphs.append("Continuity state: " + "; ".join(continuity_items) + ".")
+
+        ending = shot.get("continuity_end_state")
+        if isinstance(ending, dict):
+            ending_text = cls._clean(ending.get("state_description"))
+            if ending_text:
+                paragraphs.append(f"The shot ends with: {ending_text.rstrip('.')}.")
 
         if refs:
             effect_lines = []
@@ -819,25 +807,6 @@ class H3ContextIRCompiler:
                 f"{r['label']} as {r['role']} ({r['relationship']})" for r in music_refs
             ) + "."
         return "No non-diegetic music unless required by the production plan."
-
-    @classmethod
-    def _validate_visible_subject_contract(cls, shot: dict[str, Any]) -> None:
-        visible_ids = [cls._clean(v) for v in (shot.get("character_ids", []) or []) if cls._clean(v)]
-        if "action_character_ids" in shot:
-            action_ids = [cls._clean(v) for v in (shot.get("action_character_ids", []) or []) if cls._clean(v)]
-            if not set(action_ids).issubset(set(visible_ids)):
-                raise ValueError(
-                    f"Context-IR shot action_character_ids {action_ids!r} must be a subset "
-                    f"of visible character_ids {visible_ids!r}."
-                )
-        elif "character_ids" in shot and not visible_ids and (
-            cls._clean(shot.get("action"))
-            or cls._clean(shot.get("visual_prompt"))
-            or cls._clean(shot.get("detailed_description"))
-        ):
-            raise ValueError(
-                "Context-IR cannot compile an unbound empty-character shot without an explicit action_character_ids contract."
-            )
 
     @classmethod
     def _canonical_input_prompt(cls, plan: dict[str, Any], shot: dict[str, Any], refs: list[dict[str, Any]]) -> str:
@@ -919,7 +888,7 @@ class H3ContextIRCompiler:
                 f"{label.replace(' ', '_')}={value}"
                 for label, value in cls._continuity_entries(plan, shot, continuity)
             ]
-            props=cls._list_text(continuity.get("props",[]),8)
+            props=cls._list_text(continuity.get("props",[]))
             if props: ci.append(f"props={props}")
             if ci: lines.append("Continuity to preserve: " + "; ".join(ci) + ".")
         if refs:
@@ -1034,7 +1003,6 @@ class H3ContextIRCompiler:
         return target
 
     def compile(self, plan: dict[str, Any], shot: dict[str, Any]) -> dict[str, Any]:
-        self._validate_visible_subject_contract(shot)
         refs=self._canonical_references(shot)
         subject_definitions=self._subject_definitions(plan,shot,refs)
         summary=self._summary(plan,shot,refs)
