@@ -34,41 +34,54 @@ class GroqAPIError(RuntimeError):
         )
 
 
-# Waiting for Groq's per-minute quota to refill is not a story retry: the same request is simply sent again.
+# A 429 retry waits for Groq's quota window to reset and resends the exact
+# same request. Token budgets are supplied by planner.config from
+# configs/runtime_versions.yaml; this transport must never reduce them.
 _MAX_QUOTA_ATTEMPTS = 6
 _MAX_QUOTA_WAIT_SECONDS = 120.0
 
 
-def _request_exceeds_minute_limit(body: str) -> tuple[int, int] | None:
-    """Return (limit, requested) only when this single request cannot fit in an empty minute."""
-    message = str(body or "")
-    if not re.search(r"(?:input |output )?tokens per minute|\bTPM\b|\bITPM\b|\bOTPM\b", message, re.IGNORECASE):
+def _parse_quota_wait(value: Any) -> float | None:
+    """Parse Groq durations such as ``7.66s`` or ``2m59.56s``."""
+    raw = str(value or "").strip().lower()
+    if not raw:
         return None
-    match = re.search(
-        r"Limit\s*([\d,]+).*?Requested\s*([\d,]+)",
-        message,
-        re.IGNORECASE | re.DOTALL,
-    )
-    if not match:
+    try:
+        seconds = float(raw)
+    except ValueError:
+        seconds = -1.0
+    if seconds >= 0:
+        return seconds
+
+    parts = list(re.finditer(r"(\d+(?:\.\d+)?)\s*(ms|s|m|h)", raw))
+    if not parts or "".join(match.group(0).replace(" ", "") for match in parts) != raw.replace(" ", ""):
         return None
-    limit = int(match.group(1).replace(",", ""))
-    requested = int(match.group(2).replace(",", ""))
-    return (limit, requested) if requested > limit else None
+    scales = {"ms": 0.001, "s": 1.0, "m": 60.0, "h": 3600.0}
+    return sum(float(match.group(1)) * scales[match.group(2)] for match in parts)
 
 
-def _rate_limit_wait(headers: Any) -> float:
-    """Read Groq's retry-after first, then its token-window reset header."""
-    values = {str(key).lower(): str(value).strip() for key, value in (headers or {}).items()}
+def _quota_wait_seconds(headers: Any) -> float:
+    """Use Retry-After, then Groq's token-window reset header."""
+    normalized = {
+        str(key).strip().lower(): value
+        for key, value in (headers or {}).items()
+    }
     for name in ("retry-after", "x-ratelimit-reset-tokens"):
-        raw = values.get(name, "")
-        if not raw:
-            continue
-        match = re.match(r"^([0-9]+(?:\.[0-9]+)?)\s*(ms|s|m)?", raw, re.IGNORECASE)
-        if match:
-            amount = float(match.group(1))
-            unit = (match.group(2) or "s").lower()
-            return amount / 1000.0 if unit == "ms" else amount * 60.0 if unit == "m" else amount
+        parsed = _parse_quota_wait(normalized.get(name))
+        if parsed is not None:
+            return parsed
     return 30.0
+
+
+def _is_daily_quota_error(body: str) -> bool:
+    """Identify daily quota exhaustion so it is not retried as a per-minute 429."""
+    message = str(body or "").lower()
+    return (
+        "daily quota" in message
+        or "daily limit" in message
+        or "per day" in message
+        or bool(re.search(r"\b(?:rpd|tpd)\b", message))
+    )
 
 
 class GroqProvider:
@@ -77,10 +90,6 @@ class GroqProvider:
     # Requested together, the batches would only queue behind the same per-minute quota and use up retries.
     supports_parallel_batches = False
     scenes_per_shot_batch = 2
-    # Groq's completion allowance is shared with the prompt under TPM limits.
-    # Keep the 12-scene overview below the account's usual per-minute ceiling.
-    # Qwen continues to use its larger runtime-configured budget.
-    overview_max_completion_tokens = 4200
 
     def __init__(self, api_key: str | None = None) -> None:
         self.api_key = (
@@ -105,15 +114,20 @@ class GroqProvider:
         return bool(self.api_key and self.model and self.base_url)
 
     def _post(self, messages: list[dict[str, str]], *, response_format: dict[str, Any] | None = None,
-              max_completion_tokens: int = 4096, temperature: float = 0.7,
+              max_completion_tokens: int | None = None, temperature: float = 0.7,
               top_p: float | None = None, seed: int | None = None) -> str:
         if not self.available:
             raise RuntimeError(self.configuration_warning or "Groq is not configured.")
+        effective_completion_tokens = (
+            GROQ_CONVERSION_MAX_COMPLETION_TOKENS
+            if max_completion_tokens is None
+            else int(max_completion_tokens)
+        )
         payload: dict[str, Any] = {
             "model": self.model,
             "messages": messages,
             "temperature": float(temperature),
-            "max_completion_tokens": int(max_completion_tokens),
+            "max_completion_tokens": int(effective_completion_tokens),
         }
         if top_p is not None:
             payload["top_p"] = float(top_p)
@@ -147,29 +161,23 @@ class GroqProvider:
                 break
 
             error_text = str(getattr(response, "text", "") or "")
-            lower_error = error_text.lower()
-            if any(marker in lower_error for marker in ("requests per day", "tokens per day", "daily limit", "rpd", "tpd")):
+            if _is_daily_quota_error(error_text):
                 raise RuntimeError(
                     "Groq's daily quota for this model is exhausted. Wait for the daily reset or use Local Qwen."
                 )
 
-            oversized = _request_exceeds_minute_limit(error_text)
-            if oversized is not None:
-                limit, requested = oversized
-                raise RuntimeError(
-                    f"This Groq request needs {requested:,} tokens, exceeding the per-minute limit of "
-                    f"{limit:,} even when the quota is empty. The application kept the requested completion "
-                    "budget unchanged to avoid truncating production JSON. Reduce the prompt/request size, "
-                    "use Local Qwen, or use a Groq plan with a higher token limit."
-                )
-
-            wait = _rate_limit_wait(getattr(response, "headers", None))
+            wait = _quota_wait_seconds(getattr(response, "headers", None))
             if attempt == _MAX_QUOTA_ATTEMPTS or wait > _MAX_QUOTA_WAIT_SECONDS:
                 raise RuntimeError(
                     f"Groq per-minute rate limit remains active (retry in about {wait:.0f}s). "
-                    "The original request budget was preserved; use Local Qwen if the quota does not reset."
+                    "The original request and runtime-configured completion budget were preserved; "
+                    "wait for the quota window to reset and try again."
                 )
-            print(f"[GROQ] per-minute limit reached; waiting {wait:.0f}s for quota (completion budget unchanged)", flush=True)
+            print(
+                f"[GROQ] per-minute limit reached; waiting {wait:.2f}s for quota "
+                "(request and completion budget unchanged)",
+                flush=True,
+            )
             time.sleep(wait + 1.0)
 
         if response.status_code == 429:
@@ -262,13 +270,7 @@ class GroqProvider:
             schema_text = "\nReturn only a JSON object matching this schema:\n" + json.dumps(
                 response_schema, ensure_ascii=False, separators=(",", ":")
             )
-        # Native JSON Schema mode already sends the schema through response_format.
-        # Repeating the whole schema in the system prompt needlessly consumes TPM.
         messages = [
-            {"role": "system", "content": str(system_prompt)},
-            {"role": "user", "content": str(user_prompt)},
-        ]
-        fallback_messages = [
             {"role": "system", "content": str(system_prompt) + schema_text},
             {"role": "user", "content": str(user_prompt)},
         ]
@@ -341,7 +343,7 @@ class GroqProvider:
                 raise
             response_format = {"type": "json_object"}
             content = self._post(
-                fallback_messages,
+                messages,
                 response_format=response_format,
                 max_completion_tokens=completion_budget,
                 temperature=effective_temperature,
