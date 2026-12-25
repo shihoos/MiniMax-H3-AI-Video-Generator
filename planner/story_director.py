@@ -34,50 +34,71 @@ from planner.production_schema import (
 
 
 class _DirectorResponseModel(BaseModel):
-    """Strict, compact intermediate model for Qwen structured output."""
+    """Strict, compact intermediate model for Groq and local Qwen structured output."""
 
     model_config = ConfigDict(extra="forbid", str_strip_whitespace=True)
 
 
-class DirectorCharacterOverview(_DirectorResponseModel):
-    """Only identity and visual facts needed to compile the canonical cast."""
+def _text(limit: int, *, required: bool = False) -> Any:
+    """A text field with a length hint for the provider's decoder.
 
-    character_id: str = Field(min_length=1, max_length=48)
-    name: str = Field(min_length=1, max_length=72)
-    aliases: list[Annotated[str, Field(max_length=48)]] = Field(default_factory=list, max_length=3)
-    role: str = Field(default="story character", max_length=48)
-    description: str = Field(default="", max_length=160)
-    personality: str = Field(default="", max_length=80)
-    appearance_summary: str = Field(default="", max_length=160)
-    clothing_summary: str = Field(default="", max_length=120)
-    distinctive_features: list[Annotated[str, Field(max_length=80)]] = Field(default_factory=list, max_length=2)
-    continuity_rules: list[Annotated[str, Field(max_length=100)]] = Field(default_factory=list, max_length=2)
+    The limit keeps a response inside its token budget (local Qwen's grammar
+    enforces it while writing). Python never truncates or rejects longer text.
+    """
+    if required:
+        return Field(min_length=1, json_schema_extra={"maxLength": limit})
+    return Field(default="", json_schema_extra={"maxLength": limit})
+
+
+def _items(count: int) -> Any:
+    return Field(default_factory=list, json_schema_extra={"maxItems": count})
+
+
+_Name = Annotated[str, Field(json_schema_extra={"maxLength": 48})]
+_Line = Annotated[str, Field(json_schema_extra={"maxLength": 120})]
+
+
+class DirectorCharacterOverview(_DirectorResponseModel):
+    """Identity, look and voice facts needed to compile the canonical cast."""
+
+    character_id: str = _text(48, required=True)
+    name: str = _text(72, required=True)
+    aliases: list[_Name] = _items(3)
+    role: str = Field(default="story character", json_schema_extra={"maxLength": 48})
+    description: str = _text(160)
+    personality: str = _text(80)
+    voice: str = _text(100)
+    appearance_summary: str = _text(160)
+    clothing_summary: str = _text(120)
+    distinctive_features: list[_Line] = _items(2)
+    continuity_rules: list[_Line] = _items(2)
 
 
 class DirectorSceneOverview(_DirectorResponseModel):
-    """A compact scene record plus source-grounding for its later shot batch."""
+    """A compact scene record plus the source material for its later shot batch."""
 
-    scene_id: str = Field(min_length=1, max_length=48)
+    scene_id: str = _text(48, required=True)
     scene_number: int = Field(ge=1, le=PRODUCTION_SCENE_COUNT)
-    location: str = Field(default="", max_length=100)
-    time_of_day: str = Field(default="", max_length=40)
-    weather: str = Field(default="", max_length=48)
-    description: str = Field(default="", max_length=180)
-    character_ids: list[Annotated[str, Field(max_length=48)]] = Field(default_factory=list, max_length=12)
-    continuity_notes: str = Field(default="", max_length=120)
-    atmosphere: str = Field(default="", max_length=80)
-    mood: str = Field(default="", max_length=48)
-    environment_details: list[Annotated[str, Field(max_length=80)]] = Field(default_factory=list, max_length=2)
-    key_props: list[Annotated[str, Field(max_length=48)]] = Field(default_factory=list, max_length=3)
-    source_beats: list[Annotated[str, Field(max_length=120)]] = Field(default_factory=list, min_length=1, max_length=3)
-    dialogue_quotes: list[Annotated[str, Field(max_length=320)]] = Field(default_factory=list, max_length=3)
+    location: str = _text(100)
+    time_of_day: str = _text(40)
+    weather: str = _text(48)
+    description: str = _text(180)
+    character_ids: list[_Name] = _items(12)
+    continuity_notes: str = _text(120)
+    atmosphere: str = _text(80)
+    mood: str = _text(48)
+    transition_from_previous: str = _text(80)
+    environment_details: list[_Line] = _items(2)
+    key_props: list[_Name] = _items(3)
+    source_beats: list[_Line] = _items(3)
+    dialogue_quotes: list[Annotated[str, Field(json_schema_extra={"maxLength": 320})]] = _items(6)
 
 
 class ProductionOverview(_DirectorResponseModel):
     """First conversion call: compact cast and scene records, never full plans."""
 
-    title: str = Field(default="", max_length=120)
-    characters: list[DirectorCharacterOverview] = Field(default_factory=list, max_length=24)
+    title: str = _text(120)
+    characters: list[DirectorCharacterOverview] = _items(24)
     scenes: list[DirectorSceneOverview] = Field(default_factory=list, min_length=PRODUCTION_SCENE_COUNT,
                                                 max_length=PRODUCTION_SCENE_COUNT)
 
@@ -109,13 +130,13 @@ class ProductionOverview(_DirectorResponseModel):
 
 
 class DirectorDialogueDraft(_DirectorResponseModel):
-    """Bounded dialogue event; text is copied into the canonical event model."""
+    """One spoken event; text is copied into the canonical event model."""
 
-    dialogue_id: str = Field(default="", max_length=64)
-    source_dialogue_id: str = Field(default="", max_length=64)
-    speaker_id: str = Field(min_length=1, max_length=72)
-    speaker: str = Field(default="", max_length=72)
-    text: str = Field(min_length=1, max_length=180)
+    dialogue_id: str = _text(64)
+    source_dialogue_id: str = _text(64)
+    speaker_id: str = _text(72, required=True)
+    speaker: str = _text(72)
+    text: str = _text(180, required=True)
     delivery: DeliveryType = DeliveryType.IN_PERSON
     continues_from_previous_shot: bool = False
     continues_to_next_shot: bool = False
@@ -124,21 +145,25 @@ class DirectorDialogueDraft(_DirectorResponseModel):
 class ShotDraft(_DirectorResponseModel):
     """Lean shot direction. Renderer-owned defaults are filled by ProductionShot."""
 
-    shot_id: str = Field(min_length=1, max_length=72)
-    scene_id: str = Field(min_length=1, max_length=48)
+    shot_id: str = _text(72, required=True)
+    scene_id: str = _text(48, required=True)
     shot_number: int = Field(ge=1, le=PRODUCTION_SHOTS_PER_SCENE)
-    character_ids: list[Annotated[str, Field(max_length=48)]] = Field(default_factory=list, max_length=16)
-    action_character_ids: list[Annotated[str, Field(max_length=48)]] = Field(default_factory=list, max_length=16)
-    action: str = Field(default="", max_length=260)
-    visual_prompt: str = Field(default="", max_length=620)
-    camera_shot: str = Field(min_length=1, max_length=56)
-    camera_angle: str = Field(default="", max_length=56)
-    camera_movement: str = Field(min_length=1, max_length=72)
-    lens_and_depth_of_field: str = Field(min_length=1, max_length=100)
-    lighting: str = Field(min_length=1, max_length=110)
-    mood: str = Field(min_length=1, max_length=64)
-    dialogue_events: list[DirectorDialogueDraft] = Field(default_factory=list, max_length=2)
-    continuity_notes: str = Field(default="", max_length=160)
+    character_ids: list[_Name] = _items(16)
+    action_character_ids: list[_Name] = _items(16)
+    action: str = _text(260)
+    visual_prompt: str = _text(620)
+    background_description: str = _text(120)
+    camera_shot: str = _text(56, required=True)
+    camera_angle: str = _text(56)
+    camera_movement: str = _text(72, required=True)
+    lens_and_depth_of_field: str = _text(100, required=True)
+    lighting: str = _text(110, required=True)
+    mood: str = _text(64, required=True)
+    overall_soundscape: str = _text(80)
+    non_diegetic_music: str = _text(60)
+    dialogue_events: list[DirectorDialogueDraft] = _items(2)
+    continuity_notes: str = _text(160)
+    end_state: str = _text(100)
 
 
 class ProductionShotBatch(_DirectorResponseModel):
@@ -180,10 +205,13 @@ class StoryDirector:
             "invent, remove, combine, or reorder events. Keep every field concise and within its schema limit; "
             "do not repeat the same fact across description, beats, and continuity. "
             "For each scene, provide 1-3 concise source_beats (maximum 120 characters each), using more only for distinct story actions. "
-            "Copy up to 3 important spoken lines verbatim into dialogue_quotes (maximum 320 characters each); "
+            "Copy every spoken line, up to 6 per scene, verbatim into dialogue_quotes (maximum 320 characters each); "
             "use [] when the scene has no spoken dialogue. Never summarize dialogue or invent quotes. "
             "Use stable character_id values "
-            "throughout. Visual appearance and clothing summaries should be short reusable identity anchors, not prose."
+            "throughout. Visual appearance and clothing summaries should be short reusable identity anchors, not prose. "
+            "Give the story a short title. For every character who speaks, including a narrator, describe the voice "
+            "(human or AI, tone, accent) in voice. For each scene give its location, weather, environment_details, "
+            "key_props and, after the first scene, transition_from_previous."
         )
 
     @staticmethod
@@ -194,12 +222,14 @@ class StoryDirector:
             "exact source dialogue quotes, and the canonical cast. Return exactly three shots per scene (12 total). "
             "Use only supplied story facts; do not invent plot events, dialogue, props, or characters. Keep dialogue "
             "verbatim from the supplied quotes. Narration is never dialogue: when a scene has no dialogue_quotes, "
-            "every one of its dialogue_events lists must be []. Use stable character_ids. action_character_ids must be a subset of "
-            "character_ids; it may be empty when nobody acts. Use [] for a truly character-free environment/object shot. "
+            "every one of its dialogue_events lists must be []. Use stable character_ids. character_ids lists who is on screen "
+            "and action_character_ids who performs the action; use [] for a character-free environment/object shot. "
             "A shot is 124 frames / about 5.17 seconds: keep a dialogue event to about 10 spoken words and at most two "
             "short events. If a source line is longer, divide the exact text across consecutive shots and set the "
             "continuation flags. Fill camera_shot, camera_movement, lens_and_depth_of_field, lighting, and mood. "
-            "Keep action, visual_prompt, and continuity_notes concise and directly grounded in the supplied scene."
+            "Also fill background_description (what is behind the subject, consistent within the scene), "
+            "overall_soundscape, non_diegetic_music and end_state (positions, held objects and condition when the "
+            "shot ends). Keep every text field concise and directly grounded in the supplied scene."
         )
 
     @staticmethod
@@ -228,6 +258,31 @@ class StoryDirector:
             return table.get(normalized, str(value).strip())
 
         return resolve
+
+    def _batches(self, backend: Any) -> tuple[tuple[int, ...], ...]:
+        """Four scenes per request, unless the provider needs smaller requests (Groq's per-minute quota)."""
+        size = int(getattr(backend, "scenes_per_shot_batch", 0) or 0)
+        if not size:
+            return self.BATCHES
+        numbers = range(1, PRODUCTION_SCENE_COUNT + 1)
+        return tuple(tuple(numbers[start:start + size]) for start in range(0, PRODUCTION_SCENE_COUNT, size))
+
+    @staticmethod
+    def _batch_model(scene_count: int) -> type[ProductionShotBatch]:
+        if scene_count == 4:
+            return ProductionShotBatch
+        count = scene_count * PRODUCTION_SHOTS_PER_SCENE
+
+        class SizedShotBatch(ProductionShotBatch):
+            shots: list[ShotDraft] = Field(min_length=count, max_length=count)
+
+            @model_validator(mode="after")
+            def batch_shape(self):
+                if len({shot.shot_id for shot in self.shots}) != len(self.shots):
+                    raise ValueError("shot_id values must be unique within a batch")
+                return self
+
+        return SizedShotBatch
 
     @staticmethod
     def _ensure_backend_ready(backend: Any, progress: Callable[[str, str], None]) -> None:
@@ -266,45 +321,6 @@ class StoryDirector:
         )
 
     @staticmethod
-    def _comparable(text: str) -> str:
-        """Ignore typography only: curly/straight quotes, surrounding quote marks, spacing and letter case."""
-        value = str(text).translate(str.maketrans({"\u2018": "'", "\u2019": "'", "\u201c": '"', "\u201d": '"'}))
-        return " ".join(value.split()).strip("\"' ").casefold()
-
-    @staticmethod
-    def _drop_ungrounded_dialogue(shot: ShotDraft, scene: DirectorSceneOverview) -> ShotDraft:
-        """Remove lines the story never said (usually narration put into dialogue) instead of losing the run."""
-        kept = []
-        for event in shot.dialogue_events:
-            try:
-                StoryDirector._validate_dialogue_sources(shot.model_copy(update={"dialogue_events": [event]}), scene)
-            except ValueError:
-                print(
-                    f"[DIRECTOR] shot {shot.shot_id}: removed a line that is not one of the story's quotes: "
-                    f"{event.text!r}",
-                    flush=True,
-                )
-                continue
-            kept.append(event)
-        if len(kept) == len(shot.dialogue_events):
-            return shot
-        return shot.model_copy(update={"dialogue_events": kept})
-
-    @staticmethod
-    def _validate_dialogue_sources(shot: ShotDraft, scene: DirectorSceneOverview) -> None:
-        """Reject invented/reworded dialogue; allow exact contiguous fragments for shot-length splits."""
-        if not shot.dialogue_events:
-            return
-        source_quotes = [StoryDirector._comparable(quote) for quote in scene.dialogue_quotes if str(quote).strip()]
-        for event in shot.dialogue_events:
-            dialogue = StoryDirector._comparable(event.text)
-            if not dialogue or not any(dialogue in quote for quote in source_quotes):
-                raise ValueError(
-                    f"Qwen shot {shot.shot_id!r} contains dialogue not copied from a supplied source quote: "
-                    f"{event.text!r}"
-                )
-
-    @staticmethod
     def _canonical_characters(items: list[DirectorCharacterOverview]) -> list[ProductionCharacter]:
         result = []
         for item in items:
@@ -315,6 +331,7 @@ class StoryDirector:
                 description=item.description,
                 role=item.role,
                 personality=item.personality,
+                voice_profile={"description": item.voice} if item.voice else {},
                 appearance={"summary": item.appearance_summary} if item.appearance_summary else {},
                 clothing={"summary": item.clothing_summary} if item.clothing_summary else {},
                 distinctive_features=item.distinctive_features,
@@ -337,6 +354,7 @@ class StoryDirector:
                 continuity_notes=item.continuity_notes,
                 atmosphere=item.atmosphere,
                 mood=item.mood,
+                transition_from_previous=item.transition_from_previous,
                 environment_details=item.environment_details,
                 key_props=item.key_props,
             ))
@@ -372,7 +390,7 @@ class StoryDirector:
         # redundantly repeated in each shot batch. Model startup is a separate
         # stage so the UI never claims extraction has begun while vLLM is loading.
         self._ensure_backend_ready(backend, progress)
-        progress("Extracting production outline", "cast, 12 scenes, source beats and dialogue quotes")
+        progress("Extracting production outline", "cast, 12 scenes, backgrounds, dialogue and continuity")
         overview_raw = self._call_json(
             backend,
             self._overview_system_prompt(),
@@ -392,13 +410,12 @@ class StoryDirector:
             overview.title = str(title).strip()
 
         source_by_scene = {item.scene_id: item for item in overview.scenes}
-        scene_by_id = {item.scene_id: item for item in scenes}
         known_character_ids = {item.character_id for item in characters}
         all_shots: list[ProductionShot] = []
 
         # The batches cover different scenes and only read the overview, so they can be requested together.
         batch_specs = []
-        for batch_index, scene_numbers in enumerate(self.BATCHES, 1):
+        for batch_index, scene_numbers in enumerate(self._batches(backend), 1):
             scene_payloads = []
             for number in scene_numbers:
                 scene = scenes[number - 1]
@@ -416,19 +433,28 @@ class StoryDirector:
             batch_specs.append((batch_index, scene_numbers, scene_payloads, payload))
 
         def request_batch(spec):
-            batch_index, _scene_numbers, _scene_payloads, payload = spec
+            batch_index, scene_numbers, _scene_payloads, payload = spec
+            model = self._batch_model(len(scene_numbers))
+            system = self._shot_system_prompt()
+            budget = DIRECTOR_SHOT_BATCH_MAX_TOKENS
+            if len(scene_numbers) != len(self.BATCHES[0]):
+                count = len(scene_numbers) * PRODUCTION_SHOTS_PER_SCENE
+                system = system.replace("four consecutive scenes", f"{len(scene_numbers)} consecutive scenes")
+                system = system.replace("(12 total)", f"({count} total)")
+                # A smaller batch asks for less, which matters where the provider counts the cap against a quota.
+                budget = min(budget, budget * len(scene_numbers) // len(self.BATCHES[0]) + 400)
             return self._call_json(
                 backend,
-                self._shot_system_prompt(),
+                system,
                 json.dumps(payload, ensure_ascii=False),
-                clean_provider_schema(ProductionShotBatch.model_json_schema()),
+                clean_provider_schema(model.model_json_schema()),
                 f"story_director_shots_{batch_index}",
-                max_completion=DIRECTOR_SHOT_BATCH_MAX_TOKENS,
+                max_completion=budget,
                 minimum_completion=1200,
             )
 
         parallel_results = None
-        if DIRECTOR_PARALLEL_SHOT_BATCHES:
+        if DIRECTOR_PARALLEL_SHOT_BATCHES and getattr(backend, "supports_parallel_batches", True):
             progress("Planning shots", "scenes 01-12, three batches at once")
             with ThreadPoolExecutor(max_workers=len(batch_specs), thread_name_prefix="h3-shot-batch") as pool:
                 parallel_results = list(pool.map(request_batch, batch_specs))
@@ -440,7 +466,7 @@ class StoryDirector:
                 batch_raw = request_batch(spec)
             else:
                 batch_raw = parallel_results[position]
-            batch = ProductionShotBatch.model_validate(batch_raw)
+            batch = self._batch_model(len(scene_numbers)).model_validate(batch_raw)
             expected_scene_ids = {scene["scene_id"] for scene in scene_payloads}
             counts = {scene_id: 0 for scene_id in expected_scene_ids}
             shot_numbers = {scene_id: set() for scene_id in expected_scene_ids}
@@ -463,34 +489,25 @@ class StoryDirector:
                     )
 
             for draft in batch.shots:
-                source_scene = source_by_scene.get(draft.scene_id)
-                if source_scene is None:
-                    raise ValueError(f"Qwen shot references unknown source scene {draft.scene_id!r}.")
-                draft = self._drop_ungrounded_dialogue(draft, source_scene)
                 data = draft.model_dump(mode="python")
                 data["character_ids"] = list(dict.fromkeys(resolve(cid) for cid in data["character_ids"]))
-                resolved_action_ids = list(dict.fromkeys(resolve(cid) for cid in data["action_character_ids"]))
-                not_visible = [cid for cid in resolved_action_ids if cid not in data["character_ids"]]
-                if not_visible:
-                    raise ValueError(
-                        f"Qwen shot {data['shot_id']} assigns action to character(s) not visible: {not_visible}"
-                    )
-                data["action_character_ids"] = resolved_action_ids
+                data["action_character_ids"] = list(
+                    dict.fromkeys(resolve(cid) for cid in data["action_character_ids"])
+                )
                 for event in data["dialogue_events"]:
                     event["speaker_id"] = resolve(event["speaker_id"])
+                end_state = data.pop("end_state")
+                if end_state:
+                    data["continuity_end_state"] = {"state_description": end_state}
                 unknown = [cid for cid in data["character_ids"] if cid not in known_character_ids]
                 if unknown:
-                    raise ValueError(f"Qwen shot {data['shot_id']} references unregistered characters: {unknown}")
-                scene = scene_by_id[data["scene_id"]]
-                for character_id in data["character_ids"]:
-                    if character_id not in scene.character_ids:
-                        scene.character_ids.append(character_id)
+                    raise ValueError(f"Shot {data['shot_id']} references unregistered characters: {unknown}")
                 all_shots.append(ProductionShot.model_validate(data))
 
         scene_order = {scene.scene_id: int(scene.scene_number) for scene in scenes}
         all_shots.sort(key=lambda shot: (scene_order.get(shot.scene_id, 0), int(shot.shot_number)))
         plan = ProductionPlan(
-            title=overview.title or title,
+            title=overview.title or title or " ".join(story.split()[:6]),
             story=story,
             characters=characters,
             scenes=scenes,

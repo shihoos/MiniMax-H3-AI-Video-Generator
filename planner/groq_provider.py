@@ -49,6 +49,10 @@ def _tokens_over_limit(body: str) -> int:
 class GroqProvider:
     """OpenAI-compatible Groq client; no separate planning architecture."""
 
+    # Requested together, the batches would only queue behind the same per-minute quota and use up retries.
+    supports_parallel_batches = False
+    scenes_per_shot_batch = 2
+
     def __init__(self, api_key: str | None = None) -> None:
         self.api_key = (
             str(api_key).strip()
@@ -187,10 +191,12 @@ class GroqProvider:
             max_completion_tokens=int(GROQ_STORY_MAX_TOKENS),
             temperature=float(GROQ_STORY_TEMPERATURE),
         ).strip()
-        if len(re.findall(r"\S+", text)) < int(min_words):
-            raise RuntimeError(
-                f"Groq story is below the {int(min_words)}-word minimum; no story repair loop is used."
-            )
+        if not text:
+            raise RuntimeError("Groq returned an empty story.")
+        words = len(re.findall(r"\S+", text))
+        if words < int(min_words):
+            # The film's length is set by its 36 shots, so a shorter story is still usable.
+            print(f"[GROQ] story has {words} words, under the {int(min_words)}-word target; keeping it", flush=True)
         return text
 
     def _chat_json(

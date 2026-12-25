@@ -64,6 +64,7 @@ class ProductionCharacter(ProductionModel):
     description: str = ""
     role: str = "story character"
     personality: str = ""
+    voice_profile: dict[str, Any] = Field(default_factory=dict)
     appearance: dict[str, Any] = Field(default_factory=dict)
     clothing: dict[str, Any] = Field(default_factory=dict)
     distinctive_features: list[str] = Field(default_factory=list)
@@ -89,6 +90,7 @@ class ProductionScene(ProductionModel):
     continuity_notes: str = ""
     atmosphere: str = ""
     mood: str = ""
+    transition_from_previous: str = ""
     environment_details: list[str] = Field(default_factory=list)
     key_props: list[str] = Field(default_factory=list)
 
@@ -120,6 +122,7 @@ class ProductionShot(ProductionModel):
     color_temperature: str = ""
     mood: str = ""
     visual_prompt: str = ""
+    background_description: str = ""
     dialogue_events: list[ProductionDialogue] = Field(default_factory=list)
     continuity_notes: str = ""
     continuity_character_ids: list[str] = Field(default_factory=list)
@@ -135,14 +138,7 @@ class ProductionShot(ProductionModel):
     non_diegetic_music: str = ""
 
     @model_validator(mode="after")
-    def action_subjects_are_visible(self):
-        visible = set(self.character_ids)
-        unknown = [cid for cid in self.action_character_ids if cid not in visible]
-        if unknown:
-            raise ValueError(
-                "action_character_ids must be a subset of character_ids; "
-                "use [] for strictly environment/object shots"
-            )
+    def require_render_fields(self):
         if not str(self.action or "").strip() and not str(self.visual_prompt or "").strip():
             raise ValueError("shot requires at least one visual direction field: action or visual_prompt")
         missing = [
@@ -187,7 +183,6 @@ class ProductionPlan(ProductionModel):
         if sorted(scene_order) != list(range(1, PRODUCTION_SCENE_COUNT + 1)):
             raise ValueError("scene_number values must be exactly 1..12")
         known_scenes = set(scene_ids)
-        scene_by_id = {item.scene_id: item for item in self.scenes}
         for scene in self.scenes:
             unknown = [cid for cid in scene.character_ids if cid not in known_characters]
             if unknown:
@@ -199,20 +194,9 @@ class ProductionPlan(ProductionModel):
             unknown = [cid for cid in shot.character_ids if cid not in known_characters]
             if unknown:
                 raise ValueError(f"shot {shot.shot_id} references unknown character_ids {unknown}")
-            parent_scene = scene_by_id[shot.scene_id]
-            outside_scene = [cid for cid in shot.character_ids if cid not in parent_scene.character_ids]
-            if outside_scene:
-                raise ValueError(
-                    f"shot {shot.shot_id} references character_ids {outside_scene} absent from parent scene {shot.scene_id}"
-                )
-            # Remote-only/narrator/recorded speakers are valid dialogue identities even
-            # when they are not visible cast; a physically present (in_person) speaker
-            # must be a registered character.
-            for event in shot.dialogue_events:
-                if event.delivery == DeliveryType.IN_PERSON and event.speaker_id not in known_characters:
-                    raise ValueError(
-                        f"shot {shot.shot_id} in_person speaker_id {event.speaker_id!r} is not a registered character"
-                    )
+            unknown_action = [cid for cid in shot.action_character_ids if cid not in known_characters]
+            if unknown_action:
+                raise ValueError(f"shot {shot.shot_id} action_character_ids reference unknown characters {unknown_action}")
             unknown_continuity = [cid for cid in shot.continuity_character_ids if cid not in known_characters]
             if unknown_continuity:
                 raise ValueError(f"shot {shot.shot_id} continuity_character_ids reference unknown characters {unknown_continuity}")

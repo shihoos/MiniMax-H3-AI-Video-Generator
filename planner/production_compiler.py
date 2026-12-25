@@ -52,10 +52,7 @@ class ProductionCompiler:
                 character_names.get(cid, cid) for cid in shot.get("character_ids", []) or []
             ]
             shot["character_ids"] = list(shot.get("character_ids", []) or [])
-            shot["action_character_ids"] = [
-                cid for cid in (shot.get("action_character_ids", []) or [])
-                if cid in set(shot["character_ids"])
-            ]
+            shot["action_character_ids"] = list(shot.get("action_character_ids", []) or [])
             shot["duration_seconds"] = float(shot.get("duration_seconds") or default_duration)
             shot["location"] = str(shot.get("location") or scene.get("location", "") or "")
             if not str(shot.get("time_of_day", "") or "").strip():
