@@ -78,8 +78,23 @@ def check_user_uploads() -> None:
     assert character["reference_paths"] == [] and character["reference_mode"] == "story_generated"
 
 
+def check_music_per_act() -> None:
+    from pipeline.reference_manager import music_for_shot
+
+    plan = {
+        "scenes": [{"scene_id": f"scene_{n:03d}", "scene_number": n} for n in range(1, 13)],
+        "user_references": {"music": {"tracks": {"all": "a.wav", "act2": "b.wav"}}},
+    }
+    heard = [music_for_shot(plan, {"scene_id": f"scene_{n:03d}"}) for n in (1, 4, 5, 8, 9, 12)]
+    assert heard == ["a.wav", "a.wav", "b.wav", "b.wav", "a.wav", "a.wav"], heard
+    plan["user_references"] = {"music": {"path": "old.wav"}}
+    assert music_for_shot(plan, {"scene_id": "scene_007"}) == "old.wav"
+    assert music_for_shot({}, {"scene_id": "scene_001"}) == ""
+
+
 def main() -> None:
     check_user_uploads()
+    check_music_per_act()
 
     with tempfile.TemporaryDirectory(
         prefix="h3_reference_test_"
