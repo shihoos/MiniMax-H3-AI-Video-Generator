@@ -531,7 +531,7 @@ class Shot:
 
         soundscape = (
             self.overall_soundscape.strip()
-            or "Natural scene ambience."
+            or "N/A"
         )
 
         music = (
