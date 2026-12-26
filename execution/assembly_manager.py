@@ -1,6 +1,9 @@
 from __future__ import annotations
 
+import json
+import math
 import os
+import statistics
 import tempfile
 from pathlib import Path
 from typing import Iterable
@@ -322,34 +325,135 @@ class AssemblyManager:
                 concat_file.unlink(missing_ok=True)
             temp_output.unlink(missing_ok=True)
 
-    def mix_music(self, video: Path, music: Path, volume: float = 0.35) -> Path:
-        """Lay one continuous soundtrack over the finished film, ducked under its own audio."""
-        video, music = self._validate_inputs([video, music])
-        seconds = float(self._probe(video).get("format", {}).get("duration") or 0.0)
-        if seconds <= 0.0:
-            raise RuntimeError(f"Cannot read the duration of {video}")
-        level = min(1.0, max(0.0, float(volume)))
-        fade = min(3.0, seconds / 4)
-        graph = (
-            f"[1:a]aresample=48000,volume={level:.3f},afade=t=in:d=1,"
-            f"afade=t=out:st={seconds - fade:.3f}:d={fade:.3f}[music];"
-            "[0:a]aresample=48000,asplit=2[voice][key];"
-            "[music][key]sidechaincompress=threshold=0.05:ratio=6:attack=20:release=400[ducked];"
-            "[voice][ducked]amix=inputs=2:duration=first:normalize=0,alimiter=limit=0.95:level=disabled[out]"
+    # Delivery loudness, and how far one shot may be turned up or down to match the rest.
+    TARGET_LUFS = -16.0
+    TARGET_PEAK_DB = -1.5
+    MAX_SHOT_GAIN_DB = 6.0
+
+    def _loudness(self, media: Path) -> dict | None:
+        """EBU R128 measurement of a file's audio; None when it is silent or unmeasurable."""
+        result = self._run_ffmpeg_command(
+            ["ffmpeg", "-hide_banner", "-nostats", "-i", str(media), "-map", "0:a:0",
+             "-af", f"loudnorm=I={self.TARGET_LUFS}:TP={self.TARGET_PEAK_DB}:LRA=11:print_format=json",
+             "-f", "null", "-"],
         )
-        temp_output = self.output_dir / f".{video.stem}.music.{os.getpid()}.tmp.mp4"
-        command = [
-            "ffmpeg", "-hide_banner", "-loglevel", "error", "-y",
-            "-i", str(video), "-stream_loop", "-1", "-i", str(music),
-            "-filter_complex", graph, "-map", "0:v:0", "-map", "[out]",
-            "-c:v", "copy", "-c:a", H3_ASSEMBLY_AUDIO_CODEC, "-b:a", H3_ASSEMBLY_AUDIO_BITRATE,
-            "-t", f"{seconds:.3f}", "-movflags", "+faststart", str(temp_output),
-        ]
+        block = result.stderr[result.stderr.rfind("{"):result.stderr.rfind("}") + 1]
         try:
-            result = self._run_ffmpeg_command(command, timeout=1800.0)
-            if result.returncode != 0 or not temp_output.is_file() or temp_output.stat().st_size <= 0:
-                raise RuntimeError("FFmpeg music mix failed:\n" + result.stderr[-3000:])
+            values = {key: float(value) for key, value in json.loads(block).items() if key != "normalization_type"}
+        except (ValueError, TypeError):
+            return None
+        needed = ("input_i", "input_tp", "input_lra", "input_thresh", "target_offset")
+        if result.returncode != 0 or not all(math.isfinite(values.get(key, math.nan)) for key in needed):
+            return None
+        return values if values["input_i"] > -50.0 else None
+
+    def shot_gains(self, shots: list[Path]) -> list[float]:
+        """Gain in dB that brings each audible shot towards the film's median loudness."""
+        measured = [self._loudness(Path(shot)) for shot in shots]
+        levels = [item["input_i"] for item in measured if item]
+        if not levels:
+            return [0.0] * len(shots)
+        middle = statistics.median(levels)
+        limit = self.MAX_SHOT_GAIN_DB
+        return [max(-limit, min(limit, middle - item["input_i"])) if item else 0.0 for item in measured]
+
+    def finish_audio(
+        self,
+        video: Path,
+        shots: list[Path],
+        tracks: list[str] | None = None,
+        volume: float = 0.35,
+    ) -> Path:
+        """Level the shots, lay the uploaded music over them and normalise the whole film.
+
+        ``tracks`` names the music file (or "") under each shot; a track runs
+        continuously across neighbouring shots that share it. The picture is copied.
+        """
+        video = self._validate_inputs([video])[0]
+        probe = self._probe(video)
+        if not self._has_audio(probe):
+            print("[ASSEMBLY] the film has no audio stream; audio finishing skipped", flush=True)
+            return video
+        from pipeline.dialogue_duration import FFProbeMediaDurationProvider
+        duration = FFProbeMediaDurationProvider().duration_seconds
+        seconds = float(duration(video, stream_selector="v:0"))
+        lengths = [float(duration(Path(shot), stream_selector="v:0")) for shot in shots]
+        tracks = list(tracks or [""] * len(shots))
+        if len(tracks) != len(shots):
+            raise ValueError("One music entry is required per shot.")
+
+        starts = [sum(lengths[:index]) for index in range(len(lengths))]
+        chain = ["aresample=48000"]
+        for start, length, gain in zip(starts, lengths, self.shot_gains(shots)):
+            if abs(gain) >= 0.5:
+                chain.append(
+                    f"volume=volume={gain:.2f}dB:enable='gte(t,{start:.3f})*lt(t,{start + length:.3f})'"
+                )
+        graph = [f"[0:a:0]{','.join(chain)}[film]"]
+
+        spans: list[list] = []
+        for start, length, track in zip(starts, lengths, tracks):
+            if spans and spans[-1][0] == track:
+                spans[-1][2] = start + length
+            else:
+                spans.append([track, start, start + length])
+        spans = [span for span in spans if span[0]]
+
+        inputs: list[str] = ["-i", str(video)]
+        level = min(1.0, max(0.0, float(volume)))
+        for number, (track, start, end) in enumerate(spans, start=1):
+            music = self._validate_inputs([Path(track)])[0]
+            inputs += ["-stream_loop", "-1", "-i", str(music)]
+            length = end - start
+            fade = min(2.0, length / 4)
+            graph.append(
+                f"[{number}:a:0]aresample=48000,atrim=0:{length:.3f},asetpts=PTS-STARTPTS,volume={level:.3f},"
+                f"afade=t=in:d={min(1.0, fade):.3f},afade=t=out:st={length - fade:.3f}:d={fade:.3f},"
+                f"adelay={int(round(start * 1000))}:all=1[m{number}]"
+            )
+        if spans:
+            labels = "".join(f"[m{number}]" for number in range(1, len(spans) + 1))
+            graph.append(f"{labels}amix=inputs={len(spans)}:duration=longest:normalize=0,apad[music]")
+            graph.append("[film]asplit=2[voice][key]")
+            graph.append("[music][key]sidechaincompress=threshold=0.05:ratio=6:attack=20:release=400[ducked]")
+            graph.append("[voice][ducked]amix=inputs=2:duration=first:normalize=0,"
+                         "alimiter=limit=0.95:level=disabled[out]")
+        else:
+            graph.append("[film]anull[out]")
+
+        mixed = self.output_dir / f".{video.stem}.mix.{os.getpid()}.tmp.wav"
+        temp_output = self.output_dir / f".{video.stem}.audio.{os.getpid()}.tmp.mp4"
+        try:
+            self._checked_ffmpeg(
+                ["ffmpeg", "-hide_banner", "-loglevel", "error", "-y", *inputs,
+                 "-filter_complex", ";".join(graph), "-map", "[out]", "-ar", "48000",
+                 "-t", f"{seconds:.3f}", str(mixed)],
+                mixed,
+            )
+            measured = self._loudness(mixed)
+            normalise = []
+            if measured:
+                normalise.append(
+                    f"loudnorm=I={self.TARGET_LUFS}:TP={self.TARGET_PEAK_DB}:LRA=11:linear=true:"
+                    f"measured_I={measured['input_i']}:measured_TP={measured['input_tp']}:"
+                    f"measured_LRA={measured['input_lra']}:measured_thresh={measured['input_thresh']}:"
+                    f"offset={measured['target_offset']}"
+                )
+            normalise += ["aresample=48000", "apad"]
+            self._checked_ffmpeg(
+                ["ffmpeg", "-hide_banner", "-loglevel", "error", "-y", "-i", str(video), "-i", str(mixed),
+                 "-map", "0:v:0", "-map", "1:a:0", "-af", ",".join(normalise),
+                 "-c:v", "copy", "-c:a", H3_ASSEMBLY_AUDIO_CODEC, "-b:a", H3_ASSEMBLY_AUDIO_BITRATE,
+                 "-t", f"{seconds:.3f}", "-movflags", "+faststart", str(temp_output)],
+                temp_output,
+            )
             os.replace(temp_output, video)
             return video
         finally:
+            mixed.unlink(missing_ok=True)
             temp_output.unlink(missing_ok=True)
+
+    def _checked_ffmpeg(self, command: list[str], output: Path) -> None:
+        result = self._run_ffmpeg_command(command, timeout=1800.0)
+        if result.returncode != 0 or not output.is_file() or output.stat().st_size <= 0:
+            raise RuntimeError("FFmpeg audio finishing failed:\n" + result.stderr[-3000:])

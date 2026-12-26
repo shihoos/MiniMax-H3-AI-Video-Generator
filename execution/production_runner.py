@@ -20,6 +20,7 @@ from execution.execution_policy import ExecutionPolicy
 from execution.retake_executor import RetakeExecutor
 from pipeline.storyboard_reference_builder import StoryboardReferenceBuilder
 from pipeline.dialogue_duration import FFProbeMediaDurationProvider
+from pipeline.reference_manager import music_for_shot
 from pipeline.seed_lineage import ensure_shot_uid, semantic_content_digest, stable_seed
 from pipeline.visual_state_observer import VisualStateObserver
 from pipeline.visual_feedback import VisualFeedbackEngine
@@ -2138,14 +2139,14 @@ class ProductionRunner:
                 )
             )
 
+            print("[ASSEMBLY] levelling shot audio and normalising the film", flush=True)
             soundtrack = (production_plan.get("user_references") or {}).get("music") or {}
-            if soundtrack.get("path"):
-                print("[ASSEMBLY] mixing the uploaded soundtrack", flush=True)
-                final_video = assembler.mix_music(
-                    final_video,
-                    soundtrack["path"],
-                    soundtrack.get("volume", 0.35),
-                )
+            final_video = assembler.finish_audio(
+                final_video,
+                videos,
+                [music_for_shot(production_plan, shot) for shot in self._sort_shots(shots)],
+                soundtrack.get("volume", 0.35),
+            )
 
             final_video = Path(
                 final_video
