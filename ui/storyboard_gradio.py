@@ -537,6 +537,9 @@ class ProductionController:
                 f"\n\n**Semantic review:** {semantic_status}"
                 f" ({len(semantic_findings)} finding(s))"
             )
+            for finding in semantic_findings[:8]:
+                if isinstance(finding, dict):
+                    semantic_text += f"\n\n- {html.escape(str(finding.get('message') or finding.get('code')))}"
         summary = (
             "### STORYBOARD READY\n\n"
             f"#### {html.escape(' '.join(str(plan.get('title', '') or 'Untitled story').split()))}\n\n"
