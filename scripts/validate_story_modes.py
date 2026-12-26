@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import re
 import sys
 from pathlib import Path
 
@@ -482,6 +483,42 @@ def test_end_to_end_order_delivery_and_required_fields():
             _assert("." not in str(d), f"delivery leaked enum repr: {d!r}")
 
 
+def test_truncated_director_replies_are_retried_smaller():
+    from unittest import mock
+    from planner.story_director import StoryDirector
+
+    class Truncated(RuntimeError):
+        code = "OUTPUT_TRUNCATED"
+
+    calls: list[str] = []
+
+    def reply(self, backend, system, user, schema, name, **kwargs):
+        calls.append(name)
+        if name in ("story_director_overview", "story_director_shots_2"):
+            raise Truncated(name)
+        body = json.loads(user)
+        if "overview" in name:
+            ids = re.findall(r"\[(P\d+)\]", body["story"])
+            return {"title": "t", "characters": [{"character_id": "c1", "name": "Mara"}], "scenes": [
+                {"scene_id": f"s{i + 1}", "scene_number": i + 1, "character_ids": ["c1"],
+                 "source_paragraphs": ids[i * len(ids) // 6:(i + 1) * len(ids) // 6]} for i in range(6)
+            ]}
+        return {"shots": [
+            {"shot_id": f"{scene['scene_id']}_{n}", "scene_id": scene["scene_id"], "shot_number": n,
+             "character_ids": ["c1"], "action": "a", "visual_prompt": "v"}
+            for scene in body["scenes"] for n in (1, 2, 3)
+        ]}
+
+    story = "\n\n".join(f"Mara opens door number {i}." for i in range(1, 25))
+    with mock.patch.object(StoryDirector, "_call_json", reply), \
+            mock.patch.object(StoryDirector, "_write_raw_responses", lambda *a: None):
+        plan = StoryDirector(backend=object()).convert_story(story)
+    _assert(len(plan.shots) == 36, "the split requests must still produce 36 shots")
+    for name in ("story_director_overview_1", "story_director_overview_2",
+                 "story_director_shots_2a", "story_director_shots_2b"):
+        _assert(name in calls, f"missing smaller request {name}")
+
+
 def test_authored_shot_fields_survive_to_the_reviewed_plan():
     data = _fixture()
     shot = data["shots"][0]
@@ -901,6 +938,7 @@ def main():
              test_schema_rejects_inconsistent_character_membership_and_empty_direction,
              test_end_to_end_order_delivery_and_required_fields,
              test_authored_shot_fields_survive_to_the_reviewed_plan,
+             test_truncated_director_replies_are_retried_smaller,
              test_schema_rejects_missing_creative_fields_only,
              test_qwen_resolves_names_and_unions_scene_cast_and_unloads,
              test_examples_match_the_canonical_schema,
