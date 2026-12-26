@@ -160,8 +160,9 @@ def test_retake_result_json_safe_and_reference_budget() -> None:
 
             def validate_video_audio_sync(self, path, tolerance_seconds=0.45):
                 return {
-                    "video_duration_seconds": 4.0,
-                    "audio_duration_seconds": 4.0,
+                    # H3 never renders fewer than 124 frames at 24 FPS.
+                    "video_duration_seconds": 124 / 24,
+                    "audio_duration_seconds": 124 / 24,
                     "audio_stream_present": True,
                     "within_tolerance": True,
                 }
@@ -1290,6 +1291,51 @@ def test_sageattention_inline_source_build_and_reuse() -> None:
     print("PASS: SageAttention inline source build, checksum-verified toolchain and warm reuse")
 
 
+def test_blank_fields_prop_ids_and_state_changes():
+    from pipeline.production_orchestrator import ProductionOrchestrator
+    from planner.production_schema import PropRegistry, parse_production_json
+    from scripts.validate_story_modes import _fixture
+
+    plan = _fixture()
+    shot = plan["shots"][0]
+    for key in ("camera_shot", "mood", "non_diegetic_music"):
+        shot[key] = ""
+    del shot["continuity_start_state"]
+    parsed = parse_production_json(json.dumps(plan))
+    check(parsed.shots[0].mood == "" and parsed.shots[0].continuity_start_state == {},
+          "optional creative fields may be blank and must stay blank")
+    for key in ("action", "visual_prompt"):
+        broken = json.loads(json.dumps(plan))
+        broken["shots"][0][key] = " "
+        try:
+            parse_production_json(json.dumps(broken))
+        except ValueError:
+            continue
+        raise AssertionError(f"blank {key} must be rejected")
+
+    registry = PropRegistry([
+        {"prop_id": "p1", "name": "chipped blue mug", "aliases": ["coffee cup"]},
+        {"prop_id": "p2", "name": "brass key", "aliases": []},
+        {"prop_id": "p3", "name": "car key", "aliases": []},
+    ])
+    check(registry.state_entry("the coffee cup:in_hand") == "chipped blue mug:in_hand", "alias resolves")
+    check(registry.name("mug") == "chipped blue mug" and registry.name("p2") == "brass key", "head noun and id resolve")
+    check(registry.name("key") == "key", "an ambiguous head noun must not be guessed")
+
+    review = plan
+    review["props"] = [{"prop_id": "p1", "name": "lamp", "aliases": ["lantern"]}]
+    first, second = review["shots"][0], review["shots"][1]
+    first["source_paragraphs"] = second["source_paragraphs"] = ["P1"]
+    first["continuity_props_start"], first["continuity_props_end"] = ["lantern:lit"], ["lamp:broken"]
+    second["state_changes"] = [{"entity": "char_001", "state": "injured", "source_paragraph": "P9"}]
+    result = ProductionOrchestrator._semantic_review(review)
+    codes = {item["code"]: item["severity"] for item in result["findings"]}
+    for code in ("blank_creative_field", "unexplained_state_change", "state_change_unsupported"):
+        check(codes.get(code) == "warning", f"{code} must be a non-blocking warning")
+    check("prop_continuity_conflict" not in codes, "two wordings of one prop are one prop")
+    print("PASS: blank creative fields, stable prop ids and state changes")
+
+
 def main() -> None:
     test_qwen_telemetry_instance_binding_and_startup_stage()
     test_bootstrap_sage_path()
@@ -1320,6 +1366,7 @@ def main() -> None:
     test_production_topology_single_source()
     test_small_bootstrap_preflight_fixes()
     test_sageattention_inline_source_build_and_reuse()
+    test_blank_fields_prop_ids_and_state_changes()
     print("\nRegression validation PASSED.")
 
 

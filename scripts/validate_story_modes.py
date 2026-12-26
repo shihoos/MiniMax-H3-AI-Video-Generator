@@ -482,10 +482,22 @@ def test_end_to_end_order_delivery_and_required_fields():
             _assert("." not in str(d), f"delivery leaked enum repr: {d!r}")
 
 
+def test_authored_shot_fields_survive_to_the_reviewed_plan():
+    data = _fixture()
+    shot = data["shots"][0]
+    shot["source_paragraphs"] = []
+    shot["continuity_props_start"] = ["lamp:lit"]
+    shot["state_changes"] = [{"entity": "char_001", "state": "tired", "source_paragraph": ""}]
+    plan = _finalize(data)
+    kept = next(item for item in plan["shots"] if item["shot_id"] == shot["shot_id"])
+    for key in ("shot_number", "continuity_props_start", "state_changes"):
+        _assert(kept.get(key) == shot[key], f"the finalized plan must keep {key}")
+
+
 def test_schema_rejects_missing_creative_fields_only():
     data = _fixture()
-    data["shots"][3]["lens_and_depth_of_field"] = ""
-    _expect_fail(data, "missing H3 creative field must be rejected")
+    data["shots"][3]["visual_prompt"] = ""
+    _expect_fail(data, "a shot without a visual_prompt must be rejected")
     data = _fixture()
     data["shots"][0]["dialogue_events"] = [{"speaker_id": "ghost", "text": "Hi.", "delivery": "in_person"}]
     ProductionPlan.model_validate(data)  # who may speak is the provider's decision, not a gate
@@ -888,6 +900,7 @@ def main():
              test_imported_json_is_normalized_and_environment_shots_stay_empty,
              test_schema_rejects_inconsistent_character_membership_and_empty_direction,
              test_end_to_end_order_delivery_and_required_fields,
+             test_authored_shot_fields_survive_to_the_reviewed_plan,
              test_schema_rejects_missing_creative_fields_only,
              test_qwen_resolves_names_and_unions_scene_cast_and_unloads,
              test_examples_match_the_canonical_schema,

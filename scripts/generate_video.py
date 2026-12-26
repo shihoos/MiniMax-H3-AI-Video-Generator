@@ -446,7 +446,7 @@ def main():
             from planner.groq_provider import GroqProvider
             provider = GroqProvider()
             story = provider.generate_story(args.instruction or args.story or "")
-            production = provider.convert_story(story)
+            production = provider.convert_story(story, brief=args.instruction or "")
         else:
             if not args.story:
                 raise RuntimeError("--story is required for mode=local_qwen.")
