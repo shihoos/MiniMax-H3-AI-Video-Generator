@@ -310,6 +310,11 @@ class ProductionShotBatch(_DirectorResponseModel):
         return self
 
 
+def _is_truncated(exc: BaseException) -> bool:
+    """A reply cut off at the output limit; a smaller request can still succeed."""
+    return getattr(exc, "code", "") == "OUTPUT_TRUNCATED"
+
+
 class StoryDirector:
     """Convert an existing story using local Qwen through the existing vLLM runtime."""
 
@@ -559,7 +564,12 @@ class StoryDirector:
                 overview = ProductionOverview.model_validate(raw)
                 self._check_mapping(backend, overview.scenes, [pid for pid, _text in paragraphs])
                 return raw, overview
-            return self._ask(backend, single)
+            try:
+                return self._ask(backend, single)
+            except Exception as exc:
+                if not _is_truncated(exc) or len(paragraphs) < 2:
+                    raise
+                print("[DIRECTOR] outline hit the output limit; asking for it in two halves", flush=True)
 
         total = sum(len(text) for _pid, text in paragraphs)
         cut, running = 1, 0
@@ -929,7 +939,28 @@ class StoryDirector:
                     raise ValueError(f"Shot batch {batch_index} must return shots 1,2,3 of each requested scene.")
                 return raw
 
-            return self._ask(backend, one)
+            try:
+                return self._ask(backend, one)
+            except Exception as exc:
+                if not _is_truncated(exc) or len(scene_numbers) < 2:
+                    raise
+                print(
+                    f"[DIRECTOR] shot batch {batch_index} hit the output limit; asking for it in two halves",
+                    flush=True,
+                )
+            middle = len(scene_numbers) // 2
+            shots: list[Any] = []
+            for suffix, part in (("a", slice(None, middle)), ("b", slice(middle, None))):
+                smaller = {**payload, "scenes": _scene_payloads[part]}
+                if suffix == "b":
+                    previous = _scene_payloads[middle - 1]
+                    smaller["previous_scene"] = {
+                        key: previous.get(key) for key in ("description", "continuity_notes", "source_beats")
+                    }
+                shots += request_batch(
+                    (f"{batch_index}{suffix}", scene_numbers[part], _scene_payloads[part], smaller)
+                )["shots"]
+            return {"shots": shots}
 
         parallel_results = None
         if DIRECTOR_PARALLEL_SHOT_BATCHES and getattr(backend, "supports_parallel_batches", True):
