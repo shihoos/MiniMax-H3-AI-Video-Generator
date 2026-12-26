@@ -9,6 +9,7 @@ import threading
 import time
 import traceback
 import uuid
+from copy import deepcopy
 from datetime import datetime
 from pathlib import Path
 
@@ -35,10 +36,18 @@ from pipeline.retake_manager import RetakeManager
 from pipeline.reference_manager import (
     ALL_LOCATIONS,
     MAX_IMAGES_PER_CHARACTER,
+    MUSIC_PARTS,
     USER_REFS_DIRNAME,
     VOICE_MAX_SECONDS,
     apply_user_references,
+    audio_warnings,
+    load_library,
     location_key,
+    music_tracks,
+    photo_warnings,
+    remember_reference,
+    reuse_references,
+    set_library_enabled,
     store_user_audio,
     store_user_image,
 )
@@ -880,6 +889,8 @@ class ProductionController:
                 plan
             )
 
+            self._reuse_saved_references(plan, plan_path)
+
             (
                 summary,
                 character_text,
@@ -1153,6 +1164,172 @@ class ProductionController:
             self._lock.release()
 
 
+    TEST_SHOT_LIMIT = 3
+
+    def _persist_reference_plan(self, plan: dict, plan_path: Path) -> None:
+        """Save a plan whose references changed and keep its checkpoint in step."""
+        ProductionPlanStore.atomic_save_unlocked(plan_path, plan)
+        production_id = str(plan.get("production_id", "")).strip()
+        store = ProductionCheckpoint(ROOT)
+        try:
+            state = store.load(production_id)
+        except FileNotFoundError:
+            return
+        if isinstance(state.get("production_plan"), dict):
+            state["production_plan"] = plan
+            state["plan_sha256"] = store.plan_digest(plan)
+            state["status"] = "ready"
+            state["stage"] = "references_updated"
+            state["error"] = ""
+            store.save(production_id, state)
+
+    def _reuse_saved_references(self, plan: dict, plan_path: Path) -> None:
+        """Give a new storyboard the uploads remembered under the same names."""
+        try:
+            production_id = Path(str(plan.get("production_id", ""))).name
+            folder = ProductionCheckpoint(ROOT).root.parent / production_id / USER_REFS_DIRNAME
+            with self._plan_store.lock(plan_path):
+                candidate = deepcopy(plan)
+                attached = reuse_references(ROOT, candidate, folder)
+                if not attached:
+                    return
+                candidate["user_references"]["reused"] = attached
+                self._persist_reference_plan(candidate, plan_path)
+            plan.clear()
+            plan.update(candidate)
+        except Exception:
+            # A remembered upload must never cost the user a finished storyboard.
+            traceback.print_exc()
+
+    def set_reuse_uploads(self, enabled: bool) -> str:
+        set_library_enabled(ROOT, enabled)
+        return (
+            "### SAVED\nNew storyboards will get your uploads back."
+            if enabled else "### SAVED\nNew storyboards will start without uploads."
+        )
+
+    def reference_gallery(self, plan_path_value: str) -> list:
+        """Small copies of the attached pictures, so the right file can be checked by eye."""
+        from PIL import Image
+
+        try:
+            plan = self._load_plan(plan_path_value)[0]
+        except Exception:
+            return []
+        spec = plan.get("user_references") or {}
+        names = {str(c.get("character_id", "")): str(c.get("name", "")) for c in plan.get("characters", []) or []}
+        pictures = [
+            (path, names.get(cid, cid))
+            for cid, entry in (spec.get("characters") or {}).items() for path in entry.get("images") or []
+        ]
+        pictures += [
+            (entry["image"], "All locations" if key == ALL_LOCATIONS else key)
+            for key, entry in (spec.get("locations") or {}).items()
+        ]
+        gallery = []
+        for path, caption in pictures:
+            if not Path(path).is_file():
+                continue
+            with Image.open(path) as image:
+                thumbnail = image.convert("RGB")
+            thumbnail.thumbnail((320, 320))
+            gallery.append((thumbnail, caption))
+        return gallery
+
+    def queue_test_render(self, plan_path_value: str, shot_ids) -> str:
+        """Queue a short clip of a few shots as its own production; the storyboard is not touched."""
+        if not self._lock.acquire(blocking=False):
+            return "### BUSY\nAnother production operation is running; nothing was queued."
+        try:
+            plan, plan_path = self._load_plan(plan_path_value)
+            wanted = [str(value) for value in (shot_ids or [])]
+            if not 1 <= len(wanted) <= self.TEST_SHOT_LIMIT:
+                return f"### ERROR\nChoose 1 to {self.TEST_SHOT_LIMIT} shots."
+            if str(plan.get("job_status", "") or "").lower() in {"queued", "running"}:
+                return "### BUSY\nThe full render is already queued or running."
+            latest = self._latest_test_plan(plan_path)
+            if latest and str(latest[0].get("job_status", "") or "").lower() in {"queued", "running"}:
+                return "### BUSY\nA test render is already queued or running."
+
+            everything = sorted(plan.get("shots", []) or [], key=lambda item: int(item.get("order", 0) or 0))
+            unknown = set(wanted) - {str(item.get("shot_id", "")) for item in everything}
+            if unknown:
+                return f"### ERROR\nUnknown shot: {', '.join(sorted(unknown))}"
+
+            stamp = f"{time.time_ns() // 1_000_000:013d}"
+            production_id = f"{str(plan.get('production_id', '')).strip()[:80]}-test-{stamp}"
+            test = deepcopy(plan)
+            for key in ("job_id", "job_status", "job_error", "job_result", "final_video"):
+                test.pop(key, None)
+            test["production_id"] = production_id
+            selected, previous = [], None
+            for item in everything:
+                shot_id = str(item.get("shot_id", ""))
+                if shot_id in wanted:
+                    shot = deepcopy(item)
+                    for key in ("retake_requested", "retake_start_seconds", "retake_end_seconds", "retake_reason"):
+                        shot.pop(key, None)
+                    # Without its real predecessor a shot cannot continue from a previous frame.
+                    if previous not in wanted:
+                        shot["continuity_mode"] = "independent"
+                    selected.append(shot)
+                previous = shot_id
+            test["shots"] = selected
+            ProductionTimeline(test).build()
+
+            folder = ProductionCheckpoint(ROOT).root.parent / production_id
+            folder.mkdir(parents=True, exist_ok=True)
+            manifest = Path(str(selected[0].get("reference_role_manifest", "") or ""))
+            if manifest.is_file():
+                # The runner rewrites the manifest, so the test works on its own copy.
+                copy = folder / manifest.name
+                copy.write_bytes(manifest.read_bytes())
+                for shot in selected:
+                    shot["reference_role_manifest"] = str(copy)
+                test["storyboard_reference_manifest"] = str(copy)
+
+            test["approval"] = {"status": "approved", "approved_at": datetime.now().isoformat()}
+            test_path = plan_path.with_name(f"test_render_{stamp}.json")
+            with self._plan_store.lock(test_path):
+                ProductionPlanStore.atomic_save_unlocked(test_path, test)
+                test["job_id"] = self._job_queue.submit(
+                    production_id, test_path,
+                    {"profile": test.get("profile", "turbo"), "upscale_enabled": bool(test.get("upscale_enabled", False))},
+                )
+                test["job_status"] = "queued"
+                ProductionPlanStore.atomic_save_unlocked(test_path, test)
+            return f"### TEST QUEUED\n{len(selected)} shot(s). Press Check test render to see the clip."
+        except Exception as exc:
+            return "### ERROR\n" + str(exc)
+        finally:
+            self._lock.release()
+
+    def _latest_test_plan(self, plan_path: Path) -> tuple[dict, Path] | None:
+        for path in sorted(plan_path.parent.glob("test_render_*.json"), reverse=True):
+            try:
+                return self._load_plan(str(path))[0], path
+            except Exception:
+                continue
+        return None
+
+    def test_render_status(self, plan_path_value: str) -> tuple[str, str | None]:
+        try:
+            _, plan_path = self._load_plan(plan_path_value)
+        except Exception as exc:
+            return "### ERROR\n" + str(exc), None
+        latest = self._latest_test_plan(plan_path)
+        if latest is None:
+            return "No test render yet for this storyboard.", None
+        self._job_queue.reconcile_plan_states(self._plan_store)
+        test = self._load_plan(str(latest[1]))[0]
+        status = str(test.get("job_status", "") or "unknown").lower()
+        shots = ", ".join(str(item.get("shot_id", "")) for item in test.get("shots", []) or [])
+        message = f"### TEST {status.upper()}\nShots: {shots}"
+        if status == "failed":
+            message += f"\n\n{test.get('job_error', '')}"
+        video = str(test.get("final_video", "") or "")
+        return message, video if status == "completed" and Path(video).is_file() else None
+
     def reference_panel(self, plan_path_value: str) -> tuple[list[tuple[str, str]], list[tuple[str, str]], str]:
         """Character choices, location choices and what is attached now."""
         try:
@@ -1183,11 +1360,19 @@ class ProductionController:
                 rows.append(f"| {name.replace('|', '/')} | uploaded background |")
         if not locations:
             rows.append("| Backgrounds | created from the story |")
-        music = spec.get("music") or {}
-        rows.append(
-            f"| Music | uploaded track at {round(float(music.get('volume', 0.35)) * 100)}% |"
-            if music else "| Music | created from the story |"
-        )
+        tracks = music_tracks(plan)
+        if tracks:
+            level = round(float((spec.get("music") or {}).get("volume", 0.35)) * 100)
+            for part, title in MUSIC_PARTS.items():
+                if part in tracks:
+                    rows.append(f"| Music, {title} | uploaded track at {level}% |")
+            if "all" not in tracks:
+                rows.append("| Music, other acts | created from the story |")
+        else:
+            rows.append("| Music | created from the story |")
+        if spec.get("reused"):
+            names = ", ".join(str(item) for item in spec["reused"]).replace("|", "/")
+            rows.append(f"\nRe-attached from your earlier uploads: {names}.")
         return (
             [(str(c.get("name", "")), str(c.get("character_id", ""))) for c in characters],
             [("All locations", ALL_LOCATIONS), *[(name, key) for key, name in places.items()]],
@@ -1205,6 +1390,7 @@ class ProductionController:
         music=None,
         volume: float = 0.35,
         remove: bool = False,
+        part: str = "all",
     ) -> str:
         """Attach or remove uploaded references on a storyboard that has not been rendered."""
         if not self._lock.acquire(blocking=False):
@@ -1225,6 +1411,8 @@ class ProductionController:
                 folder = ProductionCheckpoint(ROOT).root.parent / Path(production_id).name / USER_REFS_DIRNAME
                 spec = dict(plan.get("user_references") or {})
                 stamp = uuid.uuid4().hex[:8]
+                spec.pop("reused", None)
+                warnings: list[str] = []
 
                 if kind == "character":
                     known = {str(c.get("character_id", "")) for c in plan.get("characters", []) or []}
@@ -1245,8 +1433,13 @@ class ProductionController:
                                 store_user_image(source, folder / f"character_{stamp}_{n}.png")
                                 for n, source in enumerate(files, start=1)
                             ]
+                            warnings += [
+                                f"Photo {n} {note}."
+                                for n, path in enumerate(entry["images"], start=1) for note in photo_warnings(path)
+                            ]
                         if voice:
                             entry["voice"] = store_user_audio(voice, folder / f"voice_{stamp}.wav", VOICE_MAX_SECONDS)
+                            warnings += [f"The voice sample {note}." for note in audio_warnings(entry["voice"], voice=True)]
                         entry["keep_outfit"] = bool(keep_outfit)
                     if entry:
                         entries[target] = entry
@@ -1263,37 +1456,38 @@ class ProductionController:
                         if not images:
                             raise RuntimeError("Add a background picture.")
                         locations[target] = {"image": store_user_image(images, folder / f"background_{stamp}.png")}
+                        warnings += [f"The background {note}." for note in photo_warnings(locations[target]["image"])]
                     spec["locations"] = locations
                 elif kind == "music":
+                    if part not in MUSIC_PARTS:
+                        raise RuntimeError("Choose which part of the film the track is for.")
+                    tracks = music_tracks(plan)
                     if remove:
-                        spec.pop("music", None)
+                        tracks.pop(part, None)
+                    elif music:
+                        tracks[part] = store_user_audio(music, folder / f"music_{stamp}.wav")
+                        warnings += [f"The track {note}." for note in audio_warnings(tracks[part], voice=False)]
+                    elif not tracks:
+                        raise RuntimeError("Add a music file.")
+                    if tracks:
+                        level = (spec.get("music") or {}).get("volume", 0.35) if remove else volume
+                        spec["music"] = {"tracks": tracks, "volume": round(float(level), 2)}
                     else:
-                        current = (spec.get("music") or {}).get("path")
-                        if music:
-                            current = store_user_audio(music, folder / f"music_{stamp}.wav")
-                        if not current:
-                            raise RuntimeError("Add a music file.")
-                        spec["music"] = {"path": current, "volume": round(float(volume), 2)}
+                        spec.pop("music", None)
                 else:
                     raise RuntimeError(f"Unknown reference type: {kind}")
 
                 plan["user_references"] = {key: value for key, value in spec.items() if value}
                 apply_user_references(plan)
-                ProductionPlanStore.atomic_save_unlocked(plan_path, plan)
-
-                store = ProductionCheckpoint(ROOT)
+                self._persist_reference_plan(plan, plan_path)
                 try:
-                    state = store.load(production_id)
-                    if isinstance(state.get("production_plan"), dict):
-                        state["production_plan"] = plan
-                        state["plan_sha256"] = store.plan_digest(plan)
-                        state["status"] = "ready"
-                        state["stage"] = "references_updated"
-                        state["error"] = ""
-                        store.save(production_id, state)
-                except FileNotFoundError:
-                    pass
-                return "### REFERENCES SAVED\nThey will be used when you render."
+                    remember_reference(ROOT, plan, kind, target)
+                except Exception as exc:  # the upload itself is already saved
+                    warnings.append(f"It could not be remembered for later storyboards: {exc}")
+                message = "### REFERENCES SAVED\nThey will be used when you render."
+                if warnings:
+                    message += "\n\n**Check:** " + " ".join(warnings)
+                return message
         except Exception as exc:
             return "### ERROR\n" + str(exc)
         finally:
@@ -2558,6 +2752,7 @@ def build_app(
                         shots = gr.HTML()
                     with gr.Accordion("Your references (optional) · characters, backgrounds, music", open=True, elem_classes=["h3-accordion"]):
                         gr.Markdown("Upload only what you want to control. Everything else is created from the story.", elem_classes=["h3-muted-note"])
+                        ref_reuse = gr.Checkbox(label="Re-attach my uploads to new storyboards with the same character and place names", value=load_library(ROOT).get("enabled", True))
                         ref_table = gr.Markdown("Create or load a storyboard first, then attach references here.")
                         ref_status = gr.Markdown()
                         with gr.Row():
@@ -2579,11 +2774,21 @@ def build_app(
                                     ref_location_remove = gr.Button("Remove", variant="secondary", elem_classes=["h3-secondary"])
                             with gr.Column():
                                 gr.Markdown("MUSIC", elem_classes=["h3-card-heading"])
+                                ref_part = gr.Dropdown(label="Use this track for", choices=[(title, part) for part, title in MUSIC_PARTS.items()], value="all", interactive=True, elem_classes=["h3-field"])
                                 ref_music = gr.Audio(label="Background music / BGM", type="filepath", sources=["upload"])
                                 ref_volume = gr.Slider(label="Music volume", minimum=0.05, maximum=1.0, value=0.35, step=0.05)
                                 with gr.Row():
                                     ref_music_save = gr.Button("Save music", variant="primary", elem_classes=["h3-primary"])
                                     ref_music_remove = gr.Button("Remove", variant="secondary", elem_classes=["h3-secondary"])
+                        ref_gallery = gr.Gallery(label="Attached pictures", columns=6, height=220, object_fit="contain")
+                    with gr.Accordion("Test render · try up to 3 shots before the full film", open=True, elem_classes=["h3-accordion"]):
+                        gr.Markdown("Renders only the chosen shots, with your references and music. Your storyboard stays as it is.", elem_classes=["h3-muted-note"])
+                        test_shots = gr.Dropdown(label="Shots to test", choices=[], value=[], multiselect=True, max_choices=ProductionController.TEST_SHOT_LIMIT, interactive=True, elem_classes=["h3-field"])
+                        with gr.Row(elem_classes=["h3-actions"]):
+                            test_run = gr.Button("Render test clip", variant="primary", elem_classes=["h3-primary"])
+                            test_check = gr.Button("Check test render", variant="secondary", elem_classes=["h3-secondary"])
+                        test_status = gr.Markdown()
+                        test_video = gr.Video(label="Test clip", elem_classes=["h3-video"])
                     with gr.Accordion("Provider diagnostics", open=False, elem_classes=["h3-accordion"]):
                         provider_metrics_panel = gr.JSON(label="Run metrics and actionable findings")
 
@@ -2862,16 +3067,24 @@ def build_app(
 
             def _reference_panel_ui(plan_path_value):
                 characters_choices, location_choices, table = controller.reference_panel(plan_path_value)
+                try:
+                    shots_choices = shot_choices(controller._load_plan(plan_path_value)[0])
+                except Exception:
+                    shots_choices = []
                 return (
                     gr.update(choices=characters_choices, value=None),
                     gr.update(choices=location_choices, value=None),
                     table,
                     "",
+                    controller.reference_gallery(plan_path_value),
+                    gr.update(choices=shots_choices, value=shots_choices[:1]),
+                    "",
+                    None,
                 )
 
             def _save_reference_ui(plan_path_value, kind, remove=False, **values):
                 message = controller.save_references(plan_path_value, kind, remove=remove, **values)
-                return message, controller.reference_panel(plan_path_value)[2]
+                return message, controller.reference_panel(plan_path_value)[2], controller.reference_gallery(plan_path_value)
 
             def _save_character_ui(plan_path_value, target, images, voice, keep_outfit):
                 return _save_reference_ui(plan_path_value, "character", target=target or "", images=images, voice=voice, keep_outfit=keep_outfit)
@@ -2885,15 +3098,15 @@ def build_app(
             def _remove_location_ui(plan_path_value, target):
                 return _save_reference_ui(plan_path_value, "location", True, target=target or "")
 
-            def _save_music_ui(plan_path_value, music, volume):
-                return _save_reference_ui(plan_path_value, "music", music=music, volume=volume)
+            def _save_music_ui(plan_path_value, music, volume, part):
+                return _save_reference_ui(plan_path_value, "music", music=music, volume=volume, part=part)
 
-            def _remove_music_ui(plan_path_value):
-                return _save_reference_ui(plan_path_value, "music", True)
+            def _remove_music_ui(plan_path_value, part):
+                return _save_reference_ui(plan_path_value, "music", True, part=part)
 
             session_plan_path.change(
                 fn=_reference_panel_ui, inputs=[session_plan_path],
-                outputs=[ref_character, ref_location, ref_table, ref_status],
+                outputs=[ref_character, ref_location, ref_table, ref_status, ref_gallery, test_shots, test_status, test_video],
                 show_progress="hidden", api_visibility="private", queue=False,
             )
             for button, handler, inputs in (
@@ -2901,10 +3114,13 @@ def build_app(
                 (ref_character_remove, _remove_character_ui, [ref_character]),
                 (ref_location_save, _save_location_ui, [ref_location, ref_background]),
                 (ref_location_remove, _remove_location_ui, [ref_location]),
-                (ref_music_save, _save_music_ui, [ref_music, ref_volume]),
-                (ref_music_remove, _remove_music_ui, []),
+                (ref_music_save, _save_music_ui, [ref_music, ref_volume, ref_part]),
+                (ref_music_remove, _remove_music_ui, [ref_part]),
             ):
-                button.click(fn=handler, inputs=[session_plan_path, *inputs], outputs=[ref_status, ref_table], api_visibility="private")
+                button.click(fn=handler, inputs=[session_plan_path, *inputs], outputs=[ref_status, ref_table, ref_gallery], api_visibility="private")
+            ref_reuse.input(fn=controller.set_reuse_uploads, inputs=[ref_reuse], outputs=[ref_status], api_visibility="private")
+            test_run.click(fn=controller.queue_test_render, inputs=[session_plan_path, test_shots], outputs=[test_status], api_visibility="private")
+            test_check.click(fn=controller.test_render_status, inputs=[session_plan_path], outputs=[test_status, test_video], api_visibility="private")
             session_plan_path.change(
                 fn=_export_plan_ui, inputs=[session_plan_path], outputs=[export_plan],
                 show_progress="hidden", api_visibility="private", queue=False,
