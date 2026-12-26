@@ -781,7 +781,10 @@ class H3ContextIRCompiler:
         return "N/A"
 
     @classmethod
-    def _music(cls, shot: dict[str, Any], refs: list[dict[str, Any]]) -> str:
+    def _music(cls, shot: dict[str, Any], refs: list[dict[str, Any]], plan: dict[str, Any] | None = None) -> str:
+        # An uploaded soundtrack is mixed over the finished film, so H3 must not compose a second one.
+        if ((plan or {}).get("user_references") or {}).get("music"):
+            return "N/A"
         value = cls._clean(shot.get("non_diegetic_music"))
         music_refs = [
             r for r in refs
@@ -813,7 +816,7 @@ class H3ContextIRCompiler:
             ("retention_analysis", cls._retention_analysis(shot, refs, plan)),
             ("detailed_description", detailed),
             ("overall_soundscape", cls._soundscape(shot, refs)),
-            ("non_diegetic_music", cls._music(shot, refs)),
+            ("non_diegetic_music", cls._music(shot, refs, plan)),
         )
         return "\n\n".join(f"{name}:\n{text.strip()}" for name, text in sections)
 
@@ -909,7 +912,7 @@ class H3ContextIRCompiler:
         retention_analysis=self._retention_analysis(shot,refs,plan)
         detailed_description=self._detailed_description(plan,shot,refs)
         overall_soundscape=self._soundscape(shot,refs)
-        non_diegetic_music=self._music(shot,refs)
+        non_diegetic_music=self._music(shot,refs,plan)
         speaker_map=self._speaker_map(shot)
         reference_rows=[]
         for ref in refs:
@@ -940,7 +943,7 @@ class H3ContextIRCompiler:
             "scene":{"scene_id":self._clean(shot.get("scene_id")),"location":self._clean(shot.get("location")),"time_of_day":self._clean(shot.get("time_of_day")),"weather":self._clean(shot.get("weather")),"mood":self._clean(shot.get("mood"))},
             "context_ir_input":self._canonical_input_prompt(plan,shot,refs),
             "shot":{"shot_id":self._clean(shot.get("shot_id")),"duration_seconds":float(shot.get("duration_seconds",0.0) or 0.0),"camera":{"shot":self._clean(shot.get("camera_shot")),"angle":self._clean(shot.get("camera_angle")),"movement":self._clean(shot.get("camera_movement")),"lens":self._clean(shot.get("lens_and_depth_of_field"))},"composition":self._clean(shot.get("composition_notes")),"lighting":self._clean(shot.get("lighting")),"action":self._clean(shot.get("action"))},
-            "continuity":shot.get("continuity_start_state",{}) or {},"references":reference_rows,"speakers":speaker_map,"dialogue":dialogue_rows,"audio":{"soundscape":self._soundscape(shot,refs),"music":self._music(shot,refs)},
+            "continuity":shot.get("continuity_start_state",{}) or {},"references":reference_rows,"speakers":speaker_map,"dialogue":dialogue_rows,"audio":{"soundscape":self._soundscape(shot,refs),"music":self._music(shot,refs,plan)},
             "context_ir_provenance": {
                 "backend": "local_compiler",
                 "status": "compiled",
