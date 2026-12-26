@@ -44,7 +44,42 @@ class FakeClient:
         return workflow
 
 
+def check_user_uploads() -> None:
+    from pipeline.reference_manager import apply_user_references
+
+    plan = {
+        "characters": [{"character_id": "char_001", "name": "Mara", "reference_mode": "story_generated"}],
+        "scenes": [{"scene_id": "scene_001", "location": "Depot"}],
+        "shots": [{
+            "shot_id": "s1", "scene_id": "scene_001", "character_ids": ["char_001"],
+            "reference_images": ["/p/board.png"],
+            "reference_roles": [{"path": "/p/board.png", "role": "storyboard"}],
+            "dialogue_events": [{"speaker_name": "Mara"}],
+        }],
+    }
+    plan["user_references"] = {
+        "characters": {"char_001": {"voice": "/p/user_refs/v.wav"}},
+        "locations": {"depot": {"image": "/p/user_refs/bg.png"}},
+    }
+    apply_user_references(plan)
+    shot, character = plan["shots"][0], plan["characters"][0]
+    assert shot["reference_images"] == ["/p/user_refs/bg.png", "/p/board.png"]
+    assert shot["reference_audio_paths"] == ["/p/user_refs/v.wav"]
+    assert character["reference_mode"] == "story_generated", "A voice sample must keep the face anchor."
+
+    plan["user_references"] = {"characters": {"char_001": {"images": ["/p/user_refs/face.png"]}}}
+    apply_user_references(plan)
+    assert shot["reference_images"] == ["/p/user_refs/face.png", "/p/board.png"]
+    assert shot["reference_audio_paths"] == [] and character["reference_mode"] == "provided"
+
+    plan["user_references"] = {}
+    apply_user_references(plan)
+    assert shot["reference_images"] == ["/p/board.png"]
+    assert character["reference_paths"] == [] and character["reference_mode"] == "story_generated"
+
+
 def main() -> None:
+    check_user_uploads()
 
     with tempfile.TemporaryDirectory(
         prefix="h3_reference_test_"
