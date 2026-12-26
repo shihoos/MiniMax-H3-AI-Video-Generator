@@ -6,7 +6,6 @@ import threading
 from datetime import datetime
 from copy import deepcopy
 from pathlib import Path
-from typing import Any
 import uuid
 
 from pipeline.identity_continuity import (
@@ -18,6 +17,7 @@ from pipeline.production_checkpoint import (
 from pipeline.reference_manager import (
     ReferenceManager,
 )
+from planner.production_schema import ProductionShot, PropRegistry
 from planner.config import (
     DELIVERY_FPS,
     DELIVERY_HEIGHT,
@@ -930,10 +930,18 @@ class ProductionOrchestrator:
                 h3_object.to_dict()
             )
 
+            # Shot has no fields for these; keep them for review, export and re-import.
+            authored = {
+                key: raw[key]
+                for key in ProductionShot.model_fields
+                if key in raw and key not in updated
+            }
+
             raw.clear()
             raw.update(
                 updated
             )
+            raw.update(authored)
 
             for scene in plan.get(
                 "scenes",
@@ -1100,6 +1108,8 @@ class ProductionOrchestrator:
                         "reference_audio", "reference_audio_paths"):
                 if shot.get(key) in (None, "", [], {}):
                     shot.pop(key, None)
+        if not plan.get("props"):
+            plan.pop("props", None)
         plan["character_count"] = len(plan.get("characters", []) or [])
         plan["scene_count"] = len(plan.get("scenes", []) or [])
         plan["shot_count"] = len(plan.get("shots", []) or [])
@@ -1309,25 +1319,7 @@ class ProductionOrchestrator:
                     ),
                 })
 
-        def _prop_name_key(value: Any) -> str:
-            words = re.findall(r"[a-z0-9]+", str(value or "").casefold())
-            words = [
-                word for word in words
-                if word not in {"the", "a", "an", "her", "his", "their"}
-            ]
-            return words[-1] if words else ""
-
-        def _prop_states(values: Any) -> dict[str, str]:
-            result: dict[str, str] = {}
-            for raw in (values or []):
-                text = str(raw or "").strip()
-                if not text:
-                    continue
-                name, separator, state = text.partition(":")
-                key = _prop_name_key(name)
-                if key:
-                    result[key] = state.strip().casefold() if separator else "present"
-            return result
+        registry = PropRegistry(plan.get("props", []))
 
         def _scene_source_text(scene_id: str) -> str:
             return " ".join(
@@ -1337,24 +1329,24 @@ class ProductionOrchestrator:
 
         scene_key_props = {
             str(scene.get("scene_id", "") or ""): {
-                _prop_name_key(prop)
+                registry.key(prop)
                 for prop in (scene.get("key_props", []) or [])
-                if _prop_name_key(prop)
+                if registry.key(prop)
             }
             for scene in scenes
         }
         known_prop_states: dict[str, str] = {}
         for shot in shots:
             scene_id = str(shot.get("scene_id", "") or "")
-            start = _prop_states(shot.get("continuity_props_start"))
-            end = _prop_states(shot.get("continuity_props_end"))
+            start = registry.states(shot.get("continuity_props_start"))
+            end = registry.states(shot.get("continuity_props_end"))
             source_text = _scene_source_text(scene_id)
             key_props = scene_key_props.get(scene_id, set())
             for name in set(start) | set(end):
                 if (
                     name not in known_prop_states
                     and name not in key_props
-                    and name not in source_text
+                    and not registry.mentioned(name, source_text)
                 ):
                     findings.append({
                         "code": "prop_not_in_source",
@@ -1399,8 +1391,107 @@ class ProductionOrchestrator:
             known_prop_states.update(start)
             known_prop_states.update(end)
 
+        # Entity states: a change must cite a passage the shot covers, and once a plan
+        # records changes, a prop that changes during a shot should be among them.
+        entity_of = {}
+        for cid, item in characters.items():
+            for value in (cid, item.get("name"), *(item.get("aliases", []) or [])):
+                entity_of[str(value or "").strip().casefold()] = cid
+        records_changes = any(shot.get("state_changes") for shot in shots)
+        for shot in shots:
+            shot_id = shot.get("shot_id", "")
+            covered = set(shot.get("source_paragraphs", []) or [])
+            changed_props = set()
+            for change in shot.get("state_changes", []) or []:
+                entity = str(change.get("entity", "")).strip()
+                if entity.casefold() not in entity_of:
+                    changed_props.add(registry.key(entity))
+                passage = str(change.get("source_paragraph", "")).strip()
+                if covered and passage not in covered:
+                    findings.append({
+                        "code": "state_change_unsupported",
+                        "message": (
+                            f"Shot {shot_id} changes {entity!r} to {change.get('state', '')!r} "
+                            "without citing one of its own source paragraphs."
+                        ),
+                    })
+            if records_changes:
+                start = registry.states(shot.get("continuity_props_start"))
+                for name, state in registry.states(shot.get("continuity_props_end")).items():
+                    if name in start and start[name] != state and name not in changed_props:
+                        findings.append({
+                            "code": "unexplained_state_change",
+                            "message": (
+                                f"Shot {shot_id} moves prop {name!r} from {start[name]!r} to {state!r} "
+                                "with no recorded state change."
+                            ),
+                        })
+
+        optional_fields = (
+            "camera_shot", "camera_angle", "camera_movement", "lens_and_depth_of_field", "lighting",
+            "mood", "background_description", "overall_soundscape", "non_diegetic_music",
+            "continuity_start_state", "continuity_end_state",
+        )
+        blanks = {
+            name: sum(1 for shot in shots if not shot.get(name)) for name in optional_fields
+        }
+        if any(blanks.values()):
+            findings.append({
+                "code": "blank_creative_field",
+                "message": "Left blank (nothing is filled in for you): " + ", ".join(
+                    f"{name} in {count} shot(s)" for name, count in blanks.items() if count
+                ) + ".",
+            })
+
+        def _words(value: str) -> str:
+            return " ".join(re.findall(r"[a-z0-9]+", str(value or "").casefold()))
+
+        story_text = str(plan.get("story", "") or "")
+        if provider_mode and story_text:
+            spoken_story = _words(story_text)
+            for shot in shots:
+                for event in shot.get("dialogue_events", []) or []:
+                    line = _words(event.get("text", "")) if isinstance(event, dict) else ""
+                    if line and f" {line} " not in f" {spoken_story} ":
+                        findings.append({
+                            "code": "dialogue_not_in_story",
+                            "message": (
+                                f"Shot {shot.get('shot_id', '')} says words that are not in the story: "
+                                f"{str(event.get('text', ''))[:80]!r}"
+                            ),
+                        })
+            said = _words(" ".join(
+                str(event.get("text", ""))
+                for shot in shots
+                for event in shot.get("dialogue_events", []) or []
+                if isinstance(event, dict)
+            ))
+            quotes = [
+                line for line in re.findall(r'[\u201c"]([^\u201c\u201d"]+)[\u201d"]', story_text)
+                if len(line.split()) >= 4
+            ]
+            missing_lines = [line for line in quotes if f" {_words(line)} " not in f" {said} "]
+            if missing_lines:
+                findings.append({
+                    "code": "story_lines_missing",
+                    "message": (
+                        f"{len(missing_lines)} of {len(quotes)} quoted story lines are not spoken word for word, "
+                        f"for example: {missing_lines[0][:80]!r}"
+                    ),
+                })
+
+        # Only objective ordering and casting errors block approval. Everything else
+        # is a heuristic on model-written text and is shown as a warning.
+        blocking = {
+            "chronology_conflict", "invalid_source_paragraph", "source_paragraph_out_of_range",
+            "missing_source_paragraph_mapping", "voice_only_visible",
+        }
+        for finding in findings:
+            finding["severity"] = "high" if finding["code"] in blocking else "warning"
+        findings.sort(key=lambda item: item["severity"] != "high")
+
         return {
-            "status": "fail" if findings else "pass",
+            "status": "fail" if any(item["severity"] == "high" for item in findings) else "pass",
             "findings": findings,
             "paragraph_count": len(covered_paragraphs),
         }

@@ -787,7 +787,7 @@ class H3ContextIRCompiler:
             return "Natural location ambience and physical sounds appropriate to the described action, with " + "; ".join(
                 f"{r['label']} used as {r['role']} ({r['relationship']})" for r in audio_refs
             ) + "."
-        return "Natural location ambience and physical sounds appropriate to the described action."
+        return "N/A"
 
     @classmethod
     def _music(cls, shot: dict[str, Any], refs: list[dict[str, Any]]) -> str:
@@ -806,7 +806,7 @@ class H3ContextIRCompiler:
             return "Non-diegetic music uses " + "; ".join(
                 f"{r['label']} as {r['role']} ({r['relationship']})" for r in music_refs
             ) + "."
-        return "No non-diegetic music unless required by the production plan."
+        return "N/A"
 
     @classmethod
     def _canonical_input_prompt(cls, plan: dict[str, Any], shot: dict[str, Any], refs: list[dict[str, Any]]) -> str:
