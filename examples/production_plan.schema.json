@@ -116,6 +116,31 @@
       ],
       "type": "object"
     },
+    "ProductionProp": {
+      "additionalProperties": false,
+      "description": "One physical object with a stable id, so two wordings never become two props.",
+      "properties": {
+        "prop_id": {
+          "minLength": 1,
+          "type": "string"
+        },
+        "name": {
+          "minLength": 1,
+          "type": "string"
+        },
+        "aliases": {
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        }
+      },
+      "required": [
+        "prop_id",
+        "name"
+      ],
+      "type": "object"
+    },
     "ProductionScene": {
       "additionalProperties": false,
       "properties": {
@@ -224,19 +249,19 @@
           "type": "string"
         },
         "camera_shot": {
-          "minLength": 1,
+          "default": "",
           "type": "string"
         },
         "camera_angle": {
-          "minLength": 1,
+          "default": "",
           "type": "string"
         },
         "camera_movement": {
-          "minLength": 1,
+          "default": "",
           "type": "string"
         },
         "lens_and_depth_of_field": {
-          "minLength": 1,
+          "default": "",
           "type": "string"
         },
         "composition_notes": {
@@ -244,7 +269,7 @@
           "type": "string"
         },
         "lighting": {
-          "minLength": 1,
+          "default": "",
           "type": "string"
         },
         "color_temperature": {
@@ -252,7 +277,7 @@
           "type": "string"
         },
         "mood": {
-          "minLength": 1,
+          "default": "",
           "type": "string"
         },
         "visual_prompt": {
@@ -260,7 +285,7 @@
           "type": "string"
         },
         "background_description": {
-          "minLength": 1,
+          "default": "",
           "type": "string"
         },
         "dialogue_events": {
@@ -311,6 +336,12 @@
           "additionalProperties": true,
           "type": "object"
         },
+        "state_changes": {
+          "items": {
+            "$ref": "#/$defs/ProductionStateChange"
+          },
+          "type": "array"
+        },
         "duration_seconds": {
           "default": 5.166666666666667,
           "exclusiveMinimum": 0,
@@ -333,11 +364,11 @@
           "type": "string"
         },
         "overall_soundscape": {
-          "minLength": 1,
+          "default": "",
           "type": "string"
         },
         "non_diegetic_music": {
-          "minLength": 1,
+          "default": "",
           "type": "string"
         }
       },
@@ -346,18 +377,30 @@
         "scene_id",
         "shot_number",
         "action",
-        "camera_shot",
-        "camera_angle",
-        "camera_movement",
-        "lens_and_depth_of_field",
-        "lighting",
-        "mood",
-        "visual_prompt",
-        "background_description",
-        "continuity_start_state",
-        "continuity_end_state",
-        "overall_soundscape",
-        "non_diegetic_music"
+        "visual_prompt"
+      ],
+      "type": "object"
+    },
+    "ProductionStateChange": {
+      "additionalProperties": false,
+      "description": "What the story says changes during a shot, and the passage that says so.",
+      "properties": {
+        "entity": {
+          "minLength": 1,
+          "type": "string"
+        },
+        "state": {
+          "minLength": 1,
+          "type": "string"
+        },
+        "source_paragraph": {
+          "default": "",
+          "type": "string"
+        }
+      },
+      "required": [
+        "entity",
+        "state"
       ],
       "type": "object"
     }
@@ -391,6 +434,12 @@
     "shots": {
       "items": {
         "$ref": "#/$defs/ProductionShot"
+      },
+      "type": "array"
+    },
+    "props": {
+      "items": {
+        "$ref": "#/$defs/ProductionProp"
       },
       "type": "array"
     }
