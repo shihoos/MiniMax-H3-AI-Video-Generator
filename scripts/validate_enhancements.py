@@ -121,7 +121,7 @@ def main() -> None:
     assert ctx["version"] == 2
     prompt_text = ctx["context_ir_input"]
     assert prompt_text.strip()
-    assert "A scientist crosses a dark archive." in prompt_text
+    assert "Alice crosses the archive." in prompt_text
     assert ctx["shot"]["shot_id"] == "shot_001"
 
     # ------------------------------------------------------------------
@@ -187,6 +187,16 @@ def main() -> None:
     assert reference_ctx["context_ir_input"].count("(S1)") >= 2
     assert "<d>[English] We are late.</d>" in reference_ctx["context_ir_input"]
     assert "<d>[English] Then move.</d>" in reference_ctx["context_ir_input"]
+    positions = [reference_ctx["context_ir_input"].index(f"{name}:\n") for name in H3ContextIRCompiler.REQUIRED_SECTIONS]
+    assert positions == sorted(positions) and positions[0] == 0, "the render prompt must be the six sections in order"
+    assert reference_ctx["context_ir_input"].count("<d>[English] We are late.</d>") == 1, "each line is written once"
+    story_ctx = H3ContextIRCompiler().compile({**plan, "story": "UNRELATED STORY TEXT"}, baseline_shot)
+    assert "UNRELATED STORY TEXT" not in story_ctx["context_ir_input"], "the whole story must not reach a shot prompt"
+    cast = [{"character_id": "c1", "name": "Alice", "appearance": {"hair": "short silver hair"},
+             "clothing": {"outfit": "green wool coat"}}]
+    cast_prompt = H3ContextIRCompiler().compile(
+        {**plan, "characters": cast}, {**baseline_shot, "character_ids": ["c1"]})["context_ir_input"]
+    assert "short silver hair" in cast_prompt and "green wool coat" in cast_prompt, "appearance and wardrobe must reach H3"
     print("PASS: Context-IR six-section structure")
     print("PASS: Context-IR canonical reference/entity semantics")
     print("PASS: Context-IR stable speaker mapping and language markers")
