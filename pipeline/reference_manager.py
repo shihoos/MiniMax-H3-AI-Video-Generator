@@ -1,6 +1,9 @@
 from __future__ import annotations
 
+import json
+import os
 import re
+import shutil
 import subprocess
 from pathlib import Path
 
@@ -34,6 +37,13 @@ MAX_IMAGES_PER_CHARACTER = 3
 VOICE_MAX_SECONDS = 10
 # One of H3's nine picture slots stays free for the previous-shot frame.
 _MAX_SHOT_PICTURES = 8
+# A film is twelve scenes; each act is four of them and may carry its own track.
+MUSIC_PARTS = {
+    "all": "Whole film",
+    "act1": "Act 1 (scenes 1-4)",
+    "act2": "Act 2 (scenes 5-8)",
+    "act3": "Act 3 (scenes 9-12)",
+}
 
 
 class ReferenceManager:
@@ -515,3 +525,203 @@ def apply_user_references(plan: dict) -> dict:
         shot["reference_audio_paths"] = audio[:ReferenceManager.MAX_AUDIO]
         shot["reference_audio_by_character"] = owners
     return plan
+
+
+def music_tracks(plan: dict) -> dict[str, str]:
+    music = (plan.get("user_references") or {}).get("music") or {}
+    tracks = dict(music.get("tracks") or {})
+    if music.get("path"):  # plans saved before per-act music
+        tracks.setdefault("all", music["path"])
+    return tracks
+
+
+def music_for_shot(plan: dict, shot: dict) -> str:
+    """The uploaded track that plays under this shot, or "" when H3 should compose."""
+    tracks = music_tracks(plan)
+    if not tracks:
+        return ""
+    wanted = str(shot.get("scene_id", ""))
+    for position, scene in enumerate(plan.get("scenes", []) or [], start=1):
+        if str(scene.get("scene_id", "")) == wanted:
+            number = int(scene.get("scene_number") or position)
+            act = f"act{min(3, max(1, (number - 1) // 4 + 1))}"
+            return tracks.get(act) or tracks.get("all", "")
+    return tracks.get("all", "")
+
+
+def photo_warnings(path) -> list[str]:
+    """Advice about a stored picture that is likely to give a weak likeness."""
+    from PIL import Image, ImageFilter, ImageStat
+
+    with Image.open(path) as image:
+        width, height = image.size
+        grey = image.convert("L")
+    warnings = []
+    if min(width, height) < 16:
+        return [f"is far too small ({width}x{height})"]
+    if min(width, height) < 512:
+        warnings.append(f"is small ({width}x{height}); use at least 512 px on the short side")
+    grey.thumbnail((512, 512))
+    brightness = ImageStat.Stat(grey).mean[0]
+    if brightness < 45:
+        warnings.append("is very dark")
+    elif brightness > 215:
+        warnings.append("is very bright or washed out")
+    edges = grey.filter(ImageFilter.Kernel((3, 3), (0, 1, 0, 1, -4, 1, 0, 1, 0), scale=1, offset=128))
+    detail = ImageStat.Stat(edges.crop((2, 2, edges.width - 2, edges.height - 2))).stddev[0]
+    if detail < 5.0:
+        warnings.append("looks blurry or has very little detail")
+    return warnings
+
+
+def audio_warnings(path, *, voice: bool) -> list[str]:
+    """Advice about a stored WAV (48 kHz stereo, 16 bit)."""
+    seconds = max(0, Path(path).stat().st_size - 44) / (48000 * 2 * 2)
+    result = subprocess.run(
+        ["ffmpeg", "-hide_banner", "-nostats", "-i", str(path), "-af", "volumedetect", "-f", "null", "-"],
+        capture_output=True, text=True, timeout=600,
+    )
+    peak = re.search(r"max_volume:\s*(-?[\d.]+) dB", result.stderr)
+    warnings = []
+    if peak and float(peak.group(1)) < -30.0:
+        warnings.append("is almost silent")
+    if voice and seconds < 3.0:
+        warnings.append(f"is only {seconds:.1f}s long; 5 to 10 seconds of clear speech works better")
+    elif not voice and seconds < 20.0:
+        warnings.append(f"is only {seconds:.0f}s long, so it will repeat often")
+    return warnings
+
+
+# Uploads are remembered by name so a new storyboard of the same story gets them back.
+
+
+def _library_root(project_root) -> Path:
+    return Path(project_root) / "data" / "reference_library"
+
+
+def load_library(project_root) -> dict:
+    try:
+        data = json.loads((_library_root(project_root) / "library.json").read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return {}
+    return data if isinstance(data, dict) else {}
+
+
+def _entry_files(entry: dict) -> list[str]:
+    return [*(entry.get("images") or []), *(entry.get("tracks") or {}).values(),
+            *[entry[key] for key in ("voice", "image", "path") if entry.get(key)]]
+
+
+def _copy_entry(entry: dict, folder: Path) -> dict | None:
+    """Copy an entry's files into folder and point the copy at them; None if any file is gone."""
+    if not all(Path(path).is_file() for path in _entry_files(entry)):
+        return None
+    folder.mkdir(parents=True, exist_ok=True)
+
+    def copied(path: str) -> str:
+        target = folder / Path(path).name
+        if Path(path).resolve() != target.resolve():
+            shutil.copy2(path, target)
+        return str(target)
+
+    result = dict(entry)
+    if entry.get("images"):
+        result["images"] = [copied(path) for path in entry["images"]]
+    if entry.get("tracks"):
+        result["tracks"] = {part: copied(path) for part, path in entry["tracks"].items()}
+    for key in ("voice", "image", "path"):
+        if entry.get(key):
+            result[key] = copied(entry[key])
+    return result
+
+
+def _write_library(project_root, library: dict) -> None:
+    root = _library_root(project_root)
+    root.mkdir(parents=True, exist_ok=True)
+    temporary = root / "library.json.tmp"
+    temporary.write_text(json.dumps(library, indent=2, ensure_ascii=False), encoding="utf-8")
+    os.replace(temporary, root / "library.json")
+    entries = [*(library.get("characters") or {}).values(), *(library.get("locations") or {}).values(),
+               library.get("music") or {}]
+    used = {Path(path).name for entry in entries for path in _entry_files(entry)}
+    for path in (root / USER_REFS_DIRNAME).glob("*"):
+        if path.name not in used:
+            path.unlink(missing_ok=True)
+
+
+def set_library_enabled(project_root, enabled: bool) -> None:
+    library = load_library(project_root)
+    library["enabled"] = bool(enabled)
+    _write_library(project_root, library)
+
+
+def remember_reference(project_root, plan: dict, kind: str, target: str = "") -> None:
+    """Mirror one saved (or removed) upload into the library."""
+    library = load_library(project_root)
+    spec = plan.get("user_references") or {}
+    folder = _library_root(project_root) / USER_REFS_DIRNAME
+    if kind == "music":
+        entry = spec.get("music")
+        if entry:
+            library["music"] = _copy_entry(entry, folder)
+        else:
+            library.pop("music", None)
+    else:
+        if kind == "character":
+            entry = (spec.get("characters") or {}).get(target)
+            name = next((str(c.get("name", "")) for c in plan.get("characters", []) or []
+                         if str(c.get("character_id", "")) == target), "")
+            section, key = "characters", location_key(name)
+        else:
+            entry = (spec.get("locations") or {}).get(target)
+            section, key = "locations", target
+        if not key:
+            return
+        entries = dict(library.get(section) or {})
+        copy = _copy_entry(entry, folder) if entry else None
+        if copy:
+            entries[key] = copy
+        else:
+            entries.pop(key, None)
+        library[section] = entries
+    _write_library(project_root, library)
+
+
+def reuse_references(project_root, plan: dict, folder: Path) -> list[str]:
+    """Attach remembered uploads to a new storyboard; returns what was attached.
+
+    Characters and places match by name. The whole-film background and the music
+    carry over only when at least one character matched, i.e. the same story.
+    """
+    library = load_library(project_root)
+    if not library.get("enabled", True):
+        return []
+    spec: dict = {"characters": {}, "locations": {}}
+    attached: list[str] = []
+    for character in plan.get("characters", []) or []:
+        entry = (library.get("characters") or {}).get(location_key(character.get("name")))
+        copy = _copy_entry(entry, folder) if entry else None
+        if copy:
+            spec["characters"][str(character.get("character_id", ""))] = copy
+            attached.append(str(character.get("name", "")))
+    same_story = bool(attached)
+    places = {
+        location_key(item.get("location"))
+        for item in [*(plan.get("scenes", []) or []), *(plan.get("shots", []) or [])]
+    } - {""}
+    for key, entry in (library.get("locations") or {}).items():
+        if not (key in places or (key == ALL_LOCATIONS and same_story)):
+            continue
+        copy = _copy_entry(entry, folder)
+        if copy:
+            spec["locations"][key] = copy
+            attached.append("background for all locations" if key == ALL_LOCATIONS else f"background for {key}")
+    if same_story and library.get("music"):
+        copy = _copy_entry(library["music"], folder)
+        if copy:
+            spec["music"] = copy
+            attached.append("music")
+    if attached:
+        plan["user_references"] = {key: value for key, value in spec.items() if value}
+        apply_user_references(plan)
+    return attached

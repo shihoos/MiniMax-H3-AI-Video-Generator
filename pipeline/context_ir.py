@@ -7,6 +7,7 @@ import hashlib
 import json
 import re
 
+from pipeline.reference_manager import music_for_shot
 from planner.entity_resolver import EntityResolver
 from schemas.dialogue import is_remote_delivery
 
@@ -783,7 +784,7 @@ class H3ContextIRCompiler:
     @classmethod
     def _music(cls, shot: dict[str, Any], refs: list[dict[str, Any]], plan: dict[str, Any] | None = None) -> str:
         # An uploaded soundtrack is mixed over the finished film, so H3 must not compose a second one.
-        if ((plan or {}).get("user_references") or {}).get("music"):
+        if music_for_shot(plan or {}, shot):
             return "N/A"
         value = cls._clean(shot.get("non_diegetic_music"))
         music_refs = [
