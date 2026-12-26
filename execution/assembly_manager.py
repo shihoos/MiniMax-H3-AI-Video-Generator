@@ -321,3 +321,35 @@ class AssemblyManager:
             if not STORAGE_KEEP_CONCAT_FILE:
                 concat_file.unlink(missing_ok=True)
             temp_output.unlink(missing_ok=True)
+
+    def mix_music(self, video: Path, music: Path, volume: float = 0.35) -> Path:
+        """Lay one continuous soundtrack over the finished film, ducked under its own audio."""
+        video, music = self._validate_inputs([video, music])
+        seconds = float(self._probe(video).get("format", {}).get("duration") or 0.0)
+        if seconds <= 0.0:
+            raise RuntimeError(f"Cannot read the duration of {video}")
+        level = min(1.0, max(0.0, float(volume)))
+        fade = min(3.0, seconds / 4)
+        graph = (
+            f"[1:a]aresample=48000,volume={level:.3f},afade=t=in:d=1,"
+            f"afade=t=out:st={seconds - fade:.3f}:d={fade:.3f}[music];"
+            "[0:a]aresample=48000,asplit=2[voice][key];"
+            "[music][key]sidechaincompress=threshold=0.05:ratio=6:attack=20:release=400[ducked];"
+            "[voice][ducked]amix=inputs=2:duration=first:normalize=0,alimiter=limit=0.95:level=disabled[out]"
+        )
+        temp_output = self.output_dir / f".{video.stem}.music.{os.getpid()}.tmp.mp4"
+        command = [
+            "ffmpeg", "-hide_banner", "-loglevel", "error", "-y",
+            "-i", str(video), "-stream_loop", "-1", "-i", str(music),
+            "-filter_complex", graph, "-map", "0:v:0", "-map", "[out]",
+            "-c:v", "copy", "-c:a", H3_ASSEMBLY_AUDIO_CODEC, "-b:a", H3_ASSEMBLY_AUDIO_BITRATE,
+            "-t", f"{seconds:.3f}", "-movflags", "+faststart", str(temp_output),
+        ]
+        try:
+            result = self._run_ffmpeg_command(command, timeout=1800.0)
+            if result.returncode != 0 or not temp_output.is_file() or temp_output.stat().st_size <= 0:
+                raise RuntimeError("FFmpeg music mix failed:\n" + result.stderr[-3000:])
+            os.replace(temp_output, video)
+            return video
+        finally:
+            temp_output.unlink(missing_ok=True)

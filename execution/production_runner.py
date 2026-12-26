@@ -2138,6 +2138,15 @@ class ProductionRunner:
                 )
             )
 
+            soundtrack = (production_plan.get("user_references") or {}).get("music") or {}
+            if soundtrack.get("path"):
+                print("[ASSEMBLY] mixing the uploaded soundtrack", flush=True)
+                final_video = assembler.mix_music(
+                    final_video,
+                    soundtrack["path"],
+                    soundtrack.get("volume", 0.35),
+                )
+
             final_video = Path(
                 final_video
             ).resolve()
