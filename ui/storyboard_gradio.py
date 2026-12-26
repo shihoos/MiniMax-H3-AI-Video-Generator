@@ -32,6 +32,16 @@ from pipeline.dialogue_timeline import DialogueTimeline
 from pipeline.runtime_diagnostics import RuntimeDiagnostics
 from pipeline.production_checkpoint import ProductionCheckpoint
 from pipeline.retake_manager import RetakeManager
+from pipeline.reference_manager import (
+    ALL_LOCATIONS,
+    MAX_IMAGES_PER_CHARACTER,
+    USER_REFS_DIRNAME,
+    VOICE_MAX_SECONDS,
+    apply_user_references,
+    location_key,
+    store_user_audio,
+    store_user_image,
+)
 from ui.shot_view_model import shot_choices, render_shot_card
 from ui.storyboard_cards import CARDS_CSS, character_cards, scene_cards, shot_detail_list
 from ui.spatial import SPATIAL_CSS, SPATIAL_JS, STARTER_STORIES, scene_orbit
@@ -1142,6 +1152,152 @@ class ProductionController:
         finally:
             self._lock.release()
 
+
+    def reference_panel(self, plan_path_value: str) -> tuple[list[tuple[str, str]], list[tuple[str, str]], str]:
+        """Character choices, location choices and what is attached now."""
+        try:
+            plan = self._load_plan(plan_path_value)[0]
+        except Exception:
+            return [], [], "Create or load a storyboard first, then attach references here."
+        characters = [c for c in plan.get("characters", []) or [] if isinstance(c, dict)]
+        places: dict[str, str] = {}
+        for item in [*(plan.get("scenes", []) or []), *(plan.get("shots", []) or [])]:
+            name = str((item or {}).get("location", "") or "").strip()
+            if name:
+                places.setdefault(location_key(name), name)
+        spec = plan.get("user_references") or {}
+        rows = ["| Reference | Source |", "|---|---|"]
+        for character in characters:
+            entry = (spec.get("characters") or {}).get(str(character.get("character_id", ""))) or {}
+            parts = []
+            if entry.get("images"):
+                outfit = "outfit from photo" if entry.get("keep_outfit") else "outfit from story"
+                parts.append(f"{len(entry['images'])} photo(s), {outfit}")
+            if entry.get("voice"):
+                parts.append("voice sample")
+            name = str(character.get("name", "")).replace("|", "/")
+            rows.append(f"| {name} | {', '.join(parts) or 'created from the story'} |")
+        locations = spec.get("locations") or {}
+        for key, name in [(ALL_LOCATIONS, "All other locations"), *places.items()]:
+            if key in locations:
+                rows.append(f"| {name.replace('|', '/')} | uploaded background |")
+        if not locations:
+            rows.append("| Backgrounds | created from the story |")
+        music = spec.get("music") or {}
+        rows.append(
+            f"| Music | uploaded track at {round(float(music.get('volume', 0.35)) * 100)}% |"
+            if music else "| Music | created from the story |"
+        )
+        return (
+            [(str(c.get("name", "")), str(c.get("character_id", ""))) for c in characters],
+            [("All locations", ALL_LOCATIONS), *[(name, key) for key, name in places.items()]],
+            "\n".join(rows),
+        )
+
+    def save_references(
+        self,
+        plan_path_value: str,
+        kind: str,
+        target: str = "",
+        images=None,
+        voice=None,
+        keep_outfit: bool = False,
+        music=None,
+        volume: float = 0.35,
+        remove: bool = False,
+    ) -> str:
+        """Attach or remove uploaded references on a storyboard that has not been rendered."""
+        if not self._lock.acquire(blocking=False):
+            return "### BUSY\nAnother production operation is running; nothing was changed."
+        try:
+            _, plan_path = self._load_plan(plan_path_value)
+            with self._plan_store.lock(plan_path):
+                plan = self._load_plan(str(plan_path))[0]
+                job_status = str(plan.get("job_status", "") or "").strip().lower()
+                approval_status = str((plan.get("approval", {}) or {}).get("status", "") or "").strip().lower()
+                if "completed" in (job_status, approval_status):
+                    return "### COMPLETE\nThis production has already been rendered. Build a new storyboard to change references."
+                if job_status in {"queued", "running"}:
+                    return f"### BUSY\nReferences cannot change while the render job is `{job_status}`."
+                production_id = str(plan.get("production_id", "")).strip()
+                if not production_id:
+                    raise RuntimeError("Production ID is missing from the storyboard plan.")
+                folder = ProductionCheckpoint(ROOT).root.parent / Path(production_id).name / USER_REFS_DIRNAME
+                spec = dict(plan.get("user_references") or {})
+                stamp = uuid.uuid4().hex[:8]
+
+                if kind == "character":
+                    known = {str(c.get("character_id", "")) for c in plan.get("characters", []) or []}
+                    if target not in known:
+                        raise RuntimeError("Choose a character first.")
+                    entries = dict(spec.get("characters") or {})
+                    entry = dict(entries.get(target) or {})
+                    files = [str(getattr(item, "name", item)) for item in (images or [])]
+                    if remove:
+                        entry = {}
+                    else:
+                        if not files and not voice and not entry:
+                            raise RuntimeError("Add at least one photo or a voice sample.")
+                        if len(files) > MAX_IMAGES_PER_CHARACTER:
+                            raise RuntimeError(f"Use at most {MAX_IMAGES_PER_CHARACTER} photos per character.")
+                        if files:
+                            entry["images"] = [
+                                store_user_image(source, folder / f"character_{stamp}_{n}.png")
+                                for n, source in enumerate(files, start=1)
+                            ]
+                        if voice:
+                            entry["voice"] = store_user_audio(voice, folder / f"voice_{stamp}.wav", VOICE_MAX_SECONDS)
+                        entry["keep_outfit"] = bool(keep_outfit)
+                    if entry:
+                        entries[target] = entry
+                    else:
+                        entries.pop(target, None)
+                    spec["characters"] = entries
+                elif kind == "location":
+                    if not target:
+                        raise RuntimeError("Choose a location first.")
+                    locations = dict(spec.get("locations") or {})
+                    if remove:
+                        locations.pop(target, None)
+                    else:
+                        if not images:
+                            raise RuntimeError("Add a background picture.")
+                        locations[target] = {"image": store_user_image(images, folder / f"background_{stamp}.png")}
+                    spec["locations"] = locations
+                elif kind == "music":
+                    if remove:
+                        spec.pop("music", None)
+                    else:
+                        current = (spec.get("music") or {}).get("path")
+                        if music:
+                            current = store_user_audio(music, folder / f"music_{stamp}.wav")
+                        if not current:
+                            raise RuntimeError("Add a music file.")
+                        spec["music"] = {"path": current, "volume": round(float(volume), 2)}
+                else:
+                    raise RuntimeError(f"Unknown reference type: {kind}")
+
+                plan["user_references"] = {key: value for key, value in spec.items() if value}
+                apply_user_references(plan)
+                ProductionPlanStore.atomic_save_unlocked(plan_path, plan)
+
+                store = ProductionCheckpoint(ROOT)
+                try:
+                    state = store.load(production_id)
+                    if isinstance(state.get("production_plan"), dict):
+                        state["production_plan"] = plan
+                        state["plan_sha256"] = store.plan_digest(plan)
+                        state["status"] = "ready"
+                        state["stage"] = "references_updated"
+                        state["error"] = ""
+                        store.save(production_id, state)
+                except FileNotFoundError:
+                    pass
+                return "### REFERENCES SAVED\nThey will be used when you render."
+        except Exception as exc:
+            return "### ERROR\n" + str(exc)
+        finally:
+            self._lock.release()
 
     def runtime_health(self, plan_path_value: str):
         try:
@@ -2400,6 +2556,34 @@ def build_app(
                         scenes = gr.HTML()
                     with gr.Accordion("Full shot direction (every field)", open=False, elem_classes=["h3-accordion"]):
                         shots = gr.HTML()
+                    with gr.Accordion("Your references (optional) · characters, backgrounds, music", open=True, elem_classes=["h3-accordion"]):
+                        gr.Markdown("Upload only what you want to control. Everything else is created from the story.", elem_classes=["h3-muted-note"])
+                        ref_table = gr.Markdown("Create or load a storyboard first, then attach references here.")
+                        ref_status = gr.Markdown()
+                        with gr.Row():
+                            with gr.Column():
+                                gr.Markdown("CHARACTER", elem_classes=["h3-card-heading"])
+                                ref_character = gr.Dropdown(label="Character", choices=[], value=None, interactive=True, elem_classes=["h3-field"])
+                                ref_images = gr.File(label=f"Photos, up to {MAX_IMAGES_PER_CHARACTER} (face first, then full body)", file_count="multiple", file_types=["image"], type="filepath")
+                                ref_voice = gr.Audio(label=f"Voice sample (first {VOICE_MAX_SECONDS}s used)", type="filepath", sources=["upload"])
+                                ref_outfit = gr.Checkbox(label="Keep the outfit in the photo", value=False)
+                                with gr.Row():
+                                    ref_character_save = gr.Button("Save character", variant="primary", elem_classes=["h3-primary"])
+                                    ref_character_remove = gr.Button("Remove", variant="secondary", elem_classes=["h3-secondary"])
+                            with gr.Column():
+                                gr.Markdown("BACKGROUND", elem_classes=["h3-card-heading"])
+                                ref_location = gr.Dropdown(label="Location", choices=[], value=None, interactive=True, elem_classes=["h3-field"])
+                                ref_background = gr.Image(label="Background picture", type="filepath", sources=["upload"], height=240)
+                                with gr.Row():
+                                    ref_location_save = gr.Button("Save background", variant="primary", elem_classes=["h3-primary"])
+                                    ref_location_remove = gr.Button("Remove", variant="secondary", elem_classes=["h3-secondary"])
+                            with gr.Column():
+                                gr.Markdown("MUSIC", elem_classes=["h3-card-heading"])
+                                ref_music = gr.Audio(label="Background music / BGM", type="filepath", sources=["upload"])
+                                ref_volume = gr.Slider(label="Music volume", minimum=0.05, maximum=1.0, value=0.35, step=0.05)
+                                with gr.Row():
+                                    ref_music_save = gr.Button("Save music", variant="primary", elem_classes=["h3-primary"])
+                                    ref_music_remove = gr.Button("Remove", variant="secondary", elem_classes=["h3-secondary"])
                     with gr.Accordion("Provider diagnostics", open=False, elem_classes=["h3-accordion"]):
                         provider_metrics_panel = gr.JSON(label="Run metrics and actionable findings")
 
@@ -2676,6 +2860,51 @@ def build_app(
                 except Exception:
                     return gr.update(value=None, interactive=False)
 
+            def _reference_panel_ui(plan_path_value):
+                characters_choices, location_choices, table = controller.reference_panel(plan_path_value)
+                return (
+                    gr.update(choices=characters_choices, value=None),
+                    gr.update(choices=location_choices, value=None),
+                    table,
+                    "",
+                )
+
+            def _save_reference_ui(plan_path_value, kind, remove=False, **values):
+                message = controller.save_references(plan_path_value, kind, remove=remove, **values)
+                return message, controller.reference_panel(plan_path_value)[2]
+
+            def _save_character_ui(plan_path_value, target, images, voice, keep_outfit):
+                return _save_reference_ui(plan_path_value, "character", target=target or "", images=images, voice=voice, keep_outfit=keep_outfit)
+
+            def _remove_character_ui(plan_path_value, target):
+                return _save_reference_ui(plan_path_value, "character", True, target=target or "")
+
+            def _save_location_ui(plan_path_value, target, image):
+                return _save_reference_ui(plan_path_value, "location", target=target or "", images=image)
+
+            def _remove_location_ui(plan_path_value, target):
+                return _save_reference_ui(plan_path_value, "location", True, target=target or "")
+
+            def _save_music_ui(plan_path_value, music, volume):
+                return _save_reference_ui(plan_path_value, "music", music=music, volume=volume)
+
+            def _remove_music_ui(plan_path_value):
+                return _save_reference_ui(plan_path_value, "music", True)
+
+            session_plan_path.change(
+                fn=_reference_panel_ui, inputs=[session_plan_path],
+                outputs=[ref_character, ref_location, ref_table, ref_status],
+                show_progress="hidden", api_visibility="private", queue=False,
+            )
+            for button, handler, inputs in (
+                (ref_character_save, _save_character_ui, [ref_character, ref_images, ref_voice, ref_outfit]),
+                (ref_character_remove, _remove_character_ui, [ref_character]),
+                (ref_location_save, _save_location_ui, [ref_location, ref_background]),
+                (ref_location_remove, _remove_location_ui, [ref_location]),
+                (ref_music_save, _save_music_ui, [ref_music, ref_volume]),
+                (ref_music_remove, _remove_music_ui, []),
+            ):
+                button.click(fn=handler, inputs=[session_plan_path, *inputs], outputs=[ref_status, ref_table], api_visibility="private")
             session_plan_path.change(
                 fn=_export_plan_ui, inputs=[session_plan_path], outputs=[export_plan],
                 show_progress="hidden", api_visibility="private", queue=False,
