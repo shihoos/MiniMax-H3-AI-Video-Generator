@@ -4,6 +4,7 @@ from pathlib import Path
 from copy import deepcopy
 from typing import Any
 
+from planner.config import H3_FRAMES_PER_SHOT
 from pipeline.context_ir import H3ContextIRCompiler
 from pipeline.dialogue_duration import FFProbeMediaDurationProvider
 from pipeline.h3_scene_continuity import H3SceneContinuity
@@ -66,6 +67,12 @@ class RetakeExecutor:
             raise FileNotFoundError(base_video)
         base_duration = self.probe.duration_seconds(base_video, stream_selector="v:0")
         start, end = self._normalize_range(base_duration, start_seconds, end_seconds)
+        # H3 cannot render a clip shorter than its configured frame count, so widen a
+        # shorter selection to that length instead of rendering it and discarding it.
+        shortest = H3_FRAMES_PER_SHOT / 24.0
+        if end - start < shortest and base_duration >= shortest - 0.1:
+            start = max(0.0, min(start, base_duration - shortest))
+            end = min(base_duration, start + shortest)
         duration = end - start
         if not (self.MIN_SECONDS <= duration <= self.MAX_SECONDS):
             raise RuntimeError(f"Retake range is outside H3 limits after normalization: {duration:.3f}s")
