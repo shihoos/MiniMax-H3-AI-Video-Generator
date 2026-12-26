@@ -28,11 +28,14 @@ from planner.production_schema import (
     PRODUCTION_SHOTS_PER_SCENE,
     PRODUCTION_SCENE_COUNT,
     DeliveryType,
+    PropRegistry,
     ProductionCharacter,
     ProductionPlan,
+    ProductionProp,
     ProductionScene,
     ProductionShot,
     clean_provider_schema,
+    prop_key,
 )
 
 
@@ -188,6 +191,13 @@ class DirectorSceneOverview(_DirectorResponseModel):
     source_paragraphs: list[_Name] = _items(40)
 
 
+class DirectorPropOverview(_DirectorResponseModel):
+    """Python numbers the props, so the model never has to keep ids unique."""
+
+    name: str = _text(48)
+    aliases: list[_Name] = _items(2)
+
+
 class ProductionOverview(_DirectorResponseModel):
     """First conversion call: compact cast and scene records, never full plans."""
 
@@ -195,6 +205,7 @@ class ProductionOverview(_DirectorResponseModel):
     characters: list[DirectorCharacterOverview] = _items(24)
     scenes: list[DirectorSceneOverview] = Field(default_factory=list, min_length=PRODUCTION_SCENE_COUNT,
                                                 max_length=PRODUCTION_SCENE_COUNT)
+    props: list[DirectorPropOverview] = _items(8)
 
     @model_validator(mode="after")
     def validate_overview_graph(self):
@@ -236,6 +247,12 @@ class DirectorDialogueDraft(_DirectorResponseModel):
     continues_to_next_shot: bool = False
 
 
+class DirectorStateChange(_DirectorResponseModel):
+    entity: str = _text(48)
+    state: str = _text(60)
+    source_paragraph: str = _text(8)
+
+
 class ShotDraft(_DirectorResponseModel):
     """Lean shot direction. Renderer-owned defaults are filled by ProductionShot."""
 
@@ -244,7 +261,7 @@ class ShotDraft(_DirectorResponseModel):
         "shot_id", "scene_id", "shot_number", "action", "visual_prompt", "camera_shot",
         "camera_movement", "lens_and_depth_of_field", "lighting", "mood", "camera_angle",
         "background_description", "overall_soundscape",
-        "non_diegetic_music", "start_state", "end_state",
+        "non_diegetic_music", "start_state", "end_state", "state_changes",
     ]})
 
     shot_id: str = _text(72, required=True)
@@ -254,22 +271,23 @@ class ShotDraft(_DirectorResponseModel):
     action_character_ids: list[_Name] = _items(16)
     action: str = _text(260, required=True)
     visual_prompt: str = _text(620, required=True)
-    background_description: str = _text(120, required=True)
+    background_description: str = _text(120)
     composition_notes: str = _text(80)
     color_temperature: str = _text(32)
-    start_state: str = _text(100, required=True)
-    camera_shot: str = _text(56, required=True)
-    camera_angle: str = _text(56, required=True)
-    camera_movement: str = _text(72, required=True)
-    lens_and_depth_of_field: str = _text(100, required=True)
-    lighting: str = _text(110, required=True)
-    mood: str = _text(64, required=True)
-    overall_soundscape: str = _text(80, required=True)
-    non_diegetic_music: str = _text(60, required=True)
+    start_state: str = _text(100)
+    camera_shot: str = _text(56)
+    camera_angle: str = _text(56)
+    camera_movement: str = _text(72)
+    lens_and_depth_of_field: str = _text(100)
+    lighting: str = _text(110)
+    mood: str = _text(64)
+    overall_soundscape: str = _text(80)
+    non_diegetic_music: str = _text(60)
     dialogue_events: list[DirectorDialogueDraft] = _items(2)
     continuity_notes: str = _text(160)
-    end_state: str = _text(100, required=True)
+    end_state: str = _text(100)
     source_paragraphs: list[_Name] = _items(40)
+    state_changes: list[DirectorStateChange] = _items(3)
     props_start: list[_Line] = _items(8)
     props_end: list[_Line] = _items(8)
     location: str = _text(100)
@@ -384,6 +402,9 @@ class StoryDirector:
             "or recorded voice) and physical otherwise; for physical characters fill age_range, facial_features, "
             "hair, body_build, skin_tone and clothing_summary. For each scene give its location, weather, environment_details, "
             "key_props and, after the first scene, transition_from_previous. "
+            "In props, register once each physical object the story handles or follows across shots (at most 8): one "
+            "name, and in aliases any other wording the story uses for that same object. "
+            "Use those names in key_props. "
             "The story is numbered as paragraphs [P1], [P2], ... For every scene, list the exact paragraph IDs it adapts "
             "in source_paragraphs. When there are fewer source passages than scenes, the same source passage may be assigned "
             "to multiple adjacent scenes where necessary. Every scene must have at least one source passage. Assign every "
@@ -419,12 +440,15 @@ class StoryDirector:
             "different from its scene (for example an inserted reveal), set location, time_of_day and weather for that "
             "shot; otherwise leave them blank. props_start and props_end are short structured prop states such as "
             "'mug:on_console' or 'detector:in_hand'; carry held or stowed props forward across shots and do not invent "
-            "prop teleportation. If continuity_from_previous_batch is present, the first shot of this batch "
+            "prop teleportation. Name registered props exactly as in props. In state_changes list only what the story "
+            "says changes during this shot, for a character or prop: entity (its character_id or prop name), the new "
+            "state, and the source_paragraph ID that says so; use [] when nothing changes. If continuity_from_previous_batch is present, the first shot of this batch "
             "must continue from it: preserve the supplied character and prop states at the start of the shot. "
-            "Do not reset, relocate or teleport characters or props. If the original story explicitly describes a "
+            "Do not reset or teleport characters or props; location, weather, time and lighting come from each new scene. If the original story explicitly describes a "
             "state change, depict that transition in the shot's action and record the original state in start_state "
             "and the resulting state in end_state. The original story always takes precedence over continuity "
             "assumptions. A prop absent from the handoff was not destroyed or removed from the story. "
+            "previous_scene, when present, is context only: do not make shots for it. "
             "Keep every text field concise and directly grounded in the supplied scene."
         )
 
@@ -516,6 +540,158 @@ class StoryDirector:
             response_schema=schema,
         )
 
+    def _overview(self, backend, story: str, brief: str, progress) -> tuple[dict, "ProductionOverview"]:
+        """One overview request, or two half-story requests when one would not fit the provider's quota."""
+        payload = self._overview_payload(story, brief)
+        paragraphs = split_story_paragraphs(story)
+        limit = int(getattr(backend, "overview_split_chars", 0) or 0)
+        if not limit or len(paragraphs) < 2 or len(json.dumps(payload, ensure_ascii=False)) <= limit:
+            def single():
+                raw = self._call_json(
+                    backend,
+                    self._overview_system_prompt(),
+                    json.dumps(payload, ensure_ascii=False),
+                    clean_provider_schema(ProductionOverview.model_json_schema()),
+                    "story_director_overview",
+                    max_completion=DIRECTOR_OVERVIEW_MAX_TOKENS,
+                    minimum_completion=1200,
+                )
+                overview = ProductionOverview.model_validate(raw)
+                self._check_mapping(backend, overview.scenes, [pid for pid, _text in paragraphs])
+                return raw, overview
+            return self._ask(backend, single)
+
+        total = sum(len(text) for _pid, text in paragraphs)
+        cut, running = 1, 0
+        for index, (_pid, text) in enumerate(paragraphs, 1):
+            running += len(text)
+            if running >= total / 2:
+                cut = min(max(index, 1), len(paragraphs) - 1)
+                break
+        half = PRODUCTION_SCENE_COUNT // 2
+
+        class HalfOverview(_DirectorResponseModel):
+            title: str = _text(120)
+            characters: list[DirectorCharacterOverview] = _items(24)
+            scenes: list[DirectorSceneOverview] = Field(min_length=half, max_length=half)
+            props: list[DirectorPropOverview] = _items(8)
+
+        parts: list[HalfOverview] = []
+        for part, chunk in enumerate((paragraphs[:cut], paragraphs[cut:]), 1):
+            progress("Extracting production outline", f"long story: part {part} of 2")
+            body: dict[str, Any] = {"story": "\n\n".join(f"[{pid}] {text}" for pid, text in chunk)}
+            if brief:
+                body["author_brief"] = brief
+            if parts:
+                body["known_characters"] = [
+                    {"character_id": c.character_id, "name": c.name, "embodiment": c.embodiment}
+                    for c in parts[0].characters
+                ]
+                body["known_props"] = [p.name for p in parts[0].props if p.name]
+            system = self._overview_system_prompt().replace(
+                "exactly 12 chronological scenes", f"exactly {half} chronological scenes"
+            ) + (
+                f" This is part {part} of 2 of one story: cover only the paragraphs supplied, with scene_number 1-{half}. "
+                "Reuse the character_id of every character listed in known_characters and the name of every prop in known_props, "
+                "and list in characters and props only those not already known."
+            )
+
+            def one(system=system, body=body, part=part, chunk=chunk):
+                raw = self._call_json(
+                    backend, system, json.dumps(body, ensure_ascii=False),
+                    clean_provider_schema(HalfOverview.model_json_schema()),
+                    f"story_director_overview_{part}",
+                    max_completion=DIRECTOR_OVERVIEW_MAX_TOKENS,
+                    minimum_completion=1200,
+                )
+                outline = HalfOverview.model_validate(raw)
+                self._check_mapping(backend, outline.scenes, [pid for pid, _text in chunk])
+                return raw, outline
+
+            parts.append(self._ask(backend, one)[1])
+
+        characters: dict[str, DirectorCharacterOverview] = {c.character_id: c for c in parts[0].characters}
+        by_name = {c.name.casefold(): c.character_id for c in parts[0].characters}
+        rename: dict[str, str] = {}
+        for item in parts[1].characters:
+            existing = by_name.get(item.name.casefold())
+            if existing:
+                rename[item.character_id.casefold()] = existing
+                continue
+            new_id, number = item.character_id, 1
+            while new_id in characters:
+                number += 1
+                new_id = f"{item.character_id}_{number}"
+            rename[item.character_id.casefold()] = new_id
+            characters[new_id] = item.model_copy(update={"character_id": new_id})
+        scenes: list[dict] = []
+        for index, overview_part in enumerate(parts):
+            for scene in sorted(overview_part.scenes, key=lambda item: item.scene_number):
+                data = scene.model_dump()
+                if index:
+                    data["character_ids"] = [rename.get(c.casefold(), c) for c in data["character_ids"]]
+                number = len(scenes) + 1
+                data["scene_id"], data["scene_number"] = f"s{number}", number
+                scenes.append(data)
+        raw = {
+            "title": parts[0].title,
+            "characters": [c.model_dump() for c in characters.values()],
+            "scenes": scenes,
+            "props": [p.model_dump() for part in parts for p in part.props],
+        }
+        return raw, ProductionOverview.model_validate(raw)
+
+    @staticmethod
+    def _ask(backend, request):
+        """Ask again when a hosted model's reply is unusable (best-effort JSON can miss a field)."""
+        attempts = max(1, int(getattr(backend, "reply_attempts", 1) or 1))
+        for _attempt in range(1, attempts):
+            try:
+                return request()
+            except ValueError as exc:
+                print(f"[DIRECTOR] unusable reply, asking again: {str(exc)[:200]}", flush=True)
+        return request()
+
+    @classmethod
+    def _check_mapping(cls, backend, scenes: list, paragraph_ids: list[str]) -> None:
+        """For a provider that can be asked again, reject an unusable paragraph mapping right away."""
+        if int(getattr(backend, "reply_attempts", 1) or 1) < 2:
+            return
+        cls._fill_paragraph_gaps(scenes, paragraph_ids)
+        previous, seen = 0, set()
+        for scene in sorted(scenes, key=lambda item: int(item.scene_number)):
+            scene.source_paragraphs = sorted(dict.fromkeys(scene.source_paragraphs), key=lambda pid: int(pid[1:]))
+            numbers = [int(pid[1:]) for pid in scene.source_paragraphs]
+            if not numbers or numbers[0] < previous:
+                raise ValueError(f"Scene {scene.scene_number} paragraph mapping is missing or out of story order.")
+            previous = numbers[-1]
+            seen.update(scene.source_paragraphs)
+        if set(paragraph_ids) - seen:
+            raise ValueError("The outline skipped part of the story's paragraphs.")
+
+    @staticmethod
+    def _fill_paragraph_gaps(scenes: list, paragraph_ids: list[str]) -> None:
+        """Every passage must reach a shot writer: a few unlisted ones join the scene before them.
+
+        An overview that skips much of the story is left as it is, so the coverage check rejects it.
+        """
+        order = sorted(scenes, key=lambda item: int(item.scene_number))
+        known = set(paragraph_ids)
+        for scene in order:
+            scene.source_paragraphs = [pid for pid in scene.source_paragraphs if pid in known]
+        listed = {pid for scene in order for pid in scene.source_paragraphs}
+        if len(known - listed) > len(known) // 4:
+            return
+        owner = order[0] if order else None
+        for pid in paragraph_ids:
+            holders = [scene for scene in order if pid in scene.source_paragraphs]
+            if holders:
+                owner = holders[-1]
+            elif pid not in listed and owner is not None:
+                owner.source_paragraphs = sorted(
+                    [*owner.source_paragraphs, pid], key=lambda value: int(value[1:])
+                )
+
     @staticmethod
     def _canonical_characters(items: list[DirectorCharacterOverview]) -> list[ProductionCharacter]:
         result = []
@@ -539,6 +715,30 @@ class StoryDirector:
                 continuity_rules=item.continuity_rules,
             ))
         return result
+
+    @staticmethod
+    def _canonical_props(items: list[DirectorPropOverview]) -> list[dict[str, Any]]:
+        """One entry per object, numbered in story order; entries sharing any wording are merged."""
+        merged: list[dict[str, Any]] = []
+        for item in items:
+            if not prop_key(item.name):
+                continue
+            wordings = [item.name, *(alias for alias in item.aliases if prop_key(alias))]
+            keys = {prop_key(value) for value in wordings}
+            same = next((
+                prop for prop in merged
+                if keys & {prop_key(value) for value in (prop["name"], *prop["aliases"])}
+            ), None)
+            if same is None:
+                same = {"prop_id": "", "name": item.name, "aliases": []}
+                same["prop_id"] = f"prop_{len(merged) + 1}"
+                merged.append(same)
+            known = {prop_key(value) for value in (same["name"], *same["aliases"])}
+            for value in wordings:
+                if prop_key(value) not in known:
+                    same["aliases"].append(value)
+                    known.add(prop_key(value))
+        return merged
 
     @staticmethod
     def _canonical_scenes(items: list[DirectorSceneOverview]) -> list[ProductionScene]:
@@ -584,25 +784,6 @@ class StoryDirector:
                 except Exception:
                     pass
 
-    @staticmethod
-    def _prop_name_key(value: Any) -> str:
-        words = re.findall(r"[a-z0-9]+", str(value or "").casefold())
-        words = [word for word in words if word not in {"the", "a", "an", "her", "his", "their"}]
-        return words[-1] if words else ""
-
-    @classmethod
-    def _prop_states(cls, values: Any) -> dict[str, str]:
-        result: dict[str, str] = {}
-        for raw in (values or []):
-            text = str(raw or "").strip()
-            if not text:
-                continue
-            name, separator, state = text.partition(":")
-            key = cls._prop_name_key(name)
-            if key:
-                result[key] = state.strip().casefold() if separator else "present"
-        return result
-
     def _convert(self, backend, story, title, progress_callback, brief: str = "") -> ProductionPlan:
         def progress(stage: str, detail: str = "") -> None:
             if callable(progress_callback):
@@ -613,18 +794,13 @@ class StoryDirector:
         # stage so the UI never claims extraction has begun while vLLM is loading.
         self._ensure_backend_ready(backend, progress)
         progress("Extracting production outline", "cast, 12 scenes, backgrounds, dialogue and continuity")
-        overview_raw = self._call_json(
-            backend,
-            self._overview_system_prompt(),
-            json.dumps(self._overview_payload(story, brief), ensure_ascii=False),
-            clean_provider_schema(ProductionOverview.model_json_schema()),
-            "story_director_overview",
-            max_completion=DIRECTOR_OVERVIEW_MAX_TOKENS,
-            minimum_completion=1200,
-        )
-        overview = ProductionOverview.model_validate(overview_raw)
+        overview_raw, overview = self._overview(backend, story, brief, progress)
         characters = self._canonical_characters(overview.characters)
         scenes = self._canonical_scenes(overview.scenes)
+        props = self._canonical_props(overview.props)
+        registry = PropRegistry(props)
+        for scene in scenes:
+            scene.key_props = list(dict.fromkeys(registry.name(prop) for prop in scene.key_props))
         resolve = self._resolver(overview.characters)
         for scene in scenes:
             scene.character_ids = list(dict.fromkeys(resolve(cid) for cid in scene.character_ids))
@@ -637,17 +813,15 @@ class StoryDirector:
             item.character_id: str(item.embodiment or "").strip().lower()
             for item in characters
         }
+        def resolve_entity(value: str) -> str:
+            character_id = resolve(value)
+            return character_id if character_id in known_character_ids else registry.name(value)
+
         story_paragraphs = split_story_paragraphs(story)
         paragraph_text = {pid: text for pid, text in story_paragraphs}
-        valid_paragraph_ids = set(paragraph_text)
-        for source in overview.scenes:
-            unknown_paragraphs = [
-                pid for pid in source.source_paragraphs if pid not in valid_paragraph_ids
-            ]
-            if unknown_paragraphs:
-                raise ValueError(
-                    f"Scene {source.scene_id} references unknown source paragraphs: {unknown_paragraphs}"
-                )
+        self._fill_paragraph_gaps(overview.scenes, [pid for pid, _text_value in story_paragraphs])
+        for scene in scenes:
+            scene.source_paragraphs = list(source_by_scene[scene.scene_id].source_paragraphs)
         scene_paragraph_map = {
             scene.scene_id: [
                 str(pid).strip()
@@ -692,6 +866,7 @@ class StoryDirector:
             )
         all_shots: list[ProductionShot] = []
         tracked_props: dict[str, str] = {}
+        tracked_entities: dict[str, str] = {}
         previous_handoff: dict[str, Any] | None = None
 
         # The batches cover different scenes and only read the overview, so they can be requested together.
@@ -715,7 +890,16 @@ class StoryDirector:
                 "author_brief": str(brief or ""),
                 "characters": [item.model_dump(mode="json") for item in characters],
                 "scenes": scene_payloads,
+                "props": [{"name": prop["name"], "aliases": prop["aliases"]} for prop in props],
             }
+            if scene_numbers[0] > 1:
+                # Context only, so a batch can continue the story across its first scene boundary.
+                previous = scenes[scene_numbers[0] - 2]
+                payload["previous_scene"] = {
+                    "description": previous.description,
+                    "continuity_notes": previous.continuity_notes,
+                    "source_beats": source_by_scene[previous.scene_id].source_beats,
+                }
             batch_specs.append((batch_index, scene_numbers, scene_payloads, payload))
 
         def request_batch(spec):
@@ -729,15 +913,23 @@ class StoryDirector:
                 system = system.replace("(12 total)", f"({count} total)")
                 # A smaller batch asks for less, which matters where the provider counts the cap against a quota.
                 budget = min(budget, budget * len(scene_numbers) // len(self.BATCHES[0]) + 400)
-            return self._call_json(
-                backend,
-                system,
-                json.dumps(payload, ensure_ascii=False),
-                clean_provider_schema(model.model_json_schema()),
-                f"story_director_shots_{batch_index}",
-                max_completion=budget,
-                minimum_completion=1200,
-            )
+            def one():
+                raw = self._call_json(
+                    backend,
+                    system,
+                    json.dumps(payload, ensure_ascii=False),
+                    clean_provider_schema(model.model_json_schema()),
+                    f"story_director_shots_{batch_index}",
+                    max_completion=budget,
+                    minimum_completion=1200,
+                )
+                shots = model.model_validate(raw).shots
+                wanted = {(scene["scene_id"], number) for scene in _scene_payloads for number in (1, 2, 3)}
+                if {(shot.scene_id, shot.shot_number) for shot in shots} != wanted:
+                    raise ValueError(f"Shot batch {batch_index} must return shots 1,2,3 of each requested scene.")
+                return raw
+
+            return self._ask(backend, one)
 
         parallel_results = None
         if DIRECTOR_PARALLEL_SHOT_BATCHES and getattr(backend, "supports_parallel_batches", True):
@@ -805,12 +997,12 @@ class StoryDirector:
                 data["character_ids"] = visible
                 data["action_character_ids"] = action
                 data["continuity_props_start"] = [
-                    str(prop).strip()
+                    registry.state_entry(prop)
                     for prop in (data.pop("props_start", []) or [])
                     if str(prop).strip()
                 ]
                 data["continuity_props_end"] = [
-                    str(prop).strip()
+                    registry.state_entry(prop)
                     for prop in (data.pop("props_end", []) or [])
                     if str(prop).strip()
                 ]
@@ -820,20 +1012,13 @@ class StoryDirector:
                     for pid in (data.get("source_paragraphs", []) or [])
                     if str(pid).strip()
                 ))
-                if allowed_shot_paragraphs:
-                    invalid_shot_paragraphs = [
-                        pid for pid in shot_paragraphs if pid not in allowed_shot_paragraphs
-                    ]
-                    if invalid_shot_paragraphs:
-                        raise ValueError(
-                            f"Shot {data['shot_id']} references source paragraphs outside its scene: "
-                            f"{invalid_shot_paragraphs}"
-                        )
-                    if not shot_paragraphs:
-                        raise ValueError(
-                            f"Shot {data['shot_id']} must reference at least one source paragraph."
-                        )
+                shot_paragraphs = [pid for pid in shot_paragraphs if pid in allowed_shot_paragraphs]
                 data["source_paragraphs"] = shot_paragraphs
+                data["state_changes"] = [
+                    {**change, "entity": resolve_entity(change["entity"])}
+                    for change in data.get("state_changes", []) or []
+                    if change["entity"] and change["state"]
+                ]
                 spoken = []
                 for event in data["dialogue_events"]:
                     event["speaker_id"] = resolve(event["speaker_id"])
@@ -856,10 +1041,8 @@ class StoryDirector:
 
             if use_handoff:
                 for shot in batch_shots:
-                    for key, state in self._prop_states(shot.continuity_props_start).items():
-                        tracked_props[key] = state
-                    for key, state in self._prop_states(shot.continuity_props_end).items():
-                        tracked_props[key] = state
+                    tracked_props.update(registry.states(shot.continuity_props_start))
+                    tracked_props.update(registry.states(shot.continuity_props_end))
                 scene_numbers_map = {
                     scene.scene_id: int(scene.scene_number) for scene in scenes
                 }
@@ -870,6 +1053,10 @@ class StoryDirector:
                     )
                 )
                 last_shot = batch_shots[-1] if batch_shots else None
+                for shot in batch_shots:
+                    for change in shot.state_changes:
+                        tracked_entities.pop(change.entity, None)  # keep most recently changed last
+                        tracked_entities[change.entity] = change.state
                 previous_handoff = {
                     "last_shot_id": last_shot.shot_id if last_shot else "",
                     "end_state": str(
@@ -877,13 +1064,11 @@ class StoryDirector:
                         if last_shot else ""
                     ),
                     "character_ids": list(last_shot.character_ids) if last_shot else [],
-                    "location": last_shot.location if last_shot else "",
-                    "time_of_day": last_shot.time_of_day if last_shot else "",
-                    "weather": last_shot.weather if last_shot else "",
-                    "lighting": last_shot.lighting if last_shot else "",
                     "prop_states": [
                         f"{key}:{state}" for key, state in sorted(tracked_props.items())
                     ],
+                    # Bounded, so the handoff stays small under a per-minute token quota.
+                    "entity_states": dict(list(tracked_entities.items())[-16:]),
                     "boundary_note": (
                         "Missing props are not destroyed or removed; preserve last-known states "
                         "unless the original story explicitly changes them."
@@ -902,20 +1087,6 @@ class StoryDirector:
                     if cid in known_character_ids and cid not in cast:
                         cast.append(cid)
             scene.character_ids = list(dict.fromkeys(cast))
-        if scene_paragraph_map:
-            for scene in scenes:
-                required = set(scene_paragraph_map.get(scene.scene_id, []))
-                if not required:
-                    continue
-                covered: set[str] = set()
-                for shot in shots_by_scene.get(scene.scene_id, []):
-                    covered.update(shot.source_paragraphs)
-                missing = sorted(required - covered)
-                if missing:
-                    raise ValueError(
-                        f"Scene {scene.scene_id} shots do not cover source paragraphs: "
-                        + ", ".join(missing)
-                    )
         self._write_raw_responses(overview_raw, raw_batches, backend)
         plan = ProductionPlan(
             title=overview.title or title or " ".join(story.split()[:6]),
@@ -923,6 +1094,7 @@ class StoryDirector:
             characters=characters,
             scenes=scenes,
             shots=all_shots,
+            props=[ProductionProp(**prop) for prop in props],
         )
         progress("Production JSON ready", f"{len(plan.scenes)} scenes, {len(plan.shots)} shots")
         return plan

@@ -102,6 +102,9 @@ class GroqProvider:
     supports_parallel_batches = False
     supports_sequential_continuity = True
     scenes_per_shot_batch = 2
+    # A longer overview request is split in two so the reply still fits the per-minute limit.
+    overview_split_chars = 9000
+    reply_attempts = 2
 
     def __init__(self, api_key: str | None = None) -> None:
         self.api_key = (
@@ -166,6 +169,13 @@ class GroqProvider:
                 raise RuntimeError("Groq request timed out.") from exc
             except requests.RequestException as exc:
                 raise RuntimeError(f"Groq request failed: {exc}") from exc
+            retryable = response.status_code in (500, 502, 503, 504) or (
+                response.status_code == 400 and "json_validate_failed" in str(getattr(response, "text", ""))
+            )
+            if retryable and attempt < 3:
+                print(f"[GROQ] temporary HTTP {response.status_code}; sending the request again", flush=True)
+                time.sleep(2.0 * attempt)
+                continue
             if response.status_code not in (413, 429):
                 break
 
@@ -244,7 +254,9 @@ class GroqProvider:
             progress_callback("Groq story", "generating complete story")
         system = (
             "You are a professional screenwriter. Write one complete cinematic short story in prose. "
-            f"Target {int(target_words)} words; never return fewer than {int(min_words)} words. "
+            f"Target {int(target_words)} words; never return fewer than {int(min_words)} words and never more than "
+            f"{int(target_words) + 200}. The story becomes a film of about three minutes: use at most 30 spoken lines, "
+            "each at most 12 words, and no more than 300 spoken words in total. "
             "Return only the finished story, with no outline, notes, title or markdown. Keep a clear causal "
             "plot, developed scenes and a complete resolution. Follow every constraint in the request exactly: "
             "use only the characters it names or allows, never add another named or speaking character, and keep "

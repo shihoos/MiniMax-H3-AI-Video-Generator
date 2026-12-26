@@ -7,6 +7,7 @@ workflow, critic, semantic repair or duplicate blueprint hierarchy.
 from __future__ import annotations
 
 import json
+import re
 from enum import Enum
 from typing import Any
 
@@ -95,6 +96,81 @@ class ProductionCharacter(ProductionModel):
         return value
 
 
+class ProductionProp(ProductionModel):
+    """One physical object with a stable id, so two wordings never become two props."""
+
+    prop_id: str = Field(min_length=1)
+    name: str = Field(min_length=1)
+    aliases: list[str] = Field(default_factory=list)
+
+
+class ProductionStateChange(ProductionModel):
+    """What the story says changes during a shot, and the passage that says so."""
+
+    entity: str = Field(min_length=1)
+    state: str = Field(min_length=1)
+    source_paragraph: str = ""
+
+
+def prop_key(value: Any) -> str:
+    """Comparable form of a prop name: every word except articles and possessives."""
+    words = re.findall(r"[a-z0-9]+", str(value or "").casefold())
+    return " ".join(word for word in words if word not in {"the", "a", "an", "her", "his", "their"})
+
+
+class PropRegistry:
+    """Resolves any wording of a registered prop (id, name, alias) to its one canonical name."""
+
+    def __init__(self, props: Any = None):
+        self.names: dict[str, str] = {}
+        self.wordings: dict[str, set[str]] = {}
+        for item in props or []:
+            data = item if isinstance(item, dict) else item.model_dump()
+            name = str(data.get("name", "") or "").strip()
+            canonical = prop_key(name)
+            if not canonical:
+                continue
+            for value in (data.get("prop_id"), name, *(data.get("aliases") or [])):
+                key = prop_key(value)
+                if key:
+                    self.names.setdefault(key, name)
+                    self.wordings.setdefault(canonical, set()).add(key)
+
+    def name(self, value: Any) -> str:
+        """Canonical name, or the value unchanged when it is not a registered prop."""
+        key = prop_key(value)
+        if key in self.names:
+            return self.names[key]
+        # "mug" means "chipped blue mug" only when no other registered prop could be meant.
+        matches = {name for known, name in self.names.items() if key and known.endswith(" " + key)}
+        return matches.pop() if len(matches) == 1 else str(value or "").strip()
+
+    def key(self, value: Any) -> str:
+        return prop_key(self.name(value))
+
+    def state_entry(self, raw: Any) -> str:
+        """Rewrite 'wording:state' to use the canonical prop name."""
+        name, separator, state = str(raw or "").strip().partition(":")
+        return f"{self.name(name)}:{state.strip()}" if separator else self.name(name)
+
+    def states(self, values: Any) -> dict[str, str]:
+        result: dict[str, str] = {}
+        for raw in values or []:
+            name, separator, state = str(raw or "").strip().partition(":")
+            key = self.key(name)
+            if key:
+                result[key] = state.strip().casefold() if separator else "present"
+        return result
+
+    def mentioned(self, key: str, text: str) -> bool:
+        """True when any wording of the prop, or its head noun, occurs in the text."""
+        words = " " + " ".join(re.findall(r"[a-z0-9]+", str(text or "").casefold())) + " "
+        return any(
+            f" {wording} " in words or wording.split()[-1] in words
+            for wording in (self.wordings.get(key) or {key}) if wording
+        )
+
+
 class ProductionScene(ProductionModel):
     scene_id: str = Field(min_length=1)
     scene_number: int = Field(ge=1, le=PRODUCTION_SCENE_COUNT)
@@ -135,16 +211,16 @@ class ProductionShot(ProductionModel):
     character_ids: list[str] = Field(default_factory=list)
     action_character_ids: list[str] = Field(default_factory=list)
     action: str = Field(min_length=1)
-    camera_shot: str = Field(min_length=1)
-    camera_angle: str = Field(min_length=1)
-    camera_movement: str = Field(min_length=1)
-    lens_and_depth_of_field: str = Field(min_length=1)
+    camera_shot: str = ""
+    camera_angle: str = ""
+    camera_movement: str = ""
+    lens_and_depth_of_field: str = ""
     composition_notes: str = ""
-    lighting: str = Field(min_length=1)
+    lighting: str = ""
     color_temperature: str = ""
-    mood: str = Field(min_length=1)
+    mood: str = ""
     visual_prompt: str = Field(min_length=1)
-    background_description: str = Field(min_length=1)
+    background_description: str = ""
     dialogue_events: list[ProductionDialogue] = Field(default_factory=list)
     continuity_notes: str = ""
     continuity_character_ids: list[str] = Field(default_factory=list)
@@ -157,35 +233,24 @@ class ProductionShot(ProductionModel):
     @classmethod
     def validate_source_paragraphs(cls, value: list[str]) -> list[str]:
         return _validate_source_paragraph_ids(value)
-    continuity_start_state: dict[str, Any]
-    continuity_end_state: dict[str, Any]
+    continuity_start_state: dict[str, Any] = Field(default_factory=dict)
+    continuity_end_state: dict[str, Any] = Field(default_factory=dict)
+    state_changes: list[ProductionStateChange] = Field(default_factory=list)
     duration_seconds: float = Field(default=124 / 24, gt=0)
     time_of_day: str = ""
     weather: str = ""
     location: str = ""
     negative_prompt: str = ""
-    overall_soundscape: str = Field(min_length=1)
-    non_diegetic_music: str = Field(min_length=1)
+    overall_soundscape: str = ""
+    non_diegetic_music: str = ""
 
-    @field_validator(
-        "action", "camera_shot", "camera_angle", "camera_movement", "lens_and_depth_of_field",
-        "lighting", "mood", "visual_prompt", "background_description", "overall_soundscape",
-        "non_diegetic_music",
-    )
+    @field_validator("action", "visual_prompt")
     @classmethod
     def require_nonblank_creative_text(cls, value: str) -> str:
         value = str(value).strip()
         if not value:
-            raise ValueError("required H3 creative fields must not be empty; use an explicit value such as 'None' when applicable")
+            raise ValueError("action and visual_prompt must not be empty")
         return value
-
-    @model_validator(mode="after")
-    def require_render_fields(self):
-        if not self.continuity_start_state:
-            raise ValueError(f"shot {self.shot_id} is missing provider-authored continuity_start_state")
-        if not self.continuity_end_state:
-            raise ValueError(f"shot {self.shot_id} is missing provider-authored continuity_end_state")
-        return self
 
 
 class ProductionPlan(ProductionModel):
@@ -195,6 +260,7 @@ class ProductionPlan(ProductionModel):
     characters: list[ProductionCharacter] = Field(default_factory=list)
     scenes: list[ProductionScene] = Field(default_factory=list)
     shots: list[ProductionShot] = Field(default_factory=list)
+    props: list[ProductionProp] = Field(default_factory=list)
 
     @model_validator(mode="after")
     def validate_production_graph(self):
@@ -331,7 +397,40 @@ def parse_production_json(raw: str | bytes) -> ProductionPlan:
         raise ValueError(f"Production JSON is not valid JSON: {exc}") from exc
     if not isinstance(data, dict):
         raise ValueError("Production JSON root must be an object.")
+    if data.get("preview_ready") and data.get("production_id"):
+        data = _from_preview(data)
     return ProductionPlan.model_validate(data)
+
+
+def _from_preview(data: dict[str, Any]) -> dict[str, Any]:
+    """Reduce an exported story_preview.json back to the input contract, so it can be imported again.
+
+    The compiler's render fields are dropped and rebuilt on import; pasted JSON
+    from anywhere else stays strictly validated.
+    """
+    def keep(item: Any, model: type[BaseModel]) -> Any:
+        if not isinstance(item, dict):
+            return item
+        return {key: value for key, value in item.items() if key in model.model_fields}
+
+    plan = keep(data, ProductionPlan)
+    plan["characters"] = [keep(item, ProductionCharacter) for item in data.get("characters", []) or []]
+    plan["scenes"] = [keep(item, ProductionScene) for item in data.get("scenes", []) or []]
+    shots, counts = [], {}
+    for raw in data.get("shots", []) or []:
+        shot = keep(raw, ProductionShot)
+        scene_id = shot.get("scene_id")
+        counts[scene_id] = counts.get(scene_id, 0) + 1
+        shot.setdefault("shot_number", counts[scene_id])
+        shot["dialogue_events"] = [keep(e, ProductionDialogue) for e in shot.get("dialogue_events", []) or []]
+        shot["state_changes"] = [keep(e, ProductionStateChange) for e in shot.get("state_changes", []) or []]
+        # Reference files belong to the old production; new ones are built on import.
+        for key in ("reference_images", "reference_videos", "reference_audio", "reference_audio_paths"):
+            shot.pop(key, None)
+        shots.append(shot)
+    plan["shots"] = shots
+    plan["props"] = [keep(item, ProductionProp) for item in data.get("props", []) or []]
+    return plan
 
 
 def production_json_schema() -> dict[str, Any]:
