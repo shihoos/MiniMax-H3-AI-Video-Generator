@@ -80,6 +80,12 @@ class H3ContextIRCompiler:
         return "; ".join(values)
 
     @classmethod
+    def _labelled(cls, label: str, value: Any) -> str:
+        """'Label: a; b' from a list or mapping of authored details, or nothing."""
+        text = cls._list_text(list(value.values()) if isinstance(value, dict) else value)
+        return f"{label}: {text}" if text else ""
+
+    @classmethod
     def _path_key(cls, value: Any) -> str:
         text = cls._clean(value)
         if not text:
@@ -395,15 +401,15 @@ class H3ContextIRCompiler:
             appearance = character.get("appearance", {}) if isinstance(character.get("appearance"), dict) else {}
             clothing = character.get("clothing", {}) if isinstance(character.get("clothing"), dict) else {}
             details = [
-                cls._clean(character.get("role")),
-                cls._clean(character.get("description")),
-                cls._clean(character.get("personality")),
-                cls._list_text(appearance.values() if appearance else []),
-                cls._list_text(clothing.values() if clothing else []),
-                cls._list_text(character.get("distinctive_features", [])),
-                cls._list_text(character.get("continuity_rules", [])),
+                cls._sentence(value) for value in (
+                    character.get("description"),
+                    character.get("personality"),
+                    cls._labelled("Appearance", appearance),
+                    cls._labelled("Wardrobe", clothing),
+                    cls._labelled("Marks", character.get("distinctive_features", [])),
+                    cls._labelled("Continuity rules", character.get("continuity_rules", [])),
+                ) if cls._clean(value)
             ]
-            details = [x for x in details if x]
             identity_keys = cls._character_identity_keys(plan, name)
             owner_refs = []
             for key in identity_keys:
@@ -417,10 +423,7 @@ class H3ContextIRCompiler:
             if visual_refs:
                 subject_index += 1
                 subject_label = f"<Subject {subject_index}>"
-                sentence = f"{subject_label} is {display_name}"
-                if details:
-                    sentence += ", " + ", ".join(details)
-                sentence += "."
+                sentence = " ".join([f"{subject_label} is {display_name}.", *details])
                 lines.append(sentence)
                 for ref in visual_refs:
                     defined_reference_labels.add(ref["label"])
@@ -437,7 +440,7 @@ class H3ContextIRCompiler:
             elif details:
                 # Unreferenced subjects remain ordinary textual subjects rather than
                 # inventing a reference-backed <Subject N> label.
-                sentence = f"{display_name} is " + ", ".join(details) + "."
+                sentence = " ".join([f"{display_name}:", *details])
                 lines.append(sentence)
 
             if identity_keys & speaker_keys:
@@ -472,10 +475,7 @@ class H3ContextIRCompiler:
             role = ref["role"]
             description = ref["description"] or role
             if ref["media_type"] == "picture":
-                lines.append(
-                    f"{ref['label']} is a concrete visual reference for the shot; "
-                    f"role: {role}; {description}; relationship: {ref['relationship']}."
-                )
+                lines.append(f"{ref['label']} is the {role.replace('_', ' ')} image. {cls._sentence(description)}")
             elif ref["media_type"] == "video":
                 lines.append(
                     f"{ref['label']} is a source video or temporal reference for the shot; "
@@ -515,32 +515,21 @@ class H3ContextIRCompiler:
 
     @classmethod
     def _summary(cls, plan: dict[str, Any], shot: dict[str, Any], refs: list[dict[str, Any]]) -> str:
-        time_of_day = cls._clean(shot.get("time_of_day"))
-        weather = cls._clean(shot.get("weather"))
-        if time_of_day.casefold() == "unspecified":
-            time_of_day = ""
-        if weather.casefold() == "unspecified":
-            weather = ""
-        parts = [
-            "[" + " + ".join(cls._task_types(refs, shot)) + "]",
-            f"Scene: {cls._clean(shot.get('scene_id'))}",
-            f"Shot: {cls._clean(shot.get('shot_id'))}",
-            f"Location: {cls._clean(shot.get('location'))}",
-            f"Time: {time_of_day}" if time_of_day else "",
-            f"Weather: {weather}" if weather else "",
-            f"Duration: {float(shot.get('duration_seconds', 0.0) or 0.0):.3f} seconds",
-            f"Continuity mode: {cls._clean(shot.get('continuity_mode') or 'chained')}",
-        ]
-        production = cls._clean(plan.get("production_id"))
-        if production:
-            parts.insert(1, f"Production: {production}")
-        if refs:
-            relationships = "; ".join(
-                f"{ref['label']} {ref['role']} ({ref['relationship']})"
-                for ref in refs
-            )
-            parts.append(f"Reference relationships: {relationships}")
-        return "; ".join(x for x in parts if x and not x.endswith(": ")) + "."
+        """One short paragraph: task type, then what happens. No internal IDs or story dump."""
+        action = cls._clean(shot.get("action") or shot.get("visual_prompt") or shot.get("detailed_description"))
+        setting = ", ".join(
+            value for key in ("location", "time_of_day", "weather")
+            if (value := cls._clean(shot.get(key))) and value.casefold() != "unspecified"
+        )
+        parts = ["[" + " + ".join(cls._task_types(refs, shot)) + "]", cls._sentence(action), cls._sentence(setting)]
+        return " ".join(part for part in parts if part)
+
+    @classmethod
+    def _sentence(cls, value: Any) -> str:
+        text = cls._clean(value).rstrip(". ")
+        if not text:
+            return ""
+        return text + ("" if text.endswith(("!", "?")) else ".")
 
     @classmethod
     def _visible_identity_keys(cls, plan: dict[str, Any], shot: dict[str, Any]) -> set[str]:
@@ -597,23 +586,21 @@ class H3ContextIRCompiler:
         refs: list[dict[str, Any]],
         plan: dict[str, Any] | None = None,
     ) -> str:
+        """One line per reference label, then what must carry over."""
         continuity = shot.get("continuity_start_state", {})
-        required: list[str] = []
-        for ref in refs:
-            required.append(
-                f"{ref['label']}: {ref['relationship']} - {ref['description'] or ref['role']}."
-            )
-        for label, value in cls._continuity_entries(plan or {}, shot, continuity):
-            required.append(f"Preserve {label}: {value}.")
+        required = [
+            f"{ref['label']}: {ref['relationship']} - {cls._sentence(ref['description'] or ref['role'])}"
+            for ref in refs
+        ]
         props = cls._list_text(continuity.get("props", [])) if isinstance(continuity, dict) else ""
         if props:
-            required.append(f"Preserve required props: {props}.")
-        typed_notes = cls._typed_continuity_notes(plan or {}, shot)
-        if typed_notes:
-            required.append(f"Continuity notes: {typed_notes}.")
+            required.append(f"Keep these props: {cls._sentence(props)}")
+        notes = cls._typed_continuity_notes(plan or {}, shot)
+        if notes:
+            required.append(f"Continuity: {cls._sentence(notes)}")
         if not required:
             required.append("Preserve established identity, wardrobe, setting, lighting, chronology, and scene-state continuity.")
-        return " ".join(required)
+        return "\n".join(required)
 
     @classmethod
     def _dialogue_lines(cls, plan: dict[str, Any], shot: dict[str, Any]) -> list[str]:
@@ -641,7 +628,7 @@ class H3ContextIRCompiler:
             language = cls._language(plan, shot, event)
             start = float(event.get("start_seconds", 0.0) or 0.0)
             end = float(event.get("end_seconds", 0.0) or 0.0)
-            timing = f" at {start:.2f} seconds" if end <= start else f" from {start:.2f} to {end:.2f} seconds"
+            timing = f"At {start:.2f} seconds" if end <= start else f"From {start:.2f} to {end:.2f} seconds"
             speaker_phrase = f"{speaker_name} ({speaker_id})" if speaker_name else f"({speaker_id})"
             continuation = " Continue this dialogue into the next shot." if bool(event.get("continues_to_next_shot", False)) else ""
             voice = cls._voice_text(plan, event.get("speaker_id"), speaker_name)
@@ -654,15 +641,15 @@ class H3ContextIRCompiler:
                     speaker_keys |= cls._character_identity_keys(plan, ref)
             speaker_is_visible = bool(speaker_keys & visible_keys) if visible_keys else False
             if is_remote_delivery(event.get("delivery", "in_person")):
-                line = f"At{timing}, {speaker_phrase} is heard over an established in-world remote channel; do not show a physical source body. Show a projection or hologram only if the story explicitly establishes one. The audible line is <d>[{language}] {text}</d>.{continuation}"
+                line = f"{timing}, {speaker_phrase} is heard over an established in-world remote channel; do not show a physical source body. Show a projection or hologram only if the story explicitly establishes one. The audible line is <d>[{language}] {text}</d>.{continuation}"
             elif not speaker_is_visible:
                 line = (
-                    f"At{timing}, {speaker_phrase} is heard as an OFF-CAMERA in-person voice; this speaker is absent from the shot's "
+                    f"{timing}, {speaker_phrase} is heard as an OFF-CAMERA in-person voice; this speaker is absent from the shot's "
                     "authorized visible character_ids, so render only the voice and do not depict the speaker's face, body, or physical "
                     f"source. The audible line is <d>[{language}] {text}</d>.{continuation}"
                 )
             else:
-                line = f"At{timing}, {speaker_phrase} says <d>[{language}] {text}</d>.{continuation}"
+                line = f"{timing}, {speaker_phrase} says <d>[{language}] {text}</d>.{continuation}"
             lines.append(line)
         if not lines:
             speech = cls._clean(shot.get("speech_text"))
@@ -698,80 +685,84 @@ class H3ContextIRCompiler:
             if cues:
                 description += " Reference-derived visible cues: " + "; ".join(cues[:4]) + "."
 
-        paragraphs = [f"[Shot 1] {description}"]
-        camera = ", ".join(
-            x for x in (
-                cls._clean(shot.get("camera_shot")),
-                cls._clean(shot.get("camera_movement")),
-                cls._clean(shot.get("lens_and_depth_of_field")),
-                cls._clean(shot.get("composition_notes")),
-            ) if x
+        def joined(*values: Any) -> str:
+            return ", ".join(text for value in values if (text := cls._clean(value).rstrip(". ")))
+
+        # A style line before [Shot 1], built only from authored fields.
+        tone = joined(
+            shot.get("style") or shot.get("visual_style"),
+            shot.get("lighting") or scene.get("lighting"),
+            shot.get("color_temperature") or scene.get("color_temperature"),
+            shot.get("mood") or scene.get("mood"),
         )
+        paragraphs = [f"Lighting and tone: {tone}."] if tone else []
+        paragraphs.append(f"[Shot 1] {cls._sentence(description)}")
+
+        camera = joined(*(shot.get(key) for key in (
+            "camera_shot", "camera_angle", "camera_movement", "lens_and_depth_of_field", "composition_notes",
+        )))
         if camera:
-            paragraphs.append(f"Camera and composition: {camera}.")
+            paragraphs.append(f"Camera: {camera}.")
 
         transition = cls._clean(scene.get("transition_from_previous"))
         if transition and shot.get("is_scene_boundary"):
-            paragraphs.append(f"Scene transition: {transition}.")
+            paragraphs.append(f"Scene transition: {cls._sentence(transition)}")
 
-        environment = ", ".join(
-            x for x in (
-                cls._clean(shot.get("location")),
-                cls._clean(shot.get("background_description")),
-                cls._clean(scene.get("atmosphere")),
-                cls._list_text(scene.get("environment_details", [])),
-                cls._list_text(scene.get("key_props", [])),
-            ) if x
+        environment = joined(
+            shot.get("location"),
+            shot.get("time_of_day") if cls._clean(shot.get("time_of_day")).casefold() != "unspecified" else "",
+            shot.get("weather") if cls._clean(shot.get("weather")).casefold() != "unspecified" else "",
+            shot.get("background_description"),
+            scene.get("atmosphere"),
+            cls._list_text(scene.get("environment_details", [])),
+            cls._list_text(scene.get("key_props", [])),
         )
         if environment:
-            paragraphs.append(f"Environment: {environment}.")
-
-        lighting = ", ".join(
-            x for x in (
-                cls._clean(shot.get("lighting") or scene.get("lighting")),
-                cls._clean(shot.get("color_temperature") or scene.get("color_temperature")),
-                cls._clean(shot.get("mood") or scene.get("mood")),
-            ) if x
-        )
-        if lighting:
-            paragraphs.append(f"Lighting and visual tone: {lighting}.")
+            paragraphs.append(f"Setting: {environment}.")
 
         continuity = shot.get("continuity_start_state", {})
         if isinstance(continuity, dict):
-            continuity_items = [
-                f"{label.replace(' ', '_')}={value}"
+            start = "; ".join(
+                value.rstrip(". ") if label == "state" else f"{label}: {value.rstrip('. ')}"
                 for label, value in cls._continuity_entries(plan, shot, continuity)
-            ]
-            props = cls._list_text(continuity.get("props", []))
-            if props:
-                continuity_items.append(f"props={props}")
-            if continuity_items:
-                paragraphs.append("Continuity state: " + "; ".join(continuity_items) + ".")
+            )
+            if start:
+                paragraphs.append(f"At the start: {start}.")
+
+        action = cls._clean(shot.get("action"))
+        if action and action.lower().rstrip(". ") not in description.lower():
+            paragraphs.append(f"Action: {cls._sentence(action)}")
+        instruction = cls._clean(shot.get("context_ir_instruction"))
+        if instruction and instruction not in description:
+            paragraphs.append(cls._sentence(instruction))
+
+        paragraphs.extend(cls._dialogue_lines(plan, shot))
 
         ending = shot.get("continuity_end_state")
         if isinstance(ending, dict):
-            ending_text = cls._clean(ending.get("state_description"))
+            ending_text = cls._sentence(ending.get("state_description"))
             if ending_text:
-                paragraphs.append(f"The shot ends with: {ending_text.rstrip('.')}.")
+                paragraphs.append(f"At the end: {ending_text}")
 
-        if refs:
-            effect_lines = []
-            for ref in refs:
-                owner = f" for {ref['character_name']}" if ref.get("character_name") else ""
-                effect_lines.append(
-                    f"{ref['label']} affects the shot{owner} as {ref['role']} with {ref['relationship']} semantics."
-                )
-            paragraphs.append("Reference application: " + " ".join(effect_lines))
+        paragraphs.append(cls._cast_rule(plan, shot))
+        return "\n".join(p.strip() for p in paragraphs if p.strip())
 
-        dialogue = cls._dialogue_lines(plan, shot)
-        if dialogue:
-            paragraphs.extend(dialogue)
+    @classmethod
+    def _cast_rule(cls, plan: dict[str, Any], shot: dict[str, Any]) -> str:
+        """Who may be seen and who may act, stated once."""
+        def names(values: Any) -> str:
+            found = [
+                cls._clean(cls._find_character(plan, value).get("name")) or cls._clean(value)
+                for value in values or [] if cls._clean(value)
+            ]
+            return ", ".join(dict.fromkeys(found))
 
-        action = cls._clean(shot.get("action"))
-        if action and action.lower() not in description.lower():
-            paragraphs.append(f"Action and state change: {action}.")
-
-        return " ".join(p.strip() for p in paragraphs if p.strip())
+        visible = names(shot.get("character_ids") or shot.get("characters"))
+        if not visible:
+            return "No person appears on screen; show only the environment or object."
+        actors = names(shot.get("action_character_ids"))
+        acting = f"Only {actors} performs the action." if actors else "No character performs the action."
+        return f"Only these characters appear on screen: {visible}. {acting}"
 
     @classmethod
     def _soundscape(cls, shot: dict[str, Any], refs: list[dict[str, Any]]) -> str:
@@ -784,7 +775,7 @@ class H3ContextIRCompiler:
                 ) + "."
             return value
         if audio_refs:
-            return "Natural location ambience and physical sounds appropriate to the described action, with " + "; ".join(
+            return "Audio references in effect: " + "; ".join(
                 f"{r['label']} used as {r['role']} ({r['relationship']})" for r in audio_refs
             ) + "."
         return "N/A"
@@ -810,112 +801,21 @@ class H3ContextIRCompiler:
 
     @classmethod
     def _canonical_input_prompt(cls, plan: dict[str, Any], shot: dict[str, Any], refs: list[dict[str, Any]]) -> str:
-        """Build the one canonical multimodal intent consumed by the local H3 Context-IR compiler."""
-        lines: list[str] = []
-        story = cls._clean(plan.get("story") or shot.get("story"))
-        if story:
-            lines.append(f"Production story context: {story}")
-        ids = []
-        scene_id = cls._clean(shot.get("scene_id"))
-        shot_id = cls._clean(shot.get("shot_id"))
-        if scene_id: ids.append(f"scene={scene_id}")
-        if shot_id: ids.append(f"shot={shot_id}")
-        if ids: lines.append("Target shot: " + "; ".join(ids) + ".")
-        visible_ids = [cls._clean(x) for x in (shot.get("character_ids", []) or []) if cls._clean(x)]
-        visible_refs = visible_ids or [cls._clean(x) for x in (shot.get("characters", []) or []) if cls._clean(x)]
-        if visible_refs:
-            visible_labels = []
-            for value in visible_refs:
-                matched = cls._find_character(plan, value)
-                display = cls._clean(matched.get("name")) or value
-                visible_labels.append(f"{display} ({value})")
-            lines.append(
-                "Target shot visibility constraint: only these production-plan characters may appear or be visible in this shot: "
-                + ", ".join(dict.fromkeys(visible_labels))
-                + ". Do not depict any other CAST member."
-            )
-            action_ids = [cls._clean(x) for x in (shot.get("action_character_ids", []) or []) if cls._clean(x)]
-            if action_ids:
-                action_labels = []
-                for value in action_ids:
-                    matched = cls._find_character(plan, value)
-                    display = cls._clean(matched.get("name")) or value
-                    action_labels.append(f"{display} ({value})")
-                lines.append(
-                    "Action-performing characters: only these characters may perform the shot action: "
-                    + ", ".join(dict.fromkeys(action_labels))
-                    + ". Other visible characters may appear only as passive background/context and must not perform the action."
-                )
-            else:
-                lines.append(
-                    "Action-performing characters: none. No visible character may perform the shot action; "
-                    "the action belongs to the environment/object or is non-character action."
-                )
-        else:
-            lines.append(
-                "Target shot visibility constraint: NO CAST characters are permitted to appear, act, or be visible in this shot; "
-                "depict only the established environment/object detail, with no faces, bodies, or character actions, "
-                "even when characters are mentioned elsewhere in the story context."
-            )
-        setting_values = (
-            cls._clean(shot.get("location")),
-            cls._clean(shot.get("time_of_day")),
-            cls._clean(shot.get("weather")),
-            cls._clean(shot.get("mood")),
+        """The text H3 receives: the six reference-mode sections of MiniMax's prompt guide, in order."""
+        subjects = cls._subject_definitions(plan, shot, refs)
+        detailed = cls._detailed_description(plan, shot, refs)
+        # The guide writes a referenced speaker as "<Subject N> (Sx)".
+        for label, name in re.findall(r"^(<Subject \d+>) is ([^,.:\n]+)", subjects, flags=re.MULTILINE):
+            detailed = detailed.replace(f"{name} (S", f"{label} (S")
+        sections = (
+            ("subject_definitions", subjects),
+            ("summary", cls._summary(plan, shot, refs)),
+            ("retention_analysis", cls._retention_analysis(shot, refs, plan)),
+            ("detailed_description", detailed),
+            ("overall_soundscape", cls._soundscape(shot, refs)),
+            ("non_diegetic_music", cls._music(shot, refs)),
         )
-        setting = ", ".join(x for x in setting_values if x and x.casefold() != "unspecified")
-        if setting: lines.append(f"Setting and tone: {setting}.")
-        character_refs = [cls._clean(x) for x in (shot.get("character_ids", []) or []) if cls._clean(x)]
-        if not character_refs:
-            character_refs = [cls._clean(x) for x in (shot.get("characters", []) or []) if cls._clean(x)]
-        character_labels = []
-        for value in character_refs:
-            matched = cls._find_character(plan, value)
-            character_labels.append(cls._clean(matched.get("name")) or value)
-        if character_labels:
-            lines.append("Characters present: " + ", ".join(dict.fromkeys(character_labels)) + ".")
-        action = cls._clean(shot.get("detailed_description") or shot.get("visual_prompt") or shot.get("action"))
-        instruction = cls._clean(shot.get("context_ir_instruction"))
-        if action: lines.append(f"Desired visual action: {action}")
-        if instruction and instruction not in action: lines.append(f"Special generation instruction: {instruction}")
-        camera = ", ".join(x for x in (cls._clean(shot.get("camera_shot")), cls._clean(shot.get("camera_angle")), cls._clean(shot.get("camera_movement")), cls._clean(shot.get("lens_and_depth_of_field")), cls._clean(shot.get("composition_notes"))) if x)
-        if camera: lines.append(f"Camera and composition: {camera}.")
-        lighting = ", ".join(x for x in (cls._clean(shot.get("lighting")), cls._clean(shot.get("color_temperature")), cls._clean(shot.get("style")), cls._clean(shot.get("visual_style"))) if x)
-        if lighting: lines.append(f"Lighting and visual style: {lighting}.")
-        continuity = shot.get("continuity_start_state", {})
-        if isinstance(continuity, dict):
-            ci = [
-                f"{label.replace(' ', '_')}={value}"
-                for label, value in cls._continuity_entries(plan, shot, continuity)
-            ]
-            props=cls._list_text(continuity.get("props",[]))
-            if props: ci.append(f"props={props}")
-            if ci: lines.append("Continuity to preserve: " + "; ".join(ci) + ".")
-        if refs:
-            lines.append("Reference inputs and their intended semantic roles, in the exact order supplied to H3:")
-            for ref in refs:
-                owner=f" for {ref['character_name']}" if cls._clean(ref.get("character_name")) else ""
-                lines.append(f"{ref['label']} ({ref['media_type']}){owner}: role={ref['role']}; relationship={ref['relationship']}; purpose={ref['description']}.")
-        subject_definitions=cls._subject_definitions(plan,shot,refs)
-        summary=cls._summary(plan,shot,refs)
-        retention=cls._retention_analysis(shot,refs,plan)
-        detailed=cls._detailed_description(plan,shot,refs)
-        soundscape=cls._soundscape(shot,refs)
-        music=cls._music(shot,refs)
-        lines.append(f"Subject definitions: {subject_definitions}")
-        lines.append(f"Shot summary: {summary}")
-        lines.append(f"Retention requirements: {retention}")
-        lines.append(f"Detailed description: {detailed}")
-        dialogue=cls._dialogue_lines(plan,shot)
-        if dialogue:
-            lines.append("Dialogue and speech timing:")
-            lines.extend(dialogue)
-        lines.append(f"Overall soundscape: {soundscape}")
-        lines.append(f"Non-diegetic music: {music}")
-        duration=float(shot.get("duration_seconds",0.0) or 0.0)
-        if duration>0: lines.append(f"Target duration: {duration:.3f} seconds.")
-        lines.append("Use the supplied references for their stated roles, preserve identity and temporal continuity, and generate the intended shot without inventing a different scene.")
-        return "\n".join(line.strip() for line in lines if line.strip()).strip()
+        return "\n\n".join(f"{name}:\n{text.strip()}" for name, text in sections)
 
     @classmethod
     def validate(cls, context_ir: dict[str, Any]) -> None:
