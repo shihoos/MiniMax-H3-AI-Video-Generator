@@ -851,7 +851,7 @@ def apply_embedded_h3_runtime_overlay() -> None:
     checks = {
         "model.py": ("class MiniMaxH3Model", "def _embed_and_pack(", "preferred_attention=self.comfy_attention"),
         "vae.py": ("# H3-T4-VAE-DTYPE: decoder input matches decoder parameters", "decoder_parameter.dtype"),
-        "supported_models.py": ("memory_usage_factor = 0.17", "supported_inference_dtypes = [torch.bfloat16, torch.float16, torch.float32]"),
+        "supported_models.py": ("memory_usage_factor = 0.17", "supported_inference_dtypes = [torch.bfloat16, torch.float16, torch.float32]", "# H3-T4-BF16"),
         "ComfyUI-MiniMax-H3-Turbo/__init__.py": ("class MiniMaxH3TurboLoRA",),
     }
     sources = {
@@ -1200,10 +1200,28 @@ def patch_h3_fp16_runtime() -> None:
         if source.count(old_dtypes) != 1:
             raise RuntimeError("MiniMaxH3 supported dtype declaration changed; refusing broad source modification.")
         source = source.replace(old_dtypes, expected_dtypes, 1)
+    # A T4 has no native BF16, so ComfyUI would compute H3 in FP16, where H3's
+    # activations overflow (black frames) and the BF16 QKV/Sage attention path
+    # never engages. Compute in BF16 on SM75; other GPUs keep ComfyUI's choice.
+    if "# H3-T4-BF16" not in source:
+        anchor = "    def get_model("
+        if source.count(anchor) != 1 or "def set_inference_dtype(" in source:
+            raise RuntimeError("MiniMaxH3 class contract changed; cannot add the T4 BF16 override.")
+        source = source.replace(anchor, _H3_T4_BF16_OVERRIDE + anchor, 1)
     patched = full_source[:block.start()] + source + full_source[block.end():]
     compile(patched, str(supported), "exec")
     supported.write_text(patched, encoding="utf-8")
-    print("[H3 COMFY PATCH] native v0.49.3 H3 forward retained; T4 FP16 dtype and memory estimate enabled")
+    print("[H3 COMFY PATCH] native v0.49.3 H3 forward retained; T4 BF16 compute and memory estimate enabled")
+
+
+_H3_T4_BF16_OVERRIDE = '''    # H3-T4-BF16: FP16 overflows in H3 and SM75 attention expects BF16.
+    def set_inference_dtype(self, dtype, manual_cast_dtype, device=None):
+        device = device if device is not None else comfy.model_management.get_torch_device()
+        if device.type == "cuda" and torch.cuda.get_device_capability(device) == (7, 5):
+            dtype = manual_cast_dtype = torch.bfloat16
+        super().set_inference_dtype(dtype, manual_cast_dtype, device=device)
+
+'''
 
 
 def _validate_h3_vae_decoder_source(source: str, filename: str) -> None:

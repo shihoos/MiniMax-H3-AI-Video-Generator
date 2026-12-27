@@ -125,7 +125,7 @@ def verify_workflow(path: Path, turbo: bool) -> None:
     if turbo:
         turbo_lora = get_node(
             workflow,
-            "MiniMaxH3TurboLoRA",
+            "LoraLoaderModelOnly",
         )
 
         expected = {
@@ -162,9 +162,9 @@ def verify_workflow(path: Path, turbo: bool) -> None:
 
         widgets = turbo_lora.get("widgets_values", [])
 
-        if len(widgets) < 3 or widgets[2] is not True:
+        if len(widgets) < 2 or widgets[1] != 1.0:
             fail(
-                "MiniMaxH3TurboLoRA low_vram widget must be True"
+                "Turbo LoRA strength must be 1.0"
             )
 
     else:
