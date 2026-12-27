@@ -116,7 +116,7 @@ runtime:
   comfyui_job_timeout_seconds: 14400
   comfyui_request_retries: 3
   lowvram: true
-  cpu_vae: auto
+  cpu_vae: false
   vram:
     profile: auto
     async_offload_streams: 2

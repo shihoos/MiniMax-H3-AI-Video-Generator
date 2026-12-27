@@ -11,9 +11,9 @@ models:
     purpose: "MiniMax H3 Qwen3-VL-32B multimodal conditioning encoder"
 
   turbo_lora:
-    filename: "minimax_h3_turbo_v4_step600_ema.safetensors"
+    filename: "minimax_h3_ref2v_turbo_fusion_8step_v1.0_lite_r32_pruned_comfyui.safetensors"
     directory: "loras"
-    purpose: "H3 Turbo Step600 LoRA"
+    purpose: "LightX2V Turbo Fusion 8-step LoRA (Turbo renders)"
 
   video_vae:
     filename: "minimax_h3_video_vae_fp16.safetensors"
