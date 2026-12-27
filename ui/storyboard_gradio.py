@@ -48,6 +48,7 @@ from pipeline.reference_manager import (
     remember_reference,
     reuse_references,
     set_library_enabled,
+    stamp_look,
     store_user_audio,
     store_user_image,
 )
@@ -837,7 +838,7 @@ class ProductionController:
                 input_mode=mode,
                 workflow_mode="auto",
                 profile="turbo",
-                upscale_enabled=True,
+                upscale_enabled=False,
                 progress_callback=lambda stage, detail="": progress_callback(stage + (" · " + detail if detail else "")) if callable(progress_callback) else None,
             )
 
@@ -1167,7 +1168,8 @@ class ProductionController:
     TEST_SHOT_LIMIT = 3
 
     def _persist_reference_plan(self, plan: dict, plan_path: Path) -> None:
-        """Save a plan whose references changed and keep its checkpoint in step."""
+        """Save a plan whose references, look or quality changed and keep its checkpoint in step."""
+        stamp_look(plan)
         ProductionPlanStore.atomic_save_unlocked(plan_path, plan)
         production_id = str(plan.get("production_id", "")).strip()
         store = ProductionCheckpoint(ROOT)
@@ -1236,7 +1238,7 @@ class ProductionController:
             gallery.append((thumbnail, caption))
         return gallery
 
-    def queue_test_render(self, plan_path_value: str, shot_ids) -> str:
+    def queue_test_render(self, plan_path_value: str, shot_ids, quality: str = "turbo") -> str:
         """Queue a short clip of a few shots as its own production; the storyboard is not touched."""
         if not self._lock.acquire(blocking=False):
             return "### BUSY\nAnother production operation is running; nothing was queued."
@@ -1247,7 +1249,7 @@ class ProductionController:
                 return f"### ERROR\nChoose 1 to {self.TEST_SHOT_LIMIT} shots."
             if str(plan.get("job_status", "") or "").lower() in {"queued", "running"}:
                 return "### BUSY\nThe full render is already queued or running."
-            latest = self._latest_test_plan(plan_path)
+            latest = self._latest_job_plan(plan_path, "test_render")
             if latest and str(latest[0].get("job_status", "") or "").lower() in {"queued", "running"}:
                 return "### BUSY\nA test render is already queued or running."
 
@@ -1275,6 +1277,8 @@ class ProductionController:
                     selected.append(shot)
                 previous = shot_id
             test["shots"] = selected
+            self._apply_render_quality(test, quality)
+            stamp_look(test)
             ProductionTimeline(test).build()
 
             folder = ProductionCheckpoint(ROOT).root.parent / production_id
@@ -1304,8 +1308,8 @@ class ProductionController:
         finally:
             self._lock.release()
 
-    def _latest_test_plan(self, plan_path: Path) -> tuple[dict, Path] | None:
-        for path in sorted(plan_path.parent.glob("test_render_*.json"), reverse=True):
+    def _latest_job_plan(self, plan_path: Path, prefix: str) -> tuple[dict, Path] | None:
+        for path in sorted(plan_path.parent.glob(f"{prefix}_*.json"), reverse=True):
             try:
                 return self._load_plan(str(path))[0], path
             except Exception:
@@ -1313,22 +1317,186 @@ class ProductionController:
         return None
 
     def test_render_status(self, plan_path_value: str) -> tuple[str, str | None]:
+        return self._job_status(plan_path_value, "test_render", "TEST", "No test render yet for this storyboard.")
+
+    def _job_status(self, plan_path_value: str, prefix: str, title: str, nothing: str) -> tuple[str, str | None]:
         try:
             _, plan_path = self._load_plan(plan_path_value)
         except Exception as exc:
             return "### ERROR\n" + str(exc), None
-        latest = self._latest_test_plan(plan_path)
+        latest = self._latest_job_plan(plan_path, prefix)
         if latest is None:
-            return "No test render yet for this storyboard.", None
+            return nothing, None
         self._job_queue.reconcile_plan_states(self._plan_store)
         test = self._load_plan(str(latest[1]))[0]
         status = str(test.get("job_status", "") or "unknown").lower()
         shots = ", ".join(str(item.get("shot_id", "")) for item in test.get("shots", []) or [])
-        message = f"### TEST {status.upper()}\nShots: {shots}"
+        message = f"### {title} {status.upper()}"
+        if prefix == "test_render":
+            message += f"\nShots: {shots}"
         if status == "failed":
             message += f"\n\n{test.get('job_error', '')}"
         video = str(test.get("final_video", "") or "")
         return message, video if status == "completed" and Path(video).is_file() else None
+
+    QUALITY_CHOICES = [("Quality · 20 steps, more detail, much slower", "quality"), ("Turbo · 8 steps, fast", "turbo")]
+    STYLE_PRESETS = [
+        "2D anime, clean line art, cel shading",
+        "Semi-realistic 3D animation, soft global illumination",
+        "Photorealistic live-action cinema, natural skin texture",
+        "Bold comic-book ink, heavy linework",
+        "Hand-painted watercolour animation",
+    ]
+    UPSCALE_CHOICES = [
+        ("1080p AI enhance · redraws fine detail on the GPUs, slow", "ai"),
+        ("1080p quick resize · a few minutes, no new detail", "resize"),
+    ]
+
+    @staticmethod
+    def _apply_render_quality(plan: dict, quality: str) -> None:
+        turbo = str(quality).strip().lower() == "turbo"
+        plan["profile"] = "turbo" if turbo else "base"
+        plan["upscale_enabled"] = False
+        for shot in plan.get("shots", []) or []:
+            shot["workflow_mode"] = "turbo_ref2va" if turbo else "ref2va"
+            if "steps" in shot:
+                from planner.config import H3_STEPS, TURBO_STEPS
+                shot["steps"] = TURBO_STEPS if turbo else H3_STEPS
+
+    def quality_for(self, plan_path_value: str) -> str:
+        """A storyboard that was already sent to render keeps the quality it was sent with."""
+        try:
+            plan = self._load_plan(plan_path_value)[0]
+        except Exception:
+            return "quality"
+        started = plan.get("job_id") or (plan.get("approval") or {}).get("status") in {"approved", "completed"}
+        return "turbo" if started and plan.get("profile") == "turbo" else "quality"
+
+    def look_panel(self, plan_path_value: str) -> tuple[str, list[list[str]]]:
+        """The film's art style and one outfit row per character per scene."""
+        try:
+            plan = self._load_plan(plan_path_value)[0]
+        except Exception:
+            return "", []
+        characters = {str(c.get("character_id", "")): c for c in plan.get("characters", []) or []}
+        rows = []
+        for scene in plan.get("scenes", []) or []:
+            scene_id = str(scene.get("scene_id", ""))
+            present = list(scene.get("character_ids", []) or [])
+            for shot in plan.get("shots", []) or []:
+                if str(shot.get("scene_id", "")) == scene_id:
+                    present += list(shot.get("character_ids", []) or [])
+            outfits = scene.get("wardrobe") or {}
+            for cid in dict.fromkeys(str(value) for value in present):
+                if cid not in characters:
+                    continue
+                name = str(characters[cid].get("name", ""))
+                rows.append([scene_id, str(scene.get("location", "")), name,
+                             str(outfits.get(cid) or outfits.get(name) or "")])
+        return str(plan.get("visual_style", "") or ""), rows
+
+    def save_look(self, plan_path_value: str, style: str, table) -> str:
+        """Store the art style and scene outfits on a storyboard that has not been rendered."""
+        if not self._lock.acquire(blocking=False):
+            return "### BUSY\nAnother production operation is running; nothing was changed."
+        try:
+            _, plan_path = self._load_plan(plan_path_value)
+            with self._plan_store.lock(plan_path):
+                plan = self._load_plan(str(plan_path))[0]
+                job_status = str(plan.get("job_status", "") or "").strip().lower()
+                if job_status in {"queued", "running", "completed"} or (plan.get("approval") or {}).get("status") == "completed":
+                    return "### LOCKED\nThe look cannot change once a render is queued or finished."
+                if hasattr(table, "to_numpy"):
+                    table = table.to_numpy().tolist()
+                ids = {str(c.get("name", "")): str(c.get("character_id", "")) for c in plan.get("characters", []) or []}
+                outfits: dict[str, dict[str, str]] = {}
+                for row in table or []:
+                    if len(row) >= 4 and str(row[2]) in ids:
+                        text = str(row[3] if row[3] is not None else "").strip()
+                        if text and text.lower() != "nan":
+                            outfits.setdefault(str(row[0]), {})[ids[str(row[2])]] = text
+                for scene in plan.get("scenes", []) or []:
+                    chosen = outfits.get(str(scene.get("scene_id", "")))
+                    if chosen:
+                        scene["wardrobe"] = chosen
+                    else:
+                        scene.pop("wardrobe", None)
+                plan["visual_style"] = str(style or "").strip()
+                self._persist_reference_plan(plan, plan_path)
+            return "### LOOK SAVED\nIt will be used when you render."
+        except Exception as exc:
+            return "### ERROR\n" + str(exc)
+        finally:
+            self._lock.release()
+
+    def queue_upscale(self, plan_path_value: str, mode: str) -> str:
+        """Queue a 1080p version of a finished film; the original file is kept."""
+        if not self._lock.acquire(blocking=False):
+            return "### BUSY\nAnother production operation is running; nothing was queued."
+        try:
+            plan, plan_path = self._load_plan(plan_path_value)
+            if mode not in {value for _, value in self.UPSCALE_CHOICES}:
+                return "### ERROR\nChoose an upscale type."
+            film = Path(str(plan.get("final_video", "") or ""))
+            finished = (plan.get("approval") or {}).get("status") == "completed" or plan.get("job_status") == "completed"
+            if not finished or not film.is_file():
+                return "### ERROR\nRender the film first; upscaling works on the finished video."
+            latest = self._latest_job_plan(plan_path, "upscale")
+            if latest and str(latest[0].get("job_status", "") or "").lower() in {"queued", "running"}:
+                return "### BUSY\nAn upscale is already queued or running."
+            job = deepcopy(plan)
+            for key in ("job_id", "job_status", "job_error", "job_result", "final_video"):
+                job.pop(key, None)
+            stamp = f"{time.time_ns() // 1_000_000:013d}"
+            production_id = str(plan.get("production_id", "")).strip()
+            output = ProductionCheckpoint(ROOT).root.parent / production_id / "upscaled" / f"final_1080p_{mode}.mp4"
+            job["upscale_request"] = {"mode": mode, "source": str(film), "output": str(output)}
+            job["approval"] = {"status": "approved", "approved_at": datetime.now().isoformat()}
+            job_path = plan_path.with_name(f"upscale_{stamp}.json")
+            with self._plan_store.lock(job_path):
+                ProductionPlanStore.atomic_save_unlocked(job_path, job)
+                job["job_id"] = self._job_queue.submit(production_id, job_path, {"kind": "upscale", "mode": mode})
+                job["job_status"] = "queued"
+                ProductionPlanStore.atomic_save_unlocked(job_path, job)
+            return "### UPSCALE QUEUED\nPress Check upscale to see the result."
+        except Exception as exc:
+            return "### ERROR\n" + str(exc)
+        finally:
+            self._lock.release()
+
+    def upscale_status(self, plan_path_value: str) -> tuple[str, str | None]:
+        return self._job_status(plan_path_value, "upscale", "UPSCALE", "No upscale yet for this film.")
+
+    def _execute_upscale(self, plan: dict, plan_path: Path) -> tuple[str, str, str]:
+        request = plan["upscale_request"]
+        output = Path(request["output"])
+        if request["mode"] == "resize":
+            from execution.assembly_manager import AssemblyManager
+            AssemblyManager(output.parent).resize(Path(request["source"]), output)
+        else:
+            import torch
+            if not torch.cuda.is_available():
+                raise RuntimeError("No NVIDIA CUDA GPU is available.")
+            from execution.h3_runtime import H3Runtime
+            from execution.comfy_client import ComfyClient
+            from execution.production_runner import ProductionRunner
+            from planner.qwen_director_runtime import shutdown_qwen_before_render
+            shutdown_qwen_before_render()
+            workers = H3Runtime.launch_workers(ROOT, list(range(torch.cuda.device_count())))
+            try:
+                runtime_cfg = dict(RUNTIME.get("runtime", {}) or {})
+                clients = {
+                    gpu_id: ComfyClient(
+                        base_url=worker["url"],
+                        timeout=float(runtime_cfg.get("comfyui_request_timeout_seconds", 60)),
+                        request_retries=int(runtime_cfg.get("comfyui_request_retries", 3)),
+                    )
+                    for gpu_id, worker in workers.items()
+                }
+                ProductionRunner(project_root=ROOT, comfy_clients=clients).upscale_production(plan, output)
+            finally:
+                H3Runtime.stop_workers(workers)
+        return f"### COMPLETE\nUpscaled film: `{output}`", str(output), str(plan_path)
 
     def reference_panel(self, plan_path_value: str) -> tuple[list[tuple[str, str]], list[tuple[str, str]], str]:
         """Character choices, location choices and what is attached now."""
@@ -1658,7 +1826,7 @@ class ProductionController:
     # APPROVAL / VIDEO
     # ========================================================
 
-    def approve_and_generate(self, plan_path_value: str):
+    def approve_and_generate(self, plan_path_value: str, quality: str = "quality"):
         """Approve a saved plan and enqueue one persistent render job."""
         if not self._lock.acquire(blocking=False):
             return "### BUSY\nAnother production operation is running.", None, plan_path_value
@@ -1719,10 +1887,12 @@ class ProductionController:
                     raise RuntimeError("Production ID is missing from the storyboard plan.")
 
                 plan["production_id"] = production_id
+                self._apply_render_quality(plan, quality)
                 plan["approval"] = {
                     "status": "approved",
                     "approved_at": datetime.now().isoformat(),
                 }
+                self._persist_reference_plan(plan, plan_path)
                 job_id = self._job_queue.submit(
                     production_id,
                     plan_path,
@@ -1874,6 +2044,7 @@ class ProductionController:
                 shots = plan.get("shots", []) or []
                 if not scenes or not shots:
                     raise RuntimeError("The storyboard is incomplete.")
+                upscaling = bool(plan.get("upscale_request"))
 
                 approval = plan.get("approval", {}) or {}
                 if approval.get("status") == "completed":
@@ -1885,6 +2056,9 @@ class ProductionController:
                 }
                 ProductionPlanStore.atomic_save_unlocked(plan_path, plan)
                 render_plan_sha = ProductionCheckpoint.plan_digest(plan)
+
+            if upscaling:
+                return self._execute_upscale(plan, plan_path)
 
             import torch
             if not torch.cuda.is_available():
@@ -2750,6 +2924,12 @@ def build_app(
                         scenes = gr.HTML()
                     with gr.Accordion("Full shot direction (every field)", open=False, elem_classes=["h3-accordion"]):
                         shots = gr.HTML()
+                    with gr.Accordion("Film look · art style and outfits per scene", open=False, elem_classes=["h3-accordion"]):
+                        look_style = gr.Dropdown(label="Art style for the whole film", choices=ProductionController.STYLE_PRESETS, value=None, allow_custom_value=True, interactive=True, elem_classes=["h3-field"])
+                        gr.Markdown("Leave an outfit empty to keep the character's usual clothes.", elem_classes=["h3-muted-note"])
+                        look_table = gr.Dataframe(headers=["Scene", "Place", "Character", "Outfit in this scene"], datatype=["str"] * 4, value=[], interactive=True, column_count=(4, "fixed"), static_columns=[0, 1, 2], wrap=True, elem_classes=["h3-dataframe"])
+                        look_save = gr.Button("Save look", variant="primary", elem_classes=["h3-primary"])
+                        look_status = gr.Markdown()
                     with gr.Accordion("Your references (optional) · characters, backgrounds, music", open=True, elem_classes=["h3-accordion"]):
                         gr.Markdown("Upload only what you want to control. Everything else is created from the story.", elem_classes=["h3-muted-note"])
                         ref_reuse = gr.Checkbox(label="Re-attach my uploads to new storyboards with the same character and place names", value=load_library(ROOT).get("enabled", True))
@@ -2784,6 +2964,7 @@ def build_app(
                     with gr.Accordion("Test render · try up to 3 shots before the full film", open=True, elem_classes=["h3-accordion"]):
                         gr.Markdown("Renders only the chosen shots, with your references and music. Your storyboard stays as it is.", elem_classes=["h3-muted-note"])
                         test_shots = gr.Dropdown(label="Shots to test", choices=[], value=[], multiselect=True, max_choices=ProductionController.TEST_SHOT_LIMIT, interactive=True, elem_classes=["h3-field"])
+                        test_quality = gr.Radio(label="Test quality", choices=ProductionController.QUALITY_CHOICES, value="turbo")
                         with gr.Row(elem_classes=["h3-actions"]):
                             test_run = gr.Button("Render test clip", variant="primary", elem_classes=["h3-primary"])
                             test_check = gr.Button("Check test render", variant="secondary", elem_classes=["h3-secondary"])
@@ -2870,10 +3051,20 @@ def build_app(
                         gr.Markdown("SHOT FIELD · LIVE FROM THE PRODUCTION CHECKPOINT", elem_classes=["h3-card-heading"])
                         shot_field = gr.HTML(render_shot_field(production_snapshot("", controller._load_plan, ProductionCheckpoint(ROOT).load)))
                     gr.Markdown("FINAL APPROVAL", elem_classes=["h3-section-kicker"])
+                    render_quality = gr.Radio(label="Render quality", choices=ProductionController.QUALITY_CHOICES, value="quality")
                     with gr.Row(elem_classes=["h3-final-action", "h3-actions"]):
                         approve = gr.Button("Approve & Generate Video · Final H3 Render", variant="primary", scale=3, elem_classes=["h3-primary"])
                         refresh_job = gr.Button("Refresh job status", variant="secondary", scale=1, elem_classes=["h3-secondary"])
                     result_status = gr.Markdown(elem_classes=["h3-status"])
+                    with gr.Accordion("Upscale to 1080p (optional, after rendering)", open=False, elem_classes=["h3-accordion"]):
+                        gr.Markdown("The film renders at 720p. Turn this on to make a separate 1080p copy of the finished film; the 720p file is kept.", elem_classes=["h3-muted-note"])
+                        upscale_toggle = gr.Checkbox(label="Enable upscaling", value=False)
+                        upscale_mode = gr.Radio(label="1080p method", choices=ProductionController.UPSCALE_CHOICES, value="ai", interactive=False)
+                        with gr.Row(elem_classes=["h3-actions"]):
+                            upscale_run = gr.Button("Upscale finished film", variant="primary", interactive=False, elem_classes=["h3-primary"])
+                            upscale_check = gr.Button("Check upscale", variant="secondary", elem_classes=["h3-secondary"])
+                        upscale_status_box = gr.Markdown(elem_classes=["h3-status"])
+                        upscale_video = gr.Video(label="1080p film", elem_classes=["h3-video"])
                     job_monitor = gr.HTML(
                         value=(
                             '<div class="h3-render-monitor"><div class="h3-render-monitor-head">'
@@ -2962,8 +3153,8 @@ def build_app(
                 monitor_html, active = _job_monitor_markup(stored_path, message)
                 return message, video, stored_path, monitor_html, gr.update(active=active)
 
-            def _approve_job_ui(plan_path_value: str):
-                message, video, stored_path = controller.approve_and_generate(plan_path_value)
+            def _approve_job_ui(plan_path_value: str, quality: str):
+                message, video, stored_path = controller.approve_and_generate(plan_path_value, quality)
                 monitor_html, active = _job_monitor_markup(stored_path, message)
                 return message, video, stored_path, monitor_html, gr.update(active=active)
 
@@ -2991,7 +3182,7 @@ def build_app(
             refresh.click(fn=refresh_saved_drafts_ui, inputs=[saved_draft], outputs=[saved_draft])
 
             approve.click(
-                fn=_approve_job_ui, inputs=[session_plan_path],
+                fn=_approve_job_ui, inputs=[session_plan_path, render_quality],
                 outputs=[result_status, final_video, session_plan_path, job_monitor, job_status_timer],
                 show_progress="minimal", api_visibility="private",
             )
@@ -3080,7 +3271,15 @@ def build_app(
                     gr.update(choices=shots_choices, value=shots_choices[:1]),
                     "",
                     None,
+                    *_look_values(plan_path_value),
+                    "",
+                    None,
+                    gr.update(value=controller.quality_for(plan_path_value)),
                 )
+
+            def _look_values(plan_path_value):
+                style, rows = controller.look_panel(plan_path_value)
+                return gr.update(value=style or None), gr.update(value=rows or None), ""
 
             def _save_reference_ui(plan_path_value, kind, remove=False, **values):
                 message = controller.save_references(plan_path_value, kind, remove=remove, **values)
@@ -3106,7 +3305,8 @@ def build_app(
 
             session_plan_path.change(
                 fn=_reference_panel_ui, inputs=[session_plan_path],
-                outputs=[ref_character, ref_location, ref_table, ref_status, ref_gallery, test_shots, test_status, test_video],
+                outputs=[ref_character, ref_location, ref_table, ref_status, ref_gallery, test_shots, test_status, test_video,
+                         look_style, look_table, look_status, upscale_status_box, upscale_video, render_quality],
                 show_progress="hidden", api_visibility="private", queue=False,
             )
             for button, handler, inputs in (
@@ -3119,7 +3319,15 @@ def build_app(
             ):
                 button.click(fn=handler, inputs=[session_plan_path, *inputs], outputs=[ref_status, ref_table, ref_gallery], api_visibility="private")
             ref_reuse.input(fn=controller.set_reuse_uploads, inputs=[ref_reuse], outputs=[ref_status], api_visibility="private")
-            test_run.click(fn=controller.queue_test_render, inputs=[session_plan_path, test_shots], outputs=[test_status], api_visibility="private")
+            test_run.click(fn=controller.queue_test_render, inputs=[session_plan_path, test_shots, test_quality], outputs=[test_status], api_visibility="private")
+            look_save.click(fn=controller.save_look, inputs=[session_plan_path, look_style, look_table], outputs=[look_status], api_visibility="private")
+
+            def _toggle_upscale(enabled):
+                return gr.update(interactive=bool(enabled)), gr.update(interactive=bool(enabled))
+
+            upscale_toggle.change(fn=_toggle_upscale, inputs=[upscale_toggle], outputs=[upscale_mode, upscale_run], show_progress="hidden", api_visibility="private")
+            upscale_run.click(fn=controller.queue_upscale, inputs=[session_plan_path, upscale_mode], outputs=[upscale_status_box], api_visibility="private")
+            upscale_check.click(fn=controller.upscale_status, inputs=[session_plan_path], outputs=[upscale_status_box, upscale_video], api_visibility="private")
             test_check.click(fn=controller.test_render_status, inputs=[session_plan_path], outputs=[test_status, test_video], api_visibility="private")
             session_plan_path.change(
                 fn=_export_plan_ui, inputs=[session_plan_path], outputs=[export_plan],
