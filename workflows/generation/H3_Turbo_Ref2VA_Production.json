@@ -345,7 +345,9 @@
         {
           "name": "SAMPLER",
           "type": "SAMPLER",
-          "links": null
+          "links": [
+            295
+          ]
         }
       ],
       "properties": {
@@ -354,10 +356,10 @@
         "Node name for S&R": "KSamplerSelect"
       },
       "widgets_values": [
-        "res_multistep"
+        "euler"
       ],
       "widgets_values_named": {
-        "sampler_name": "res_multistep"
+        "sampler_name": "euler"
       }
     },
     {
@@ -1007,7 +1009,7 @@
     },
     {
       "id": 147,
-      "type": "MiniMaxH3TurboLoRA",
+      "type": "LoraLoaderModelOnly",
       "pos": [
         -1070.0,
         4980.0
@@ -1036,41 +1038,12 @@
         }
       ],
       "properties": {
-        "Node name for S&R": "MiniMaxH3TurboLoRA"
+        "Node name for S&R": "LoraLoaderModelOnly"
       },
       "widgets_values": [
-        "minimax_h3_turbo_v4_step600_ema.safetensors",
-        1.0,
-        true
+        "minimax_h3_ref2v_turbo_fusion_8step_v1.0_lite_r32_pruned_comfyui.safetensors",
+        1.0
       ]
-    },
-    {
-      "id": 148,
-      "type": "MiniMaxH3TurboSampler",
-      "pos": [
-        80.0,
-        5300.0
-      ],
-      "size": [
-        280.2447265625,
-        26
-      ],
-      "flags": {},
-      "order": 10,
-      "mode": 0,
-      "inputs": [],
-      "outputs": [
-        {
-          "name": "SAMPLER",
-          "type": "SAMPLER",
-          "links": [
-            295
-          ]
-        }
-      ],
-      "properties": {
-        "Node name for S&R": "MiniMaxH3TurboSampler"
-      }
     },
     {
       "id": 149,
@@ -1349,7 +1322,7 @@
     ],
     [
       295,
-      148,
+      123,
       0,
       125,
       2,
