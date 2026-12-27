@@ -66,7 +66,7 @@ class H3WorkflowBuilder:
         downstream consumers from a damaged graph:
 
             UNETLoader
-                -> MiniMaxH3TurboLoRA
+                -> LoraLoaderModelOnly
                 -> H3MemoryOptimization
                 -> BasicScheduler
                 -> BasicGuider
@@ -79,7 +79,7 @@ class H3WorkflowBuilder:
         execution owner after the Turbo LoRA merge.
         """
         unet = cls._one(workflow, "UNETLoader")
-        turbo = cls._one(workflow, "MiniMaxH3TurboLoRA")
+        turbo = cls._one(workflow, "LoraLoaderModelOnly")
         optimizer = cls._one(workflow, "H3MemoryOptimization")
         scheduler = cls._one(workflow, "BasicScheduler")
         guider = cls._one(workflow, "BasicGuider")
@@ -229,13 +229,12 @@ class H3WorkflowBuilder:
         add_output_link(optimizer, l4)
 
         widgets = cls._widgets(turbo)
-        if len(widgets) < 3:
+        if len(widgets) < 2:
             raise RuntimeError(
-                "MiniMaxH3TurboLoRA requires at least three widgets."
+                "The Turbo LoRA loader requires a name and a strength widget."
             )
         widgets[0] = H3_TURBO_LORA
         widgets[1] = 1.0
-        widgets[2] = True
 
         cls._apply_memory_optimization_config(optimizer)
 
@@ -2098,7 +2097,7 @@ class H3WorkflowBuilder:
         if mode == "turbo_ref2va":
             lora = self._one(
                 workflow,
-                "MiniMaxH3TurboLoRA",
+                "LoraLoaderModelOnly",
             )
 
             widgets = self._widgets(
@@ -2112,7 +2111,7 @@ class H3WorkflowBuilder:
             ):
                 raise RuntimeError(
                     "Turbo is not using the "
-                    "locked Step600 LoRA."
+                    "locked Turbo LoRA."
                 )
 
         elif mode == "upscale":
@@ -2190,20 +2189,6 @@ class H3WorkflowBuilder:
             workflow,
             mode,
         )
-
-        # Turbo on the T4 uses the LoRA merge path explicitly.
-        # Do not rely on the workflow UI default.
-        if mode == "turbo_ref2va":
-            turbo_lora = self._one(
-                workflow,
-                "MiniMaxH3TurboLoRA",
-            )
-            widgets = self._widgets(turbo_lora)
-            if len(widgets) < 3:
-                raise RuntimeError(
-                    "Turbo LoRA node is missing the low_vram control."
-                )
-            widgets[2] = True
 
         if context_ir is not None:
             from pipeline.context_ir import H3ContextIRCompiler
@@ -2324,7 +2309,7 @@ class H3WorkflowBuilder:
             )
         ):
             source_type = (
-                "MiniMaxH3TurboLoRA"
+                "LoraLoaderModelOnly"
                 if mode == "turbo_ref2va"
                 else "UNETLoader"
             )

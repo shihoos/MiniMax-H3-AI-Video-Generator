@@ -385,11 +385,6 @@ class H3UpscaledWorkflowBuilder(
             "SamplerCustomAdvanced",
         )
 
-        turbo_sampler = self._find(
-            workflow,
-            "MiniMaxH3TurboSampler",
-        )
-
         if sampler_advanced:
             found[
                 "LATENT_SOURCE"
@@ -400,14 +395,9 @@ class H3UpscaledWorkflowBuilder(
                 "generation latent source."
             )
 
-        if turbo_sampler:
-            found[
-                "SAMPLER_SOURCE"
-            ] = turbo_sampler[0]
-        else:
-            found[
-                "SAMPLER_SOURCE"
-            ] = found["KSamplerSelect"]
+        found[
+            "SAMPLER_SOURCE"
+        ] = found["KSamplerSelect"]
 
         return found
 
@@ -576,7 +566,7 @@ class H3UpscaledWorkflowBuilder(
             .get("memory_optimization", True)
         ):
             source_type = (
-                "MiniMaxH3TurboLoRA"
+                "LoraLoaderModelOnly"
                 if generation_mode == "turbo_ref2va"
                 else "UNETLoader"
             )
