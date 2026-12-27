@@ -183,6 +183,10 @@ class ProductionScene(ProductionModel):
     atmosphere: str = ""
     mood: str = ""
     transition_from_previous: str = ""
+    wardrobe: dict[str, str] = Field(
+        default_factory=dict,
+        description="Outfit worn in this scene, keyed by character_id; only for characters whose clothes differ from their usual clothing.",
+    )
     environment_details: list[str] = Field(default_factory=list)
     key_props: list[str] = Field(default_factory=list)
     source_paragraphs: list[str] = Field(default_factory=list)
@@ -257,6 +261,7 @@ class ProductionPlan(ProductionModel):
     schema_version: str = PRODUCTION_SCHEMA_VERSION
     title: str = ""
     story: str = ""
+    visual_style: str = Field(default="", description="One art style for the whole film, for example '2D anime, cel shading'.")
     characters: list[ProductionCharacter] = Field(default_factory=list)
     scenes: list[ProductionScene] = Field(default_factory=list)
     shots: list[ProductionShot] = Field(default_factory=list)
