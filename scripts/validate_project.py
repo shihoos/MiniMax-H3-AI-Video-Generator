@@ -204,7 +204,7 @@ SOURCE_WORKFLOWS = {
 LOCKED_MODELS = {
     "minimax_h3_ref2va_pruned_int8_convrot.safetensors",
     "qwen3vl_32b_minimax_h3_int4_convrot.safetensors",
-    "minimax_h3_turbo_v4_step600_ema.safetensors",
+    "minimax_h3_ref2v_turbo_fusion_8step_v1.0_lite_r32_pruned_comfyui.safetensors",
     "minimax_h3_video_vae_fp16.safetensors",
     "minimax_h3_audio_vae_fp32.safetensors",
     "minimax_h3_latent_upscaler_2d_conv_v1_fp16.safetensors",
@@ -306,7 +306,7 @@ MODEL_WIDGET_INDEX = {
     "CLIPLoader": 0,
     "CLIPLoaderGGUF": 0,
     "VAELoader": 0,
-    "MiniMaxH3TurboLoRA": 0,
+    "LoraLoaderModelOnly": 0,
     "MMH3LatentUpscaleWithModelParams": 0,
 }
 
@@ -1022,8 +1022,8 @@ def validate_workflows() -> None:
         "BasicGuider",
         "BasicScheduler",
         "SamplerCustomAdvanced",
-        "MiniMaxH3TurboLoRA",
-        "MiniMaxH3TurboSampler",
+        "LoraLoaderModelOnly",
+        "KSamplerSelect",
         "VAEDecode",
         "VAEDecodeAudio",
         "CreateVideo",
@@ -1053,10 +1053,10 @@ def validate_workflows() -> None:
 
     require(
         (
-            "minimax_h3_turbo_v4_step600_ema.safetensors"
+            "minimax_h3_ref2v_turbo_fusion_8step_v1.0_lite_r32_pruned_comfyui.safetensors"
             in turbo_text
         ),
-        "Turbo workflow is not using the locked Step600 LoRA.",
+        "Turbo workflow is not using the locked Turbo Fusion LoRA.",
     )
 
     
