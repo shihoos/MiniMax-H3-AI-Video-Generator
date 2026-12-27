@@ -902,3 +902,78 @@ class H3UpscaledWorkflowBuilder(
         return self.client.convert_workflow(
             workflow
         )
+
+    # How strongly the refine pass may repaint the finished video, and in how many steps.
+    VIDEO_REFINE_DENOISE = 0.2
+    VIDEO_REFINE_STEPS = 6
+
+    def build_from_video(
+        self,
+        *,
+        video_name: str,
+        prompt: str,
+        seed: int,
+        reference_images: list[str],
+        width: int,
+        height: int,
+        frames: int,
+    ) -> dict:
+        """API workflow that upscales an existing video instead of generating a new one.
+
+        The combined workflow is reused for its models and tiling settings; its
+        generation pass is replaced by the saved video, resized and VAE-encoded.
+        """
+        workflow = self.build_upscaled(
+            generation_mode="ref2va",
+            prompt=prompt,
+            seed=seed,
+            reference_images=reference_images,
+            reference_videos=[],
+            reference_audio=[],
+        )
+
+        def only(class_type: str) -> str:
+            found = [key for key, node in workflow.items() if node.get("class_type") == class_type]
+            if len(found) != 1:
+                raise RuntimeError(f"Upscale workflow needs exactly one {class_type} node, found {len(found)}.")
+            return found[0]
+
+        reference = only("MiniMaxH3ReferenceToVideo")
+        upscale = only("MMH3UltimateUpscale")
+        spatial = only("MMH3SpatialSplitParams")
+        ref_inputs = workflow[reference]["inputs"]
+        ref_inputs.update(width=width, height=height, length=frames)
+        workflow[spatial]["inputs"].update(upscale_width=width, upscale_height=height)
+
+        workflow.update({
+            "h3_source": {"class_type": "LoadVideo", "inputs": {"file": video_name}},
+            "h3_parts": {"class_type": "GetVideoComponents", "inputs": {"video": ["h3_source", 0]}},
+            "h3_resize": {"class_type": "ImageScale", "inputs": {
+                "image": ["h3_parts", 0], "upscale_method": "lanczos",
+                "width": width, "height": height, "crop": "center"}},
+            "h3_video_latent": {"class_type": "VAEEncode", "inputs": {
+                "pixels": ["h3_resize", 0], "vae": ref_inputs["vae"]}},
+            "h3_audio_latent": {"class_type": "VAEEncodeAudio", "inputs": {
+                "audio": ["h3_parts", 1], "vae": ref_inputs["audio_vae"]}},
+            "h3_av_latent": {"class_type": "LTXVConcatAVLatent", "inputs": {
+                "video_latent": ["h3_video_latent", 0], "audio_latent": ["h3_audio_latent", 0]}},
+            "h3_sigmas": {"class_type": "BasicScheduler", "inputs": {
+                "model": workflow[upscale]["inputs"]["model"], "scheduler": "simple",
+                "steps": self.VIDEO_REFINE_STEPS, "denoise": self.VIDEO_REFINE_DENOISE}},
+        })
+        workflow[upscale]["inputs"].update(latent=["h3_av_latent", 0], sigmas=["h3_sigmas", 0])
+        workflow[upscale]["inputs"].pop("latent_upscale_param", None)
+        # The shot's own sound is kept, so nothing needs the generation pass for audio.
+        workflow[only("CreateVideo")]["inputs"]["audio"] = ["h3_parts", 1]
+
+        # Drop the generation pass: keep only what the saved video still depends on.
+        keep: set[str] = set()
+        pending = [key for key, node in workflow.items() if node.get("class_type") == "SaveVideo"]
+        while pending:
+            key = pending.pop()
+            if key in keep:
+                continue
+            keep.add(key)
+            pending += [str(value[0]) for value in (workflow[key].get("inputs") or {}).values()
+                        if isinstance(value, list) and len(value) == 2 and str(value[0]) in workflow]
+        return {key: node for key, node in workflow.items() if key in keep}

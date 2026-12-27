@@ -457,3 +457,38 @@ class AssemblyManager:
         result = self._run_ffmpeg_command(command, timeout=1800.0)
         if result.returncode != 0 or not output.is_file() or output.stat().st_size <= 0:
             raise RuntimeError("FFmpeg audio finishing failed:\n" + result.stderr[-3000:])
+
+    def replace_audio(self, video: Path, sound: Path, output: Path) -> Path:
+        """Write video's picture with sound's audio; neither input is changed."""
+        video, sound = self._validate_inputs([video, sound])
+        partial = self.output_dir / f".{output.stem}.{os.getpid()}.tmp.mp4"
+        try:
+            self._checked_ffmpeg(
+                ["ffmpeg", "-hide_banner", "-loglevel", "error", "-y", "-i", str(video), "-i", str(sound),
+                 "-map", "0:v:0", "-map", "1:a:0?", "-c", "copy", "-movflags", "+faststart", str(partial)],
+                partial,
+            )
+            output.parent.mkdir(parents=True, exist_ok=True)
+            os.replace(partial, output)
+            return output
+        finally:
+            partial.unlink(missing_ok=True)
+
+    def resize(self, video: Path, output: Path, width: int = 1920, height: int = 1080) -> Path:
+        """Plain high-quality resize with light sharpening; no new detail is invented."""
+        video = self._validate_inputs([video])[0]
+        partial = self.output_dir / f".{output.stem}.{os.getpid()}.tmp.mp4"
+        try:
+            self._checked_ffmpeg(
+                ["ffmpeg", "-hide_banner", "-loglevel", "error", "-y", "-i", str(video),
+                 "-vf", f"scale={width}:{height}:flags=lanczos:force_original_aspect_ratio=increase,"
+                        f"crop={width}:{height},unsharp=5:5:0.5:5:5:0.0,setsar=1",
+                 "-c:v", "libx264", "-preset", "slow", "-crf", "17", "-pix_fmt", "yuv420p",
+                 "-c:a", "copy", "-movflags", "+faststart", str(partial)],
+                partial,
+            )
+            output.parent.mkdir(parents=True, exist_ok=True)
+            os.replace(partial, output)
+            return output
+        finally:
+            partial.unlink(missing_ok=True)

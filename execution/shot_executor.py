@@ -482,6 +482,60 @@ class ShotExecutor:
         finally:
             normalized.unlink(missing_ok=True)
 
+    @staticmethod
+    def _anchor_first_frame(workflow: dict, image_name: str) -> None:
+        """Insert MiniMaxH3AddGuide so the video opens on the given picture."""
+        sources = [key for key, node in workflow.items()
+                   if node.get("class_type") == "MiniMaxH3ReferenceToVideo"]
+        if len(sources) != 1:
+            raise RuntimeError("First-frame anchoring needs exactly one MiniMaxH3ReferenceToVideo node.")
+        source = sources[0]
+        for node in workflow.values():
+            for name, value in (node.get("inputs") or {}).items():
+                if isinstance(value, list) and len(value) == 2 and str(value[0]) == source and value[1] == 0:
+                    node["inputs"][name] = ["h3_first_frame_guide", 0]
+        workflow["h3_first_frame_image"] = {"class_type": "LoadImage", "inputs": {"image": image_name}}
+        workflow["h3_first_frame_guide"] = {
+            "class_type": "MiniMaxH3AddGuide",
+            "inputs": {
+                "positive": [source, 0],
+                "latent": [source, 1],
+                "vae": workflow[source]["inputs"]["vae"],
+                "image": ["h3_first_frame_image", 0],
+                "frame_idx": 0,
+            },
+        }
+
+    def upscale_video(self, *, shot: dict, source: Path, destination: Path, prompt: str,
+                      width: int, height: int, frames: int) -> Path:
+        """Refine an already rendered shot at a larger size; the story and motion are kept."""
+        images, _, _ = self._prepare_media({**shot, "reference_videos": [], "reference_audio_paths": []})
+        video = self.copy_input(source, f"{shot['shot_id']}_upscale_source")
+        workflow = self.upscaled_builder.build_from_video(
+            video_name=video,
+            prompt=prompt,
+            seed=self._number(shot.get("seed"), 135791113, int),
+            reference_images=images,
+            width=width,
+            height=height,
+            frames=frames,
+        )
+        prompt_id = self.client.queue_prompt(workflow)
+        runtime_cfg = dict(RUNTIME.get("runtime", {}) or {})
+        history = self.client.wait_for_prompt(
+            prompt_id,
+            poll_interval=float(os.getenv("H3_COMFY_POLL_INTERVAL", "2")),
+            timeout=float(os.getenv("H3_COMFY_JOB_TIMEOUT",
+                                    str(runtime_cfg.get("comfyui_job_timeout_seconds", 14400)))),
+        )
+        output = self._select_savevideo_output(workflow, history, shot_id=str(shot["shot_id"]))
+        destination.parent.mkdir(parents=True, exist_ok=True)
+        partial = destination.with_name(f".{destination.stem}.partial.mp4")
+        self.client.download_file(filename=output["filename"], subfolder=output["subfolder"],
+                                  file_type=output["type"], destination=partial)
+        os.replace(partial, destination)
+        return destination
+
     def execute_shot(
         self,
         *,
@@ -617,6 +671,11 @@ class ShotExecutor:
                 ref_image_size=self._resolve_ref_image_size(shot),
                 context_ir=context_ir,
             )
+
+        guide = str(shot.get("first_frame_guide", "") or "")
+        references = [str(path) for path in shot.get("reference_images", []) or []]
+        if guide and not upscale and guide in references:
+            self._anchor_first_frame(workflow, images[references.index(guide)])
 
         shot_id = str(shot.get("shot_id") or "")
         max_oom_retries = max(0, int(os.getenv("H3_OOM_MAX_RETRIES", "1")))

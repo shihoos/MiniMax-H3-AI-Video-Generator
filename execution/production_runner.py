@@ -4,6 +4,7 @@ import errno
 import json
 import os
 import threading
+from concurrent.futures import ThreadPoolExecutor
 import uuid
 from contextlib import contextmanager
 from pathlib import Path
@@ -796,6 +797,25 @@ class ProductionRunner:
         return not bool(shot.get("is_scene_boundary", False))
 
     @staticmethod
+    def _starts_on_previous_frame(shot: dict[str, Any], previous: dict[str, Any] | None) -> bool:
+        """Whether a shot should open on the previous shot's last frame.
+
+        Always for "anchored"; for "chained" only when the camera does not change,
+        because forcing the old frame onto a new angle would fight the cut.
+        """
+        mode = str(shot.get("continuity_mode", "chained") or "chained").strip().lower()
+        if mode == "anchored":
+            return True
+        if mode != "chained" or not previous:
+            return False
+
+        def framing(item):
+            return tuple(" ".join(str(item.get(key, "") or "").casefold().split())
+                         for key in ("camera_shot", "camera_angle", "location"))
+
+        return bool(framing(shot)[0]) and framing(shot) == framing(previous)
+
+    @staticmethod
     def _retake_request_signature(shot: dict[str, Any]) -> str:
         """Fingerprint one explicit manual retake request for resume safety."""
         if not shot.get("retake_requested"):
@@ -1333,12 +1353,19 @@ class ProductionRunner:
                         item[0],
                     )
                 )
+                anchored = self._starts_on_previous_frame(shot, previous_shot)
+                if anchored:
+                    shot["first_frame_guide"] = str(last_frame)
+                else:
+                    shot.pop("first_frame_guide", None)
                 role = {
                     "path": str(last_frame),
                     "role": "previous_shot_last_frame",
                     "label": (
                         f"Exact final frame of previous shot "
-                        f"{(previous_shot or {}).get('shot_id', '')}; use for temporal and visual continuity."
+                        f"{(previous_shot or {}).get('shot_id', '')}; "
+                        + ("this video starts on exactly this frame and continues from it." if anchored
+                           else "use for temporal and visual continuity.")
                     ),
                     "priority": 100,
                 }
@@ -2263,6 +2290,65 @@ class ProductionRunner:
                 )
 
             raise
+
+    UPSCALE_WIDTH_1080 = 1920
+    UPSCALE_HEIGHT_1080 = 1088
+
+    def upscale_production(self, production_plan: dict[str, Any], output_path: Path) -> Path:
+        """Upscale every finished shot and rebuild the film at 1080p with its final sound.
+
+        Shots already upscaled by an earlier, interrupted attempt are kept.
+        """
+        production_id = self._resolve_production_id(production_plan)
+        self._prepare_production_paths(production_id)
+        checkpoint = self._load_render_checkpoint(production_id) or {}
+        film = Path(str(checkpoint.get("final_video", "") or ""))
+        if str(checkpoint.get("status", "")) != "completed" or not film.is_file():
+            raise RuntimeError("Upscaling needs a finished render.")
+        records = self._completed_shot_records(checkpoint)
+        shots = self._sort_shots([dict(item) for item in production_plan.get("shots", []) or []])
+        folder = self.project_root / "data" / "production" / production_id / "upscaled"
+        ffprobe = FFProbeMediaDurationProvider()
+        jobs = []
+        for shot in shots:
+            shot_id = str(shot.get("shot_id", ""))
+            source = Path(str((records.get(shot_id) or {}).get("output", "") or ""))
+            if not source.is_file():
+                raise RuntimeError(f"The rendered file for {shot_id} is missing; it cannot be upscaled.")
+            jobs.append((shot, source, folder / f"{shot_id}.mp4"))
+
+        H3Runtime.vram_handoff(self.clients, unload_models=True)
+        gpu_ids = sorted(self.clients)
+
+        def work(position: int) -> None:
+            executor = self._executor(gpu_ids[position], "upscale", turbo=False, upscale=False)
+            for shot, source, target in jobs[position::len(gpu_ids)]:
+                if target.is_file() and target.stat().st_size > 0 and target.stat().st_mtime >= source.stat().st_mtime:
+                    continue
+                shot_id = str(shot.get("shot_id", ""))
+                captured = self.project_root / "data" / "production" / production_id / "context_ir" / f"{self._safe_name(shot_id)}.json"
+                prompt = str(shot.get("visual_prompt", ""))
+                if captured.is_file():
+                    prompt = str(json.loads(captured.read_text(encoding="utf-8")).get("context_ir_input") or prompt)
+                seconds = ffprobe.duration_seconds(source, stream_selector="v:0")
+                frames = round(float(seconds) * int(production_plan.get("delivery_fps", DELIVERY_FPS)))
+                print(f"[UPSCALE] {shot_id} on GPU {gpu_ids[position]}", flush=True)
+                executor.upscale_video(
+                    shot=shot, source=source, destination=target, prompt=prompt,
+                    width=self.UPSCALE_WIDTH_1080, height=self.UPSCALE_HEIGHT_1080,
+                    frames=17 * max(0, round((frames - 5) / 17)) + 5,
+                )
+
+        with ThreadPoolExecutor(max_workers=len(gpu_ids)) as pool:
+            list(pool.map(work, range(len(gpu_ids))))
+
+        assembler = AssemblyManager(folder / "film")
+        silent = assembler.assemble(
+            [target for _, _, target in jobs], final_name="upscaled.mp4",
+            width=1920, height=1080, fps=int(production_plan.get("delivery_fps", DELIVERY_FPS)),
+        )
+        # The finished film's sound is already levelled and mixed, so it is carried over unchanged.
+        return assembler.replace_audio(silent, film, output_path)
 
     def _completed_shot_records(
         self,
