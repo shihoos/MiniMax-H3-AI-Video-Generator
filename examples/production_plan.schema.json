@@ -191,6 +191,13 @@
           "default": "",
           "type": "string"
         },
+        "wardrobe": {
+          "additionalProperties": {
+            "type": "string"
+          },
+          "description": "Outfit worn in this scene, keyed by character_id; only for characters whose clothes differ from their usual clothing.",
+          "type": "object"
+        },
         "environment_details": {
           "items": {
             "type": "string"
@@ -417,6 +424,11 @@
     },
     "story": {
       "default": "",
+      "type": "string"
+    },
+    "visual_style": {
+      "default": "",
+      "description": "One art style for the whole film, for example '2D anime, cel shading'.",
       "type": "string"
     },
     "characters": {
