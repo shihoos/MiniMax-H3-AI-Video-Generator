@@ -906,7 +906,28 @@ class H3ContextIRCompiler:
         temporary.replace(target)
         return target
 
+    @classmethod
+    def _apply_look(cls, plan: dict[str, Any], shot: dict[str, Any]) -> tuple[dict[str, Any], dict[str, Any]]:
+        """Copies of plan and shot carrying the film's art style and this scene's outfits."""
+        style = cls._clean(plan.get("visual_style"))
+        if style and not cls._clean(shot.get("style") or shot.get("visual_style")):
+            shot = {**shot, "visual_style": style.rstrip(".")}
+        outfits: dict[str, str] = {}
+        for scene in plan.get("scenes", []) or []:
+            if isinstance(scene, dict) and str(scene.get("scene_id", "")) == str(shot.get("scene_id", "")):
+                outfits = {str(key).casefold(): cls._clean(value)
+                           for key, value in (scene.get("wardrobe") or {}).items() if cls._clean(value)}
+        if outfits:
+            characters = []
+            for character in plan.get("characters", []) or []:
+                outfit = (outfits.get(str(character.get("character_id", "")).casefold())
+                          or outfits.get(str(character.get("name", "")).casefold()))
+                characters.append({**character, "clothing": {"summary": outfit}} if outfit else character)
+            plan = {**plan, "characters": characters}
+        return plan, shot
+
     def compile(self, plan: dict[str, Any], shot: dict[str, Any]) -> dict[str, Any]:
+        plan, shot = self._apply_look(plan, shot)
         refs=self._canonical_references(shot)
         subject_definitions=self._subject_definitions(plan,shot,refs)
         summary=self._summary(plan,shot,refs)

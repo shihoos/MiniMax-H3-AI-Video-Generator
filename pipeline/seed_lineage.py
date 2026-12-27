@@ -60,6 +60,9 @@ def semantic_content_digest(shot: dict[str, Any]) -> str:
         "continuity_environment_refs", "continuity_start_state", "continuity_end_state",
         "is_scene_boundary", "continuity_mode",
     )}
+    # Uploads, art style, outfits and quality; absent when none was chosen.
+    if shot.get("look_signature"):
+        payload["look_signature"] = shot["look_signature"]
     return hashlib.sha256(
         json.dumps(payload, ensure_ascii=False, sort_keys=True, separators=(",", ":")).encode("utf-8")
     ).hexdigest()

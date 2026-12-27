@@ -172,7 +172,9 @@ class ProductionJobQueue:
         errors: list[str] = []
         with self._session() as conn:
             rows = [dict(row) for row in conn.execute("SELECT * FROM jobs ORDER BY created_at").fetchall()]
-        for row in rows:
+        # A plan that was retried has older jobs too; only its newest job describes it.
+        newest = {str(Path(row["plan_path"]).resolve()): row for row in rows}
+        for row in newest.values():
             plan_path = Path(row["plan_path"]).resolve()
             if not plan_path.is_file():
                 continue

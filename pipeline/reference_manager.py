@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import re
@@ -725,3 +726,23 @@ def reuse_references(project_root, plan: dict, folder: Path) -> list[str]:
         plan["user_references"] = {key: value for key, value in spec.items() if value}
         apply_user_references(plan)
     return attached
+
+
+def stamp_look(plan: dict) -> None:
+    """Mark each shot with what was chosen for it, so a resumed render redoes only shots that changed."""
+    style = " ".join(str(plan.get("visual_style", "") or "").split())
+    scenes = {str(s.get("scene_id", "")): s for s in plan.get("scenes", []) or [] if isinstance(s, dict)}
+    for shot in plan.get("shots", []) or []:
+        roles = {str(r.get("path", "")): str(r.get("label", "")) for r in shot.get("reference_roles", []) or []}
+        uploads = [
+            [Path(path).name, roles.get(str(path), "")]
+            for path in [*(shot.get("reference_images") or []), *(shot.get("reference_audio_paths") or [])]
+            if is_user_reference(path)
+        ]
+        outfits = (scenes.get(str(shot.get("scene_id", ""))) or {}).get("wardrobe") or {}
+        quality = "quality" if plan.get("profile") == "base" else ""
+        if uploads or style or outfits or quality:
+            material = json.dumps([uploads, style, outfits, quality], sort_keys=True, ensure_ascii=False)
+            shot["look_signature"] = hashlib.sha256(material.encode("utf-8")).hexdigest()[:16]
+        else:
+            shot.pop("look_signature", None)
