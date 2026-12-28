@@ -304,7 +304,7 @@ def check_director() -> None:
     if not re.fullmatch(r"cu\d{3}", wheel_build_cuda):
         raise RuntimeError("Director vLLM wheel-build CUDA tag is missing or invalid.")
     if install_mode != "stable_abi_no_deps":
-        raise RuntimeError("Director vLLM install mode must be stable_abi_no_deps (no temporary Torch 2.14 stack).")
+        raise RuntimeError("Director vLLM install mode must be stable_abi_no_deps (no temporary second Torch stack).")
     expected_torch = f"{torch_version}+{cuda_tag}"
     expected_cuda_runtime = f"{cuda_tag[2:4]}.{cuda_tag[4:]}"
     expected_torchvision = str(pytorch.get("torchvision_version", "") or "").strip()
@@ -416,7 +416,7 @@ def check_comfyui() -> None:
     if missing:
         raise RuntimeError("ComfyUI H3 model.py source contract mismatch: " + ", ".join(missing))
     if "v = v.clone()" in model_source:
-        raise RuntimeError("Obsolete H3 value clone is present in ComfyUI 0.50.0 model.py")
+        raise RuntimeError("Obsolete H3 value clone is present in ComfyUI model.py")
     if "# H3-T4-VAE-DTYPE: decoder input matches decoder parameters" not in vae_source:
         raise RuntimeError("H3 VAE decoder dtype patch marker is missing")
     if "decoder_parameter.dtype" not in vae_source:

@@ -829,7 +829,7 @@ def _minimax_h3_class_source(source: str) -> str:
 
 
 def apply_embedded_h3_runtime_overlay() -> None:
-    """Apply and verify only the ComfyUI 0.50.0 H3 changes still required on T4."""
+    """Apply and verify only the ComfyUI H3 changes still required on T4."""
     targets = (
         "comfy/ldm/minimax/model.py",
         "comfy/ldm/minimax/vae.py",
@@ -858,8 +858,8 @@ def apply_embedded_h3_runtime_overlay() -> None:
     }
     missing = [f"{name}: {item}" for name, markers in checks.items() for item in markers if item not in sources[name]]
     if missing:
-        raise RuntimeError("H3 v0.50.0 source verification failed:\n" + "\n".join(missing))
-    print("[H3 COMFY PATCH] v0.50.0 native forward + T4 dtype/memory/VAE overlay verified")
+        raise RuntimeError("H3 source verification failed:\n" + "\n".join(missing))
+    print("[H3 COMFY PATCH] native forward + T4 dtype/memory/VAE overlay verified")
 
 
 def verify_inventory() -> None:
@@ -1001,7 +1001,7 @@ def _check_minimum_nvidia_driver(runtime: dict) -> None:
         )
     except Exception as exc:
         raise RuntimeError(
-            "Unable to query the NVIDIA driver with nvidia-smi; refusing to install the CUDA 13.2 runtime."
+            "Unable to query the NVIDIA driver with nvidia-smi; refusing to install the pinned CUDA runtime."
         ) from exc
     versions = [line.strip() for line in result.stdout.splitlines() if line.strip()]
     if not versions:
@@ -1162,7 +1162,7 @@ def _repair_loaded_pillow(expected_version: str) -> None:
     print("[PILLOW CACHE] live Pillow module already matches disk version:", expected_version)
 
 def patch_h3_fp16_runtime() -> None:
-    """Enable the native ComfyUI 0.50.0 H3 FP16 model path on T4 without stale forward rewrites."""
+    """Enable the native ComfyUI H3 FP16 model path on T4 without stale forward rewrites."""
     model = COMFY / "comfy/ldm/minimax/model.py"
     supported = COMFY / "comfy/supported_models.py"
     if not model.is_file() or not supported.is_file():
@@ -1176,7 +1176,7 @@ def patch_h3_fp16_runtime() -> None:
     missing = [item for item in required_native if item not in model_text]
     if missing:
         raise RuntimeError(
-            "ComfyUI H3 model.py does not match the v0.50.0 source contract; "
+            "ComfyUI H3 model.py does not match the expected source contract; "
             "refusing to apply an old T4 forward patch: " + ", ".join(missing)
         )
     full_source = supported.read_text(encoding="utf-8")
@@ -1207,7 +1207,7 @@ def patch_h3_fp16_runtime() -> None:
     patched = full_source[:block.start()] + source + full_source[block.end():]
     compile(patched, str(supported), "exec")
     supported.write_text(patched, encoding="utf-8")
-    print("[H3 COMFY PATCH] native v0.50.0 H3 forward retained; T4 BF16 compute and memory estimate enabled")
+    print("[H3 COMFY PATCH] native H3 forward retained; T4 BF16 compute and memory estimate enabled")
 
 
 _H3_T4_BF16_OVERRIDE = '''    # H3-T4-BF16: FP16 overflows in H3 and SM75 attention expects BF16.
@@ -1277,7 +1277,7 @@ def _validate_h3_vae_decoder_source(source: str, filename: str) -> None:
 
 
 def patch_h3_vae_decoder_dtype(runtime: dict) -> None:
-    """Protect the v0.50.0 MiniMaxH3VideoVAE decoder input dtype."""
+    """Protect the MiniMaxH3VideoVAE decoder input dtype."""
     enabled = bool(runtime["comfyui"]["h3_vae_decoder_dtype_patch"])
     if not enabled:
         print("[H3 VAE PATCH] disabled by runtime configuration")
@@ -1302,7 +1302,7 @@ def patch_h3_vae_decoder_dtype(runtime: dict) -> None:
     matches = list(pattern.finditer(source))
     if len(matches) != 1:
         raise RuntimeError(
-            "Refusing to patch H3 VAE: expected exactly one pinned v0.50.0 "
+            "Refusing to patch H3 VAE: expected exactly one expected "
             "MiniMaxH3VideoVAE._decode_pixels(self, z) return expression."
         )
 
@@ -1323,7 +1323,7 @@ def patch_h3_vae_decoder_dtype(runtime: dict) -> None:
     compile(patched, str(target), "exec")
     _validate_h3_vae_decoder_source(patched, str(target))
     target.write_text(patched, encoding="utf-8")
-    print("[H3 VAE PATCH] v0.50.0 _decode_pixels dtype guard applied and AST-verified")
+    print("[H3 VAE PATCH] _decode_pixels dtype guard applied and AST-verified")
 
 
 def _exact_requirement_pin(package_name: str) -> str:
@@ -2394,7 +2394,7 @@ def patch_h3_sage_attention(runtime: dict) -> None:
 
 
 def patch_h3_embedding_memory_compatibility(runtime: dict) -> None:
-    """Verify the locked ComfyUI/H3-Optimizations pair; ComfyUI 0.50.0 releases embedding temporaries itself."""
+    """Verify the locked ComfyUI/H3-Optimizations pair; ComfyUI releases embedding temporaries itself."""
     node_dir = _locked_custom_node_dir("H3-Optimizations")
     expected_revision = _locked_custom_node_revision("H3-Optimizations")
     expected_comfy_revision = str(runtime.get("comfyui", {}).get("revision", "") or "").strip()
@@ -2523,7 +2523,7 @@ if not hasattr(MiniMaxH3Model, "_forward"):
 import inspect
 if "self._embed_and_pack(" not in inspect.getsource(MiniMaxH3Model._forward):
     raise RuntimeError("ComfyUI MiniMaxH3Model._forward no longer delegates embedding assembly to _embed_and_pack")
-print("[H3 OPT MEMORY] ComfyUI 0.50.0 releases embedding temporaries itself (_embed_and_pack); no plugin embedding patch is used")
+print("[H3 OPT MEMORY] ComfyUI releases embedding temporaries itself (_embed_and_pack); no plugin embedding patch is used")
 package_version = str(getattr(h3_optimizations, "__version__", "")).strip()
 if expected_version and package_version != expected_version:
     raise RuntimeError(
