@@ -4,12 +4,12 @@ python:
   wrapt_version: 2.5.2
 comfyui:
   repository: https://github.com/Comfy-Org/ComfyUI.git
-  expected_version: 0.49.3
-  revision: a75193d3fb7218b5bc53d8be6f2542a6cbcc5def
+  expected_version: 0.50.0
+  revision: 908b255d84823bcd8449ce149bdd1ef3706a6490
   h3_vae_decoder_dtype_patch: true
 cuda_runtime:
   runtime_version: 13.2.86
-  cublas_version: 13.4.1.3
+  cublas_version: 13.4.3.11
 generation:
   width: 1344
   height: 768
@@ -27,6 +27,7 @@ upscale:
   # Sigma schedule for the upscale refine pass (3 steps). It must start below 1.0: at 1.0 the
   # upscaled latent is ignored and the clip is generated again from noise. A lower first value
   # stays closer to the original clip; a higher one repaints more detail.
+  sharpness: 1
   refine_sigmas: "0.9035, 0.6316, 0.3158, 0.0"
 delivery:
   width: 1280
@@ -36,6 +37,10 @@ production:
   scene_count: 12
   shots_per_scene: 3
 groq:
+  # Env overrides: GROQ_MODEL, GROQ_BASE_URL, GROQ_TIMEOUT.
+  model: openai/gpt-oss-120b
+  base_url: https://api.groq.com/openai/v1
+  timeout_seconds: 120
   story_generation:
     target_words: 1920
     minimum_words: 1400
@@ -47,12 +52,12 @@ groq:
     max_completion_tokens: 5600
     temperature: 0.2
 director:
-  vllm_version: 0.35.0
+  vllm_version: 0.36.0
   # One torch for the whole project: the Director venv runs the same torch/CUDA build as ComfyUI (pytorch.* below),
-  # installed once and never replaced. The vLLM 0.35.0 wheel is a LibTorch Stable-ABI build (built for torch 2.14, same pattern as 0.33.0), so it is installed with
+  # installed once and never replaced. The vLLM 0.36.0 wheel is a LibTorch Stable-ABI build (built for torch 2.14), so it is installed with
   # --no-deps on top of the project torch and its other requirements are installed with torch held by constraints.
-  # Verified on Kaggle 2xT4 with torch 2.15.0+cu132: standard Qwen3-14B-AWQ TP=2 decoding.
-  vllm_torch_version: 2.15.0
+  # Not yet run on a T4. Last set verified on Kaggle 2xT4: vLLM 0.35.0, torch 2.15.0+cu132, transformers 5.25.1.
+  vllm_torch_version: 2.16.0
   vllm_cuda: cu132
   # CUDA toolkit the published vLLM wheel was built against (informational; no torch of that build is installed).
   vllm_wheel_build_cuda: cu132
@@ -87,8 +92,16 @@ director:
   host: 127.0.0.1
   port: 8000
   max_num_seqs: 1
+  max_num_batched_tokens: 10240
+  seed: 0
+  # Seconds. Each has an H3_DIRECTOR_* environment override.
+  startup_timeout_seconds: 900
+  request_timeout_seconds: 1800
+  reuse_timeout_seconds: 8
+  smoke_timeout_seconds: 60
+  watchdog_seconds: 900
   # Reuse KV blocks for repeated Director system prompts across sequential calls.
-  # vLLM 0.35.0 supports this flag; it changes prefill cost, not generated content.
+  # vLLM 0.36.0 supports this flag; it changes prefill cost, not generated content.
   enable_prefix_caching: true
   generation_config: vllm
   conversion:
@@ -103,6 +116,9 @@ director:
     # overview), and vLLM runs with 3 decode slots. false = one after another. Env override:
     # H3_DIRECTOR_PARALLEL_SHOT_BATCHES=0|1.
     parallel_shot_batches: true
+    top_k: 20
+    min_p: 0.0
+    presence_penalty: 0.0
 storyboard:
   host: 0.0.0.0
   port: 8765
@@ -110,11 +126,14 @@ storyboard:
   # Gradio 6.34.0 declares pillow<14, so Pillow 13 is compatible; it is still installed last and smoke-tested.
   # Pillow 13.0.0 is the patched release for CVE-2026-112403.
   pillow_version: 13.0.0
+  concurrency_limit: 1
 runtime:
   comfyui_startup_timeout_seconds: 300
   comfyui_request_timeout_seconds: 60
   comfyui_job_timeout_seconds: 14400
   comfyui_request_retries: 3
+  comfyui_poll_interval_seconds: 2
+  oom_max_retries: 1
   lowvram: true
   cpu_vae: false
   vram:
@@ -145,19 +164,25 @@ features:
   retake_execution_mode: true
   context_ir_required: true
   context_ir_backend: local_compiler
+  qa_accept_score: 90
+  qa_review_score: 75
+  vlm_timeout_seconds: 90
+  vlm_max_image_bytes: 12582912
 assembly:
   video_codec: libx264
   preset: medium
   crf: 17
   audio_codec: aac
   audio_bitrate: 192k
+  nvenc_cq: 19
+  retake_preset: fast
 storage:
   keep_worker_logs: true
   keep_concat_file: false
 pytorch:
-  # PyTorch 2.15 is the latest stable release. It publishes CUDA 13.2 (not cu130)
+  # PyTorch 2.16 is the latest stable release. It publishes CUDA 13.2 (not cu130)
   # wheels and retains Turing/SM75 support. Require the CUDA 13 minimum driver.
-  version: 2.15.0
+  version: 2.16.0
   cuda: cu132
   index: https://download.pytorch.org/whl/cu132
   torchvision_version: 0.29.2+cu132

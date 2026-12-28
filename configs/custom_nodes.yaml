@@ -15,12 +15,6 @@ custom_nodes:
     depends_on:
     - Comfyui_Minimax_h3_latent_Upscaler
     required: true
-  - name: ComfyUI-MiniMax-H3-Turbo
-    repository: https://github.com/Larryvrh/ComfyUI-MiniMax-H3-Turbo.git
-    revision: 4274783a23afcfdbea3b4876cb79effd6c510785
-    purpose: MiniMax H3 Turbo LoRA and audio-video Turbo sampler
-    depends_on: []
-    required: true
   - name: ComfyUI-Workflow-To-API-Converter
     repository: https://github.com/SethRobinson/comfyui-workflow-to-api-converter-endpoint.git
     revision: bc8538278f82053b3ca10a44d62d02596f8e1a37
