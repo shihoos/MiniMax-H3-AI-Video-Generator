@@ -73,6 +73,7 @@ from planner.model_staging import (
     start_background_stage,
 )
 from planner.config import (
+    setting,
     GROQ_MODE,
     IMPORTED_JSON_MODE,
     DIRECTOR_MODEL_PATH,
@@ -80,7 +81,6 @@ from planner.config import (
     DIRECTOR_STAGE_ROOT,
     DIRECTOR_STAGE_THREADS,
     LOCAL_QWEN_MODE,
-    RUNTIME,
     director_enabled,
     STORYBOARD_HOST,
     STORYBOARD_PORT,
@@ -1484,12 +1484,11 @@ class ProductionController:
             shutdown_qwen_before_render()
             workers = H3Runtime.launch_workers(ROOT, list(range(torch.cuda.device_count())))
             try:
-                runtime_cfg = dict(RUNTIME.get("runtime", {}) or {})
                 clients = {
                     gpu_id: ComfyClient(
                         base_url=worker["url"],
-                        timeout=float(runtime_cfg.get("comfyui_request_timeout_seconds", 60)),
-                        request_retries=int(runtime_cfg.get("comfyui_request_retries", 3)),
+                        timeout=float(setting("runtime.comfyui_request_timeout_seconds")),
+                        request_retries=int(setting("runtime.comfyui_request_retries")),
                     )
                     for gpu_id, worker in workers.items()
                 }
@@ -2079,11 +2078,10 @@ class ProductionController:
             runtime_workers = H3Runtime.launch_workers(ROOT, gpu_ids)
             clients = {}
             for gpu_id, worker in runtime_workers.items():
-                runtime_cfg = dict(RUNTIME.get("runtime", {}) or {})
                 client = ComfyClient(
                     base_url=worker["url"],
-                    timeout=float(runtime_cfg.get("comfyui_request_timeout_seconds", 60)),
-                    request_retries=int(runtime_cfg.get("comfyui_request_retries", 3)),
+                    timeout=float(setting("runtime.comfyui_request_timeout_seconds")),
+                    request_retries=int(setting("runtime.comfyui_request_retries")),
                 )
                 if not client.health_check():
                     raise RuntimeError(f"ComfyUI worker unavailable: {worker['url']}")
@@ -3406,7 +3404,7 @@ def serve_storyboard_gradio(
         launch_options["auth"] = (auth_user, auth_password)
 
     try:
-        concurrency_limit = int(os.getenv("H3_GRADIO_CONCURRENCY_LIMIT", "1"))
+        concurrency_limit = int(os.getenv("H3_GRADIO_CONCURRENCY_LIMIT") or setting("storyboard.concurrency_limit"))
     except ValueError as exc:
         raise RuntimeError("H3_GRADIO_CONCURRENCY_LIMIT must be a positive integer.") from exc
     if not 1 <= concurrency_limit <= 8:
