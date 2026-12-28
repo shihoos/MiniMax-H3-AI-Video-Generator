@@ -3,6 +3,7 @@ from __future__ import annotations
 import os
 from dataclasses import dataclass
 from typing import Any
+from planner.config import RUNTIME
 
 
 @dataclass(frozen=True)
@@ -67,15 +68,16 @@ def vram_config_from_runtime(runtime: dict[str, Any] | None) -> dict[str, Any]:
     """Build the single VRAM-profile input shared by policy, diagnostics and workers."""
     runtime_cfg = dict((runtime or {}).get("runtime", {}) or {})
     config = dict(runtime_cfg.get("vram", {}) or {})
-    config["cpu_vae"] = runtime_cfg.get("cpu_vae", "auto")
+    if "cpu_vae" in runtime_cfg:
+        config["cpu_vae"] = runtime_cfg["cpu_vae"]
     return config
 
 
 def resolve_vram_profile(config: dict[str, Any] | None = None, *, gpu_id: int | None = None) -> VRAMProfile:
-    cfg = dict(config or {})
-    requested = str(os.getenv("H3_VRAM_PROFILE", cfg.get("profile", "auto")) or "auto").strip().lower()
-    async_streams = max(1, int(os.getenv("H3_COMFY_ASYNC_OFFLOAD_STREAMS", cfg.get("async_offload_streams", 2))))
-    reserve = max(0.0, float(os.getenv("H3_COMFY_RESERVE_VRAM_GB", cfg.get("reserve_vram_gb", cfg.get("reserve_vram_gib", 0.0)))))
+    cfg = {**vram_config_from_runtime(RUNTIME), **(config or {})}
+    requested = str(os.getenv("H3_VRAM_PROFILE", cfg["profile"])).strip().lower()
+    async_streams = max(1, int(os.getenv("H3_COMFY_ASYNC_OFFLOAD_STREAMS", cfg["async_offload_streams"])))
+    reserve = max(0.0, float(os.getenv("H3_COMFY_RESERVE_VRAM_GB", cfg.get("reserve_vram_gb", cfg["reserve_vram_gib"]))))
     total_ram, available_ram = _system_memory_gib()
     gpu_vram = _gpu_vram_gib(gpu_id)
     ram_ratio = (available_ram / total_ram) if total_ram > 0 else 1.0
@@ -91,22 +93,22 @@ def resolve_vram_profile(config: dict[str, Any] | None = None, *, gpu_id: int | 
         else:
             requested = "balanced"
 
-    configured_cpu_vae = cfg.get("cpu_vae", True)
+    configured_cpu_vae = os.getenv("H3_COMFY_CPU_VAE") or cfg["cpu_vae"]
     if str(configured_cpu_vae).strip().lower() == "auto":
         cpu_vae = requested == "low_vram" or gpu_vram < 32.0
     else:
-        cpu_vae = _env_bool(os.getenv("H3_COMFY_CPU_VAE"), _env_bool(configured_cpu_vae, True))
+        cpu_vae = _env_bool(configured_cpu_vae, True)
 
-    disable_pinned_raw = os.getenv("H3_COMFY_DISABLE_PINNED_MEMORY", str(cfg.get("disable_pinned_memory", "auto")))
+    disable_pinned_raw = os.getenv("H3_COMFY_DISABLE_PINNED_MEMORY", str(cfg["disable_pinned_memory"]))
     if disable_pinned_raw.strip().lower() == "auto":
         # Pinned host memory is normally useful for throughput. Disable it only
         # when system RAM is under real pressure; this avoids the common H3
         # failure mode where offload consumes most of host RAM.
-        disable_pinned = total_ram > 0 and ram_ratio < float(cfg.get("ram_available_floor", 0.18))
+        disable_pinned = total_ram > 0 and ram_ratio < float(cfg["ram_available_floor"])
     else:
         disable_pinned = _env_bool(disable_pinned_raw, False)
 
-    fast_disk = _env_bool(os.getenv("H3_COMFY_FAST_DISK"), _env_bool(cfg.get("fast_disk"), False))
+    fast_disk = _env_bool(os.getenv("H3_COMFY_FAST_DISK"), _env_bool(cfg["fast_disk"], False))
     if requested == "low_vram" and total_ram and available_ram < 8.0:
         fast_disk = True
 

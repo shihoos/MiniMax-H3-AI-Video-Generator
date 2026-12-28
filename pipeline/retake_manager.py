@@ -7,6 +7,7 @@ import tempfile
 import uuid
 from pathlib import Path
 from typing import Any
+from planner.config import setting
 
 
 class RetakeManager:
@@ -218,8 +219,8 @@ class RetakeManager:
             "-r", rate,
             "-t", f"{target:.6f}",
             "-c:v", "libx264",
-            "-preset", os.getenv("H3_RETAKE_FFMPEG_PRESET", "fast"),
-            "-crf", os.getenv("H3_RETAKE_FFMPEG_CRF", "17"),
+            "-preset", os.getenv("H3_RETAKE_FFMPEG_PRESET") or str(setting("assembly.retake_preset")),
+            "-crf", os.getenv("H3_RETAKE_FFMPEG_CRF") or str(setting("assembly.crf")),
             "-pix_fmt", "yuv420p",
             "-movflags", "+faststart",
             str(destination),
@@ -265,8 +266,8 @@ class RetakeManager:
                 "-t", f"{target:.6f}",
                 "-r", rate,
                 "-c:v", "libx264",
-                "-preset", os.getenv("H3_RETAKE_FFMPEG_PRESET", "fast"),
-                "-crf", os.getenv("H3_RETAKE_FFMPEG_CRF", "17"),
+                "-preset", os.getenv("H3_RETAKE_FFMPEG_PRESET") or str(setting("assembly.retake_preset")),
+                "-crf", os.getenv("H3_RETAKE_FFMPEG_CRF") or str(setting("assembly.crf")),
                 "-pix_fmt", "yuv420p",
                 "-movflags", "+faststart",
                 str(destination),
@@ -327,7 +328,7 @@ class RetakeManager:
                 "-c:a", "aac",
                 "-ar", str(self.AUDIO_SAMPLE_RATE),
                 "-ac", str(self.AUDIO_CHANNELS),
-                "-b:a", os.getenv("H3_RETAKE_AUDIO_BITRATE", "192k"),
+                "-b:a", os.getenv("H3_RETAKE_AUDIO_BITRATE") or str(setting("assembly.audio_bitrate")),
                 "-af", self._audio_filter(target),
                 "-t", f"{target:.6f}",
                 "-movflags", "+faststart",
@@ -429,7 +430,7 @@ class RetakeManager:
                         "-i", str(base_video),
                         "-map", "0:v:0", "-map", "1:a:0",
                         "-c:v", "copy", "-c:a", "aac",
-                        "-b:a", os.getenv("H3_RETAKE_AUDIO_BITRATE", "192k"),
+                        "-b:a", os.getenv("H3_RETAKE_AUDIO_BITRATE") or str(setting("assembly.audio_bitrate")),
                     ])
                 else:
                     command.extend(["-map", "0:v:0", "-c:v", "copy"])

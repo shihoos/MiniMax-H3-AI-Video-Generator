@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import math
 from typing import Any
+from planner.config import setting
 
 
 class ProductionQualityGate:
@@ -18,9 +19,9 @@ class ProductionQualityGate:
     STATUS_RANK = {"accept": 0, "review": 1, "retake": 2}
     CLASS_PRIORITY = {"identity": 4, "continuity": 3, "technical": 2, "audio": 2, "semantic": 1}
 
-    def __init__(self, *, accept_score: float = 90.0, review_score: float = 75.0, semantic_required: bool = False):
-        self.accept_score = float(accept_score)
-        self.review_score = float(review_score)
+    def __init__(self, *, accept_score: float | None = None, review_score: float | None = None, semantic_required: bool = False):
+        self.accept_score = float(setting("features.qa_accept_score") if accept_score is None else accept_score)
+        self.review_score = float(setting("features.qa_review_score") if review_score is None else review_score)
         self.semantic_required = bool(semantic_required)
 
     @staticmethod
