@@ -1449,7 +1449,7 @@ class H3WorkflowBuilder:
             ],
             "properties": {
                 "cnr_id": "comfy-core",
-                "ver": "0.33.0",
+                "ver": str(setting("comfyui.expected_version")),
             },
             "widgets_values": [
                 filename,
