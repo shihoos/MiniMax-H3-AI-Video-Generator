@@ -22,6 +22,7 @@ import requests
 from planner.model_staging import ensure_staged, resolve_launch_path
 
 from planner.config import (
+    setting,
     DIRECTOR_MAX_TOKENS,
     DIRECTOR_MODEL_PATH,
     DIRECTOR_STAGE_LOCAL,
@@ -165,7 +166,7 @@ class RequestTimeoutError(QwenDirectorError):
 
 # Pin the Director sampling stream at the request layer as well as the server layer.
 # This removes run-to-run RNG-state drift while preserving the existing temperature/top-p profile.
-DIRECTOR_VLLM_SEED = int(os.getenv("H3_DIRECTOR_VLLM_SEED", "0"))
+DIRECTOR_VLLM_SEED = int(os.getenv("H3_DIRECTOR_VLLM_SEED") or setting("director.seed"))
 
 # Keep one Director server alive for the whole Python/Kaggle session.
 # The orchestrator intentionally calls director.unload() after each operation;
@@ -217,9 +218,9 @@ def _with_faulthandler_watchdog(func):
     @wraps(func)
     def wrapped(*args, **kwargs):
         try:
-            seconds = float(os.getenv("H3_DIRECTOR_WATCHDOG_SECONDS", "900"))
+            seconds = float(os.getenv("H3_DIRECTOR_WATCHDOG_SECONDS") or setting("director.watchdog_seconds"))
         except (TypeError, ValueError):
-            seconds = 900.0
+            seconds = float(setting("director.watchdog_seconds"))
         armed = seconds > 0
         if armed:
             try:
@@ -1304,8 +1305,8 @@ class QwenDirectorRuntimeMixin:
         try:
             shard = int(cls._checkpoint_shard_summary(qwen_path)["largest_shard_bytes"])
             director = __import__("planner.config", fromlist=["RUNTIME"]).RUNTIME["director"]
-            factor = float(director.get("eager_ram_safety_factor", 1.25))
-            reserve = float(director.get("eager_ram_warning_reserve_gib", 4.0)) * (1024 ** 3)
+            factor = float(director["eager_ram_safety_factor"])
+            reserve = float(director["eager_ram_warning_reserve_gib"]) * (1024 ** 3)
             required = int(int(DIRECTOR_VLLM_TENSOR_PARALLEL_SIZE) * shard * factor + reserve)
             available = cls._container_available_memory()
         except Exception as exc:
@@ -1390,7 +1391,7 @@ class QwenDirectorRuntimeMixin:
             response = session.post(
                 self._vllm_base_url() + "/chat/completions",
                 json=payload,
-                timeout=float(os.getenv("H3_DIRECTOR_VLLM_SMOKE_TIMEOUT", "60")),
+                timeout=float(os.getenv("H3_DIRECTOR_VLLM_SMOKE_TIMEOUT") or setting("director.smoke_timeout_seconds")),
             )
             response.raise_for_status()
             body = response.json()
@@ -1417,7 +1418,7 @@ class QwenDirectorRuntimeMixin:
         models_url = self._vllm_base_url() + "/models"
         version_url = base_url + "/version"
         deadline = time.monotonic() + float(
-            os.getenv("H3_DIRECTOR_VLLM_STARTUP_TIMEOUT", "900")
+            os.getenv("H3_DIRECTOR_VLLM_STARTUP_TIMEOUT") or setting("director.startup_timeout_seconds")
         )
 
         last_error = ""
@@ -1486,7 +1487,7 @@ class QwenDirectorRuntimeMixin:
 
             if health_ok and model_ok and context_ok and version_ok:
                 try:
-                    # vLLM 0.35's readiness endpoint checks every engine rank,
+                    # vLLM 0.36's readiness endpoint checks every engine rank,
                     # unlike /health which only proves process liveness.
                     ready_response = session.get(generation_ready_url, timeout=30)
                     generation_ready_ok = ready_response.status_code == 200
@@ -1532,10 +1533,10 @@ class QwenDirectorRuntimeMixin:
 
             try:
                 reuse_timeout = float(
-                    os.getenv("H3_DIRECTOR_VLLM_REUSE_TIMEOUT", "8")
+                    os.getenv("H3_DIRECTOR_VLLM_REUSE_TIMEOUT") or setting("director.reuse_timeout_seconds")
                 )
             except (TypeError, ValueError):
-                reuse_timeout = 8.0
+                reuse_timeout = float(setting("director.reuse_timeout_seconds"))
             reuse_timeout = max(1.0, reuse_timeout)
 
             health_url = self._vllm_base_url().rsplit("/v1", 1)[0] + "/health"
@@ -1593,9 +1594,9 @@ class QwenDirectorRuntimeMixin:
                     _h3_waiting_stray = True
                     _h3_port_open_initial = True
                     try:
-                        _h3_wait = float(os.getenv("H3_DIRECTOR_VLLM_STARTUP_TIMEOUT", "900"))
+                        _h3_wait = float(os.getenv("H3_DIRECTOR_VLLM_STARTUP_TIMEOUT") or setting("director.startup_timeout_seconds"))
                     except (TypeError, ValueError):
-                        _h3_wait = 900.0
+                        _h3_wait = float(setting("director.startup_timeout_seconds"))
                     reuse_deadline = time.monotonic() + _h3_wait
                     print("[QWEN] a vLLM Director server from an earlier run is still starting; waiting for it instead of restarting", flush=True)
             while _h3_port_open_initial and time.monotonic() < reuse_deadline:
@@ -1783,7 +1784,7 @@ class QwenDirectorRuntimeMixin:
                 )
             print(f"[QWEN] checkpoint_source={self._model_path} origin={_origin}", flush=True)
 
-            max_batched_tokens = os.getenv("H3_DIRECTOR_VLLM_MAX_NUM_BATCHED_TOKENS", "10240").strip()
+            max_batched_tokens = str(os.getenv("H3_DIRECTOR_VLLM_MAX_NUM_BATCHED_TOKENS") or setting("director.max_num_batched_tokens")).strip()
 
             command = [
                 str(vllm_python),
@@ -2464,7 +2465,7 @@ class QwenDirectorRuntimeMixin:
             payload["n"] = int(n_samples)
 
         url = self._vllm_base_url() + "/chat/completions"
-        timeout = float(os.getenv("H3_DIRECTOR_VLLM_REQUEST_TIMEOUT", "1800"))
+        timeout = float(os.getenv("H3_DIRECTOR_VLLM_REQUEST_TIMEOUT") or setting("director.request_timeout_seconds"))
         try:
             response = self._vllm_session.post(url, json=payload, timeout=timeout)
         except Exception as exc:
@@ -2477,7 +2478,7 @@ class QwenDirectorRuntimeMixin:
                 f"vLLM transport request failed: {type(exc).__name__}: {exc}"
             ) from exc
         # Deliberately do not retry a rejected completion with weakened sampling.
-        # The pinned vLLM 0.35 API supports top_k, min_p and presence_penalty;
+        # The pinned vLLM 0.36 API supports top_k, min_p and presence_penalty;
         # contract and make a supposedly single-pass story issue two requests.
         if response.status_code >= 400:
             body = response.text[:4000]

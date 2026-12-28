@@ -42,9 +42,9 @@ def _bool_env(name: str, default: bool) -> bool:
 
 def staging_settings(runtime: dict) -> tuple[bool, Path, int]:
     cfg = dict((runtime.get("director", {}) or {}).get("local_stage", {}) or {})
-    enabled = _bool_env("H3_DIRECTOR_STAGE_LOCAL", bool(cfg.get("enabled", False)))
-    root = Path(os.getenv("H3_DIRECTOR_STAGE_ROOT", "").strip() or str(cfg.get("root", "") or "/tmp/h3_staged_models")).expanduser()
-    threads = int(cfg.get("threads", _DEFAULT_THREADS) or _DEFAULT_THREADS)
+    enabled = _bool_env("H3_DIRECTOR_STAGE_LOCAL", bool(cfg["enabled"]))
+    root = Path(os.getenv("H3_DIRECTOR_STAGE_ROOT", "").strip() or str(cfg["root"])).expanduser()
+    threads = int(cfg["threads"])
     return enabled, root, max(1, min(threads, 32))
 
 
