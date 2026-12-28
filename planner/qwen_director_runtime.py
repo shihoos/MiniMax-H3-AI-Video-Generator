@@ -1487,7 +1487,7 @@ class QwenDirectorRuntimeMixin:
 
             if health_ok and model_ok and context_ok and version_ok:
                 try:
-                    # vLLM 0.36's readiness endpoint checks every engine rank,
+                    # vLLM's readiness endpoint checks every engine rank,
                     # unlike /health which only proves process liveness.
                     ready_response = session.get(generation_ready_url, timeout=30)
                     generation_ready_ok = ready_response.status_code == 200
@@ -2478,7 +2478,7 @@ class QwenDirectorRuntimeMixin:
                 f"vLLM transport request failed: {type(exc).__name__}: {exc}"
             ) from exc
         # Deliberately do not retry a rejected completion with weakened sampling.
-        # The pinned vLLM 0.36 API supports top_k, min_p and presence_penalty;
+        # The pinned vLLM API supports top_k, min_p and presence_penalty;
         # contract and make a supposedly single-pass story issue two requests.
         if response.status_code >= 400:
             body = response.text[:4000]
