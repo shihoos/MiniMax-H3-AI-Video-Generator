@@ -452,8 +452,7 @@ def verify_comfy_runtime() -> None:
     model = COMFY / "comfy/ldm/minimax/model.py"
     vae = COMFY / "comfy/ldm/minimax/vae.py"
     supported = COMFY / "comfy/supported_models.py"
-    turbo = _custom_node_directory("ComfyUI-MiniMax-H3-Turbo") / "__init__.py"
-    for path in (model, vae, supported, turbo):
+    for path in (model, vae, supported):
         require_file(path)
     verify_h3_optimization_source()
 
@@ -461,7 +460,6 @@ def verify_comfy_runtime() -> None:
     vae_text = vae.read_text(encoding="utf-8")
     supported_block = re.search(r"(?ms)^class MiniMaxH3\(.*?(?=^class |\Z)", supported.read_text(encoding="utf-8"))
     supported_text = supported_block.group(0) if supported_block else ""
-    turbo_text = turbo.read_text(encoding="utf-8")
 
     required_model = (
         "class MiniMaxH3Model",
@@ -470,9 +468,9 @@ def verify_comfy_runtime() -> None:
     )
     for marker in required_model:
         if marker not in model_text:
-            fail(f"ComfyUI 0.49.3 native H3 model source marker is missing: {marker}")
+            fail(f"ComfyUI 0.50.0 native H3 model source marker is missing: {marker}")
     if "v = v.clone()" in model_text:
-        fail("Obsolete H3 V clone is present in ComfyUI 0.49.3 model.py")
+        fail("Obsolete H3 V clone is present in ComfyUI 0.50.0 model.py")
     for forbidden in (
         "condition_proj(text_states.to(torch.float32))",
         "low_precision_attention=False",
@@ -498,8 +496,6 @@ def verify_comfy_runtime() -> None:
         fail("MiniMax H3 T4 memory-estimation factor must be 0.17")
     if "supported_inference_dtypes = [torch.bfloat16, torch.float16, torch.float32]" not in supported_text:
         fail("MiniMax H3 must register FP16 inference support")
-    if "class MiniMaxH3TurboLoRA" not in turbo_text:
-        fail("MiniMaxH3TurboLoRA runtime node is missing")
     try:
         head = subprocess.check_output(["git", "-C", str(COMFY), "rev-parse", "HEAD"], text=True).strip()
         tag = subprocess.run(["git", "-C", str(COMFY), "describe", "--tags", "--exact-match", "HEAD"], capture_output=True, text=True, check=False).stdout.strip()
@@ -513,7 +509,7 @@ def verify_comfy_runtime() -> None:
     expected_comfy_version = str(runtime.get("comfyui", {}).get("expected_version", "")).strip()
     if tag not in {expected_comfy_version, f"v{expected_comfy_version}"}:
         fail(f"ComfyUI release tag must be v{expected_comfy_version}, got {tag!r}")
-    print("[PASS] ComfyUI 0.49.3 native H3/T4 runtime patches")
+    print("[PASS] ComfyUI 0.50.0 native H3/T4 runtime patches")
 
 def verify_custom_nodes() -> None:
     require_file(CUSTOM)
@@ -684,7 +680,6 @@ def verify_bootstrap() -> None:
         "comfy/ldm/minimax/model.py",
         "comfy/ldm/minimax/vae.py",
         "comfy/supported_models.py",
-        "custom_nodes/ComfyUI-MiniMax-H3-Turbo/__init__.py",
     }
     missing_targets = sorted(required_targets.difference(embedded_targets))
     if missing_targets:

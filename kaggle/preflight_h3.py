@@ -416,7 +416,7 @@ def check_comfyui() -> None:
     if missing:
         raise RuntimeError("ComfyUI H3 model.py source contract mismatch: " + ", ".join(missing))
     if "v = v.clone()" in model_source:
-        raise RuntimeError("Obsolete H3 value clone is present in ComfyUI 0.49.3 model.py")
+        raise RuntimeError("Obsolete H3 value clone is present in ComfyUI 0.50.0 model.py")
     if "# H3-T4-VAE-DTYPE: decoder input matches decoder parameters" not in vae_source:
         raise RuntimeError("H3 VAE decoder dtype patch marker is missing")
     if "decoder_parameter.dtype" not in vae_source:

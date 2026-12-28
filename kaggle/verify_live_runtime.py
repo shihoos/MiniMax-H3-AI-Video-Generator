@@ -178,7 +178,7 @@ def check_director_vllm() -> None:
         raise RuntimeError("runtime_versions.yaml director.vllm_version is required")
     configured_base = os.getenv(
         "H3_DIRECTOR_VLLM_BASE_URL",
-        f"http://{director.get('host', '127.0.0.1')}:{int(director.get('port', 8000))}/v1",
+        f"http://{director['host']}:{int(director['port'])}/v1",
     ).rstrip("/")
     root = configured_base[:-3] if configured_base.endswith("/v1") else configured_base
     model_paths = yaml.safe_load((ROOT / "configs" / "model_paths.yaml").read_text(encoding="utf-8")) or {}
