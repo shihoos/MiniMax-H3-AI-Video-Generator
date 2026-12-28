@@ -534,7 +534,7 @@ def _validate_runtime_configuration_contract(runtime: dict, model_paths: dict) -
     if str(python.get("kaggle", "")) != "3.12":
         raise RuntimeError("Kaggle runtime Python must be 3.12.")
     if director.get("tensor_parallel_size") != 2 or director.get("gpu_memory_utilization") != 0.82 or director.get("max_num_seqs") != 1:
-        raise RuntimeError("Director TP=2, GPU memory=0.82 (torch 2.15/cu132 start-up overhead), max_num_seqs=1 must be preserved.")
+        raise RuntimeError("Director TP=2, GPU memory=0.82 (CUDA start-up overhead), max_num_seqs=1 must be preserved.")
     if director.get("context") != 10240:
         raise RuntimeError("Local Qwen context ceiling must be preserved.")
     conversion = dict(director.get("conversion", {}) or {})
