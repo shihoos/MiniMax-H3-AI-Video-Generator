@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import json
 import logging
-from planner.config import RUNTIME
+from planner.config import setting
 import os
 import time
 import uuid
@@ -42,21 +42,10 @@ class ComfyClient:
                 "ComfyUI base_url must start with http:// or https://."
             )
 
-        runtime_cfg = dict(RUNTIME.get("runtime", {}) or {})
         if timeout is None:
-            timeout = float(
-                runtime_cfg.get(
-                    "comfyui_request_timeout_seconds",
-                    60,
-                )
-            )
+            timeout = float(setting("runtime.comfyui_request_timeout_seconds"))
         if request_retries is None:
-            request_retries = int(
-                runtime_cfg.get(
-                    "comfyui_request_retries",
-                    3,
-                )
-            )
+            request_retries = int(setting("runtime.comfyui_request_retries"))
 
         configured_timeout = os.getenv("H3_COMFY_REQUEST_TIMEOUT")
         configured_retries = os.getenv("H3_COMFY_REQUEST_RETRIES")

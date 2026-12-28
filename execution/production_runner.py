@@ -40,6 +40,7 @@ from pipeline.identity_anchor_store import (
     IdentityAnchorStore,
 )
 from planner.config import (
+    setting,
     COMFYUI_DIRECTORY,
     DELIVERY_FPS,
     DELIVERY_HEIGHT,
@@ -102,8 +103,8 @@ class ProductionRunner:
             "required" if self.vlm_qa_required else "optional_technical_only"
         )
         self.quality_gate = ProductionQualityGate(
-            accept_score=float(os.getenv("H3_QA_ACCEPT_SCORE", "90")),
-            review_score=float(os.getenv("H3_QA_REVIEW_SCORE", "75")),
+            accept_score=float(os.getenv("H3_QA_ACCEPT_SCORE") or setting("features.qa_accept_score")),
+            review_score=float(os.getenv("H3_QA_REVIEW_SCORE") or setting("features.qa_review_score")),
             semantic_required=self.vlm_qa_required,
         )
         self.visual_feedback = VisualFeedbackEngine(

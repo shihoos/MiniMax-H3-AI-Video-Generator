@@ -9,6 +9,7 @@ from pathlib import Path
 from typing import Iterable
 
 from planner.config import (
+    setting,
     DELIVERY_DEFAULT_FPS,
     DELIVERY_DEFAULT_HEIGHT,
     DELIVERY_DEFAULT_WIDTH,
@@ -179,7 +180,7 @@ class AssemblyManager:
         video_preset = str(video_preset or H3_ASSEMBLY_PRESET)
         try:
             video_crf = int(H3_ASSEMBLY_CRF if video_crf is None else video_crf)
-            nvenc_cq = int(os.getenv("H3_FFMPEG_NVENC_CQ", "19"))
+            nvenc_cq = int(os.getenv("H3_FFMPEG_NVENC_CQ") or setting("assembly.nvenc_cq"))
         except (TypeError, ValueError) as exc:
             raise ValueError("FFmpeg CRF/CQ values must be integers.") from exc
         video_codec = str(video_codec or H3_ASSEMBLY_VIDEO_CODEC)

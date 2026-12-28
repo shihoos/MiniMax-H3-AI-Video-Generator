@@ -561,9 +561,8 @@ class H3UpscaledWorkflowBuilder(
         self._remove_legacy_context_ir_bridge(workflow)
 
         if bool(
-            __import__("planner.config", fromlist=["RUNTIME"])
-            .RUNTIME.get("h3_optimization", {})
-            .get("memory_optimization", True)
+            __import__("planner.config", fromlist=["setting"])
+            .setting("h3_optimization.memory_optimization")
         ):
             source_type = (
                 "LoraLoaderModelOnly"

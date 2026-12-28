@@ -11,7 +11,7 @@ from pathlib import Path
 from typing import Any
 
 from pipeline.vram_profile import VRAMProfile, resolve_vram_profile, vram_config_from_runtime
-from planner.config import COMFYUI_DIRECTORY, RUNTIME, STORAGE_KEEP_WORKER_LOGS
+from planner.config import COMFYUI_DIRECTORY, RUNTIME, STORAGE_KEEP_WORKER_LOGS, setting
 
 
 class H3Runtime:
@@ -229,19 +229,14 @@ class H3Runtime:
         startup_timeout: float | None = None,
     ) -> dict[int, dict[str, Any]]:
         if startup_timeout is None:
-            runtime_cfg = dict(RUNTIME.get("runtime", {}) or {})
             startup_timeout = float(
-                os.getenv(
-                    "H3_COMFY_STARTUP_TIMEOUT",
-                    str(runtime_cfg.get("comfyui_startup_timeout_seconds", 300)),
-                )
+                os.getenv("H3_COMFY_STARTUP_TIMEOUT")
+                or setting("runtime.comfyui_startup_timeout_seconds")
             )
-        runtime_cfg = dict(RUNTIME.get("runtime", {}) or {})
-        configured_lowvram = bool(runtime_cfg.get("lowvram", True))
-        lowvram = configured_lowvram if lowvram is None else bool(lowvram)
+        lowvram = bool(setting("runtime.lowvram")) if lowvram is None else bool(lowvram)
         lowvram = H3Runtime._resolve_bool(os.getenv("H3_COMFY_LOWVRAM"), lowvram)
 
-        configured_cpu_vae = runtime_cfg.get("cpu_vae", "auto")
+        configured_cpu_vae = setting("runtime.cpu_vae")
         if cpu_vae is None:
             # Preserve the tri-state `auto` policy for resolve_vram_profile(),
             # which decides CPU-VAE placement from the actual worker GPU.
@@ -269,10 +264,7 @@ class H3Runtime:
         except Exception as exc:
             raise RuntimeError(f"Failed to validate locked PyTorch runtime: {exc}") from exc
 
-        try:
-            vram_cfg = vram_config_from_runtime({"runtime": {"vram": runtime_cfg.get("vram", {}), "cpu_vae": cpu_vae_policy}})
-        except Exception:
-            vram_cfg = {"cpu_vae": cpu_vae_policy}
+        vram_cfg = vram_config_from_runtime({"runtime": {"vram": setting("runtime.vram"), "cpu_vae": cpu_vae_policy}})
 
         if not torch.cuda.is_available():
             raise RuntimeError("NVIDIA CUDA is required for the production H3 runtime.")

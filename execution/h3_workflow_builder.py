@@ -6,6 +6,7 @@ import math
 from pathlib import Path
 
 from planner.config import (
+    setting,
     H3_AUDIO_VAE,
     H3_FPS,
     H3_FRAMES_PER_SHOT,
@@ -507,44 +508,13 @@ class H3WorkflowBuilder:
         node: dict,
     ) -> None:
         """Synchronize an existing H3MemoryOptimization node with runtime config."""
-        try:
-            from planner.config import RUNTIME
-            cfg = dict(RUNTIME.get("h3_optimization", {}) or {})
-        except Exception:
-            cfg = {}
-
-        chunk_rows = int(cfg.get("chunk_rows", 2560) or 2560)
-        precision_mode = str(
-            cfg.get("precision_mode", "Preserve native") or "Preserve native"
-        )
-        qkv_streaming_mode = str(
-            cfg.get("qkv_streaming_mode", "Auto") or "Auto"
-        )
-        attention_memory_mode = str(
-            cfg.get("attention_memory_mode", "Lower VRAM (slower)")
-            or "Lower VRAM (slower)"
-        )
-
-        if chunk_rows != 2560:
-            raise RuntimeError(
-                f"Production H3 requires chunk_rows=2560; got {chunk_rows}."
-            )
-        if precision_mode != "Preserve native":
-            raise RuntimeError(
-                "Production H3 requires precision_mode='Preserve native'; "
-                f"got {precision_mode!r}."
-            )
-        if qkv_streaming_mode != "Auto":
-            raise RuntimeError(
-                "Production H3 requires qkv_streaming_mode='Auto'; "
-                f"got {qkv_streaming_mode!r}."
-            )
-        if attention_memory_mode != "Lower VRAM (slower)":
-            raise RuntimeError(
-                "Production H3 requires attention_memory_mode='Lower VRAM (slower)'; "
-                f"got {attention_memory_mode!r}."
-            )
-        version = str(cfg.get("version", "0.4.0") or "0.4.0")
+        chunk_rows = int(setting("h3_optimization.chunk_rows"))
+        precision_mode = str(setting("h3_optimization.precision_mode"))
+        qkv_streaming_mode = str(setting("h3_optimization.qkv_streaming_mode"))
+        attention_memory_mode = str(setting("h3_optimization.attention_memory_mode"))
+        if chunk_rows <= 0:
+            raise RuntimeError("h3_optimization.chunk_rows must be positive.")
+        version = str(setting("h3_optimization.version"))
 
         node["properties"] = dict(node.get("properties") or {})
         node["properties"]["cnr_id"] = "h3-optimizations"
@@ -2300,14 +2270,7 @@ class H3WorkflowBuilder:
 
         self._remove_legacy_context_ir_bridge(workflow)
 
-        from planner.config import RUNTIME
-
-        if bool(
-            RUNTIME.get("h3_optimization", {}).get(
-                "memory_optimization",
-                True,
-            )
-        ):
+        if bool(setting("h3_optimization.memory_optimization")):
             source_type = (
                 "LoraLoaderModelOnly"
                 if mode == "turbo_ref2va"

@@ -8,9 +8,10 @@ from pathlib import Path
 from pipeline.comfy_preview import ComfyPreviewStreamer
 from execution.execution_policy import ExecutionPolicy
 from execution.media_process import MediaProcessError, MediaProcessTimeoutError, ffprobe_json, run_media_command
-from planner.config import RUNTIME
 
 from planner.config import (
+    H3_ASSEMBLY_AUDIO_BITRATE,
+    setting,
     COMFYUI_DIRECTORY,
     H3_HEIGHT,
     H3_LIVE_PREVIEW,
@@ -436,7 +437,7 @@ class ShotExecutor:
             return result
 
         normalized = result.with_name(result.stem + "_normalized.mp4")
-        bitrate = os.getenv("H3_SHOT_AUDIO_BITRATE", "192k")
+        bitrate = os.getenv("H3_SHOT_AUDIO_BITRATE") or H3_ASSEMBLY_AUDIO_BITRATE
         if audio is None:
             command = [
                 "ffmpeg", "-hide_banner", "-loglevel", "error", "-y",
@@ -521,12 +522,10 @@ class ShotExecutor:
             frames=frames,
         )
         prompt_id = self.client.queue_prompt(workflow)
-        runtime_cfg = dict(RUNTIME.get("runtime", {}) or {})
         history = self.client.wait_for_prompt(
             prompt_id,
-            poll_interval=float(os.getenv("H3_COMFY_POLL_INTERVAL", "2")),
-            timeout=float(os.getenv("H3_COMFY_JOB_TIMEOUT",
-                                    str(runtime_cfg.get("comfyui_job_timeout_seconds", 14400)))),
+            poll_interval=float(os.getenv("H3_COMFY_POLL_INTERVAL") or setting("runtime.comfyui_poll_interval_seconds")),
+            timeout=float(os.getenv("H3_COMFY_JOB_TIMEOUT") or setting("runtime.comfyui_job_timeout_seconds")),
         )
         output = self._select_savevideo_output(workflow, history, shot_id=str(shot["shot_id"]))
         destination.parent.mkdir(parents=True, exist_ok=True)
@@ -678,7 +677,7 @@ class ShotExecutor:
             self._anchor_first_frame(workflow, images[references.index(guide)])
 
         shot_id = str(shot.get("shot_id") or "")
-        max_oom_retries = max(0, int(os.getenv("H3_OOM_MAX_RETRIES", "1")))
+        max_oom_retries = max(0, int(os.getenv("H3_OOM_MAX_RETRIES") or setting("runtime.oom_max_retries")))
         oom_retries = 0
         started = time.monotonic()
 
@@ -698,16 +697,10 @@ class ShotExecutor:
                     )
                     preview.start(prompt_id, self.client.client_id)
                 try:
-                    runtime_cfg = dict(RUNTIME.get("runtime", {}) or {})
                     history = self.client.wait_for_prompt(
                         prompt_id,
-                        poll_interval=float(os.getenv("H3_COMFY_POLL_INTERVAL", "2")),
-                        timeout=float(
-                            os.getenv(
-                                "H3_COMFY_JOB_TIMEOUT",
-                                str(runtime_cfg.get("comfyui_job_timeout_seconds", 14400)),
-                            )
-                        ),
+                        poll_interval=float(os.getenv("H3_COMFY_POLL_INTERVAL") or setting("runtime.comfyui_poll_interval_seconds")),
+                        timeout=float(os.getenv("H3_COMFY_JOB_TIMEOUT") or setting("runtime.comfyui_job_timeout_seconds")),
                     )
                 finally:
                     if preview is not None:
