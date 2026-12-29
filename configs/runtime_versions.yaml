@@ -36,6 +36,8 @@ delivery:
 production:
   scene_count: 12
   shots_per_scene: 3
+  # Shot lengths (seconds) the story AI may choose; the first is the default. Imported JSON may use up to 15.
+  ai_shot_seconds: [5, 6, 8]
 groq:
   # Env overrides: GROQ_MODEL, GROQ_BASE_URL, GROQ_TIMEOUT.
   model: openai/gpt-oss-120b
@@ -112,6 +114,8 @@ director:
     # verbose canonical outline.
     overview_max_completion: 6000
     shot_batch_max_completion: 5600
+    # Scenes per shot request for local Qwen: two keep six directed shots well inside the output limit.
+    scenes_per_shot_batch: 2
     # true = the three shot batches are requested together (they cover different scenes and only read the
     # overview), and vLLM runs with 3 decode slots. false = one after another. Env override:
     # H3_DIRECTOR_PARALLEL_SHOT_BATCHES=0|1.
@@ -169,6 +173,8 @@ features:
   vlm_timeout_seconds: 90
   vlm_max_image_bytes: 12582912
 assembly:
+  # Length of a dissolve or fade between shots, used only where a shot asks for one.
+  transition_seconds: 0.5
   video_codec: libx264
   preset: medium
   crf: 17
