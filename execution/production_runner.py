@@ -2146,6 +2146,7 @@ class ProductionRunner:
                 assembler.assemble(
                     videos,
                     final_name="final.mp4",
+                    transitions=[str(shot.get("transition_in", "") or "") for shot in self._sort_shots(shots)],
                     width=int(
                         production_plan.get(
                             "delivery_width",
@@ -2347,6 +2348,7 @@ class ProductionRunner:
         silent = assembler.assemble(
             [target for _, _, target in jobs], final_name="upscaled.mp4",
             width=1920, height=1080, fps=int(production_plan.get("delivery_fps", DELIVERY_FPS)),
+            transitions=[str(shot.get("transition_in", "") or "") for shot, _, _ in jobs],
         )
         # The finished film's sound is already levelled and mixed, so it is carried over unchanged.
         return assembler.replace_audio(silent, film, output_path)

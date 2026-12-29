@@ -170,6 +170,7 @@ class AssemblyManager:
         video_codec: str | None = None,
         audio_codec: str | None = None,
         audio_bitrate: str | None = None,
+        transitions: list[str] | None = None,
     ) -> Path:
         # runtime_versions.yaml is the production default authority. The
         # planner config module resolves deliberate environment overrides once,
@@ -214,9 +215,79 @@ class AssemblyManager:
         destination = (self.output_dir / final_name).resolve()
         if destination.parent != self.output_dir:
             raise ValueError("final_name must not escape output_dir.")
+        transitions = list(transitions or [""] * len(inputs))
+        if len(transitions) != len(inputs):
+            raise ValueError("One transition entry is required per shot.")
+        with tempfile.TemporaryDirectory(prefix=".joins_", dir=self.output_dir) as work:
+            joined = self._apply_transitions(inputs, probes, transitions, Path(work))
+            if joined != inputs:
+                # Re-encoded joins cannot be stream-copied beside the untouched shots.
+                probes = [self._probe(path) for path in joined]
+            return self._concatenate(
+                joined, probes, destination, width, height, fps, video_preset, video_crf, nvenc_cq,
+                video_codec, audio_codec, audio_bitrate, require_audio, joins=joined != inputs,
+            )
+
+    def _apply_transitions(self, inputs: list[Path], probes: list[dict], transitions: list[str],
+                           work: Path) -> list[Path]:
+        """Shot files with the requested dissolves and fades baked in, every shot keeping its length.
+
+        A dissolve lays the previous shot's last frame over the start of the next one and fades it
+        away. A fade dips through black: the previous shot fades out and the next one fades in.
+        Nothing overlaps, so dialogue, music offsets and the film's length stay where they were.
+        """
+        from pipeline.dialogue_duration import FFProbeMediaDurationProvider
+        length = FFProbeMediaDurationProvider().duration_seconds
+        span = float(setting("assembly.transition_seconds"))
+        kinds = [str(value or "").strip().lower() for value in transitions]
+        result = list(inputs)
+        for index, source in enumerate(inputs):
+            fade_in = kinds[index] == "fade"
+            dissolve = kinds[index] == "dissolve" and index > 0
+            fade_out = index + 1 < len(inputs) and kinds[index + 1] == "fade"
+            if not (fade_in or dissolve or fade_out):
+                continue
+            seconds = float(length(source, stream_selector="v:0"))
+            step = min(span, seconds / 3)
+            video, audio = [], []
+            if fade_in:
+                video.append(f"fade=t=in:st=0:d={step:.3f}")
+                audio.append(f"afade=t=in:st=0:d={step:.3f}")
+            if fade_out:
+                video.append(f"fade=t=out:st={seconds - step:.3f}:d={step:.3f}")
+                audio.append(f"afade=t=out:st={seconds - step:.3f}:d={step:.3f}")
+            command = ["ffmpeg", "-hide_banner", "-loglevel", "error", "-y", "-i", str(source)]
+            picture = "[0:v:0]"
+            graph = []
+            if dissolve:
+                still = work / f"tail_{index:03d}.png"
+                self._checked_ffmpeg(
+                    ["ffmpeg", "-hide_banner", "-loglevel", "error", "-y", "-sseof", "-1",
+                     "-i", str(inputs[index - 1]), "-update", "1", "-an", str(still)],
+                    still,
+                )
+                stream = next(s for s in probes[index]["streams"] if s.get("codec_type") == "video")
+                size = f"{int(stream['width'])}:{int(stream['height'])}"
+                command += ["-loop", "1", "-t", f"{step:.3f}", "-framerate",
+                            str(stream.get("r_frame_rate") or "24"), "-i", str(still)]
+                graph.append(f"[1:v]scale={size},format=yuva420p,fade=t=out:st=0:d={step:.3f}:alpha=1[tail]")
+                graph.append("[0:v:0][tail]overlay=eof_action=pass:format=auto[mixed]")
+                picture = "[mixed]"
+            graph.append(f"{picture}{','.join([*video, 'format=yuv420p'])}[v]")
+            target = work / f"join_{index:03d}.mp4"
+            command += ["-filter_complex", ";".join(graph), "-map", "[v]", "-map", "0:a?"]
+            command += ["-c:v", "libx264", "-preset", "medium", "-crf", "14"]
+            command += ["-af", ",".join(audio), "-c:a", "aac", "-b:a", H3_ASSEMBLY_AUDIO_BITRATE] if audio else ["-c:a", "copy"]
+            self._checked_ffmpeg([*command, str(target)], target)
+            result[index] = target
+        return result
+
+    def _concatenate(self, inputs, probes, destination, width, height, fps, video_preset, video_crf,
+                     nvenc_cq, video_codec, audio_codec, audio_bitrate, require_audio,
+                     *, joins: bool) -> Path:
         concat_file = self._write_concat_file(inputs, self.output_dir)
         temp_output = self.output_dir / f".{destination.stem}.{os.getpid()}.tmp.mp4"
-        force_transcode = os.getenv("H3_FFMPEG_FORCE_TRANSCODE", "0").strip().lower() in {"1", "true", "yes", "on"}
+        force_transcode = joins or os.getenv("H3_FFMPEG_FORCE_TRANSCODE", "0").strip().lower() in {"1", "true", "yes", "on"}
         stream_copy, assembly_reason = self._select_assembly_mode(
             probes,
             width,
@@ -224,6 +295,8 @@ class AssemblyManager:
             fps,
             force_transcode=force_transcode,
         )
+        if joins:
+            assembly_reason = "dissolve/fade joins were re-encoded"
         print(
             f"[ASSEMBLY] mode={'stream-copy' if stream_copy else 'transcode'} reason={assembly_reason}",
             flush=True,
@@ -457,7 +530,7 @@ class AssemblyManager:
     def _checked_ffmpeg(self, command: list[str], output: Path) -> None:
         result = self._run_ffmpeg_command(command, timeout=1800.0)
         if result.returncode != 0 or not output.is_file() or output.stat().st_size <= 0:
-            raise RuntimeError("FFmpeg audio finishing failed:\n" + result.stderr[-3000:])
+            raise RuntimeError("FFmpeg processing failed:\n" + result.stderr[-3000:])
 
     def replace_audio(self, video: Path, sound: Path, output: Path) -> Path:
         """Write video's picture with sound's audio; neither input is changed."""
