@@ -32,6 +32,7 @@ Then write exactly 12 numbered sections.
   Add (off screen), (radio) or (recording) after the name when the speaker is not seen.
 - Sections without dialogue are welcome.
 - Say how the scene changes from the one before (cut, later that night, same moment).
+- Only where the story needs it, ask for slow motion, fast motion, a dissolve or a fade in plain words.
 - Note important sounds, such as rain, footsteps or a machine.
 
 Rules

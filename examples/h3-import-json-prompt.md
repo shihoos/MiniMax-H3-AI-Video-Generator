@@ -22,17 +22,40 @@ Reply with JSON only: no markdown fences, no comments, no text before or after i
 ## Quality rules
 - Follow the story in order. Do not add events, characters or endings it does not have.
 - Keep spoken lines word for word from the story. At most 2 short lines (about 25 words together) in one shot.
-- visual_prompt: 2 to 4 sentences describing only what the camera sees, with the character's look, the place and the light.
-- Give each character one fixed appearance and clothing, and keep it the same in every shot.
+- visual_prompt: 60 to 100 words describing only what is seen: each visible character's look, clothing, pose and action, the place and the light.
+- Give each character one fixed face, hair and build, and one default outfit in "clothing".
+- Where the story changes a character's clothes, set that scene's "wardrobe", for example {"char_001": "grey hospital gown"}, and repeat it in every scene that wears it. Use {} for the default outfit. visual_prompt must describe the same outfit.
+- visual_style is one line for the look of the whole film.
+- When one spoken line is split across two shots, set continues_to_next_shot on the first part and continues_from_previous_shot on the second.
 - Register each important object once in "props" (at most 8), and use that same name everywhere.
 - continuity_props entries look like "object name:state", for example "brass key:in Mara's hand". A shot starts in the state the previous shot left it.
 - state_changes lists only what changes during that shot. Use [] when nothing changes.
-- duration_seconds is between 5.17 and 15.
+- duration_seconds is between 5.17 and 15. Keep 5.17 unless one continuous action or line needs longer.
+
+## Shot direction (pick from these exact words)
+Give EVERY shot: camera_shot, camera_angle, camera_movement, continuity_mode, and blocking with position, facing and movement for each visible character.
+Change these only where a shot needs it; otherwise keep the default in brackets: camera_amplitude and camera_speed (normal), playback_speed (normal), transition_in (cut), camera_target (""), on_screen_text (""), duration_seconds (5.17), blocking depth.
+- camera_shot: extreme close-up, close-up, medium close-up, medium shot, medium-wide shot, full shot, wide shot, extreme wide shot, over-the-shoulder shot, two-shot, point-of-view shot
+- camera_angle: eye level, low angle, high angle, overhead, ground level, dutch angle
+- camera_movement (one per shot): static shot, push in, pull out, zoom in, zoom out, pan left, pan right, truck left, truck right, tilt up, tilt down, pedestal up, pedestal down, arc shot, tracking shot, shake slightly, shake strongly, roll clockwise, roll counterclockwise
+- camera_amplitude: normal, small, large. camera_speed: normal, slow, fast. camera_target: what the camera moves toward or follows, or "".
+- blocking, one entry for each visible character:
+  - position: left, center-left, center, center-right, right
+  - depth: foreground, midground, background
+  - facing: toward camera, away from camera, screen left, screen right
+  - movement: still, moving screen left, moving screen right, toward camera, away from camera, entering from left, entering from right, exiting left, exiting right
+- Inside a scene keep each character on the same side and facing the same way unless the action shows them moving. Someone who exits right next enters from the left.
+- playback_speed: normal, slow motion, fast motion. Use an effect only where the story wants it, never on a shot with dialogue.
+- continuity_mode: anchored (carries on the previous shot's action from the same framing), chained (same scene), hard_cut (new viewpoint).
+- transition_in: cut, dissolve, fade. Use dissolve or fade only where the story asks (time passing, memory, dream, ending).
+- on_screen_text: the exact words of a sign, screen or note that must be readable, otherwise "".
+- Do not write camera moves in "action" or "visual_prompt"; the camera fields carry them.
 
 ## Template
 The template shows one character, one prop, one scene and one shot only to show the fields. Include EVERY character of the story as its own entry in "characters" (char_001, char_002, ...), every important prop, all 12 scenes and all 36 shots. A shot can list several characters; keep it to 3 or fewer where the story allows.
 {
   "title": "Story title",
+  "visual_style": "live-action, cinematic, natural film colour",
   "story": "The full story text, copied exactly",
   "characters": [
     {
@@ -47,7 +70,7 @@ The template shows one character, one prop, one scene and one shot only to show 
       "appearance": {"face": "oval face, dark eyes", "hair": "short black hair", "build": "slim"},
       "clothing": {"outfit": "yellow rain jacket, black trousers, brown boots"},
       "distinctive_features": ["small scar over left eyebrow"],
-      "continuity_rules": ["Always wears the yellow rain jacket"]
+      "continuity_rules": ["The scar is always over the left eyebrow"]
     }
   ],
   "props": [
@@ -68,6 +91,7 @@ The template shows one character, one prop, one scene and one shot only to show 
       "transition_from_previous": "",
       "environment_details": ["rusted rails", "one flickering lamp"],
       "key_props": ["brass key"],
+      "wardrobe": {},
       "source_paragraphs": []
     }
   ],
@@ -81,7 +105,17 @@ The template shows one character, one prop, one scene and one shot only to show 
       "action": "Mara walks to the depot door and takes out the brass key.",
       "camera_shot": "wide shot",
       "camera_angle": "eye level",
-      "camera_movement": "slow push in",
+      "camera_movement": "push in",
+      "camera_amplitude": "small",
+      "camera_speed": "slow",
+      "camera_target": "the brass key",
+      "playback_speed": "normal",
+      "blocking": [
+        {"character_id": "char_001", "position": "left", "depth": "midground", "facing": "screen right", "movement": "moving screen right"}
+      ],
+      "continuity_mode": "chained",
+      "transition_in": "cut",
+      "on_screen_text": "",
       "lens_and_depth_of_field": "35mm, deep focus",
       "composition_notes": "Mara small on the left, door on the right",
       "lighting": "single flickering lamp, wet reflections",
@@ -90,7 +124,7 @@ The template shows one character, one prop, one scene and one shot only to show 
       "visual_prompt": "A slim woman with short black hair in a yellow rain jacket crosses a rain-soaked train depot at night. She stops at a rusted door and draws a brass key from her pocket under a flickering lamp.",
       "background_description": "rusted rails and dark depot walls",
       "dialogue_events": [
-        {"dialogue_id": "d001", "speaker_id": "char_001", "speaker": "Mara", "text": "Still here.", "delivery": "in_person"}
+        {"dialogue_id": "d001", "speaker_id": "char_001", "speaker": "Mara", "text": "Still here.", "delivery": "in_person", "continues_from_previous_shot": false, "continues_to_next_shot": false}
       ],
       "continuity_notes": "",
       "continuity_props_start": ["brass key:in pocket"],
@@ -107,7 +141,7 @@ The template shows one character, one prop, one scene and one shot only to show 
       "weather": "heavy rain",
       "negative_prompt": "",
       "overall_soundscape": "rain on a metal roof, distant machinery, footsteps",
-      "non_diegetic_music": "low quiet drone"
+      "non_diegetic_music": "low synth drone, slow, quiet"
     }
   ]
 }

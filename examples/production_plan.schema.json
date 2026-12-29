@@ -10,6 +10,36 @@
       ],
       "type": "string"
     },
+    "ProductionBlocking": {
+      "additionalProperties": false,
+      "description": "Where one on-screen character is in the frame, so screen direction holds from shot to shot.",
+      "properties": {
+        "character_id": {
+          "minLength": 1,
+          "type": "string"
+        },
+        "position": {
+          "default": "",
+          "type": "string"
+        },
+        "depth": {
+          "default": "",
+          "type": "string"
+        },
+        "facing": {
+          "default": "",
+          "type": "string"
+        },
+        "movement": {
+          "default": "",
+          "type": "string"
+        }
+      },
+      "required": [
+        "character_id"
+      ],
+      "type": "object"
+    },
     "ProductionCharacter": {
       "additionalProperties": false,
       "properties": {
@@ -375,6 +405,40 @@
           "type": "string"
         },
         "non_diegetic_music": {
+          "default": "",
+          "type": "string"
+        },
+        "camera_amplitude": {
+          "default": "",
+          "type": "string"
+        },
+        "camera_speed": {
+          "default": "",
+          "type": "string"
+        },
+        "camera_target": {
+          "default": "",
+          "type": "string"
+        },
+        "playback_speed": {
+          "default": "",
+          "type": "string"
+        },
+        "blocking": {
+          "items": {
+            "$ref": "#/$defs/ProductionBlocking"
+          },
+          "type": "array"
+        },
+        "on_screen_text": {
+          "default": "",
+          "type": "string"
+        },
+        "continuity_mode": {
+          "default": "",
+          "type": "string"
+        },
+        "transition_in": {
           "default": "",
           "type": "string"
         }
