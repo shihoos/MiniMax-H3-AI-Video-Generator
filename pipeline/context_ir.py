@@ -9,7 +9,56 @@ import re
 
 from pipeline.reference_manager import music_for_shot
 from planner.entity_resolver import EntityResolver
+from planner.production_schema import (
+    CAMERA_AMPLITUDES,
+    CAMERA_ANGLES,
+    CAMERA_MOVES,
+    CAMERA_SHOTS,
+    CAMERA_SPEEDS,
+    normalize_choice,
+)
 from schemas.dialogue import is_remote_delivery
+
+
+# How each listed pick reads inside the H3 prompt.
+_ANGLE_PHRASES = {
+    "eye level": "at eye level", "low angle": "from a low angle", "high angle": "from a high angle",
+    "overhead": "from directly overhead", "ground level": "from ground level", "dutch angle": "with a dutch tilt",
+}
+_MOVE_ALIASES = {"static": "static shot", "locked off": "static shot", "dolly in": "push in", "dolly out": "pull out"}
+_MOVE_PHRASES = {
+    "push in": ("pushes in", "toward"), "pull out": ("pulls out", "away from"),
+    "zoom in": ("zooms in", "toward"), "zoom out": ("zooms out", "away from"),
+    "pan left": ("pans left", "toward"), "pan right": ("pans right", "toward"),
+    "truck left": ("trucks left", "past"), "truck right": ("trucks right", "past"),
+    "tilt up": ("tilts up", "toward"), "tilt down": ("tilts down", "toward"),
+    "pedestal up": ("pedestals up", "toward"), "pedestal down": ("pedestals down", "toward"),
+    "arc shot": ("moves in an arc", "around"), "tracking shot": ("tracks", "following"),
+    "shake slightly": ("shakes slightly", "on"), "shake strongly": ("shakes strongly", "on"),
+    "roll clockwise": ("rolls clockwise", "on"), "roll counterclockwise": ("rolls counterclockwise", "on"),
+}
+_POSITION_PHRASES = {
+    "left": "at frame left", "center-left": "left of center", "center": "at the center of the frame",
+    "center-right": "right of center", "right": "at frame right",
+}
+_DEPTH_PHRASES = {"foreground": "in the foreground", "midground": "in the midground", "background": "in the background"}
+_FACING_PHRASES = {
+    "toward camera": "facing the camera", "away from camera": "facing away from the camera",
+    "screen left": "facing screen left", "screen right": "facing screen right",
+}
+_MOVEMENT_PHRASES = {
+    "still": "holding that position", "moving screen left": "moving toward screen left",
+    "moving screen right": "moving toward screen right", "toward camera": "moving toward the camera",
+    "away from camera": "moving away from the camera", "entering from left": "entering from frame left",
+    "entering from right": "entering from frame right", "exiting left": "exiting frame left",
+    "exiting right": "exiting frame right",
+}
+
+
+def _phrase(table: dict[str, str], value: Any) -> str:
+    """The sentence form of a pick; free text from imported JSON is kept as written."""
+    text = " ".join(str(value or "").split()).rstrip(". ")
+    return table.get(normalize_choice(text, tuple(table)), text)
 
 
 class H3ContextIRCompiler:
@@ -373,7 +422,9 @@ class H3ContextIRCompiler:
         plan: dict[str, Any],
         shot: dict[str, Any],
         refs: list[dict[str, Any]],
+        labels: dict[str, str] | None = None,
     ) -> str:
+        """Definition lines; ``labels`` is filled with character name -> <Subject N>."""
         characters = [c for c in (plan.get("characters", []) or []) if isinstance(c, dict)]
         names = [cls._clean(v) for v in (shot.get("character_ids", []) or []) if cls._clean(v)]
         if not names:
@@ -424,20 +475,16 @@ class H3ContextIRCompiler:
             if visual_refs:
                 subject_index += 1
                 subject_label = f"<Subject {subject_index}>"
-                sentence = " ".join([f"{subject_label} is {display_name}.", *details])
-                lines.append(sentence)
-                for ref in visual_refs:
-                    defined_reference_labels.add(ref["label"])
-                    if ref["media_type"] == "picture":
-                        lines.append(
-                            f"{ref['label']} is the visual identity or appearance reference for {display_name}; "
-                            f"its role is {ref['role']}, with a {ref['relationship']} relationship."
-                        )
-                    else:
-                        lines.append(
-                            f"{ref['label']} is the temporal or motion reference for {display_name}; "
-                            f"its role is {ref['role']}, with a {ref['relationship']} relationship."
-                        )
+                sources = []
+                for kind, trait in (("picture", "appearance"), ("video", "motion")):
+                    found = [r["label"] for r in visual_refs if r["media_type"] == kind]
+                    if found:
+                        sources.append(f"whose {trait} comes from {' and '.join(found)}")
+                opening = f"{subject_label} is {display_name}, {' and '.join(sources)}."
+                lines.append(" ".join([opening, *details]))
+                defined_reference_labels.update(r["label"] for r in visual_refs)
+                if labels is not None:
+                    labels[display_name] = subject_label
             elif details:
                 # Unreferenced subjects remain ordinary textual subjects rather than
                 # inventing a reference-backed <Subject N> label.
@@ -460,7 +507,8 @@ class H3ContextIRCompiler:
                         raw_candidates.append(raw)
                 speaker_id = next((speaker_map.get(raw, "") for raw in raw_candidates if speaker_map.get(raw)), "")
                 if speaker_id:
-                    lines.append(f"{display_name} is the speaker identified as ({speaker_id}) for dialogue in this shot.")
+                    who = subject_label if visual_refs else display_name
+                    lines.append(f"{who} is the speaker identified as ({speaker_id}) for dialogue in this shot.")
 
             for ref in audio_refs:
                 defined_reference_labels.add(ref["label"])
@@ -522,7 +570,10 @@ class H3ContextIRCompiler:
             value for key in ("location", "time_of_day", "weather")
             if (value := cls._clean(shot.get(key))) and value.casefold() != "unspecified"
         )
-        parts = ["[" + " + ".join(cls._task_types(refs, shot)) + "]", cls._sentence(action), cls._sentence(setting)]
+        types = cls._task_types(refs, shot)
+        if cls._anchor_label(shot, refs):
+            types = list(dict.fromkeys(["keyframe completion", *types]))
+        parts = ["[" + " + ".join(types) + "]", cls._sentence(action), cls._sentence(setting)]
         return " ".join(part for part in parts if part)
 
     @classmethod
@@ -589,10 +640,28 @@ class H3ContextIRCompiler:
     ) -> str:
         """One line per reference label, then what must carry over."""
         continuity = shot.get("continuity_start_state", {})
-        required = [
-            f"{ref['label']}: {ref['relationship']} - {cls._sentence(ref['description'] or ref['role'])}"
-            for ref in refs
-        ]
+        labels: dict[str, str] = {}
+        cls._subject_definitions(plan or {}, shot, refs, labels)
+        characters = [c for c in ((plan or {}).get("characters", []) or []) if isinstance(c, dict)]
+        anchor = cls._anchor_label(shot, refs)
+        required: list[str] = []
+        listed: set[str] = set()
+        for ref in refs:
+            owner = cls._clean(ref.get("character_name") or ref.get("character_id"))
+            owner = (EntityResolver.resolve_character_name(owner, characters) or owner) if owner else ""
+            subject = next((
+                label for name, label in labels.items()
+                if owner and EntityResolver.normalize(name) == EntityResolver.normalize(owner)
+            ), "")
+            kept = cls._sentence(ref["description"] or ref["role"])
+            if subject and ref["media_type"] != "audio":
+                if subject not in listed:
+                    listed.add(subject)
+                    required.append(f"{subject} (appears in [Shot 1]): {ref['relationship']} - {kept}")
+            elif ref["label"] == anchor:
+                required.append(f"{anchor} ([Shot 1] first frame): fully_preserved - {kept}")
+            else:
+                required.append(f"{ref['label']}: {ref['relationship']} - {kept}")
         props = cls._list_text(continuity.get("props", [])) if isinstance(continuity, dict) else ""
         if props:
             required.append(f"Keep these props: {cls._sentence(props)}")
@@ -631,7 +700,12 @@ class H3ContextIRCompiler:
             end = float(event.get("end_seconds", 0.0) or 0.0)
             timing = f"At {start:.2f} seconds" if end <= start else f"From {start:.2f} to {end:.2f} seconds"
             speaker_phrase = f"{speaker_name} ({speaker_id})" if speaker_name else f"({speaker_id})"
-            continuation = " Continue this dialogue into the next shot." if bool(event.get("continues_to_next_shot", False)) else ""
+            carries_on = bool(event.get("continues_to_next_shot", False))
+            if not carries_on and text[-1] not in ".?!…":
+                text = text.rstrip(",;:-— ") + "."
+            continuation = " The line continues uninterrupted into the next shot." if carries_on else ""
+            if event.get("continues_from_previous_shot", False):
+                continuation = " The line carries over from the previous shot." + continuation
             voice = cls._voice_text(plan, event.get("speaker_id"), speaker_name)
             if voice:
                 continuation = f" Voice: {voice}." + continuation
@@ -641,16 +715,19 @@ class H3ContextIRCompiler:
                 if cls._clean(ref):
                     speaker_keys |= cls._character_identity_keys(plan, ref)
             speaker_is_visible = bool(speaker_keys & visible_keys) if visible_keys else False
+            spoken = f"<d>[{language}] {text}</d>"
             if is_remote_delivery(event.get("delivery", "in_person")):
-                line = f"{timing}, {speaker_phrase} is heard over an established in-world remote channel; do not show a physical source body. Show a projection or hologram only if the story explicitly establishes one. The audible line is <d>[{language}] {text}</d>.{continuation}"
+                line = (
+                    f"{timing}, {speaker_phrase} says in an off-screen voiceover, heard over an in-world remote channel: "
+                    f"{spoken} No visible character's lips move for this line, and no physical source body is shown.{continuation}"
+                )
             elif not speaker_is_visible:
                 line = (
-                    f"{timing}, {speaker_phrase} is heard as an OFF-CAMERA in-person voice; this speaker is absent from the shot's "
-                    "authorized visible character_ids, so render only the voice and do not depict the speaker's face, body, or physical "
-                    f"source. The audible line is <d>[{language}] {text}</d>.{continuation}"
+                    f"{timing}, {speaker_phrase} says in an off-screen voiceover: {spoken} The speaker stays out of frame "
+                    f"and every visible character's lips remain closed.{continuation}"
                 )
             else:
-                line = f"{timing}, {speaker_phrase} says <d>[{language}] {text}</d>.{continuation}"
+                line = f"{timing}, {speaker_phrase} says {spoken}{continuation}"
             lines.append(line)
         if not lines:
             speech = cls._clean(shot.get("speech_text"))
@@ -689,25 +766,31 @@ class H3ContextIRCompiler:
         def joined(*values: Any) -> str:
             return ", ".join(text for value in values if (text := cls._clean(value).rstrip(". ")))
 
-        # A style line before [Shot 1], built only from authored fields.
-        tone = joined(
-            shot.get("style") or shot.get("visual_style"),
-            shot.get("lighting") or scene.get("lighting"),
-            shot.get("color_temperature") or scene.get("color_temperature"),
-            shot.get("mood") or scene.get("mood"),
-        )
-        paragraphs = [f"Lighting and tone: {tone}."] if tone else []
-        paragraphs.append(f"[Shot 1] {cls._sentence(description)}")
+        # Style is stated before [Shot 1], built only from authored fields.
+        opening: list[str] = []
+        style = cls._clean(shot.get("style") or shot.get("visual_style")).rstrip(". ")
+        if style:
+            opening.append(f"The target video is in this style: {style}.")
+        light = joined(shot.get("lighting") or scene.get("lighting"),
+                       shot.get("color_temperature") or scene.get("color_temperature"))
+        if light:
+            opening.append(f"The lighting is {light}.")
+        mood = joined(shot.get("mood") or scene.get("mood"))
+        if mood:
+            opening.append(f"The mood is {mood}.")
 
-        camera = joined(*(shot.get(key) for key in (
-            "camera_shot", "camera_angle", "camera_movement", "lens_and_depth_of_field", "composition_notes",
-        )))
-        if camera:
-            paragraphs.append(f"Camera: {camera}.")
-
-        transition = cls._clean(scene.get("transition_from_previous"))
-        if transition and shot.get("is_scene_boundary"):
-            paragraphs.append(f"Scene transition: {cls._sentence(transition)}")
+        body: list[str] = []
+        anchor = cls._anchor_label(shot, refs)
+        if anchor:
+            body.append(f"The shot begins from {anchor}.")
+        body.append(cls._framing_sentence(shot))
+        body.append(cls._sentence(description))
+        body.extend(cls._blocking_sentences(plan, shot))
+        for key, template in (("composition_notes", "The composition: {}."),
+                              ("lens_and_depth_of_field", "Lens and focus: {}.")):
+            value = cls._clean(shot.get(key)).rstrip(". ")
+            if value:
+                body.append(template.format(value))
 
         environment = joined(
             shot.get("location"),
@@ -719,7 +802,7 @@ class H3ContextIRCompiler:
             cls._list_text(scene.get("key_props", [])),
         )
         if environment:
-            paragraphs.append(f"Setting: {environment}.")
+            body.append(f"The setting is {environment}.")
 
         continuity = shot.get("continuity_start_state", {})
         if isinstance(continuity, dict):
@@ -728,25 +811,130 @@ class H3ContextIRCompiler:
                 for label, value in cls._continuity_entries(plan, shot, continuity)
             )
             if start:
-                paragraphs.append(f"At the start: {start}.")
+                body.append(f"At the start: {start}.")
 
         action = cls._clean(shot.get("action"))
         if action and action.lower().rstrip(". ") not in description.lower():
-            paragraphs.append(f"Action: {cls._sentence(action)}")
+            body.append(cls._sentence(action))
         instruction = cls._clean(shot.get("context_ir_instruction"))
         if instruction and instruction not in description:
-            paragraphs.append(cls._sentence(instruction))
+            body.append(cls._sentence(instruction))
 
-        paragraphs.extend(cls._dialogue_lines(plan, shot))
+        playback = cls._clean(shot.get("playback_speed")).lower()
+        if playback in {"slow motion", "fast motion"}:
+            body.append(f"The whole shot plays in {playback}.")
+        body.append(cls._camera_sentence(shot))
+        words = cls._clean(shot.get("on_screen_text")).strip('"').replace('"', "'")
+        if words and f'"{words}"' not in description:
+            body.append(f'The on-screen text "{words}" is clearly readable.')
+
+        body.extend(cls._dialogue_lines(plan, shot))
 
         ending = shot.get("continuity_end_state")
         if isinstance(ending, dict):
             ending_text = cls._sentence(ending.get("state_description"))
             if ending_text:
-                paragraphs.append(f"At the end: {ending_text}")
+                body.append(f"At the end: {ending_text}")
 
-        paragraphs.append(cls._cast_rule(plan, shot))
-        return "\n".join(p.strip() for p in paragraphs if p.strip())
+        body.append(cls._cast_rule(plan, shot))
+        text = "\n".join(part for part in (
+            " ".join(opening), "[Shot 1] " + " ".join(item.strip() for item in body if item.strip()),
+        ) if part)
+        labels: dict[str, str] = {}
+        cls._subject_definitions(plan, shot, refs, labels)
+        return cls._apply_labels(text, labels)
+
+    @classmethod
+    def _anchor_label(cls, shot: dict[str, Any], refs: list[dict[str, Any]]) -> str:
+        """The picture the video must open on, when the renderer anchors this shot's first frame."""
+        guide = str(shot.get("first_frame_guide", "") or "")
+        return next((
+            ref["label"] for ref in refs
+            if guide and ref["media_type"] == "picture" and str(ref["path"]) == guide
+        ), "")
+
+    @classmethod
+    def _apply_labels(cls, text: str, labels: dict[str, str]) -> str:
+        """Call referenced characters <Subject N>, leaving spoken words and quoted text alone."""
+        titles = {"the", "old", "young", "dr", "mr", "mrs", "ms", "captain", "professor", "little", "uncle", "aunt"}
+        names = dict(labels)
+        firsts = [name.split()[0] for name in labels if len(name.split()) > 1]
+        for name, label in labels.items():
+            first = name.split()[0]
+            if (first != name and firsts.count(first) == 1 and first not in labels
+                    and len(first) > 2 and first.rstrip(".").lower() not in titles):
+                names[first] = label
+        if not names:
+            return text
+        pattern = re.compile(
+            r"\b(?:" + "|".join(re.escape(name) for name in sorted(names, key=len, reverse=True)) + r")\b"
+        )
+        parts = re.split(r'(<d>.*?</d>|"[^"]*")', text)
+        parts[::2] = [pattern.sub(lambda match: names[match.group(0)], part) for part in parts[::2]]
+        return "".join(parts)
+
+    @classmethod
+    def _framing_sentence(cls, shot: dict[str, Any]) -> str:
+        size = cls._clean(shot.get("camera_shot")).rstrip(". ")
+        known = normalize_choice(size, CAMERA_SHOTS) or normalize_choice(f"{size} shot", CAMERA_SHOTS)
+        if known:
+            size = f"{'an' if known.startswith(('extreme', 'over')) else 'a'} {known}"
+        angle = cls._clean(shot.get("camera_angle")).rstrip(". ")
+        listed = normalize_choice(shot.get("camera_angle"), CAMERA_ANGLES)
+        angle = _ANGLE_PHRASES.get(listed, cls._clean(shot.get("camera_angle")).rstrip(". "))
+        if size and listed:
+            return f"The framing is {size} {angle}."
+        parts = [f"The framing is {size}."] if size else []
+        if angle:
+            parts.append(f"The shot is seen {angle}." if listed else f"The camera angle is {angle}.")
+        return " ".join(parts)
+
+    @classmethod
+    def _camera_sentence(cls, shot: dict[str, Any]) -> str:
+        """Camera motion as one sentence: type, then amplitude, speed and what it moves toward."""
+        raw = cls._clean(shot.get("camera_movement")).rstrip(". ")
+        move = _MOVE_ALIASES.get(raw.lower(), normalize_choice(raw, CAMERA_MOVES))
+        target = cls._clean(shot.get("camera_target")).rstrip(". ")
+        if move == "static shot":
+            return f"The camera holds still in a static shot{' on ' + target if target else ''}."
+        if move:
+            phrase, preposition = _MOVE_PHRASES[move]
+            sentence = f"The camera {phrase}"
+        elif raw:
+            preposition = "toward"
+            sentence = f"The camera movement is {raw}"
+        else:
+            return ""
+        amplitude = normalize_choice(shot.get("camera_amplitude"), CAMERA_AMPLITUDES, "normal")
+        speed = normalize_choice(shot.get("camera_speed"), CAMERA_SPEEDS, "normal")
+        if amplitude:
+            sentence += f" with {amplitude} amplitude"
+        if speed:
+            sentence += f" at {speed} speed"
+        if target:
+            sentence += f" {preposition} {target}"
+        return sentence + "."
+
+    @classmethod
+    def _blocking_sentences(cls, plan: dict[str, Any], shot: dict[str, Any]) -> list[str]:
+        sentences = []
+        for item in shot.get("blocking", []) or []:
+            if not isinstance(item, dict):
+                continue
+            character = cls._find_character(plan, cls._clean(item.get("character_id")))
+            name = cls._clean(character.get("name")) or cls._clean(item.get("character_id"))
+            place = " ".join(part for part in (
+                _phrase(_POSITION_PHRASES, item.get("position")),
+                _phrase(_DEPTH_PHRASES, item.get("depth")),
+            ) if part)
+            details = ", ".join(part for part in (
+                place,
+                _phrase(_FACING_PHRASES, item.get("facing")),
+                _phrase(_MOVEMENT_PHRASES, item.get("movement")),
+            ) if part)
+            if name and details:
+                sentences.append(f"{name} is {details}.")
+        return sentences
 
     @classmethod
     def _cast_rule(cls, plan: dict[str, Any], shot: dict[str, Any]) -> str:
@@ -787,6 +975,8 @@ class H3ContextIRCompiler:
         if music_for_shot(plan or {}, shot):
             return "N/A"
         value = cls._clean(shot.get("non_diegetic_music"))
+        if value.casefold().rstrip(". ") in {"none", "n/a", "no music"}:
+            value = ""
         music_refs = [
             r for r in refs
             if r["media_type"] == "audio" and any(token in r["role"].lower() for token in ("music", "score", "soundtrack"))
@@ -808,9 +998,6 @@ class H3ContextIRCompiler:
         """The text H3 receives: the six reference-mode sections of MiniMax's prompt guide, in order."""
         subjects = cls._subject_definitions(plan, shot, refs)
         detailed = cls._detailed_description(plan, shot, refs)
-        # The guide writes a referenced speaker as "<Subject N> (Sx)".
-        for label, name in re.findall(r"^(<Subject \d+>) is ([^,.:\n]+)", subjects, flags=re.MULTILINE):
-            detailed = detailed.replace(f"{name} (S", f"{label} (S")
         sections = (
             ("subject_definitions", subjects),
             ("summary", cls._summary(plan, shot, refs)),

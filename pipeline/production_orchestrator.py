@@ -610,6 +610,8 @@ class ProductionOrchestrator:
                     )
                 ),
 
+                continuity_mode=str(raw.get("continuity_mode", "") or "chained"),
+
                 characters=names,
                 character_ids=selected_ids,
                 action_character_ids=[
