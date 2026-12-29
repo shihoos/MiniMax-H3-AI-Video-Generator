@@ -15,7 +15,7 @@ from datetime import datetime
 from pathlib import Path
 from typing import Annotated, Any, Callable
 
-from pydantic import BaseModel, ConfigDict, Field, model_validator
+from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
 from planner.config import (
     DIRECTOR_OVERVIEW_MAX_TOKENS,
@@ -23,8 +23,20 @@ from planner.config import (
     DIRECTOR_SHOT_BATCH_MAX_TOKENS,
     DIRECTOR_SHOT_TEMPERATURE,
     DIRECTOR_SHOT_TOP_P,
+    setting,
 )
 from planner.production_schema import (
+    CAMERA_AMPLITUDES,
+    CAMERA_ANGLES,
+    CAMERA_MOVES,
+    CAMERA_SHOTS,
+    CAMERA_SPEEDS,
+    PLAYBACK_SPEEDS,
+    SCREEN_DEPTHS,
+    SCREEN_FACINGS,
+    SCREEN_MOVEMENTS,
+    SCREEN_POSITIONS,
+    TRANSITIONS,
     PRODUCTION_SHOTS_PER_SCENE,
     PRODUCTION_SCENE_COUNT,
     DeliveryType,
@@ -37,6 +49,9 @@ from planner.production_schema import (
     clean_provider_schema,
     prop_key,
 )
+
+
+AI_SHOT_SECONDS = tuple(int(value) for value in setting("production.ai_shot_seconds"))
 
 
 class _DirectorResponseModel(BaseModel):
@@ -170,8 +185,19 @@ class DirectorCharacterOverview(_DirectorResponseModel):
     continuity_rules: list[_Line] = _items(2)
 
 
+class DirectorOutfit(_DirectorResponseModel):
+    # Both keys are asked for; an empty one is dropped later rather than failing the whole outline.
+    model_config = ConfigDict(json_schema_extra={"required": ["character_id", "outfit"]})
+
+    character_id: str = _text(48)
+    outfit: str = _text(100)
+
+
 class DirectorSceneOverview(_DirectorResponseModel):
     """A compact scene record plus the source material for its later shot batch."""
+
+    # "wardrobe" is always written so a change of clothes is considered in every scene; [] keeps the default.
+    model_config = ConfigDict(json_schema_extra={"required": ["scene_id", "scene_number", "wardrobe"]})
 
     scene_id: str = _text(48, required=True)
     scene_number: int = Field(ge=1, le=PRODUCTION_SCENE_COUNT)
@@ -180,6 +206,7 @@ class DirectorSceneOverview(_DirectorResponseModel):
     weather: str = _text(48)
     description: str = _text(180)
     character_ids: list[_Name] = _items(12)
+    wardrobe: list[DirectorOutfit] = _items(6)
     continuity_notes: str = _text(120)
     atmosphere: str = _text(80)
     mood: str = _text(48)
@@ -253,6 +280,23 @@ class DirectorStateChange(_DirectorResponseModel):
     source_paragraph: str = _text(8)
 
 
+def _choice(values: tuple[str, ...]) -> Any:
+    """A listed pick: local Qwen's grammar enforces the list; Python accepts whatever arrives."""
+    return Field(default="", json_schema_extra={"enum": list(values)})
+
+
+class DirectorBlocking(_DirectorResponseModel):
+    # Where a character is, which way it faces and whether it moves apply to every on-screen character;
+    # depth does not, so it stays optional.
+    model_config = ConfigDict(json_schema_extra={"required": ["character_id", "position", "facing", "movement"]})
+
+    character_id: str = _text(48, required=True)
+    position: str = _choice(SCREEN_POSITIONS)
+    depth: str = _choice(SCREEN_DEPTHS)
+    facing: str = _choice(SCREEN_FACINGS)
+    movement: str = _choice(SCREEN_MOVEMENTS)
+
+
 class ShotDraft(_DirectorResponseModel):
     """Lean shot direction. Renderer-owned defaults are filled by ProductionShot."""
 
@@ -262,6 +306,7 @@ class ShotDraft(_DirectorResponseModel):
         "camera_movement", "lens_and_depth_of_field", "lighting", "mood", "camera_angle",
         "background_description", "overall_soundscape",
         "non_diegetic_music", "start_state", "end_state", "state_changes",
+        "blocking", "continuity_mode",
     ]})
 
     shot_id: str = _text(72, required=True)
@@ -275,14 +320,23 @@ class ShotDraft(_DirectorResponseModel):
     composition_notes: str = _text(80)
     color_temperature: str = _text(32)
     start_state: str = _text(100)
-    camera_shot: str = _text(56)
-    camera_angle: str = _text(56)
-    camera_movement: str = _text(72)
+    camera_shot: str = _choice(CAMERA_SHOTS)
+    camera_angle: str = _choice(CAMERA_ANGLES)
+    camera_movement: str = _choice(CAMERA_MOVES)
+    camera_amplitude: str = _choice(CAMERA_AMPLITUDES)
+    camera_speed: str = _choice(CAMERA_SPEEDS)
+    camera_target: str = _text(48)
+    blocking: list[DirectorBlocking] = _items(4)
+    continuity_mode: str = _choice(("chained", "anchored", "hard_cut"))
+    playback_speed: str = _choice(PLAYBACK_SPEEDS)
+    transition_in: str = _choice(TRANSITIONS)
+    shot_seconds: float = Field(default=5, json_schema_extra={"enum": list(AI_SHOT_SECONDS)})
+    on_screen_text: str = _text(60)
     lens_and_depth_of_field: str = _text(100)
     lighting: str = _text(110)
     mood: str = _text(64)
-    overall_soundscape: str = _text(80)
-    non_diegetic_music: str = _text(60)
+    overall_soundscape: str = _text(140)
+    non_diegetic_music: str = _text(100)
     dialogue_events: list[DirectorDialogueDraft] = _items(2)
     continuity_notes: str = _text(160)
     end_state: str = _text(100)
@@ -293,6 +347,14 @@ class ShotDraft(_DirectorResponseModel):
     location: str = _text(100)
     time_of_day: str = _text(40)
     weather: str = _text(48)
+
+    @field_validator("shot_seconds", mode="before")
+    @classmethod
+    def read_shot_seconds(cls, value: Any) -> Any:
+        try:
+            return float(value)
+        except (TypeError, ValueError):
+            return 5
 
 
 class ProductionShotBatch(_DirectorResponseModel):
@@ -416,7 +478,12 @@ class StoryDirector:
             "paragraph to at least one scene, preserve chronological order, and never invent source paragraph IDs. "
             "distinctive_features must contain only permanent physical traits (scar, tattoo, glasses, etc.); "
             "never put a held or temporary prop such as a mug, journal or tool there. continuity_rules must be stable, "
-            "story-wide rules only."
+            "story-wide rules only. "
+            "clothing_summary is the character's usual outfit; appearance_summary, distinctive_features and "
+            "continuity_rules never mention clothing. In each scene's wardrobe, give character_id and outfit for "
+            "every character the story dresses differently from their usual outfit there, and repeat that entry in "
+            "each later scene where they still wear it. Use [] when everyone wears their usual outfit; never "
+            "invent a change of clothes the story does not support."
         )
 
     @staticmethod
@@ -432,9 +499,30 @@ class StoryDirector:
             "continues the previous shot's end_state inside a scene. Narration is never dialogue: when a scene has no dialogue_quotes, "
             "every one of its dialogue_events lists must be []. Use stable character_ids. character_ids lists who is on screen "
             "and action_character_ids who performs the action; use [] for a character-free environment/object shot. "
-            "A shot is 124 frames / about 5.17 seconds: keep a dialogue event to about 10 spoken words and at most two "
-            "short events. If a source line is longer, divide the exact text across consecutive shots and set the "
-            "continuation flags. Fill camera_shot, camera_movement, lens_and_depth_of_field, lighting, and mood. "
+            "A shot is about 5 seconds (shot_seconds 5): keep a dialogue event to about 10 spoken words and at most two "
+            "short events. Set shot_seconds longer only when one continuous action or line truly needs it. If a source "
+            "line is longer, divide the exact text across consecutive shots and set the continuation flags. "
+            "Fill camera_shot, camera_movement, lens_and_depth_of_field, lighting, and mood. "
+            "visual_prompt is 40 to 60 words of what is seen: each visible character by name with appearance, "
+            "clothing, pose and action, then the place and its light. Keep camera directions out of action and "
+            "visual_prompt; the camera fields carry them. Where the scene's wardrobe lists a character, they wear that "
+            "outfit instead of their usual clothing. Vary shot sizes to tell the scene, with one camera move "
+            "per shot; add camera_amplitude or camera_speed only when the story calls for a small, large, slow or "
+            "fast move. Every shot must have camera_shot, camera_angle, camera_movement, continuity_mode and blocking "
+            "(position, facing and movement for each visible character; static shot and still are real values). "
+            "camera_amplitude, camera_speed, playback_speed, transition_in, shot_seconds, camera_target and "
+            "on_screen_text are only for shots that need them: leave them out otherwise. "
+            "camera_target names what the camera moves toward or follows. "
+            "blocking has one entry for each visible character: side of frame, depth, facing and movement. Inside "
+            "a scene keep every character on the same side and facing the same way from shot to shot (180-degree "
+            "rule) unless the action shows them moving; someone who exits right next enters from the left. "
+            "continuity_mode is anchored when the shot carries on the previous shot's action from the same framing, "
+            "chained for the same scene, hard_cut for a new viewpoint. playback_speed is slow motion or fast motion "
+            "only where the story wants that effect, never on a shot with dialogue. transition_in is cut unless the "
+            "story asks for a dissolve or fade (time passing, memory, dream, ending). on_screen_text holds the exact "
+            "words of a sign, screen or note that must be readable, otherwise leave it out. "
+            "overall_soundscape is the ambient sound and effects, without speech; non_diegetic_music names "
+            "instruments, tempo and loudness rather than feelings. "
             "Also fill background_description (what is behind the subject, consistent within the scene), "
             "camera_angle, composition_notes, color_temperature, "
             "overall_soundscape, non_diegetic_music, start_state and end_state (positions, held objects and condition when the "
@@ -598,6 +686,8 @@ class StoryDirector:
                     for c in parts[0].characters
                 ]
                 body["known_props"] = [p.name for p in parts[0].props if p.name]
+                last = max(parts[0].scenes, key=lambda item: item.scene_number)
+                body["outfits_in_previous_scene"] = [item.model_dump() for item in last.wardrobe]
             system = self._overview_system_prompt().replace(
                 "exactly 12 chronological scenes", f"exactly {half} chronological scenes"
             ) + (
@@ -640,6 +730,8 @@ class StoryDirector:
                 data = scene.model_dump()
                 if index:
                     data["character_ids"] = [rename.get(c.casefold(), c) for c in data["character_ids"]]
+                    for item in data["wardrobe"]:
+                        item["character_id"] = rename.get(item["character_id"].casefold(), item["character_id"])
                 number = len(scenes) + 1
                 data["scene_id"], data["scene_number"] = f"s{number}", number
                 scenes.append(data)
@@ -762,6 +854,7 @@ class StoryDirector:
                 weather=item.weather,
                 description=item.description,
                 character_ids=item.character_ids,
+                wardrobe={entry.character_id: entry.outfit for entry in item.wardrobe if entry.character_id and entry.outfit},
                 continuity_notes=item.continuity_notes,
                 atmosphere=item.atmosphere,
                 mood=item.mood,
@@ -814,6 +907,7 @@ class StoryDirector:
         resolve = self._resolver(overview.characters)
         for scene in scenes:
             scene.character_ids = list(dict.fromkeys(resolve(cid) for cid in scene.character_ids))
+            scene.wardrobe = {resolve(cid): outfit for cid, outfit in scene.wardrobe.items()}
         if title:
             overview.title = str(title).strip()
 
@@ -896,7 +990,7 @@ class StoryDirector:
                 scene_payloads.append(scene_payload)
 
             payload = {
-                "dialogue_limit": "about 10 spoken words per event; 124 frames / approximately 5.17 seconds per shot",
+                "dialogue_limit": "about 10 spoken words per event in a 5 second shot",
                 "author_brief": str(brief or ""),
                 "characters": [item.model_dump(mode="json") for item in characters],
                 "scenes": scene_payloads,
@@ -922,7 +1016,7 @@ class StoryDirector:
                 system = system.replace("four consecutive scenes", f"{len(scene_numbers)} consecutive scenes")
                 system = system.replace("(12 total)", f"({count} total)")
                 # A smaller batch asks for less, which matters where the provider counts the cap against a quota.
-                budget = min(budget, budget * len(scene_numbers) // len(self.BATCHES[0]) + 400)
+                budget = min(budget, budget * len(scene_numbers) // len(self.BATCHES[0]) + 800)
             def one():
                 raw = self._call_json(
                     backend,
@@ -964,8 +1058,9 @@ class StoryDirector:
 
         parallel_results = None
         if DIRECTOR_PARALLEL_SHOT_BATCHES and getattr(backend, "supports_parallel_batches", True):
-            progress("Planning shots", "scenes 01-12, three batches at once")
-            with ThreadPoolExecutor(max_workers=len(batch_specs), thread_name_prefix="h3-shot-batch") as pool:
+            slots = min(len(batch_specs), len(self.BATCHES))
+            progress("Planning shots", f"scenes 01-12, {slots} requests at once")
+            with ThreadPoolExecutor(max_workers=slots, thread_name_prefix="h3-shot-batch") as pool:
                 parallel_results = list(pool.map(request_batch, batch_specs))
 
         use_handoff = (
@@ -1057,6 +1152,15 @@ class StoryDirector:
                     # structural validation already rejects empty text.
                     spoken.append(event)
                 data["dialogue_events"] = spoken
+                seconds = min(max(AI_SHOT_SECONDS), max(min(AI_SHOT_SECONDS), data.pop("shot_seconds")))
+                if seconds > min(AI_SHOT_SECONDS):
+                    data["duration_seconds"] = float(seconds)
+                placed: dict[str, dict] = {}
+                for item in data["blocking"]:
+                    cid = resolve(item["character_id"])
+                    if cid in visible:
+                        placed[cid] = {**item, "character_id": cid}
+                data["blocking"] = list(placed.values())
                 start_state = data.pop("start_state")
                 if start_state:
                     data["continuity_start_state"] = {"state_description": start_state}
@@ -1095,6 +1199,8 @@ class StoryDirector:
                         if last_shot else ""
                     ),
                     "character_ids": list(last_shot.character_ids) if last_shot else [],
+                    "blocking": [item.model_dump(exclude_defaults=True) for item in last_shot.blocking]
+                    if last_shot else [],
                     "prop_states": [
                         f"{key}:{state}" for key, state in sorted(tracked_props.items())
                     ],

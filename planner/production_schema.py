@@ -23,6 +23,46 @@ PRODUCTION_SHOTS_PER_SCENE = int(DIRECTOR_SHOTS_PER_SCENE)
 PRODUCTION_SHOT_COUNT = PRODUCTION_SCENE_COUNT * PRODUCTION_SHOTS_PER_SCENE
 
 
+# Shot vocabulary, taken from MiniMax's H3 prompt guide. Story providers pick from these lists and the H3
+# prompt compiler turns each pick into a sentence; imported JSON may also use free text for framing.
+CAMERA_SHOTS = (
+    "extreme close-up", "close-up", "medium close-up", "medium shot", "medium-wide shot", "full shot",
+    "wide shot", "extreme wide shot", "over-the-shoulder shot", "two-shot", "point-of-view shot",
+)
+CAMERA_ANGLES = ("eye level", "low angle", "high angle", "overhead", "ground level", "dutch angle")
+CAMERA_MOVES = (
+    "static shot", "push in", "pull out", "zoom in", "zoom out", "pan left", "pan right", "truck left",
+    "truck right", "tilt up", "tilt down", "pedestal up", "pedestal down", "arc shot", "tracking shot",
+    "shake slightly", "shake strongly", "roll clockwise", "roll counterclockwise",
+)
+CAMERA_AMPLITUDES = ("normal", "small", "large")
+CAMERA_SPEEDS = ("normal", "slow", "fast")
+PLAYBACK_SPEEDS = ("normal", "slow motion", "fast motion")
+TRANSITIONS = ("cut", "dissolve", "fade")
+CONTINUITY_MODES = ("chained", "anchored", "hard_cut", "independent", "scene_reset")
+SCREEN_POSITIONS = ("left", "center-left", "center", "center-right", "right")
+SCREEN_DEPTHS = ("foreground", "midground", "background")
+SCREEN_FACINGS = ("toward camera", "away from camera", "screen left", "screen right")
+SCREEN_MOVEMENTS = (
+    "still", "moving screen left", "moving screen right", "toward camera", "away from camera",
+    "entering from left", "entering from right", "exiting left", "exiting right",
+)
+_CHOICE_ALIASES = {
+    "slowmo": "slow motion", "slowmotion": "slow motion", "fastmo": "fast motion",
+    "fastmotion": "fast motion", "crossdissolve": "dissolve", "fadein": "fade", "fadetoblack": "fade",
+}
+
+
+def normalize_choice(value: Any, allowed: tuple[str, ...], default: str = "") -> str:
+    """The listed spelling of a choice; "" for the default or for anything not listed."""
+    def key(text: Any) -> str:
+        return re.sub(r"[^a-z0-9]", "", str(text or "").casefold())
+
+    wanted = key(_CHOICE_ALIASES.get(key(value), value))
+    found = next((item for item in allowed if key(item) == wanted), "")
+    return "" if found == default else found
+
+
 def clean_provider_schema(schema: dict[str, Any]) -> dict[str, Any]:
     """Strip keywords rejected by the pinned vLLM structured-output backend."""
     import copy
@@ -102,6 +142,16 @@ class ProductionProp(ProductionModel):
     prop_id: str = Field(min_length=1)
     name: str = Field(min_length=1)
     aliases: list[str] = Field(default_factory=list)
+
+
+class ProductionBlocking(ProductionModel):
+    """Where one on-screen character is in the frame, so screen direction holds from shot to shot."""
+
+    character_id: str = Field(min_length=1)
+    position: str = ""
+    depth: str = ""
+    facing: str = ""
+    movement: str = ""
 
 
 class ProductionStateChange(ProductionModel):
@@ -247,6 +297,40 @@ class ProductionShot(ProductionModel):
     negative_prompt: str = ""
     overall_soundscape: str = ""
     non_diegetic_music: str = ""
+    # Optional direction. Blank means the H3 default, so older plans load unchanged.
+    camera_amplitude: str = ""
+    camera_speed: str = ""
+    camera_target: str = ""
+    playback_speed: str = ""
+    blocking: list[ProductionBlocking] = Field(default_factory=list)
+    on_screen_text: str = ""
+    continuity_mode: str = ""
+    transition_in: str = ""
+
+    @field_validator("camera_amplitude")
+    @classmethod
+    def normalize_amplitude(cls, value: str) -> str:
+        return normalize_choice(value, CAMERA_AMPLITUDES, "normal")
+
+    @field_validator("camera_speed")
+    @classmethod
+    def normalize_camera_speed(cls, value: str) -> str:
+        return normalize_choice(value, CAMERA_SPEEDS, "normal")
+
+    @field_validator("playback_speed")
+    @classmethod
+    def normalize_playback_speed(cls, value: str) -> str:
+        return normalize_choice(value, PLAYBACK_SPEEDS, "normal")
+
+    @field_validator("transition_in")
+    @classmethod
+    def normalize_transition(cls, value: str) -> str:
+        return normalize_choice(value, TRANSITIONS, "cut")
+
+    @field_validator("continuity_mode")
+    @classmethod
+    def normalize_continuity(cls, value: str) -> str:
+        return normalize_choice(value, CONTINUITY_MODES)
 
     @field_validator("action", "visual_prompt")
     @classmethod

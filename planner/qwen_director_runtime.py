@@ -2874,6 +2874,8 @@ class LocalQwenClient(QwenDirectorRuntimeMixin):
         except (TypeError, OSError, ValueError):
             return False
 
+    scenes_per_shot_batch = int(setting("director.conversion.scenes_per_shot_batch"))
+
     def __init__(self, project_root: Path):
         self.project_root = Path(project_root).resolve()
         self._vllm_session = None
