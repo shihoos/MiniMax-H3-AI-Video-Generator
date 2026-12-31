@@ -18,6 +18,7 @@ from planner.config import (
     GROQ_CONVERSION_TEMPERATURE,
     GROQ_STORY_MAX_TOKENS,
     GROQ_STORY_TEMPERATURE,
+    setting,
     STORY_MIN_WORDS,
     STORY_TARGET_WORDS,
 )
@@ -41,6 +42,26 @@ class GroqAPIError(RuntimeError):
 _MAX_QUOTA_ATTEMPTS = 6
 _MAX_QUOTA_WAIT_SECONDS = 120.0
 _MIN_FITTED_COMPLETION = 1200
+# Measured on a refused request: schema-heavy JSON runs at about 2.9 characters per token.
+_CHARS_PER_TOKEN = 2.9
+
+
+class GroqLimitError(RuntimeError):
+    """A request that can only succeed if it asks for less."""
+
+    def __init__(self, message: str, code: str) -> None:
+        super().__init__(message)
+        self.code = code
+
+
+def _lean_schema(node: Any) -> Any:
+    """The schema without its "default" notes: they count against the quota and Python applies them anyway."""
+    if isinstance(node, dict):
+        return {key: _lean_schema(value) for key, value in node.items()
+                if not (key == "default" and not isinstance(value, dict))}
+    if isinstance(node, list):
+        return [_lean_schema(item) for item in node]
+    return node
 
 
 def _tokens_over_limit(body: str) -> int:
@@ -102,8 +123,6 @@ class GroqProvider:
     supports_parallel_batches = False
     supports_sequential_continuity = True
     scenes_per_shot_batch = 2
-    # A longer overview request is split in two so the reply still fits the per-minute limit.
-    overview_split_chars = 9000
     reply_attempts = 2
 
     def __init__(self, api_key: str | None = None) -> None:
@@ -118,6 +137,7 @@ class GroqProvider:
         self.model = GROQ_MODEL
         self.base_url = GROQ_BASE_URL
         self.timeout = float(GROQ_TIMEOUT)
+        self.tokens_per_minute = int(setting("groq.tokens_per_minute"))
         self.configuration_warning = ""
         if not self.api_key:
             self.configuration_warning = "GROQ_API_KEY is not configured; Groq story generation and conversion are unavailable."
@@ -127,6 +147,11 @@ class GroqProvider:
     @property
     def available(self) -> bool:
         return bool(self.api_key and self.model and self.base_url)
+
+    def fits(self, system: str, user: str, schema: dict, completion: int) -> bool:
+        """Whether the prompt and the expected reply are likely to fit one minute's token allowance."""
+        characters = len(system) + len(user) + len(json.dumps(_lean_schema(schema), separators=(",", ":")))
+        return characters / _CHARS_PER_TOKEN + completion <= self.tokens_per_minute
 
     def _post(self, messages: list[dict[str, str]], *, response_format: dict[str, Any] | None = None,
               max_completion_tokens: int | None = None, temperature: float = 0.7,
@@ -183,9 +208,10 @@ class GroqProvider:
             if over:
                 fitted = int(payload["max_completion_tokens"]) - over - 200
                 if fitted < min(_MIN_FITTED_COMPLETION, effective_completion_tokens):
-                    raise RuntimeError(
+                    raise GroqLimitError(
                         "This story is too long for your Groq per-minute token limit. Use Local Qwen, "
-                        "shorten the story, or raise the limit in the Groq console."
+                        "shorten the story, or raise the limit in the Groq console.",
+                        "REQUEST_TOO_LARGE",
                     )
                 print(f"[GROQ] request over the per-minute limit; completion cap lowered to {fitted}", flush=True)
                 payload["max_completion_tokens"] = fitted
@@ -222,9 +248,10 @@ class GroqProvider:
             choice = data["choices"][0]
             finish_reason = str(choice.get("finish_reason", "") or "").strip().lower()
             if finish_reason == "length":
-                raise RuntimeError(
+                raise GroqLimitError(
                     "Groq completion was truncated (finish_reason=length); "
-                    "the response was rejected instead of silently repairing it."
+                    "the response was rejected instead of silently repairing it.",
+                    "OUTPUT_TRUNCATED",
                 )
             return str(choice["message"]["content"] or "")
         except RuntimeError:
@@ -300,6 +327,8 @@ class GroqProvider:
         effective_temperature = float(
             GROQ_CONVERSION_TEMPERATURE if temperature is None else temperature
         )
+        if response_schema is not None:
+            response_schema = _lean_schema(response_schema)
         schema_text = ""
         if response_schema is not None:
             schema_text = "\nReturn only a JSON object matching this schema:\n" + json.dumps(

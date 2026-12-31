@@ -140,6 +140,9 @@ def split_sentences(text: str) -> list[str]:
     return sentences or [value]
 
 
+_MAX_SOURCE_PASSAGES = 48
+
+
 def split_story_paragraphs(story: str) -> list[tuple[str, str]]:
     """Split the original story into stable, numbered source passages.
 
@@ -160,6 +163,17 @@ def split_story_paragraphs(story: str) -> list[tuple[str, str]]:
             sentence_parts.extend(sentences or [part])
         if len(sentence_parts) > len(raw):
             raw = sentence_parts
+    if len(raw) > _MAX_SOURCE_PASSAGES:
+        # A story written one line per paragraph would spend a hosted model's quota on passage ids,
+        # in the request and again in every scene's mapping. Neighbouring lines are joined, never cut.
+        target = sum(len(part) for part in raw) / _MAX_SOURCE_PASSAGES
+        joined: list[str] = []
+        for part in raw:
+            if joined and len(joined[-1]) < target:
+                joined[-1] = f"{joined[-1]}\n{part}"
+            else:
+                joined.append(part)
+        raw = joined
     return [(f"P{index}", part) for index, part in enumerate(raw, start=1)]
 
 
@@ -372,9 +386,19 @@ class ProductionShotBatch(_DirectorResponseModel):
         return self
 
 
-def _is_truncated(exc: BaseException) -> bool:
-    """A reply cut off at the output limit; a smaller request can still succeed."""
-    return getattr(exc, "code", "") == "OUTPUT_TRUNCATED"
+def _needs_smaller_request(exc: BaseException) -> bool:
+    """A reply cut off at the output limit, or a request over a quota; asking for less can still succeed."""
+    return getattr(exc, "code", "") in {"OUTPUT_TRUNCATED", "REQUEST_TOO_LARGE"}
+
+
+def _fits(backend, system: str, user: str, schema: dict, completion: int) -> bool:
+    """False when the provider already knows this request cannot be served whole."""
+    check = getattr(backend, "fits", None)
+    return True if check is None else bool(check(system, user, schema, completion))
+
+
+# One request, else the story in this many parts; each divides the 12 scenes evenly.
+_OVERVIEW_PARTS = (1, 2, 3, 4, 6)
 
 
 class StoryDirector:
@@ -634,64 +658,101 @@ class StoryDirector:
         )
 
     def _overview(self, backend, story: str, brief: str, progress) -> tuple[dict, "ProductionOverview"]:
-        """One overview request, or two half-story requests when one would not fit the provider's quota."""
-        payload = self._overview_payload(story, brief)
+        """The outline in one request, or in as many story parts as the provider's limits need."""
         paragraphs = split_story_paragraphs(story)
-        limit = int(getattr(backend, "overview_split_chars", 0) or 0)
-        if not limit or len(paragraphs) < 2 or len(json.dumps(payload, ensure_ascii=False)) <= limit:
-            def single():
-                raw = self._call_json(
-                    backend,
-                    self._overview_system_prompt(),
-                    json.dumps(payload, ensure_ascii=False),
-                    clean_provider_schema(ProductionOverview.model_json_schema()),
-                    "story_director_overview",
-                    max_completion=DIRECTOR_OVERVIEW_MAX_TOKENS,
-                    minimum_completion=1200,
-                )
-                overview = ProductionOverview.model_validate(raw)
-                self._check_mapping(backend, overview.scenes, [pid for pid, _text in paragraphs])
-                return raw, overview
+        options = [count for count in _OVERVIEW_PARTS if count == 1 or count <= len(paragraphs)]
+        for count in options:
+            chunks = self._story_chunks(paragraphs, count)
+            scenes = PRODUCTION_SCENE_COUNT // count
+            # Rough reply size: the cast and props, then one record per scene.
+            expected = 800 + 400 * scenes
+            longest = max(chunks, key=lambda chunk: sum(len(text) for _pid, text in chunk), default=[])
+            body = self._overview_payload(story, brief) if count == 1 else {
+                "story": "\n\n".join(f"[{pid}] {text}" for pid, text in longest), "author_brief": brief,
+            }
+            schema = clean_provider_schema(ProductionOverview.model_json_schema())
+            if count != options[-1] and not _fits(
+                backend, self._overview_system_prompt(), json.dumps(body, ensure_ascii=False), schema, expected
+            ):
+                continue
             try:
-                return self._ask(backend, single)
+                if count == 1:
+                    return self._whole_overview(backend, story, brief, paragraphs)
+                return self._split_overview(backend, chunks, brief, progress)
             except Exception as exc:
-                if not _is_truncated(exc) or len(paragraphs) < 2:
+                if not _needs_smaller_request(exc) or count == options[-1]:
                     raise
-                print("[DIRECTOR] outline hit the output limit; asking for it in two halves", flush=True)
+                print("[DIRECTOR] outline request was too large; asking for it in smaller parts", flush=True)
+        raise ValueError("The story is empty.")
 
+    def _whole_overview(self, backend, story: str, brief: str, paragraphs) -> tuple[dict, "ProductionOverview"]:
+        def single():
+            raw = self._call_json(
+                backend,
+                self._overview_system_prompt(),
+                json.dumps(self._overview_payload(story, brief), ensure_ascii=False),
+                clean_provider_schema(ProductionOverview.model_json_schema()),
+                "story_director_overview",
+                max_completion=DIRECTOR_OVERVIEW_MAX_TOKENS,
+                minimum_completion=1200,
+            )
+            overview = ProductionOverview.model_validate(raw)
+            self._check_mapping(backend, overview.scenes, [pid for pid, _text in paragraphs])
+            return raw, overview
+
+        return self._ask(backend, single)
+
+    @staticmethod
+    def _story_chunks(paragraphs, count: int) -> list[list[tuple[str, str]]]:
+        """Consecutive passages in ``count`` groups of about equal length, none of them empty."""
+        if count <= 1:
+            return [list(paragraphs)]
         total = sum(len(text) for _pid, text in paragraphs)
-        cut, running = 1, 0
-        for index, (_pid, text) in enumerate(paragraphs, 1):
+        chunks: list[list[tuple[str, str]]] = [[]]
+        running = 0
+        for index, (pid, text) in enumerate(paragraphs):
+            left = len(paragraphs) - index
+            missing = count - len(chunks)
+            if chunks[-1] and missing and (running >= total * len(chunks) / count or left <= missing):
+                chunks.append([])
+            chunks[-1].append((pid, text))
             running += len(text)
-            if running >= total / 2:
-                cut = min(max(index, 1), len(paragraphs) - 1)
-                break
-        half = PRODUCTION_SCENE_COUNT // 2
+        return chunks
 
-        class HalfOverview(_DirectorResponseModel):
+    def _split_overview(self, backend, chunks, brief: str, progress) -> tuple[dict, "ProductionOverview"]:
+        count = len(chunks)
+        size = PRODUCTION_SCENE_COUNT // count
+
+        class PartOverview(_DirectorResponseModel):
             title: str = _text(120)
             characters: list[DirectorCharacterOverview] = _items(24)
-            scenes: list[DirectorSceneOverview] = Field(min_length=half, max_length=half)
+            scenes: list[DirectorSceneOverview] = Field(min_length=size, max_length=size)
             props: list[DirectorPropOverview] = _items(8)
 
-        parts: list[HalfOverview] = []
-        for part, chunk in enumerate((paragraphs[:cut], paragraphs[cut:]), 1):
-            progress("Extracting production outline", f"long story: part {part} of 2")
+        characters: dict[str, DirectorCharacterOverview] = {}
+        by_name: dict[str, str] = {}
+        scenes: list[dict] = []
+        props: list[dict] = []
+        title = ""
+        for part, chunk in enumerate(chunks, 1):
+            progress("Extracting production outline", f"long story: part {part} of {count}")
             body: dict[str, Any] = {"story": "\n\n".join(f"[{pid}] {text}" for pid, text in chunk)}
             if brief:
                 body["author_brief"] = brief
-            if parts:
+            if part > 1:
                 body["known_characters"] = [
                     {"character_id": c.character_id, "name": c.name, "embodiment": c.embodiment}
-                    for c in parts[0].characters
+                    for c in characters.values()
                 ]
-                body["known_props"] = [p.name for p in parts[0].props if p.name]
-                last = max(parts[0].scenes, key=lambda item: item.scene_number)
-                body["outfits_in_previous_scene"] = [item.model_dump() for item in last.wardrobe]
+                body["known_props"] = [item["name"] for item in props if item["name"]]
+                body["outfits_in_previous_scene"] = [
+                    item for item in scenes[-1]["wardrobe"]
+                ]
             system = self._overview_system_prompt().replace(
-                "exactly 12 chronological scenes", f"exactly {half} chronological scenes"
+                "exactly 12 chronological scenes", f"exactly {size} chronological scenes"
             ) + (
-                f" This is part {part} of 2 of one story: cover only the paragraphs supplied, with scene_number 1-{half}. "
+                f" This is part {part} of {count} of one story: cover only the paragraphs supplied, "
+                f"with scene_number 1-{size}. "
                 "Reuse the character_id of every character listed in known_characters and the name of every prop in known_props, "
                 "and list in characters and props only those not already known."
             )
@@ -699,47 +760,44 @@ class StoryDirector:
             def one(system=system, body=body, part=part, chunk=chunk):
                 raw = self._call_json(
                     backend, system, json.dumps(body, ensure_ascii=False),
-                    clean_provider_schema(HalfOverview.model_json_schema()),
+                    clean_provider_schema(PartOverview.model_json_schema()),
                     f"story_director_overview_{part}",
                     max_completion=DIRECTOR_OVERVIEW_MAX_TOKENS,
                     minimum_completion=1200,
                 )
-                outline = HalfOverview.model_validate(raw)
+                outline = PartOverview.model_validate(raw)
                 self._check_mapping(backend, outline.scenes, [pid for pid, _text in chunk])
                 return raw, outline
 
-            parts.append(self._ask(backend, one)[1])
-
-        characters: dict[str, DirectorCharacterOverview] = {c.character_id: c for c in parts[0].characters}
-        by_name = {c.name.casefold(): c.character_id for c in parts[0].characters}
-        rename: dict[str, str] = {}
-        for item in parts[1].characters:
-            existing = by_name.get(item.name.casefold())
-            if existing:
-                rename[item.character_id.casefold()] = existing
-                continue
-            new_id, number = item.character_id, 1
-            while new_id in characters:
-                number += 1
-                new_id = f"{item.character_id}_{number}"
-            rename[item.character_id.casefold()] = new_id
-            characters[new_id] = item.model_copy(update={"character_id": new_id})
-        scenes: list[dict] = []
-        for index, overview_part in enumerate(parts):
-            for scene in sorted(overview_part.scenes, key=lambda item: item.scene_number):
+            outline = self._ask(backend, one)[1]
+            title = title or outline.title
+            rename: dict[str, str] = {}
+            for item in outline.characters:
+                existing = by_name.get(item.name.casefold())
+                if existing:
+                    rename[item.character_id.casefold()] = existing
+                    continue
+                new_id, number = item.character_id, 1
+                while new_id in characters:
+                    number += 1
+                    new_id = f"{item.character_id}_{number}"
+                rename[item.character_id.casefold()] = new_id
+                characters[new_id] = item.model_copy(update={"character_id": new_id})
+                by_name[item.name.casefold()] = new_id
+            for scene in sorted(outline.scenes, key=lambda item: item.scene_number):
                 data = scene.model_dump()
-                if index:
-                    data["character_ids"] = [rename.get(c.casefold(), c) for c in data["character_ids"]]
-                    for item in data["wardrobe"]:
-                        item["character_id"] = rename.get(item["character_id"].casefold(), item["character_id"])
+                data["character_ids"] = [rename.get(c.casefold(), c) for c in data["character_ids"]]
+                for item in data["wardrobe"]:
+                    item["character_id"] = rename.get(item["character_id"].casefold(), item["character_id"])
                 number = len(scenes) + 1
                 data["scene_id"], data["scene_number"] = f"s{number}", number
                 scenes.append(data)
+            props.extend(item.model_dump() for item in outline.props)
         raw = {
-            "title": parts[0].title,
+            "title": title,
             "characters": [c.model_dump() for c in characters.values()],
             "scenes": scenes,
-            "props": [p.model_dump() for part in parts for p in part.props],
+            "props": props,
         }
         return raw, ProductionOverview.model_validate(raw)
 
@@ -1016,7 +1074,9 @@ class StoryDirector:
                 system = system.replace("four consecutive scenes", f"{len(scene_numbers)} consecutive scenes")
                 system = system.replace("(12 total)", f"({count} total)")
                 # A smaller batch asks for less, which matters where the provider counts the cap against a quota.
-                budget = min(budget, budget * len(scene_numbers) // len(self.BATCHES[0]) + 800)
+                # A single scene cannot be split again, so it gets extra room.
+                spare = 1200 if len(scene_numbers) == 1 else 800
+                budget = min(budget, budget * len(scene_numbers) // len(self.BATCHES[0]) + spare)
             def one():
                 raw = self._call_json(
                     backend,
@@ -1034,12 +1094,19 @@ class StoryDirector:
                 return raw
 
             try:
-                return self._ask(backend, one)
+                if len(scene_numbers) > 1 and not _fits(
+                    backend, system, json.dumps(payload, ensure_ascii=False),
+                    clean_provider_schema(model.model_json_schema()), budget,
+                ):
+                    print(f"[DIRECTOR] shot batch {batch_index} is over the request limit; "
+                          "asking for it in two halves", flush=True)
+                else:
+                    return self._ask(backend, one)
             except Exception as exc:
-                if not _is_truncated(exc) or len(scene_numbers) < 2:
+                if not _needs_smaller_request(exc) or len(scene_numbers) < 2:
                     raise
                 print(
-                    f"[DIRECTOR] shot batch {batch_index} hit the output limit; asking for it in two halves",
+                    f"[DIRECTOR] shot batch {batch_index} was too large; asking for it in two halves",
                     flush=True,
                 )
             middle = len(scene_numbers) // 2
