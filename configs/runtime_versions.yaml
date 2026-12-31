@@ -43,6 +43,9 @@ groq:
   model: openai/gpt-oss-120b
   base_url: https://api.groq.com/openai/v1
   timeout_seconds: 120
+  # Your key's tokens-per-minute limit (8000 on Groq's free plan); raise it if your plan allows more.
+  # Requests are sized to it: a long story is sent in more, smaller parts.
+  tokens_per_minute: 8000
   story_generation:
     target_words: 1920
     minimum_words: 1400
