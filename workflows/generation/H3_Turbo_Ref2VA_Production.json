@@ -1148,7 +1148,7 @@
       "widgets_values": [
         "auto",
         "auto",
-        2560,
+        5120,
         true,
         "Preserve native",
         "Auto",
@@ -1158,7 +1158,7 @@
       "widgets_values_named": {
         "fused_qkv": "auto",
         "mlp_memory": "auto",
-        "chunk_rows": 2560,
+        "chunk_rows": 5120,
         "preserve_precision": true,
         "precision_mode": "Preserve native",
         "qkv_streaming_mode": "Auto",
