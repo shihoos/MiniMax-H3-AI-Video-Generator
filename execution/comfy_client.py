@@ -61,6 +61,13 @@ class ComfyClient:
             uuid.uuid4()
         )
 
+    # Set by the UI so a Stop click ends the wait; the workers are then shut down.
+    should_stop = None
+
+    def _raise_if_stopped(self) -> None:
+        if self.should_stop and self.should_stop():
+            raise RuntimeError("Stopped by you. Press Start to continue from the last finished shot.")
+
     def _request(
         self,
         method,
@@ -378,6 +385,7 @@ class ComfyClient:
         workflow,
     ) -> str:
 
+        self._raise_if_stopped()
         result = self._request(
             "POST",
             "/prompt",
@@ -520,6 +528,10 @@ class ComfyClient:
 
         try:
             while True:
+
+                if self.should_stop and self.should_stop():
+                    self.cancel_prompt(prompt_id)
+                    self._raise_if_stopped()
 
                 now = time.monotonic()
                 if now - started > timeout:
