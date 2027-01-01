@@ -76,40 +76,25 @@ def test_qwen_telemetry_instance_binding_and_startup_stage() -> None:
     print("PASS: Qwen telemetry instance binding and truthful model-startup progress")
 
 
-def test_bootstrap_sage_path() -> None:
+def test_bootstrap_turing_path() -> None:
     bootstrap_source = (ROOT / "kaggle" / "bootstrap.py").read_text(encoding="utf-8")
-    check(
-        'runtime["sage_attention"]["directory"]' not in bootstrap_source,
-        "bootstrap must not read the removed runtime_versions sage_attention.directory key",
-    )
-    check(
-        'H3_SAGE_ROOT": str(SAGE_INSTALL_DIR)' in bootstrap_source,
-        "bootstrap final verification must resolve the Sage checkout from model_paths.yaml install_directory",
-    )
-    check(
-        '"H3_EXPECTED_SAGE_SMOOTH_K": "true" if sage_cfg["smooth_k"] else "false"' in bootstrap_source,
-        "bootstrap must format sage_attention.smooth_k strictly as true/false",
-    )
-    check(
-        '_sage_attention_probe' in bootstrap_source
-        and 'if "smooth_k" not in sage or not isinstance(sage["smooth_k"], bool):' in bootstrap_source,
-        "bootstrap SageAttention probe must validate smooth_k strictly",
-    )
-    check(
-        "from pip._vendor" not in bootstrap_source,
-        "bootstrap must not depend on private pip packaging API",
-    )
-    check(
-        "CUDA_KEYRING_SHA256" in bootstrap_source and "actual_hash != expected_hash" in bootstrap_source,
-        "inline SageAttention toolchain setup must verify the NVIDIA cuda-keyring checksum",
-    )
+    runtime_source = (ROOT / "configs" / "runtime_versions.yaml").read_text(encoding="utf-8")
+    check("def patch_h3_turing_attention(" in bootstrap_source, "bootstrap must install the Turing SDPA attention patch")
+    check("SDPBackend.EFFICIENT_ATTENTION" in bootstrap_source, "Turing attention must force memory-efficient SDPA")
+    check("torch.nn.functional.scaled_dot_product_attention(" in bootstrap_source, "Turing attention must call PyTorch SDPA")
+    check("projected.release()" in bootstrap_source, "streamed QKV bindings must be released")
+    check("sage_attention:" not in runtime_source, "runtime manifest must not retain SageAttention configuration")
+    check("def install_sageattention_sm75(" not in bootstrap_source, "bootstrap must not build or install SageAttention")
+    check("from sageattention" not in bootstrap_source, "bootstrap must not import SageAttention")
+    check("from pip._vendor" not in bootstrap_source, "bootstrap must not depend on private pip packaging API")
     check(
         "def install_director_runtime(" in bootstrap_source
         and ".staging-" in bootstrap_source
         and ".backup-" in bootstrap_source,
         "Director environment replacement must stage and keep a verified backup",
     )
-    print("PASS: bootstrap Sage/Director runtime configuration")
+    print("PASS: bootstrap Turing-only attention and Director runtime configuration")
+
 
 
 def test_single_worker_executes_all_batched_scenes() -> None:
@@ -720,7 +705,7 @@ def test_hardware_lock_sha_single_source() -> None:
             bootstrap.NODE_MANIFEST = old_manifest
 
     locked_shas = {expected_revision}
-    for key in ("comfyui", "sage_attention"):
+    for key in ("comfyui",):
         revision = str((runtime.get(key, {}) or {}).get("revision", "") or "").strip()
         if revision:
             locked_shas.add(revision)
@@ -1062,61 +1047,6 @@ def test_three_yaml_path_ownership() -> None:
 
 
 
-def test_verify_sage_layout_accepts_source_checkout() -> None:
-    import subprocess
-    import yaml
-    import kaggle.verify_kaggle_layout as layout
-
-    old_comfy = layout.COMFY
-    old_runtime = layout.RUNTIME
-    old_model_paths = layout._MODEL_PATHS_DATA
-    try:
-        with tempfile.TemporaryDirectory(prefix="h3-sage-layout-") as td:
-            tmp = Path(td)
-            comfy = tmp / "ComfyUI"
-            install_dir = comfy / "custom_nodes" / "SageAttention-T4"
-            kernel = install_dir / "csrc" / "qattn" / "attn_cuda_sm75.h"
-            kernel.parent.mkdir(parents=True)
-            (install_dir / "sageattention").mkdir(parents=True)
-            (install_dir / "sageattention" / "__init__.py").write_text('__version__ = "2.1.1-sm75.4"\n', encoding="utf-8")
-            (install_dir / "sageattention" / "_qattn_sm75.cpython-312-x86_64-linux-gnu.so").write_bytes(b"binary")
-            (install_dir / "setup.py").write_text('extra_compile_args = ["-std=c++20"]\nextra_compile_args_nvcc = ["-std=c++20"]\n', encoding="utf-8")
-            kernel.write_text("\n".join((
-                "// H3-T4-SM75-KERNEL-FIX",
-                "// H3-T4-SM75-PV-FRAGMENT-FIX",
-                "constexpr int WARP_K_SM75 = 64;",
-                "float o_scale_top = math::ptx_exp2(m_old[0] - m_i[0]);",
-                "float o_scale_bottom = math::ptx_exp2(m_old[1] - m_i[1]);",
-                "float l_rcp_top = (l_i[0] > 0.0f) ? math::ptx_rcp(l_i[0]) : 0.0f;",
-                "float l_rcp_bottom = (l_i[1] > 0.0f) ? math::ptx_rcp(l_i[1]) : 0.0f;",
-                "uint32_t thread_row1 = thread_row0 + 8;",
-            )) + "\n", encoding="utf-8")
-            subprocess.run(["git", "init"], cwd=install_dir, check=True, capture_output=True)
-            subprocess.run(["git", "config", "user.email", "test@example.invalid"], cwd=install_dir, check=True)
-            subprocess.run(["git", "config", "user.name", "Regression Test"], cwd=install_dir, check=True)
-            subprocess.run(["git", "add", "."], cwd=install_dir, check=True)
-            subprocess.run(["git", "commit", "-m", "fixture"], cwd=install_dir, check=True, capture_output=True)
-            revision = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=install_dir, text=True).strip()
-            (install_dir / ".h3_t4_build_stamp.json").write_text(
-                json.dumps({"sage_revision": revision, "build_mode": "source"}), encoding="utf-8"
-            )
-            runtime_file = tmp / "runtime_versions.yaml"
-            runtime_file.write_text(yaml.safe_dump({"sage_attention": {"revision": revision, "version": "2.1.1-sm75.4"}}), encoding="utf-8")
-            layout.COMFY = comfy
-            layout.RUNTIME = runtime_file
-            layout._MODEL_PATHS_DATA = {
-                "runtime_paths": {
-                    "comfyui_directory": "ComfyUI",
-                    "sageattention_install_dir": "ComfyUI/custom_nodes/SageAttention-T4",
-                }
-            }
-            layout.verify_sage_attention_patch_recipe()
-    finally:
-        layout.COMFY = old_comfy
-        layout.RUNTIME = old_runtime
-        layout._MODEL_PATHS_DATA = old_model_paths
-    print("PASS: SageAttention layout verifier matches the inline source-build architecture")
-
 def test_director_env_installation_is_transactional() -> None:
     import kaggle.bootstrap as bootstrap
 
@@ -1274,23 +1204,16 @@ def test_small_bootstrap_preflight_fixes() -> None:
     print("PASS: small bootstrap/preflight/runtime configuration fixes")
 
 
-def test_sageattention_inline_source_build_and_reuse() -> None:
+def test_turing_attention_patch_is_sage_free() -> None:
     bootstrap = (ROOT / "kaggle" / "bootstrap.py").read_text(encoding="utf-8")
-    model_paths = (ROOT / "configs" / "model_paths.yaml").read_text(encoding="utf-8")
-    check("def _apply_sage_sm75_source_corrections(" in bootstrap, "SM75 source corrections must live in normal bootstrap")
-    check("def install_sageattention_sm75(runtime: dict)" in bootstrap, "normal bootstrap must compile/install SageAttention")
-    check("_sage_build_artifacts_match(runtime, install_dir)" in bootstrap, "warm source build reuse must compare build stamps")
-    check("def _sage_install_is_reusable(" in bootstrap, "warm source build reuse must perform a live two-T4 probe")
-    check('"-e", str(install_dir)' in bootstrap, "SageAttention must compile/install directly from the pinned checkout")
-    check('"TORCH_CUDA_ARCH_LIST"] = "7.5"' in bootstrap, "SageAttention build must target SM75 explicitly")
-    check("CUDA_KEYRING_SHA256" in bootstrap, "CUDA compiler keyring download must be checksum verified")
-    import yaml
-    path_config = yaml.safe_load(model_paths) or {}
-    configured_sage_dir = str((path_config.get("runtime_paths", {}) or {}).get("sageattention_install_dir", ""))
-    check(configured_sage_dir == "ComfyUI/custom_nodes/SageAttention-T4", "SageAttention install path must be in model_paths.yaml")
-    check("sageattention_sm75_wheel" not in model_paths and "sageattention_builder_" not in model_paths, "separate SageAttention wheel/builder paths must be removed")
-    check("_locate_sage_wheel" not in bootstrap and "prebuilt_wheel" not in bootstrap, "normal bootstrap must not depend on a prebuilt wheel")
-    print("PASS: SageAttention inline source build, checksum-verified toolchain and warm reuse")
+    runtime = (ROOT / "configs" / "runtime_versions.yaml").read_text(encoding="utf-8")
+    check("def patch_h3_turing_attention(" in bootstrap, "Turing attention patch must be present")
+    check("SDPBackend.EFFICIENT_ATTENTION" in bootstrap, "Turing attention must force efficient SDPA")
+    check("sage_attention:" not in runtime, "runtime config must not include SageAttention")
+    check("def install_sageattention_sm75(" not in bootstrap, "SageAttention builder must be removed")
+    check("def _apply_sage_sm75_source_corrections(" not in bootstrap, "SageAttention source patcher must be removed")
+    print("PASS: Turing-only attention patch and SageAttention removal")
+
 
 
 def test_blank_fields_prop_ids_and_state_changes():
@@ -1340,7 +1263,7 @@ def test_blank_fields_prop_ids_and_state_changes():
 
 def main() -> None:
     test_qwen_telemetry_instance_binding_and_startup_stage()
-    test_bootstrap_sage_path()
+    test_bootstrap_turing_path()
     test_single_worker_executes_all_batched_scenes()
     test_retake_result_json_safe_and_reference_budget()
     test_checkpoint_runtime_fields_and_per_shot_resume()
@@ -1360,14 +1283,14 @@ def main() -> None:
     test_qwen_session_wide_lease_migration_and_handoff()
     print("PASS: session-wide Qwen lease migration and cross-checkout GPU handoff")
     test_three_yaml_path_ownership()
-    test_verify_sage_layout_accepts_source_checkout()
+    
     test_director_env_installation_is_transactional()
     test_vlm_reference_feature_is_disabled()
     test_media_wrapper_consolidation()
     test_continuity_last_frame_cache()
     test_production_topology_single_source()
     test_small_bootstrap_preflight_fixes()
-    test_sageattention_inline_source_build_and_reuse()
+    test_turing_attention_patch_is_sage_free()
     test_blank_fields_prop_ids_and_state_changes()
     print("\nRegression validation PASSED.")
 
