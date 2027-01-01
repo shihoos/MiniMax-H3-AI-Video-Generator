@@ -58,7 +58,6 @@ class _RuntimeVersionsModel(_RuntimeSectionModel):
     groq: _GroqRuntimeModel
     generation: dict[str, Any] = Field(default_factory=dict)
     pytorch: dict[str, Any] = Field(default_factory=dict)
-    sage_attention: dict[str, Any] = Field(default_factory=dict)
     comfyui: dict[str, Any] = Field(default_factory=dict)
     features: dict[str, Any] = Field(default_factory=dict)
 
