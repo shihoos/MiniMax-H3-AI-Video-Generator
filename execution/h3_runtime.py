@@ -177,6 +177,10 @@ class H3Runtime:
             command.append("--fast-disk")
         if profile.cpu_vae:
             command.append("--cpu-vae")
+        # ComfyUI's model compiler (allocation/CUDA graphs) is reported to stall MiniMax H3 at
+        # "Model Initializing" with the GPU at 100% (ComfyUI issue #18370). H3_COMFY_COMPILER=1 turns it on.
+        if not cls._resolve_bool(os.getenv("H3_COMFY_COMPILER"), bool(setting("runtime.comfy_compiler"))):
+            command.append("--disable-comfy-compiler")
         if extra_args:
             command.extend(str(v) for v in extra_args)
 

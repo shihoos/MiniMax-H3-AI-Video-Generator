@@ -317,16 +317,15 @@ class ProductionRunner:
 
     @staticmethod
     def _scene_batches(scene_jobs: list[tuple[str, list[dict]]]) -> list[list[tuple[str, list[dict]]]]:
-        """Create ordered batches where no two concurrent scenes share characters.
+        """Create ordered batches that use both GPUs without racing on identity anchors.
 
-        Scenes sharing a character are forced into later batches so identity-anchor
-        writes remain deterministic. Unrelated scenes can occupy the same batch and
-        therefore use both T4 GPUs even when the overall production is not globally
-        marked parallel-safe.
+        An anchor is written once, by the first scene that shows a character, and is
+        only read afterwards. So a scene waits for the scenes that introduce its
+        characters, not for every earlier scene that shares one: with a recurring lead
+        the old rule ran all scenes one at a time and left the second GPU idle.
         """
         batches: list[list[tuple[str, list[dict]]]] = []
-        scene_characters: dict[str, set[str]] = {}
-        scene_batch: dict[str, int] = {}
+        introduced_in: dict[str, int] = {}
 
         for scene_id, scene_shots in scene_jobs:
             chars = {
@@ -335,17 +334,14 @@ class ProductionRunner:
                 for name in (shot.get("characters", []) or [])
                 if str(name).strip()
             }
-            scene_characters[scene_id] = chars
-            earliest_batch = 0
-            for previous_id, previous_chars in scene_characters.items():
-                if previous_id == scene_id:
-                    continue
-                if chars and previous_chars and chars.intersection(previous_chars):
-                    earliest_batch = max(earliest_batch, scene_batch[previous_id] + 1)
+            earliest_batch = max(
+                (introduced_in[name] + 1 for name in chars if name in introduced_in), default=0
+            )
             while len(batches) <= earliest_batch:
                 batches.append([])
             batches[earliest_batch].append((scene_id, scene_shots))
-            scene_batch[scene_id] = earliest_batch
+            for name in chars:
+                introduced_in.setdefault(name, earliest_batch)
 
         return batches
 
@@ -1037,7 +1033,7 @@ class ProductionRunner:
     ) -> list[tuple[str, list]]:
         """Execute every scene in every batch, in order.
 
-        Character-disjoint scenes in one batch run concurrently across multiple
+        Scenes in one batch run concurrently across multiple
         workers. With a single worker (or a single-scene batch) all scenes are
         executed sequentially so no scene is ever skipped.
         """
