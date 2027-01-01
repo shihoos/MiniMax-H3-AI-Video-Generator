@@ -256,7 +256,6 @@ class ProductionCheckpoint:
         "assembly",
         "storage",
         "pytorch",
-        "sage_attention",
         "h3_optimization",
     )
 
