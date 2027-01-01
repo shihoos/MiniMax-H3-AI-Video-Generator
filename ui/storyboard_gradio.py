@@ -682,7 +682,8 @@ class ProductionController:
     def resume_production(self, production_id: str):
         production_id = str(production_id or "").strip()
         if not production_id:
-            raise RuntimeError("Enter an existing Production ID to resume.")
+            return ("### RESUME\nEnter an existing Production ID first.", "", "", "", "", None, "",
+                    self._draft_choices(), {})
         store = ProductionCheckpoint(ROOT)
         state = store.load(production_id)
         plan = state.get("production_plan") or {}
@@ -803,6 +804,7 @@ class ProductionController:
             orchestrator = ProductionOrchestrator()
 
             if mode == IMPORTED_JSON_MODE:
+                print("[IMPORT] reading your JSON file on this machine; no AI provider is called", flush=True)
                 if callable(progress_callback):
                     progress_callback("Validating imported production JSON · parsing canonical plan and checking schema")
                 from planner.production_schema import parse_production_json
@@ -2351,7 +2353,10 @@ def build_app(
         # model-token percentages or changing the underlying runtime architecture.
         result_holder = {}
         error_holder = {}
-        progress_state = {"message": "Preparing production plan"}
+        source = {GROQ_MODE: "Groq", LOCAL_QWEN_MODE: "Local Qwen", IMPORTED_JSON_MODE: "JSON import (no AI)"}.get(
+            mode_value, "Preparing"
+        )
+        progress_state = {"message": f"{source} · preparing production plan"}
         done = threading.Event()
         started_at = time.monotonic()
         # Story writing plus conversion is timed separately from a conversion-only retry.
@@ -2361,7 +2366,8 @@ def build_app(
             _maybe_start_qwen_staging(mode_value)
 
         def progress_callback(message: str):
-            progress_state["message"] = str(message or "Preparing production plan")
+            text = str(message or "Preparing production plan")
+            progress_state["message"] = f"{text} · source: {source}"
 
         def progress_frame() -> str:
             message = str(progress_state.get("message", "Preparing production plan") or "Preparing production plan")
@@ -2396,6 +2402,7 @@ def build_app(
             dropdown_update(preserve_value=None), {},
             _progress_panel_html(progress_state["message"], started_at, "running", estimate),
             busy_button, gr.update(value="Processing…", interactive=False), busy_groq,
+            gr.update(interactive=False),
         )
 
         while not done.wait(1.5):
@@ -2404,6 +2411,7 @@ def build_app(
                 dropdown_update(preserve_value=None), {},
                 _progress_panel_html(progress_state["message"], started_at, "running", estimate),
                 busy_button, gr.update(value="Processing…", interactive=False), busy_groq,
+                gr.update(interactive=False),
             )
 
         if "error" in error_holder:
@@ -2430,6 +2438,7 @@ def build_app(
         yield tuple(result + [
             _progress_panel_html(final_message, started_at, final_state),
             idle_generate, idle_retry, idle_groq,
+            gr.update(interactive=True),
         ])
 
     generate_storyboard_ui = _stream_generation_ui
@@ -3268,7 +3277,7 @@ document.addEventListener("paste", (event) => {
                 return (message, video, stored_path, monitor_html, gr.update(active=active), *_render_buttons(active))
 
             generation_ui_outputs = generation_outputs + [
-                conversion_progress_panel, generate, regenerate, generate_groq,
+                conversion_progress_panel, generate, regenerate, generate_groq, mode,
             ]
             generate_groq.click(
                 fn=_stream_groq_full_ui,
