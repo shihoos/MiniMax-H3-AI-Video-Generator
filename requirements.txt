@@ -14,6 +14,9 @@ psutil==7.2.2
 transformers==5.27.1
 tokenizers==0.23.3
 pydantic==2.14.4
+# ComfyUI only asks for kornia>=0.7.1. Older releases call torch.jit.script, which PyTorch 2.16 removed,
+# so three ComfyUI node files failed to import.
+kornia==0.9.1
 Jinja2==3.1.6
 python-dotenv==1.2.5
 
