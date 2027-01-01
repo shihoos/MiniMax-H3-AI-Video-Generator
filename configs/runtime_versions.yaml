@@ -208,17 +208,6 @@ pytorch:
   # TorchAudio 2.11.1 uses the stable PyTorch ABI and supports Torch >=2.11.
   torchaudio_version: 2.11.1+cu132
   minimum_driver_version: '580.00'
-sage_attention:
-  repository: https://github.com/THE-ANGEL-AI/SageAttention-SM75-path.git
-  revision: 9f1c9a29be73abc3e92a56649bb24ce4278aea47
-  version: 2.1.1-sm75.4
-  required: true
-  # Bootstrap clones this SHA-pinned source, applies the SM75 corrections,
-  # compiles against the locked CUDA/PyTorch runtime, and verifies both T4s.
-  # The installed source checkout and compiled extension are reused when the
-  # build stamp and live kernel probe still match.
-  smooth_k: true
-  qk_quant_gran: per_warp
 h3_optimization:
   # Repository URL and pinned revision are owned by configs/custom_nodes.yaml
   # (H3-Optimizations). This section owns package version and runtime settings only.
@@ -227,4 +216,4 @@ h3_optimization:
   precision_mode: Preserve native
   qkv_streaming_mode: Auto
   attention_memory_mode: Lower VRAM (slower)
-  chunk_rows: 2560
+  chunk_rows: 5120
