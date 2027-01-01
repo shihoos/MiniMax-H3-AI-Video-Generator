@@ -200,11 +200,16 @@ def verify_workflow(path: Path, turbo: bool) -> None:
     if len(widgets) < 8:
         fail(f"Incomplete H3MemoryOptimization widgets: {path}")
 
-    if int(widgets[2]) != 2560:
-        fail(
-            f"{path}: expected chunk_rows=2560, "
-            f"got {widgets[2]!r}"
-        )
+    # These JSON files are source templates. H3WorkflowBuilder replaces this
+    # serialized default from runtime_versions.yaml before a workflow is queued.
+    # Validate only that the template has a usable positive widget value here;
+    # the dynamic builder contract is checked separately by validate_regressions.
+    try:
+        template_chunk_rows = int(widgets[2])
+    except (TypeError, ValueError):
+        template_chunk_rows = 0
+    if template_chunk_rows <= 0:
+        fail(f"{path}: template chunk_rows must be positive, got {widgets[2]!r}")
 
     if str(widgets[7]) != "Lower VRAM (slower)":
         fail(
@@ -226,8 +231,17 @@ def verify_runtime_config() -> None:
         fail("The H3 VAE decoder dtype guard must be enabled")
     if str(config.get("python", {}).get("kaggle", "")) != "3.12":
         fail("Kaggle runtime Python must be 3.12")
-    if config["h3_optimization"]["chunk_rows"] != 2560:
-        fail("H3 chunk_rows must be 2560")
+    if "sage_attention" in config:
+        fail("runtime_versions.yaml must not retain the retired SageAttention section")
+    try:
+        chunk_rows = int(config["h3_optimization"]["chunk_rows"])
+    except (KeyError, TypeError, ValueError):
+        chunk_rows = 0
+    if chunk_rows <= 0:
+        fail(f"H3 chunk_rows must be a positive runtime setting, got {chunk_rows!r}")
+    runtime_paths = dict(_MODEL_PATHS_DATA.get("runtime_paths", {}) or {})
+    if "sageattention_install_dir" in runtime_paths:
+        fail("model_paths.yaml must not retain the retired SageAttention installation path")
     if config["h3_optimization"]["attention_memory_mode"] != "Lower VRAM (slower)":
         fail("H3 attention_memory_mode must be 'Lower VRAM (slower)'")
     h3_opt = config.get("h3_optimization", {})
@@ -271,98 +285,31 @@ def verify_director_runtime_source() -> None:
     print("[PASS] Director runtime source")
 
 
-def verify_sage_attention_patch_recipe() -> None:
-    """Verify the inline pinned SM75 source recipe and its installed source-built checkout."""
+def verify_turing_attention_patch_recipe() -> None:
+    """Verify the Turing-BF16 streamed attention patch and reject Sage dependencies."""
     bootstrap_source = BOOTSTRAP.read_text(encoding="utf-8")
     try:
         ast.parse(bootstrap_source, filename=str(BOOTSTRAP))
     except SyntaxError as exc:
         fail(
-            f"SageAttention bootstrap source has invalid Python syntax: "
+            f"Turing attention bootstrap source has invalid Python syntax: "
             f"line={exc.lineno}, offset={exc.offset}, error={exc.msg}"
         )
-        return
-
-    required_recipe = (
-        "def _apply_sage_sm75_source_corrections(",
-        "def _patch_sage_cxx_standard(",
-        "def install_locked_cuda_toolkit(",
-        "def install_sageattention_sm75(",
-        "def _sage_build_stamp_path(",
-        "def _sage_install_is_reusable(",
-        'legacy = "constexpr int WARP_K_SM75 = 16;"',
-        'fixed = "constexpr int WARP_K_SM75 = 64;"',
-        'legacy_count == 2 and fixed_count == 0 and marker_count == 0',
-        "H3-T4-SM75-KERNEL-FIX",
-        "H3-T4-SM75-PV-FRAGMENT-FIX",
-        "SM75 PV renormalization correction",
-        "SM75 final normalization correction",
-        "SM75 staged-output fragment mapping correction",
-        "SM75 direct-output fragment mapping correction",
-        "SM75 WARP_K dual-declaration correction",
-        '"MAX_JOBS"] = "1"',
-        '"TORCH_CUDA_ARCH_LIST"] = "7.5"',
-        "CUDA_KEYRING_SHA256",
+    required = (
+        "def patch_h3_turing_attention(runtime: dict)",
+        "# MINIMAX_H3_T4_TURING_BF16_QK_SCALING",
+        "torch.frexp(",
+        "torch.ldexp(",
+        "SDPBackend.EFFICIENT_ATTENTION",
+        "q_projection_passes=2",
+        "projected.release()",
     )
-    missing = [needle for needle in required_recipe if needle not in bootstrap_source]
+    missing = [marker for marker in required if marker not in bootstrap_source]
     if missing:
-        fail("kaggle/bootstrap.py inline SageAttention source-build recipe is incomplete:\n" + "\n".join(missing))
-
-    runtime = yaml.safe_load(RUNTIME.read_text(encoding="utf-8")) or {}
-    sage = runtime.get("sage_attention") or {}
-    if "patch_sha256" in sage or "wheel_dir" in sage or "directory" in sage:
-        fail("runtime_versions.yaml must contain SageAttention version/revision/settings only, not paths or patch hashes")
-
-    runtime_paths = dict(_MODEL_PATHS_DATA.get("runtime_paths", {}) or {})
-    install_value = str(runtime_paths.get("sageattention_install_dir", "") or "").strip()
-    install_path = Path(install_value)
-    if not install_value or install_path.is_absolute():
-        fail("model_paths.yaml runtime_paths.sageattention_install_dir must be a repository-relative path")
-    expected_parent = Path(str(runtime_paths.get("comfyui_directory", ""))) / "custom_nodes"
-    if install_path.parent != expected_parent or install_path.name != "SageAttention-T4":
-        fail("model_paths.yaml sageattention_install_dir must be ComfyUI/custom_nodes/SageAttention-T4")
-
-    install_dir = COMFY / "custom_nodes" / install_path.name
-    if not install_dir.is_dir() or not (install_dir / ".git").is_dir():
-        fail(f"Pinned SageAttention source checkout is missing: {install_dir}")
-    kernel = install_dir / "csrc" / "qattn" / "attn_cuda_sm75.h"
-    if not kernel.is_file():
-        fail(f"Pinned SageAttention SM75 source header is missing: {kernel}")
-    kernel_source = kernel.read_text(encoding="utf-8")
-    required_kernel = (
-        "H3-T4-SM75-KERNEL-FIX",
-        "H3-T4-SM75-PV-FRAGMENT-FIX",
-        "constexpr int WARP_K_SM75 = 64;",
-        "float o_scale_top = math::ptx_exp2(m_old[0] - m_i[0]);",
-        "float o_scale_bottom = math::ptx_exp2(m_old[1] - m_i[1]);",
-        "float l_rcp_top = (l_i[0] > 0.0f) ? math::ptx_rcp(l_i[0]) : 0.0f;",
-        "float l_rcp_bottom = (l_i[1] > 0.0f) ? math::ptx_rcp(l_i[1]) : 0.0f;",
-        "uint32_t thread_row1 = thread_row0 + 8;",
-    )
-    missing_kernel = [needle for needle in required_kernel if needle not in kernel_source]
-    if missing_kernel or "constexpr int WARP_K_SM75 = 16;" in kernel_source:
-        fail("Installed SageAttention SM75 source corrections are incomplete: " + ", ".join(missing_kernel or ["legacy WARP_K_SM75=16 remains"]))
-
-    setup_source = (install_dir / "setup.py").read_text(encoding="utf-8")
-    if setup_source.count('"-std=c++20"') != 2 or '"-std=c++17"' in setup_source:
-        fail("Installed SageAttention setup.py must use C++20 for both host and CUDA compilation")
-    package = install_dir / "sageattention"
-    if not (package / "__init__.py").is_file():
-        fail(f"Installed SageAttention package is missing: {package / '__init__.py'}")
-    if not list(package.rglob("*.so")):
-        fail(f"Installed SageAttention package contains no compiled extension: {package}")
-    stamp_path = install_dir / ".h3_t4_build_stamp.json"
-    if not stamp_path.is_file():
-        fail(f"SageAttention source-build stamp is missing: {stamp_path}")
-    try:
-        stamp = json.loads(stamp_path.read_text(encoding="utf-8"))
-    except (OSError, ValueError) as exc:
-        fail(f"SageAttention source-build stamp is invalid: {exc}")
-    expected_revision = str(sage.get("revision", "") or "").strip()
-    actual_revision = subprocess.check_output(["git", "-C", str(install_dir), "rev-parse", "HEAD"], text=True).strip()
-    if actual_revision != expected_revision or stamp.get("sage_revision") != expected_revision or stamp.get("build_mode") != "source":
-        fail(f"SageAttention source-build revision/stamp mismatch: expected={expected_revision}, actual={actual_revision}")
-    print("[PASS] SageAttention inline source-build recipe + installed compiled SM75 checkout")
+        fail("Turing-BF16 bootstrap contract is incomplete: " + ", ".join(missing))
+    if "sage_attention" in bootstrap_source.lower() or "from sageattention" in bootstrap_source.lower():
+        fail("Bootstrap must not retain SageAttention installation or import code")
+    print("[PASS] Turing-BF16 streamed attention patch; SageAttention removed")
 
 def verify_h3_optimization_source() -> None:
     """Verify the project-owned H3-Optimizations patches before checking ComfyUI overlays."""
@@ -390,29 +337,19 @@ def verify_h3_optimization_source() -> None:
 
     attention_source = targets["attention_forward.py"].read_text(encoding="utf-8")
     required_attention = (
-        "# MINIMAX_H3_T4_SAGE_ATTENTION",
-        "from sageattention import sageattn",
-        "tensor_layout='HND'",
-        "qk_quant_gran='per_warp'",
-        "smooth_k=True",
+        "# MINIMAX_H3_T4_TURING_SDPA",
+        "# MINIMAX_H3_T4_TURING_BF16_QK_SCALING",
+        "torch.ldexp(",
+        "torch.nn.functional.scaled_dot_product_attention(",
+        "SDPBackend.EFFICIENT_ATTENTION",
+        "q_projection_passes=2",
         "projected.release()",
     )
     for required in required_attention:
         if required not in attention_source:
-            fail(f"H3 SageAttention source contract is incomplete: {required}")
-
-    unresolved = (
-        "__SAGE_SMOOTH_K_TEXT__",
-        "__SAGE_QK_QUANT_GRAN_TEXT__",
-        "__SAGE_SMOOTH_K__",
-        "__SAGE_QK_QUANT_GRAN__",
-    )
-    unresolved_found = [token for token in unresolved if token in attention_source]
-    if unresolved_found:
-        fail(
-            "H3 SageAttention generated source contains unresolved patch placeholders: "
-            + ", ".join(unresolved_found)
-        )
+            fail(f"H3 Turing-BF16 attention source contract is incomplete: {required}")
+    if "sageattention" in attention_source.lower():
+        fail("H3 attention source must not import or call SageAttention")
 
     if (node_dir / "h3_optimizations" / "memory" / "embedding.py").exists():
         fail("H3-Optimizations unexpectedly ships a memory/embedding.py; re-audit the lock")
@@ -719,17 +656,19 @@ def verify_bootstrap() -> None:
             fail(f"Bootstrap contains obsolete ComfyUI 0.34 H3 compatibility logic: {forbidden}")
     if "mm.MLP.forward =" in text or "mm.DiTBlock.forward =" in text:
         fail("Bootstrap contains forbidden global MLP/DiTBlock monkey-patching")
-    if "patch_h3_sage_attention" not in text:
-        fail("Bootstrap is missing the H3 T4 SageAttention patch operation")
-    if "__SAGE_SMOOTH_K_TEXT__" not in text or "__SAGE_QK_QUANT_GRAN_TEXT__" not in text:
-        fail("Bootstrap is missing the safe SageAttention logging placeholders")
+    if "patch_h3_turing_attention" not in text:
+        fail("Bootstrap is missing the H3 T4 Turing-BF16 attention patch operation")
+    if "# MINIMAX_H3_T4_TURING_BF16_QK_SCALING" not in text:
+        fail("Bootstrap is missing reciprocal Q/K scaling for Turing-BF16 attention")
+    if "from sageattention" in text.lower() or "def install_sageattention" in text.lower():
+        fail("Bootstrap must not install or import SageAttention")
     print("[PASS] Bootstrap")
 
 def main() -> None:
     verify_bootstrap()
     verify_runtime_config()
     verify_director_runtime_source()
-    verify_sage_attention_patch_recipe()
+    verify_turing_attention_patch_recipe()
     verify_custom_nodes()
     verify_comfy_runtime()
 
