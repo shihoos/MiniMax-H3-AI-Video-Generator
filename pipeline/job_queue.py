@@ -161,6 +161,17 @@ class ProductionJobQueue:
                     (now, now),
                 )
             return int(cur.rowcount)
+    def end_jobs(self, statuses: tuple[str, ...], error: str, job_id: str | None = None) -> int:
+        """Mark unfinished jobs as failed: a Stop click, or a job left behind by a closed app."""
+        marks = ",".join("?" for _ in statuses)
+        clause, values = ("" , []) if job_id is None else (" AND job_id=?", [str(job_id)])
+        with self._session() as conn:
+            cur = conn.execute(
+                f"UPDATE jobs SET status='failed', error=?, updated_at=?, lease_expires_at=NULL WHERE status IN ({marks}){clause}",
+                (str(error), time.time(), *statuses, *values),
+            )
+            return int(cur.rowcount)
+
     def reconcile_plan_states(self, plan_store) -> int:
         """Materialize authoritative SQLite job state into plan JSON atomically.
 
