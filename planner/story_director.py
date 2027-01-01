@@ -529,7 +529,19 @@ def _fits(backend, system: str, user: str, schema: dict, completion: int) -> boo
 
 
 # One request, else the story in this many parts; each divides the 12 scenes evenly.
-_OVERVIEW_PARTS = (1, 2, 3, 4, 6)
+_OVERVIEW_PARTS = (1, 2, 3, 4, 6, 12)
+
+
+def _short_brief(backend: Any, brief: str, attribute: str) -> str:
+    """The author brief, cut at a sentence end for providers that pay for it in every request."""
+    text = str(brief or "").strip()
+    limit = int(getattr(backend, attribute, 0) or 0)
+    if not limit or len(text) <= limit:
+        return text
+    cut = text[:limit]
+    end = max(cut.rfind(mark) for mark in (". ", "! ", "? ", "\n"))
+    print(f"[DIRECTOR] the brief is long; sending its first {limit} characters with each request", flush=True)
+    return cut[:end + 1].strip() if end > limit // 2 else cut
 
 
 class StoryDirector:
@@ -735,6 +747,22 @@ class StoryDirector:
 
         return resolve
 
+    @staticmethod
+    def _payload_cast(backend: Any, characters: list, scene_payloads: list[dict]) -> list[dict]:
+        """The cast sent with a shot request; hosted providers get only those the scenes can use."""
+        if not getattr(backend, "compact_payloads", False):
+            return [item.model_dump(mode="json") for item in characters]
+        text = json.dumps(scene_payloads, ensure_ascii=False).casefold()
+
+        def present(item: Any) -> bool:
+            return item.embodiment == "voice_only" or any(
+                re.search(rf"\b{re.escape(name.casefold())}\b", text)
+                for name in (item.character_id, item.name, *item.aliases) if name.strip()
+            )
+
+        cast = [item for item in characters if present(item)] or list(characters)
+        return [item.model_dump(mode="json", exclude_defaults=True) for item in cast]
+
     def _batches(self, backend: Any) -> tuple[tuple[int, ...], ...]:
         """Four scenes per request, unless the provider needs smaller requests (Groq's per-minute quota)."""
         size = int(getattr(backend, "scenes_per_shot_batch", 0) or 0)
@@ -806,6 +834,7 @@ class StoryDirector:
     def _overview(self, backend, story: str, brief: str, progress) -> tuple[dict, "ProductionOverview"]:
         """The outline in one request, or in as many story parts as the provider's limits need."""
         paragraphs = split_story_paragraphs(story)
+        brief = _short_brief(backend, brief, "outline_brief_limit")
         options = [count for count in _OVERVIEW_PARTS if count == 1 or count <= len(paragraphs)]
         for count in options:
             chunks = self._story_chunks(paragraphs, count)
@@ -1209,8 +1238,8 @@ class StoryDirector:
 
             payload = {
                 "dialogue_limit": "about 10 spoken words per event in a 5 second shot",
-                "author_brief": str(brief or ""),
-                "characters": [item.model_dump(mode="json") for item in characters],
+                "author_brief": _short_brief(backend, brief, "shot_brief_limit"),
+                "characters": self._payload_cast(backend, characters, scene_payloads),
                 "scenes": scene_payloads,
                 "props": [{"name": prop["name"], "aliases": prop["aliases"]} for prop in props],
             }
@@ -1235,7 +1264,7 @@ class StoryDirector:
                 system = system.replace("(12 total)", f"({count} total)")
                 # A smaller batch asks for less, which matters where the provider counts the cap against a quota.
                 # A single scene cannot be split again, so it gets extra room.
-                spare = 1200 if len(scene_numbers) == 1 else 800
+                spare = 2200 if len(scene_numbers) == 1 else 800
                 budget = min(budget, budget * len(scene_numbers) // len(self.BATCHES[0]) + spare)
             def one():
                 raw = self._call_json(

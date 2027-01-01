@@ -1,9 +1,12 @@
 """Groq provider for story generation and story-to-production conversion."""
 from __future__ import annotations
 
+import hashlib
 import json
+import os
 import re
 import time
+from pathlib import Path
 from typing import Any, Callable
 
 import requests
@@ -42,6 +45,11 @@ class GroqAPIError(RuntimeError):
 _MAX_QUOTA_ATTEMPTS = 6
 _MAX_QUOTA_WAIT_SECONDS = 120.0
 _MIN_FITTED_COMPLETION = 1200
+# A director reply needs about this much (three directed shots plus a little reasoning). Below it the reply
+# is cut off, so the director is told to ask for less in one request instead.
+_MIN_JSON_COMPLETION = 2600
+# Finished replies are kept so that a failed or interrupted conversion resumes without spending quota again.
+_CACHE_ROOT = Path(__file__).resolve().parents[1] / "data" / "production" / "groq_cache"
 # Measured on a refused request: schema-heavy JSON runs at about 2.9 characters per token.
 _CHARS_PER_TOKEN = 2.9
 
@@ -62,6 +70,57 @@ def _lean_schema(node: Any) -> Any:
     if isinstance(node, list):
         return [_lean_schema(item) for item in node]
     return node
+
+
+def _signature(node: Any, defs: dict[str, Any]) -> str:
+    """One JSON Schema node as a short type signature; a fraction of the size of the schema itself."""
+    if not isinstance(node, dict):
+        return "any"
+    if "$ref" in node:
+        return _signature(defs.get(str(node["$ref"]).rsplit("/", 1)[-1], {}), defs)
+    for key in ("anyOf", "oneOf", "allOf"):
+        if node.get(key):
+            return "|".join(dict.fromkeys(_signature(item, defs) for item in node[key]))
+    if "const" in node:
+        return json.dumps(node["const"])
+    if "enum" in node:
+        return "|".join(json.dumps(value) for value in node["enum"])
+    kind = node.get("type")
+    if kind == "object" or "properties" in node:
+        required = set(node.get("required", []))
+        return "{" + ",".join(
+            f"{name}{'*' if name in required else ''}:{_signature(value, defs)}"
+            for name, value in node.get("properties", {}).items()
+        ) + "}"
+    if kind == "array":
+        low, high = node.get("minItems"), node.get("maxItems")
+        size = str(low) if low is not None and low == high else (f"<={high}" if high is not None else "")
+        return f"[{_signature(node.get('items', {}), defs)}]{size}"
+    if kind == "string":
+        return f"str<={node['maxLength']}" if node.get("maxLength") else "str"
+    return {"integer": "int", "number": "num", "boolean": "bool", "null": "null"}.get(str(kind), "any")
+
+
+def _compact_contract(schema: dict[str, Any]) -> str:
+    return (
+        "\nReturn only one JSON object of this shape. * marks a required key; leave other keys out when they "
+        "do not apply; str<=N is a string of at most N characters; [x]N is exactly N items; a|b means one of "
+        "those values. Add no other keys.\n" + _signature(schema, schema.get("$defs", {}))
+    )
+
+
+def _prune(value: Any, node: Any, defs: dict[str, Any]) -> Any:
+    """Drop keys the contract does not have; best-effort JSON mode sometimes adds one."""
+    if not isinstance(node, dict):
+        return value
+    if "$ref" in node:
+        node = defs.get(str(node["$ref"]).rsplit("/", 1)[-1], {})
+    if isinstance(value, dict) and node.get("properties"):
+        return {key: _prune(item, node["properties"][key], defs)
+                for key, item in value.items() if key in node["properties"]}
+    if isinstance(value, list) and "items" in node:
+        return [_prune(item, node["items"], defs) for item in value]
+    return value
 
 
 def _tokens_over_limit(body: str) -> int:
@@ -124,6 +183,12 @@ class GroqProvider:
     supports_sequential_continuity = True
     scenes_per_shot_batch = 2
     reply_attempts = 2
+    # The author brief is repeated in every request, so it is shortened to these lengths (characters).
+    outline_brief_limit = 2400
+    shot_brief_limit = 900
+    # Send only what a request needs: empty character fields and absent cast members are left out.
+    compact_payloads = True
+    use_cache = True
 
     def __init__(self, api_key: str | None = None) -> None:
         self.api_key = (
@@ -139,6 +204,7 @@ class GroqProvider:
         self.timeout = float(GROQ_TIMEOUT)
         self.tokens_per_minute = int(setting("groq.tokens_per_minute"))
         self.configuration_warning = ""
+        self._served_from_cache: set[str] = set()
         if not self.api_key:
             self.configuration_warning = "GROQ_API_KEY is not configured; Groq story generation and conversion are unavailable."
         elif not self.model:
@@ -150,12 +216,13 @@ class GroqProvider:
 
     def fits(self, system: str, user: str, schema: dict, completion: int) -> bool:
         """Whether the prompt and the expected reply are likely to fit one minute's token allowance."""
-        characters = len(system) + len(user) + len(json.dumps(_lean_schema(schema), separators=(",", ":")))
+        characters = len(system) + len(user) + len(_compact_contract(schema))
         return characters / _CHARS_PER_TOKEN + completion <= self.tokens_per_minute
 
     def _post(self, messages: list[dict[str, str]], *, response_format: dict[str, Any] | None = None,
               max_completion_tokens: int | None = None, temperature: float = 0.7,
-              top_p: float | None = None, seed: int | None = None) -> str:
+              top_p: float | None = None, seed: int | None = None,
+              completion_floor: int = _MIN_FITTED_COMPLETION) -> str:
         if not self.available:
             raise RuntimeError(self.configuration_warning or "Groq is not configured.")
         effective_completion_tokens = (
@@ -179,7 +246,10 @@ class GroqProvider:
             # Reasoning tokens share the completion budget; keep them small for structured conversion.
             payload["reasoning_effort"] = "low"
 
-        for attempt in range(1, _MAX_QUOTA_ATTEMPTS + 1):
+        raised_cap = False
+        attempt = 0
+        while attempt < _MAX_QUOTA_ATTEMPTS:
+            attempt += 1
             try:
                 response = requests.post(
                     f"{self.base_url}/chat/completions",
@@ -201,63 +271,71 @@ class GroqProvider:
                 print(f"[GROQ] temporary HTTP {response.status_code}; sending the request again", flush=True)
                 time.sleep(2.0 * attempt)
                 continue
-            if response.status_code not in (413, 429):
-                break
+            if response.status_code in (413, 429):
 
-            over = _tokens_over_limit(getattr(response, "text", ""))
-            if over:
-                fitted = int(payload["max_completion_tokens"]) - over - 200
-                if fitted < min(_MIN_FITTED_COMPLETION, effective_completion_tokens):
-                    raise GroqLimitError(
-                        "This story is too long for your Groq per-minute token limit. Use Local Qwen, "
-                        "shorten the story, or raise the limit in the Groq console.",
-                        "REQUEST_TOO_LARGE",
+                over = _tokens_over_limit(getattr(response, "text", ""))
+                if over:
+                    fitted = int(payload["max_completion_tokens"]) - over - 200
+                    if fitted < min(completion_floor, effective_completion_tokens):
+                        raise GroqLimitError(
+                            "This story is too long for your Groq per-minute token limit. Use Local Qwen, "
+                            "shorten the story, or raise the limit in the Groq console.",
+                            "REQUEST_TOO_LARGE",
+                        )
+                    print(f"[GROQ] request over the per-minute limit; completion cap lowered to {fitted}", flush=True)
+                    payload["max_completion_tokens"] = fitted
+                    continue
+                if response.status_code == 413:
+                    raise GroqAPIError(response.status_code, response.text)
+
+                error_text = str(getattr(response, "text", "") or "")
+                if _is_daily_quota_error(error_text):
+                    raise RuntimeError(
+                        "Groq's daily quota for this model is exhausted. Wait for the daily reset or use Local Qwen."
                     )
-                print(f"[GROQ] request over the per-minute limit; completion cap lowered to {fitted}", flush=True)
-                payload["max_completion_tokens"] = fitted
+
+                wait = _quota_wait_seconds(getattr(response, "headers", None))
+                if attempt == _MAX_QUOTA_ATTEMPTS or wait > _MAX_QUOTA_WAIT_SECONDS:
+                    raise RuntimeError(
+                        f"Groq per-minute rate limit remains active (retry in about {wait:.0f}s). "
+                        "The original request and runtime-configured completion budget were preserved; "
+                        "wait for the quota window to reset and try again."
+                    )
+                print(
+                    f"[GROQ] per-minute limit reached; waiting {wait:.2f}s for quota "
+                    "(request and completion budget unchanged)",
+                    flush=True,
+                )
+                time.sleep(wait + 1.0)
                 continue
-            if response.status_code == 413:
-                break
 
-            error_text = str(getattr(response, "text", "") or "")
-            if _is_daily_quota_error(error_text):
-                raise RuntimeError(
-                    "Groq's daily quota for this model is exhausted. Wait for the daily reset or use Local Qwen."
-                )
-
-            wait = _quota_wait_seconds(getattr(response, "headers", None))
-            if attempt == _MAX_QUOTA_ATTEMPTS or wait > _MAX_QUOTA_WAIT_SECONDS:
-                raise RuntimeError(
-                    f"Groq per-minute rate limit remains active (retry in about {wait:.0f}s). "
-                    "The original request and runtime-configured completion budget were preserved; "
-                    "wait for the quota window to reset and try again."
-                )
-            print(
-                f"[GROQ] per-minute limit reached; waiting {wait:.2f}s for quota "
-                "(request and completion budget unchanged)",
-                flush=True,
+            if response.status_code == 429:
+                raise RuntimeError("Groq rate limit reached; wait and retry.")
+            if response.status_code >= 400:
+                raise GroqAPIError(response.status_code, response.text)
+            try:
+                data = response.json()
+                choice = data["choices"][0]
+                finish_reason = str(choice.get("finish_reason", "") or "").strip().lower()
+                if finish_reason != "length":
+                    return str(choice["message"]["content"] or "")
+                used = int((data.get("usage") or {}).get("prompt_tokens") or 0)
+            except (ValueError, KeyError, IndexError, TypeError) as exc:
+                raise RuntimeError("Groq returned an unexpected completion response.") from exc
+            # Cut off. If the minute's allowance still has room for a longer reply, ask once more with it.
+            room = self.tokens_per_minute - used - 200
+            if used and not raised_cap and room >= int(payload["max_completion_tokens"]) + 300:
+                raised_cap = True
+                payload["max_completion_tokens"] = room
+                attempt = 0
+                print(f"[GROQ] reply was cut off; asking again with room for {room} tokens", flush=True)
+                continue
+            raise GroqLimitError(
+                "Groq completion was truncated (finish_reason=length); "
+                "the response was rejected instead of silently repairing it.",
+                "OUTPUT_TRUNCATED",
             )
-            time.sleep(wait + 1.0)
-
-        if response.status_code == 429:
-            raise RuntimeError("Groq rate limit reached; wait and retry.")
-        if response.status_code >= 400:
-            raise GroqAPIError(response.status_code, response.text)
-        try:
-            data = response.json()
-            choice = data["choices"][0]
-            finish_reason = str(choice.get("finish_reason", "") or "").strip().lower()
-            if finish_reason == "length":
-                raise GroqLimitError(
-                    "Groq completion was truncated (finish_reason=length); "
-                    "the response was rejected instead of silently repairing it.",
-                    "OUTPUT_TRUNCATED",
-                )
-            return str(choice["message"]["content"] or "")
-        except RuntimeError:
-            raise
-        except (ValueError, KeyError, IndexError, TypeError) as exc:
-            raise RuntimeError("Groq returned an unexpected completion response.") from exc
+        raise RuntimeError("Groq rate limit reached; wait and retry.")
 
     def check_connection(self) -> str:
         """Make one small authenticated chat request to verify key/model access."""
@@ -329,32 +407,14 @@ class GroqProvider:
         )
         if response_schema is not None:
             response_schema = _lean_schema(response_schema)
-        schema_text = ""
-        if response_schema is not None:
-            schema_text = "\nReturn only a JSON object matching this schema:\n" + json.dumps(
-                response_schema, ensure_ascii=False, separators=(",", ":")
-            )
-        # Native JSON Schema mode sends the schema through response_format;
-        # only the JSON-object fallback needs the schema repeated in the prompt.
+        # JSON-object mode with a short type signature: the full JSON Schema cost about 1,800 of the
+        # 8,000 tokens a minute on every shot request, which left too little room for the reply.
+        contract = _compact_contract(response_schema) if response_schema is not None else ""
         messages = [
-            {"role": "system", "content": str(system_prompt)},
-            {"role": "user", "content": str(user_prompt)},
-        ]
-        fallback_messages = [
-            {"role": "system", "content": str(system_prompt) + schema_text},
+            {"role": "system", "content": str(system_prompt) + contract},
             {"role": "user", "content": str(user_prompt)},
         ]
         response_format: dict[str, Any] = {"type": "json_object"}
-        if response_schema is not None:
-            schema_name = re.sub(r"[^A-Za-z0-9_-]+", "_", str(call_name or "")).strip("_")[:64]
-            response_format = {
-                "type": "json_schema",
-                "json_schema": {
-                    "name": schema_name or "production_plan",
-                    "strict": False,
-                    "schema": response_schema,
-                },
-            }
         completion_budget = int(
             max_completion if max_completion is not None else GROQ_CONVERSION_MAX_COMPLETION_TOKENS
         )
@@ -371,64 +431,61 @@ class GroqProvider:
                     f"Groq JSON completion budget {completion_budget} is below the required minimum "
                     f"{required_completion} for {call_name}."
                 )
-        try:
-            content = self._post(
-                messages,
-                response_format=response_format,
-                # StoryDirector owns a separate cap for the compact overview
-                # and each four-scene shot batch. Honor that explicit stage cap.
-                max_completion_tokens=completion_budget,
-                temperature=effective_temperature,
-                top_p=top_p,
-                seed=seed,
-            ).strip()
-        except GroqAPIError as exc:
-            # Fall back only when the API explicitly reports that this model
-            # does not support JSON Schema. Invalid schemas and unrelated 400s
-            # must remain visible instead of being hidden by JSON-object mode.
-            error_text = exc.response_text.lower()
-            mentions_schema = any(
-                marker in error_text
-                for marker in (
-                    "json_schema",
-                    "json schema",
-                    "response_format",
-                    "structured output",
-                )
-            )
-            says_unsupported = any(
-                marker in error_text
-                for marker in (
-                    "not supported",
-                    "unsupported",
-                    "does not support",
-                    "not available for this model",
-                )
-            )
-            if (
-                response_format.get("type") != "json_schema"
-                or exc.status_code != 400
-                or not (mentions_schema and says_unsupported)
-            ):
-                raise
-            response_format = {"type": "json_object"}
-            content = self._post(
-                fallback_messages,
-                response_format=response_format,
-                max_completion_tokens=completion_budget,
-                temperature=effective_temperature,
-                top_p=top_p,
-                seed=seed,
-            ).strip()
+        key = hashlib.sha256(json.dumps(
+            [self.base_url, self.model, messages, effective_temperature, top_p, seed], ensure_ascii=False,
+        ).encode("utf-8")).hexdigest()
+        cached = self._cache_read(key)
+        if cached is not None:
+            print(f"[GROQ] {call_name}: using the saved reply from an earlier run (no quota used)", flush=True)
+            return cached
+        # Size the reply to what is left of the minute before sending, instead of spending a refused request.
+        left = int(self.tokens_per_minute - sum(len(m["content"]) for m in messages) / _CHARS_PER_TOKEN - 200)
+        if _MIN_JSON_COMPLETION <= left < completion_budget:
+            completion_budget = left
+        content = self._post(
+            messages,
+            response_format=response_format,
+            # StoryDirector owns a separate cap for the compact overview
+            # and each shot batch. Honor that explicit stage cap.
+            max_completion_tokens=completion_budget,
+            temperature=effective_temperature,
+            top_p=top_p,
+            seed=seed,
+            completion_floor=_MIN_JSON_COMPLETION,
+        ).strip()
         content = re.sub(r"^```(?:json)?\s*", "", content, flags=re.IGNORECASE)
         content = re.sub(r"\s*```$", "", content).strip()
         try:
             parsed = json.loads(content)
         except json.JSONDecodeError as exc:
-            raise RuntimeError(f"Groq {call_name} returned invalid JSON: {exc}") from exc
+            raise ValueError(f"Groq {call_name} returned invalid JSON: {exc}") from exc
         if not isinstance(parsed, dict):
-            raise RuntimeError(f"Groq {call_name} must return a JSON object.")
+            raise ValueError(f"Groq {call_name} must return a JSON object.")
+        if response_schema is not None:
+            parsed = _prune(parsed, response_schema, response_schema.get("$defs", {}))
+        self._cache_write(key, parsed)
         return parsed
+
+    def _cache_read(self, key: str) -> dict[str, Any] | None:
+        # Served once per conversion: if the director rejects a reply and asks again, Groq is really asked.
+        if not self.use_cache or os.getenv("H3_GROQ_CACHE", "1") == "0" or key in self._served_from_cache:
+            return None
+        self._served_from_cache.add(key)
+        try:
+            value = json.loads((_CACHE_ROOT / f"{key}.json").read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            return None
+        return value if isinstance(value, dict) else None
+
+    def _cache_write(self, key: str, value: dict[str, Any]) -> None:
+        self._served_from_cache.add(key)
+        if not self.use_cache or os.getenv("H3_GROQ_CACHE", "1") == "0":
+            return
+        try:
+            _CACHE_ROOT.mkdir(parents=True, exist_ok=True)
+            (_CACHE_ROOT / f"{key}.json").write_text(json.dumps(value, ensure_ascii=False), encoding="utf-8")
+        except OSError:
+            pass  # Saving a reply is a convenience; it must never fail a conversion.
 
     def convert_story(
         self,
