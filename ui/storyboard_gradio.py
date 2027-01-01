@@ -59,6 +59,7 @@ from ui.studio_panels import (
     looks_like_instructions,
     STUDIO_CSS,
     gpu_snapshot,
+    render_activity,
     production_snapshot,
     render_director_console,
     render_dock,
@@ -85,6 +86,7 @@ from planner.config import (
     STORYBOARD_HOST,
     STORYBOARD_PORT,
     storyboard_share_enabled,
+    COMFYUI_DIRECTORY,
 )
 
 
@@ -153,11 +155,16 @@ class ProductionController:
             threading.Lock()
         )
         self._render_lock = threading.Lock()
+        self._stop_requests: set[str] = set()
+        self._active_job_id = ""
+        self.render_activity = ""
         self._job_queue = ProductionJobQueue(
             ROOT / "data" / "production" / "jobs.sqlite3"
         )
         self._plan_store = ProductionPlanStore()
         self._job_queue.recover_stale(max_age_seconds=21600.0)
+        # One app runs the renders, so a job still "running" at start-up was cut off with the last app.
+        self._job_queue.end_jobs(("running",), "Interrupted when the app closed. Press Start to continue.")
         self._job_queue.reconcile_plan_states(self._plan_store)
         self._queue_stop = threading.Event()
         self._queue_thread = threading.Thread(
@@ -1827,6 +1834,8 @@ class ProductionController:
 
     def approve_and_generate(self, plan_path_value: str, quality: str = "quality"):
         """Approve a saved plan and enqueue one persistent render job."""
+        if not str(plan_path_value or "").strip():
+            return "### NOTHING TO RENDER\nCreate or preview a storyboard first.", None, ""
         if not self._lock.acquire(blocking=False):
             return "### BUSY\nAnother production operation is running.", None, plan_path_value
 
@@ -1937,9 +1946,27 @@ class ProductionController:
             except Exception:
                 final_video = plan.get("final_video")
             return f"### COMPLETE\nJob `{job_id}` completed.", final_video, str(plan_path)
+        if status == "failed" and str(row.get("error", "")).startswith(("Stopped by you", "Interrupted")):
+            return f"### STOPPED\n{row['error']}", None, str(plan_path)
         if status == "failed":
             return f"### FAILED\n{row.get('error', 'Unknown render failure.')}", None, str(plan_path)
         return f"### {status.upper()}\nJob `{job_id}` is {status}.", plan.get("final_video"), str(plan_path)
+
+    def stop_render(self, plan_path_value: str):
+        try:
+            plan, plan_path = self._load_plan(plan_path_value)
+            job_id = str(plan.get("job_id", "") or "").strip()
+            if not job_id:
+                return "There is no render to stop.", str(plan_path)
+            self._stop_requests.add(job_id)
+            self._job_queue.end_jobs(("queued",), "Stopped by you. Press Start to continue.", job_id)
+            self._job_queue.reconcile_plan_states(self._plan_store)
+            return "### STOPPING\nShutting the render down. Finished shots are kept.", str(plan_path)
+        except Exception as exc:
+            return "### ERROR\n" + str(exc), plan_path_value
+
+    def _stop_requested(self) -> bool:
+        return self._active_job_id in self._stop_requests
 
     def _queue_worker_loop(self):
         while not self._queue_stop.wait(0.5):
@@ -1948,6 +1975,7 @@ class ProductionController:
                 continue
 
             job_id = str(job["job_id"])
+            self._active_job_id = job_id
             worker_token = str(job.get("worker_token", "") or "")
             heartbeat_stop = threading.Event()
             heartbeat_thread = None
@@ -2025,6 +2053,7 @@ class ProductionController:
                 except Exception:
                     pass
             finally:
+                self.render_activity = ""
                 heartbeat_stop.set()
                 if heartbeat_thread is not None:
                     heartbeat_thread.join(timeout=1.0)
@@ -2075,6 +2104,17 @@ class ProductionController:
             from planner.qwen_director_runtime import shutdown_qwen_before_render
             shutdown_qwen_before_render()
 
+            stage = dict(setting("runtime.model_stage"))
+            if stage["enabled"]:
+                from planner.model_staging import stage_model_links
+                self.render_activity = "Preparing model files on local disk"
+                stage_model_links(
+                    ROOT / COMFYUI_DIRECTORY / "models", Path(stage["root"]), int(stage["threads"]),
+                    float(stage["keep_free_gib"]), progress=lambda text: setattr(self, "render_activity", text),
+                    should_stop=self._stop_requested,
+                )
+            self.render_activity = "Starting the two ComfyUI workers"
+
             runtime_workers = H3Runtime.launch_workers(ROOT, gpu_ids)
             clients = {}
             for gpu_id, worker in runtime_workers.items():
@@ -2087,8 +2127,10 @@ class ProductionController:
                     raise RuntimeError(f"ComfyUI worker unavailable: {worker['url']}")
                 from kaggle.verify_live_runtime import check_worker
                 check_worker(worker["port"])
+                client.should_stop = self._stop_requested
                 clients[gpu_id] = client
 
+            self.render_activity = "Rendering"
             result = ProductionRunner(project_root=ROOT, comfy_clients=clients).run(plan)
             final_video = Path(result["final_video"]).resolve()
             if not final_video.is_file():
@@ -2198,7 +2240,7 @@ def build_app(
         elif is_json:
             help_text = (
                 "**JSON IMPORT**\n\n"
-                "Paste the canonical production JSON below. The same production finalizer, "
+                "Upload a `.json` file or paste the production JSON below. The same production finalizer, "
                 "validation and H3 rendering pipeline will be used."
             )
         else:
@@ -2217,11 +2259,32 @@ def build_app(
             gr.update(visible=is_groq),  # test connection button
             gr.update(visible=is_groq),  # generate story button
             gr.update(visible=is_groq, value="Credentials have not been tested. Use Test connection before generating a story."),  # connection result
-            gr.update(visible=is_json),  # imported JSON
+            gr.update(visible=is_json),  # imported JSON (upload and paste box)
             gr.update(value=help_text, visible=True),
             gr.update(visible=is_groq),  # Groq credentials heading
             gr.update(visible=is_groq),  # Groq credentials note
             gr.update(value=f"{words} words", visible=not is_json),  # story word count
+        )
+
+    def _load_json_file(path):
+        """Put an uploaded JSON file into the paste box and say at once whether it can be used."""
+        if not path:
+            return gr.update(), ""
+        try:
+            source = Path(path)
+            if source.stat().st_size > 5 * 1024 * 1024:
+                return gr.update(), "**Not loaded:** the file is larger than 5 MB."
+            text = source.read_text(encoding="utf-8-sig")
+        except (OSError, UnicodeDecodeError) as exc:
+            return gr.update(), f"**Not loaded:** {type(exc).__name__}: this must be a UTF-8 text file."
+        try:
+            from planner.production_schema import parse_production_json
+            plan = parse_production_json(text)
+        except Exception as exc:
+            return text, f"**Loaded, but it needs fixing:** {str(exc)[:600]}"
+        return text, (
+            f"**Loaded {source.name}:** {len(plan.scenes)} scenes, {len(plan.shots)} shots. "
+            "Press **Generate Storyboard** to use it."
         )
 
     def _elapsed_label(started_at: float) -> str:
@@ -2458,6 +2521,20 @@ def build_app(
             )
         )
 
+    # The browser's own paste takes over a minute for a few hundred KB and freezes the tab.
+    # Putting large text into the box directly takes well under a second.
+    paste_script = """<script>
+document.addEventListener("paste", (event) => {
+  const box = event.target;
+  if (!(box instanceof HTMLTextAreaElement) || !event.clipboardData) return;
+  const text = event.clipboardData.getData("text/plain");
+  if (text.length < 20000) return;
+  event.preventDefault();
+  box.setRangeText(text, box.selectionStart, box.selectionEnd, "end");
+  box.dispatchEvent(new Event("input", { bubbles: true }));
+}, true);
+</script>"""
+
     css = """
     :root {
       --h3-bg: #07080b;
@@ -2525,7 +2602,8 @@ def build_app(
     .h3-input-grid { align-items: stretch !important; gap: 16px !important; }
     .h3-story-card, .h3-source-card { height: 100%; }
     .h3-story-editor textarea { min-height: 440px !important; line-height: 1.72 !important; font-size: 14px !important; }
-    .h3-json-editor textarea, .h3-json-editor pre { min-height: 350px !important; }
+    .h3-json-editor textarea { height: 420px !important; max-height: 420px !important; overflow-y: auto !important;
+        font-family: ui-monospace, monospace !important; font-size: 12px !important; line-height: 1.5 !important; }
     .h3-mode-picker { padding: 16px 18px 13px !important; border: 1px solid var(--h3-border) !important; border-radius: 16px !important; background: rgba(13,16,23,.86) !important; }
     .h3-mode-picker fieldset { border: 0 !important; }
     .h3-mode-picker .wrap { display: grid !important; grid-template-columns: repeat(3, minmax(0,1fr)) !important; gap: 10px !important; }
@@ -2554,6 +2632,15 @@ def build_app(
     .h3-shell button.secondary, .h3-secondary button, button.h3-secondary {
       color: #e0e5ed !important; border: 1px solid rgba(255,255,255,.13) !important; background: rgba(255,255,255,.055) !important;
     }
+    /* Radio choices read as clear selectable cards. */
+    .h3-shell label:has(> input[type="radio"]) { border: 1px solid #3a4658 !important; border-radius: 10px !important;
+        padding: 10px 16px !important; cursor: pointer; background: #121926 !important; }
+    .h3-shell label:has(> input[type="radio"]):hover { border-color: #7c8cff !important; }
+    .h3-shell label:has(> input[type="radio"]:checked) { border-color: #8b9bff !important; background: #27315a !important;
+        box-shadow: 0 0 0 2px rgba(139, 155, 255, .35); }
+    .h3-shell input[type="radio"] { appearance: none !important; width: 18px !important; height: 18px !important;
+        border: 2px solid #8794ad !important; border-radius: 50% !important; background: transparent !important; }
+    .h3-shell input[type="radio"]:checked { border: 6px solid #8b9bff !important; background: #fff !important; }
     .h3-actions { gap: 10px !important; align-items: center !important; }
     .h3-actions button { min-height: 46px !important; }
     .h3-main-actions { padding: 14px; border: 1px solid rgba(230,188,115,.20); border-radius: 16px; background: rgba(13,16,22,.88); }
@@ -2681,7 +2768,7 @@ def build_app(
             "theme": theme,
             "css": css,
             "js": SPATIAL_JS,
-            "head": '<meta name="color-scheme" content="dark">',
+            "head": '<meta name="color-scheme" content="dark">' + paste_script,
         }
 
         with gr.Column(elem_classes=["h3-shell"]):
@@ -2754,13 +2841,18 @@ def build_app(
                                 "Your narrative remains the source of truth. The selected director converts it into a canonical production plan without rewriting the story.",
                                 elem_classes=["h3-muted-note"],
                             )
-                            production_json = gr.Code(
-                                label="Canonical production JSON",
-                                language="json",
-                                lines=18,
-                                visible=initial_is_json,
-                                elem_classes=["h3-field", "h3-json-editor"],
-                            )
+                            with gr.Column(visible=initial_is_json) as json_import:
+                                json_file = gr.File(
+                                    label="Import a .json file from your device", file_types=[".json"],
+                                    file_count="single", type="filepath", height=130,
+                                )
+                                json_file_status = gr.Markdown(elem_classes=["h3-muted-note"])
+                                # A fixed-height text box: long files scroll inside it instead of stretching the page.
+                                production_json = gr.Textbox(
+                                    label="Or paste the production JSON here", lines=18, max_lines=18,
+                                    autoscroll=False, placeholder='{ "title": "...", "characters": [...], "scenes": [...], "shots": [...] }',
+                                    elem_classes=["h3-field", "h3-json-editor"],
+                                )
                         with gr.Column(scale=5, elem_classes=["h3-card", "h3-source-card"]):
                             gr.Markdown("DIRECTOR CONSOLE", elem_classes=["h3-card-heading"])
                             mode_help = gr.Markdown(initial_mode_help, elem_classes=["h3-mode-help"])
@@ -2822,6 +2914,10 @@ def build_app(
                         show_progress="hidden", api_visibility="private", queue=False,
                     )
 
+                    json_file.upload(
+                        fn=_load_json_file, inputs=[json_file], outputs=[production_json, json_file_status],
+                        show_progress="minimal", api_visibility="private",
+                    )
                     story.input(
                         fn=lambda value: f"{len(str(value or '').split())} words",
                         inputs=[story], outputs=[story_word_count], show_progress="hidden",
@@ -2838,7 +2934,7 @@ def build_app(
                         outputs=[
                             story, groq_story, instruction, groq_api_key, groq_key_toggle,
                             test_groq, generate_groq, groq_connection_status,
-                            production_json, mode_help,
+                            json_import, mode_help,
                             groq_credentials_heading, groq_credentials_note, story_word_count,
                         ],
                     )
@@ -3051,7 +3147,8 @@ def build_app(
                     gr.Markdown("FINAL APPROVAL", elem_classes=["h3-section-kicker"])
                     render_quality = gr.Radio(label="Render quality", choices=ProductionController.QUALITY_CHOICES, value="quality")
                     with gr.Row(elem_classes=["h3-final-action", "h3-actions"]):
-                        approve = gr.Button("Approve & Generate Video · Final H3 Render", variant="primary", scale=3, elem_classes=["h3-primary"])
+                        approve = gr.Button("▶ Approve & Generate Video · Start rendering", variant="primary", scale=3, elem_classes=["h3-primary"])
+                        stop_render = gr.Button("■ Stop rendering", variant="stop", scale=1, interactive=False)
                         refresh_job = gr.Button("Refresh job status", variant="secondary", scale=1, elem_classes=["h3-secondary"])
                     result_status = gr.Markdown(elem_classes=["h3-status"])
                     with gr.Accordion("Upscale to 1080p (optional, after rendering)", open=False, elem_classes=["h3-accordion"]):
@@ -3125,6 +3222,8 @@ def build_app(
                     stage_text = stage + (f" · {current_scene}" if current_scene else "")
                     tone = "is-error" if job_state == "failed" else ("is-done" if job_state == "completed" else "")
                     state_label = job_state.upper() if job_state else "NOT STARTED"
+                    if job_state == "failed" and str(plan.get("job_error", "")).startswith(("Stopped by you", "Interrupted")):
+                        state_label, tone = "STOPPED", ""
                     progress_markup = (
                         '<div class="h3-render-monitor ' + tone + '">'
                         '<div class="h3-render-monitor-head">'
@@ -3146,15 +3245,27 @@ def build_app(
                         False,
                     )
 
+            def _render_buttons(active: bool):
+                return (
+                    gr.update(value="⏳ Rendering…" if active else "▶ Approve & Generate Video · Start rendering", interactive=not active),
+                    gr.update(interactive=active),
+                )
+
             def _refresh_job_ui(plan_path_value: str):
                 message, video, stored_path = controller.refresh_job_status(plan_path_value)
                 monitor_html, active = _job_monitor_markup(stored_path, message)
-                return message, video, stored_path, monitor_html, gr.update(active=active)
+                if active:
+                    monitor_html += render_activity(ROOT / "data" / "workers", gpu_snapshot(), controller.render_activity)
+                return (message, video, stored_path, monitor_html, gr.update(active=active), *_render_buttons(active))
+
+            def _stop_job_ui(plan_path_value: str):
+                message, stored_path = controller.stop_render(plan_path_value)
+                return message, stored_path, gr.update(active=True), gr.update(interactive=False)
 
             def _approve_job_ui(plan_path_value: str, quality: str):
                 message, video, stored_path = controller.approve_and_generate(plan_path_value, quality)
                 monitor_html, active = _job_monitor_markup(stored_path, message)
-                return message, video, stored_path, monitor_html, gr.update(active=active)
+                return (message, video, stored_path, monitor_html, gr.update(active=active), *_render_buttons(active))
 
             generation_ui_outputs = generation_outputs + [
                 conversion_progress_panel, generate, regenerate, generate_groq,
@@ -3179,19 +3290,29 @@ def build_app(
             latest.click(fn=preview_latest_ui, inputs=[mode], outputs=[saved_draft, status, characters, scenes, shots, result_status, final_video, session_plan_path])
             refresh.click(fn=refresh_saved_drafts_ui, inputs=[saved_draft], outputs=[saved_draft])
 
+            render_buttons = [approve, stop_render]
+            # Grey the button the moment it is clicked; the reply then sets the true state.
             approve.click(
+                fn=lambda: gr.update(value="⏳ Starting…", interactive=False), inputs=None, outputs=[approve],
+                show_progress="hidden", api_visibility="private", queue=False,
+            ).then(
                 fn=_approve_job_ui, inputs=[session_plan_path, render_quality],
-                outputs=[result_status, final_video, session_plan_path, job_monitor, job_status_timer],
+                outputs=[result_status, final_video, session_plan_path, job_monitor, job_status_timer] + render_buttons,
                 show_progress="minimal", api_visibility="private",
+            )
+            stop_render.click(
+                fn=_stop_job_ui, inputs=[session_plan_path],
+                outputs=[result_status, session_plan_path, job_status_timer, stop_render],
+                show_progress="hidden", api_visibility="private", queue=False,
             )
             refresh_job.click(
                 fn=_refresh_job_ui, inputs=[session_plan_path],
-                outputs=[result_status, final_video, session_plan_path, job_monitor, job_status_timer],
+                outputs=[result_status, final_video, session_plan_path, job_monitor, job_status_timer] + render_buttons,
                 show_progress="hidden", api_visibility="private",
             )
             job_status_timer.tick(
                 fn=_refresh_job_ui, inputs=[session_plan_path],
-                outputs=[result_status, final_video, session_plan_path, job_monitor, job_status_timer],
+                outputs=[result_status, final_video, session_plan_path, job_monitor, job_status_timer] + render_buttons,
                 show_progress="hidden", api_visibility="private",
             )
             def _studio_panels_ui(plan_path_value: str):

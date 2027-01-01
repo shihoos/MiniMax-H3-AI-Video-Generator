@@ -14,6 +14,7 @@ import statistics
 import subprocess
 import threading
 import time
+from pathlib import Path
 from typing import Any, Callable, Iterable
 
 STAGES = ("Story", "Storyboard", "Timeline", "Render")
@@ -35,12 +36,13 @@ def gpu_snapshot(max_age: float = 3.0) -> list[dict[str, Any]]:
         rows: list[dict[str, Any]] = []
         try:
             out = subprocess.run(
-                ["nvidia-smi", "--query-gpu=index,memory.used,memory.total", "--format=csv,noheader,nounits"],
+                ["nvidia-smi", "--query-gpu=index,memory.used,memory.total,utilization.gpu", "--format=csv,noheader,nounits"],
                 capture_output=True, text=True, timeout=2, check=True,
             ).stdout
             for line in out.strip().splitlines():
-                index, used, total = [part.strip() for part in line.split(",")]
-                rows.append({"index": int(index), "used_mib": float(used), "total_mib": float(total)})
+                index, used, total, *busy = [part.strip() for part in line.split(",")]
+                rows.append({"index": int(index), "used_mib": float(used), "total_mib": float(total),
+                             "busy": float(busy[0]) if busy and busy[0].replace(".", "").isdigit() else None})
         except Exception:
             rows = []
         _gpu_cache = (now, rows)
@@ -496,3 +498,37 @@ def looks_like_instructions(text: str) -> bool:
     """True for a prompt that asks for a story, as opposed to the story itself."""
     text = str(text or "")
     return bool(_WRITING_ORDER.search(text[:600])) or len(_BRIEF_HEADINGS.findall(text)) >= 2
+
+
+def _last_worker_line(path: Path) -> tuple[str, float]:
+    """Newest meaningful line of a ComfyUI worker log and the seconds since the log changed."""
+    try:
+        with path.open("rb") as handle:
+            handle.seek(max(0, path.stat().st_size - 6000))
+            tail = handle.read().decode("utf-8", "replace")
+        quiet = max(0.0, time.time() - path.stat().st_mtime)
+    except OSError:
+        return "", 0.0
+    # Sampler progress bars redraw with carriage returns.
+    for line in reversed(tail.replace("\r", "\n").splitlines()):
+        if line.strip() and "DEPRECATION" not in line:
+            return line.strip()[:160], quiet
+    return "", quiet
+
+
+def render_activity(log_dir: Path, gpus: list[dict[str, Any]], stage: str) -> str:
+    """What each GPU is doing right now, so a long step never looks like a hang."""
+    rows = []
+    for gpu in gpus:
+        line, quiet = _last_worker_line(Path(log_dir) / f"gpu_{gpu['index']}.log")
+        busy = "" if gpu.get("busy") is None else f"{gpu['busy']:.0f}% busy · "
+        note = f" · no new log for {quiet / 60:.0f} min" if quiet > 300 else ""
+        rows.append(
+            f"<div><strong>GPU {gpu['index']}</strong> · {busy}{gpu['used_mib'] / 1024:.1f} of "
+            f"{gpu['total_mib'] / 1024:.1f} GB{note}<br><small>{html.escape(line or 'idle')}</small></div>"
+        )
+    return (
+        '<div class="h3-render-monitor"><div class="h3-render-monitor-title">LIVE ACTIVITY</div>'
+        f'<div class="h3-render-monitor-foot">{html.escape(stage or "Waiting for the render to start")}</div>'
+        f'{"".join(rows)}</div>'
+    )
