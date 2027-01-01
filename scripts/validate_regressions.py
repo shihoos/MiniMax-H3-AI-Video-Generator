@@ -401,6 +401,7 @@ def test_workflow_builder_applies_runtime_config() -> None:
         H3_STEPS,
         H3_TURBO_SCHEDULER,
         TURBO_STEPS,
+        setting,
     )
 
     class FakeClient:
@@ -409,7 +410,17 @@ def test_workflow_builder_applies_runtime_config() -> None:
             return workflow
 
     builder = H3WorkflowBuilder(ROOT, FakeClient())
+    configured_chunk_rows = int(setting("h3_optimization.chunk_rows"))
+    check(configured_chunk_rows > 0, "runtime_versions.yaml h3_optimization.chunk_rows must be positive")
     standard = builder.build(mode="ref2va", prompt="test prompt", seed=1)
+    standard_optimizer = next(
+        node for node in standard["nodes"] if node.get("type") == "H3MemoryOptimization"
+    )
+    check(
+        int(standard_optimizer["widgets_values"][2]) == configured_chunk_rows
+        and standard_optimizer.get("widgets_values_named", {}).get("chunk_rows") == configured_chunk_rows,
+        "Ref2VA workflow must receive chunk_rows from runtime_versions.yaml, not its JSON template default",
+    )
     scheduler = next(node for node in standard["nodes"] if node.get("type") == "BasicScheduler")
     check(
         scheduler["widgets_values"][:2] == [H3_REF2VA_SCHEDULER, H3_STEPS],
@@ -418,12 +429,48 @@ def test_workflow_builder_applies_runtime_config() -> None:
     ref_node = next(n for n in standard["nodes"] if n.get("type") == "MiniMaxH3ReferenceToVideo")
     check(ref_node["widgets_values"][4] == "match", "ref_image_size policy not applied from config")
     turbo = builder.build(mode="turbo_ref2va", prompt="test prompt", seed=1)
+    turbo_optimizer = next(
+        node for node in turbo["nodes"] if node.get("type") == "H3MemoryOptimization"
+    )
+    check(
+        int(turbo_optimizer["widgets_values"][2]) == configured_chunk_rows
+        and turbo_optimizer.get("widgets_values_named", {}).get("chunk_rows") == configured_chunk_rows,
+        "Turbo workflow must receive chunk_rows from runtime_versions.yaml, not its JSON template default",
+    )
     turbo_scheduler = next(node for node in turbo["nodes"] if node.get("type") == "BasicScheduler")
     check(
         turbo_scheduler["widgets_values"][:2] == [H3_TURBO_SCHEDULER, TURBO_STEPS],
         f"Turbo scheduler/steps not applied from config: {turbo_scheduler['widgets_values'][:2]}",
     )
-    print("PASS: workflow builder applies runtime generation configuration")
+    upscale = builder.build(mode="upscale", prompt="test prompt", seed=1)
+    upscale_optimizer = next(
+        node for node in upscale["nodes"] if node.get("type") == "H3MemoryOptimization"
+    )
+    check(
+        int(upscale_optimizer["widgets_values"][2]) == configured_chunk_rows
+        and upscale_optimizer.get("widgets_values_named", {}).get("chunk_rows") == configured_chunk_rows,
+        "Upscale workflow must receive chunk_rows from runtime_versions.yaml, not its JSON template default",
+    )
+
+    # Production's combined generation+upscale route uses this separate builder.
+    from execution.h3_upscaled_workflow_builder import H3UpscaledWorkflowBuilder
+
+    upscaled_builder = H3UpscaledWorkflowBuilder(ROOT, FakeClient())
+    for mode in ("ref2va", "turbo_ref2va"):
+        combined = upscaled_builder.build_upscaled(
+            generation_mode=mode,
+            prompt="test prompt",
+            seed=1,
+        )
+        combined_optimizer = next(
+            node for node in combined["nodes"] if node.get("type") == "H3MemoryOptimization"
+        )
+        check(
+            int(combined_optimizer["widgets_values"][2]) == configured_chunk_rows
+            and combined_optimizer.get("widgets_values_named", {}).get("chunk_rows") == configured_chunk_rows,
+            f"Combined {mode} upscale workflow must receive chunk_rows from runtime_versions.yaml",
+        )
+    print("PASS: all production workflow builders apply runtime generation and H3 optimization configuration")
 
 
 def test_context_ir_version_single_source() -> None:

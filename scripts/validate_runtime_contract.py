@@ -234,9 +234,6 @@ def _lock_check_no_repinned_shas(root: Path, runtime: dict) -> list[str]:
     comfy = dict(runtime.get("comfyui", {}) or {})
     if str(comfy.get("revision", "") or "").strip():
         locked[str(comfy["revision"]).strip()] = "runtime_versions.yaml comfyui.revision"
-    sage = dict(runtime.get("sage_attention", {}) or {})
-    if str(sage.get("revision", "") or "").strip():
-        locked[str(sage["revision"]).strip()] = "runtime_versions.yaml sage_attention.revision"
     for group in (custom_manifest.get("custom_nodes", {}) or {}).values():
         for node in group or []:
             if not isinstance(node, dict):
@@ -372,7 +369,7 @@ def _validate_control_plane_requirements() -> None:
     # The warm probe must enforce the same package pins as the cold install.
     bootstrap_source = (ROOT / "kaggle/bootstrap.py").read_text(encoding="utf-8")
     probe_start = bootstrap_source.index("def _probe_director_venv(")
-    probe_end = bootstrap_source.index("def _register_sage_checkout(", probe_start)
+    probe_end = bootstrap_source.index("def _site_packages(", probe_start)
     warm_probe = bootstrap_source[probe_start:probe_end]
     required = (
         '_exact_requirement_pin("transformers")',
@@ -438,8 +435,8 @@ def _validate_bootstrap_order() -> None:
             "The validator recognizes both direct calls and _run_timed(...) wrappers."
         ) from exc
 
-    # Torch is installed first (the Director venv and SageAttention both depend on it) and is re-verified after the
-    # pip requirement installs, which can drift it; the re-verification is a no-op when the lock still holds.
+    # Torch is installed before ComfyUI and is re-verified after the pip
+    # requirement installs, which can otherwise drift the pinned runtime.
     if len(torch_indices) < 2 or not torch_indices[0] < comfy_index < nodes_index < base_index < torch_indices[-1]:
         raise RuntimeError(
             "Bootstrap must install locked PyTorch first and re-verify it after the control-plane dependency install."
@@ -511,6 +508,8 @@ def _validate_runtime_configuration_contract(runtime: dict, model_paths: dict) -
     python = dict(runtime.get("python", {}) or {})
     cuda_runtime = dict(runtime.get("cuda_runtime", {}) or {})
     h3_optimization = dict(runtime.get("h3_optimization", {}) or {})
+    if "sage_attention" in runtime:
+        raise RuntimeError("runtime_versions.yaml must not retain the retired SageAttention section.")
     retired_config = {
         "comfyui.h3_t4_value_clone_workaround": "h3_t4_value_clone_workaround" in comfy,
         "cuda_runtime.runtime_package": "runtime_package" in cuda_runtime,
@@ -537,6 +536,12 @@ def _validate_runtime_configuration_contract(runtime: dict, model_paths: dict) -
         raise RuntimeError("Director TP=2, GPU memory=0.82 (CUDA start-up overhead), max_num_seqs=1 must be preserved.")
     if director.get("context") != 10240:
         raise RuntimeError("Local Qwen context ceiling must be preserved.")
+    try:
+        chunk_rows = int(h3_optimization.get("chunk_rows", 0))
+    except (TypeError, ValueError):
+        chunk_rows = 0
+    if chunk_rows <= 0:
+        raise RuntimeError("h3_optimization.chunk_rows must be a positive runtime setting.")
     conversion = dict(director.get("conversion", {}) or {})
     overview_cap = int(conversion.get("overview_max_completion", 0) or 0)
     shot_batch_cap = int(conversion.get("shot_batch_max_completion", 0) or 0)
@@ -548,14 +553,11 @@ def _validate_runtime_configuration_contract(runtime: dict, model_paths: dict) -
         raise RuntimeError("Groq fallback conversion cap must be at least the configured shot-batch cap.")
     # Filesystem paths are centralized in model_paths.yaml.
     # The version/runtime manifest must not grow a second path inventory.
-    sage = dict(runtime.get("sage_attention", {}) or {})
     path_fields = {
         "director.vllm_env_dir": "vllm_env_dir" in director,
         "director.vllm_cache_root": "vllm_cache_root" in director,
         "director.vllm_log_path": "vllm_log_path" in director,
         "director.vllm_lease_path": "vllm_lease_path" in director,
-        "sage_attention.wheel_dir": "wheel_dir" in sage,
-        "sage_attention.directory": "directory" in sage,
     }
     duplicated = [name for name, present in path_fields.items() if present]
     if duplicated:
@@ -569,10 +571,8 @@ def _validate_runtime_configuration_contract(runtime: dict, model_paths: dict) -
     if not kaggle_input or not Path(kaggle_input).is_absolute():
         raise RuntimeError("model_paths.yaml dataset_roots.kaggle_input must be an absolute path.")
     runtime_paths = dict(model_paths.get("runtime_paths", {}) or {})
-    sage_install = str(runtime_paths.get("sageattention_install_dir", "") or "").strip()
-    sage_install_path = Path(sage_install)
-    if not sage_install or sage_install_path.is_absolute() or sage_install_path.as_posix() != "ComfyUI/custom_nodes/SageAttention-T4":
-        raise RuntimeError("model_paths.yaml runtime_paths.sageattention_install_dir must be ComfyUI/custom_nodes/SageAttention-T4.")
+    if "sageattention_install_dir" in runtime_paths:
+        raise RuntimeError("model_paths.yaml must not retain the retired SageAttention installation path.")
     comfyui_directory = str(runtime_paths.get("comfyui_directory", "") or "").strip()
     if not comfyui_directory or Path(comfyui_directory).is_absolute() or Path(comfyui_directory).as_posix() != "ComfyUI":
         raise RuntimeError("model_paths.yaml runtime_paths.comfyui_directory must be the repository-relative ComfyUI directory.")
@@ -708,12 +708,11 @@ def _validate_bootstrap_upgrade_source() -> None:
         "--system-site-packages",
         "include-system-site-packages = true",
         "Path(torch.__file__).resolve().is_relative_to(Path(",
-        "_sage_attention_probe(runtime, install_dir)",
-        "_apply_sage_sm75_source_corrections",
-        "_patch_sage_cxx_standard",
-        "_sage_build_artifacts_match(runtime, install_dir)",
-        "def install_locked_cuda_toolkit(runtime: dict)",
-        "install_locked_cuda_toolkit, runtime",
+        "def patch_h3_turing_attention(runtime: dict)",
+        "# MINIMAX_H3_T4_TURING_BF16_QK_SCALING",
+        "torch.ldexp(",
+        "SDPBackend.EFFICIENT_ATTENTION",
+        "q_projection_passes=2",
         "pip",
         "vllm=={vllm_version}",
         "from vllm.config.load import LoadConfig",
@@ -723,62 +722,13 @@ def _validate_bootstrap_upgrade_source() -> None:
         "supported_inference_dtypes = [torch.bfloat16, torch.float16, torch.float32]",
         "# H3-T4-VAE-DTYPE: decoder input matches decoder parameters",
         '"self._embed_and_pack(" not in inspect.getsource(MiniMaxH3Model._forward)',
-        "from sageattention import _qattn_sm75 as _sage_sm75",
-        "from sageattention import core as _sage_core",
-        'getattr(_sage_core, "SM75_ENABLED", False)',
-        'getattr(_sage_core, "FUSED_ENABLED", False)',
-        "qk_int8_sv_f16_accum_f32_attn_sm75",
-        "per_warp_int8_cuda",
     ):
         if marker not in source:
             raise RuntimeError(f"Bootstrap is missing required runtime upgrade contract: {marker}")
-
-    for marker in (
-        "_apply_sage_sm75_source_corrections",
-        "_patch_sage_cxx_standard",
-        "H3-T4-SM75-KERNEL-FIX",
-        "H3-T4-SM75-PV-FRAGMENT-FIX",
-        "CUDA_VISIBLE_DEVICES",
-        "MAX_JOBS",
-        "TORCH_CUDA_ARCH_LIST",
-        "_sage_build_stamp_path",
-        "_sage_install_is_reusable",
-    ):
-        if marker not in source:
-            raise RuntimeError(f"Inline SageAttention source-build contract is missing: {marker}")
-    if "_locate_sage_wheel" in source or "sageattention_sm75_wheel" in source:
-        raise RuntimeError("Bootstrap must compile and install SageAttention from its pinned source; no wheel dataset is required.")
-
-
-def _validate_bootstrap_restore_after_gpu_toggle() -> None:
-    """A GPU toggle resets the image but keeps /kaggle/working: a valid Sage checkout must be re-registered, not rebuilt."""
-    import importlib.util
-    import subprocess
-    import tempfile
-
-    spec = importlib.util.spec_from_file_location("h3_bootstrap_under_test", ROOT / "kaggle/bootstrap.py")
-    module = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(module)
-    with tempfile.TemporaryDirectory() as tmp:
-        tmp_path = Path(tmp)
-        checkout = tmp_path / "SageAttention-T4"
-        (checkout / "sageattention").mkdir(parents=True)
-        (checkout / "sageattention" / "__init__.py").write_text('__version__ = "9.9"\n', encoding="utf-8")
-        site_dir = tmp_path / "site"
-        site_dir.mkdir()
-        pth = module._register_sage_checkout(checkout, site_dir)
-        if pth is None or not pth.is_file():
-            raise RuntimeError("Sage checkout registration did not create a .pth file.")
-        probe = subprocess.run(
-            [sys.executable, "-I", "-c", f"import site; site.addsitedir({str(site_dir)!r}); import sageattention; print(sageattention.__version__)"],
-            capture_output=True, text=True, check=False,
-        )
-        if probe.returncode != 0 or probe.stdout.strip() != "9.9":
-            raise RuntimeError(f"A registered Sage checkout must import without rebuilding: {probe.stderr[-300:]}")
-        blocker = tmp_path / "not_a_dir"
-        blocker.write_text("x", encoding="utf-8")
-        if module._register_sage_checkout(checkout, blocker) is not None:
-            raise RuntimeError("Registration must report failure instead of raising when site-packages is unwritable.")
+    if re.search(r"(?m)^\s*(?:from|import)\s+sageattention\b", source):
+        raise RuntimeError("Bootstrap must not import SageAttention.")
+    if "def install_sageattention_sm75(" in source or "def _register_sage_checkout(" in source:
+        raise RuntimeError("Bootstrap must not install or register SageAttention.")
 
 
 def _validate_kaggle_layout_planner_contract() -> None:
@@ -810,7 +760,6 @@ def main() -> int:
     _validate_single_pass_story_writer(runtime)
     _validate_director_runtime_source(runtime)
     _validate_bootstrap_upgrade_source()
-    _validate_bootstrap_restore_after_gpu_toggle()
     _validate_kaggle_layout_planner_contract()
     director = dict(runtime.get("director", {}) or {})
     model_paths = yaml.safe_load((ROOT / "configs" / "model_paths.yaml").read_text(encoding="utf-8"))

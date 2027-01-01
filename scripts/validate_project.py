@@ -1297,12 +1297,9 @@ def validate_director_runtime_manifest() -> None:
         Path(str(dataset_roots.get("kaggle_input", "")).strip()).is_absolute(),
         "model_paths.yaml dataset_roots.kaggle_input must be an absolute dataset mount root.",
     )
-    sage_install_directory = str(runtime_paths.get("sageattention_install_dir", "")).strip()
     require(
-        bool(sage_install_directory)
-        and not Path(sage_install_directory).is_absolute()
-        and Path(sage_install_directory).as_posix() == "ComfyUI/custom_nodes/SageAttention-T4",
-        "model_paths.yaml runtime_paths.sageattention_install_dir must be ComfyUI/custom_nodes/SageAttention-T4.",
+        "sageattention_install_dir" not in runtime_paths,
+        "model_paths.yaml must not retain a SageAttention installation path.",
     )
     comfyui_directory = str(runtime_paths.get("comfyui_directory", "") or "").strip()
     require(
@@ -1348,9 +1345,8 @@ def validate_director_runtime_manifest() -> None:
     )
     require(
         "runtime_cache_root" not in dict(runtime.get("storage", {}) or {})
-        and "wheel_dir" not in dict(runtime.get("sage_attention", {}) or {})
-        and "directory" not in dict(runtime.get("sage_attention", {}) or {}),
-        "runtime_versions.yaml must not contain storage, SageAttention wheel, or install-directory paths.",
+        and "sage_attention" not in runtime,
+        "runtime_versions.yaml must not contain storage paths or retired SageAttention configuration.",
     )
     require(
         int(director_runtime.get("tensor_parallel_size", 0)) == 2,
