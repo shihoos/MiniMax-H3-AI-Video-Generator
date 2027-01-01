@@ -150,6 +150,8 @@ runtime:
     threads: 8
     keep_free_gib: 6
   cpu_vae: false
+  # false = start ComfyUI with --disable-comfy-compiler. Env override: H3_COMFY_COMPILER=0|1.
+  comfy_compiler: false
   vram:
     profile: auto
     async_offload_streams: 2
