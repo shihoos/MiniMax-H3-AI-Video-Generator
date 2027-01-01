@@ -467,9 +467,11 @@ def test_groq_conversion_parameters_honored() -> None:
     from planner.groq_provider import GroqProvider
 
     provider = GroqProvider(api_key="test-key-not-real")
+    provider.use_cache = False
     captured = {}
 
-    def fake_post(messages, *, response_format=None, max_completion_tokens=None, temperature=0.7, top_p=None, seed=None):
+    def fake_post(messages, *, response_format=None, max_completion_tokens=None, temperature=0.7, top_p=None, seed=None,
+                  completion_floor=0):
         captured.update({
             "response_format": response_format,
             "max_completion_tokens": max_completion_tokens,
@@ -495,7 +497,7 @@ def test_groq_conversion_parameters_honored() -> None:
     check(abs(captured["temperature"] - 0.33) < 1e-9, "Groq temperature was not honored")
     check(captured["top_p"] == 0.55, "Groq top_p was not honored")
     check(captured["seed"] == 1234, "Groq seed was not forwarded")
-    check(captured["response_format"]["json_schema"]["name"] == "story_director_overview", "schema name not per-call")
+    check(captured["response_format"] == {"type": "json_object"}, "Groq must use compact JSON-object mode")
     try:
         provider._chat_json(
             "system",

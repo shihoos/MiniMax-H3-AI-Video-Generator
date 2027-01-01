@@ -603,6 +603,7 @@ def test_groq_api_uses_current_token_parameter_and_scoped_schema_fallback():
     from unittest import mock
     from planner.groq_provider import GroqProvider, GroqAPIError
     provider = GroqProvider(api_key="test-key")
+    provider.use_cache = False  # every call here must reach the (mocked) API
     ok = SimpleNamespace(
         status_code=200,
         text="",
@@ -617,51 +618,25 @@ def test_groq_api_uses_current_token_parameter_and_scoped_schema_fallback():
             and "max_tokens" not in payload,
             "Groq must use the current max_completion_tokens API parameter")
 
-    schema_unsupported = SimpleNamespace(
-        status_code=400,
-        text='{"error":"json_schema response_format is not supported for this model"}',
-        json=lambda: {},
-    )
     json_ok = SimpleNamespace(
         status_code=200,
         text="",
-        json=lambda: {"choices": [{"finish_reason": "stop", "message": {"content": '{"ok": true}'}}]},
+        json=lambda: {"choices": [{"finish_reason": "stop", "message": {"content": '{"ok": true, "extra": 1}'}}]},
     )
-    with mock.patch(
-        "planner.groq_provider.requests.post", side_effect=[schema_unsupported, json_ok]
-    ) as post:
-        result = provider._chat_json("system", "user", response_schema={"type": "object"})
-    _assert(result == {"ok": True}, "unsupported schema should be eligible for JSON-object fallback")
-    _assert(post.call_count == 2, "unsupported JSON Schema should make exactly one JSON-object fallback")
-    first_payload = post.call_args_list[0].kwargs["json"]
-    _assert(first_payload["response_format"]["type"] == "json_schema", "primary request must use native JSON Schema mode")
-    _assert('"type":"object"' not in first_payload["messages"][0]["content"],
-            "native JSON Schema must not be duplicated in the system prompt")
-    fallback_payload = post.call_args.kwargs["json"]
-    _assert('"type":"object"' in fallback_payload["messages"][0]["content"],
-            "JSON-object fallback must retain the schema instruction in the prompt")
-    _assert(fallback_payload["response_format"] == {"type": "json_object"},
-            "fallback must use JSON-object mode")
-    _assert(fallback_payload["max_completion_tokens"] == GROQ_CONVERSION_MAX_COMPLETION_TOKENS,
-            "Groq conversion without an explicit stage cap must use its configured fallback budget")
-
-    # The shared StoryDirector supplies a different explicit cap for the overview
-    # and each shot batch. Groq must honor that value on both the primary schema
-    # request and the JSON-object fallback path.
+    schema = {"type": "object", "properties": {"ok": {"type": "boolean"}}, "required": ["ok"]}
     with mock.patch("planner.groq_provider.requests.post", return_value=json_ok) as post:
-        provider._chat_json("system", "user", response_schema={"type": "object"},
-                            max_completion=DIRECTOR_OVERVIEW_MAX_TOKENS)
-    _assert(post.call_args.kwargs["json"]["max_completion_tokens"] == DIRECTOR_OVERVIEW_MAX_TOKENS,
-            "Groq StoryDirector conversion must honor the per-stage completion cap")
-
-    with mock.patch(
-        "planner.groq_provider.requests.post", side_effect=[schema_unsupported, json_ok]
-    ) as post:
-        provider._chat_json("system", "user", response_schema={"type": "object"},
-                            max_completion=DIRECTOR_SHOT_BATCH_MAX_TOKENS)
-    _assert(post.call_count == 2, "unsupported schema should make exactly one JSON-object fallback")
-    _assert(post.call_args.kwargs["json"]["max_completion_tokens"] == DIRECTOR_SHOT_BATCH_MAX_TOKENS,
-            "Groq JSON-object fallback must preserve the explicit stage completion cap")
+        result = provider._chat_json("system", "user", response_schema=schema)
+    _assert(result == {"ok": True}, "keys outside the contract must be dropped")
+    payload = post.call_args.kwargs["json"]
+    _assert(payload["response_format"] == {"type": "json_object"}, "Groq must use JSON-object mode")
+    _assert("{ok*:bool}" in payload["messages"][0]["content"], "the compact shape must be in the prompt")
+    _assert(payload["max_completion_tokens"] == GROQ_CONVERSION_MAX_COMPLETION_TOKENS,
+            "Groq conversion without an explicit stage cap must use its configured fallback budget")
+    for cap in (DIRECTOR_OVERVIEW_MAX_TOKENS, DIRECTOR_SHOT_BATCH_MAX_TOKENS):
+        with mock.patch("planner.groq_provider.requests.post", return_value=json_ok) as post:
+            provider._chat_json("system", "user", response_schema=schema, max_completion=cap)
+        _assert(post.call_args.kwargs["json"]["max_completion_tokens"] == cap,
+                "Groq StoryDirector conversion must honor the per-stage completion cap")
 
     unrelated_bad_request = SimpleNamespace(
         status_code=400,
