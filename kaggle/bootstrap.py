@@ -2168,10 +2168,18 @@ def patch_h3_turing_attention(runtime: dict) -> None:
             "locked streamed-BF16 attention function boundary; refusing to patch."
         )
 
-    if marker in source and progress_marker in source and "sageattention" not in source.lower():
+    qk_scaling_marker = "# MINIMAX_H3_T4_TURING_BF16_QK_SCALING"
+    if (
+        marker in source
+        and progress_marker in source
+        and qk_scaling_marker in source
+        and "sageattention" not in source.lower()
+    ):
         required = (
             marker,
             progress_marker,
+            qk_scaling_marker,
+            "torch.ldexp(",
             "torch.nn.functional.scaled_dot_product_attention(",
             "SDPBackend.EFFICIENT_ATTENTION",
             "projected.release()",
@@ -2194,10 +2202,11 @@ def patch_h3_turing_attention(runtime: dict) -> None:
     transformer_options,
     out_projection=None,
 ):
-    # Consume bounded Q slabs with memory-efficient FP16 SDPA on T4.
+    # Official Turing-BF16 attention scaling adapted to H3's streamed QKV path.
+    # A first Q pass finds the global Q exponent; a second pass performs SDPA.
+    # This avoids materializing a full additional Q tensor on the T4.
     del transformer_options
 
-    # Release the streamed projector binding even if setup, casting, or SDPA fails.
     k_attention = None
     v_attention = None
     try:
@@ -2221,6 +2230,11 @@ def patch_h3_turing_attention(runtime: dict) -> None:
             raise RuntimeError(
                 'MiniMax H3 T4 attention expects 56 heads; got %d' % int(module.heads)
             )
+        if projected.k.dtype != torch.bfloat16 or projected.v.dtype != torch.bfloat16:
+            raise RuntimeError(
+                'Official Turing-BF16 scaling requires BF16 K/V; got K=%s V=%s'
+                % (projected.k.dtype, projected.v.dtype)
+            )
 
         # MINIMAX_H3_T4_PROGRESS_AND_V_SCALE
         state = _finish_streamed_dense_bf16_projected.__dict__
@@ -2240,32 +2254,106 @@ def patch_h3_turing_attention(runtime: dict) -> None:
                 flush=True,
             )
 
-        k_attention = projected.k.to(
-            device=local_device, dtype=attention_dtype
-        ).contiguous()
+        # MINIMAX_H3_T4_TURING_BF16_QK_SCALING
+        # Match tbf16.prepare_qkv(): derive one scalar exponent pair for all
+        # heads. Q is streamed twice instead of being cached as a full tensor.
+        q_abs_max = None
+        q_exponent = None
+        k_abs_max = None
+        v_abs_max = None
+        for scan_start, scan_end, q in projected.stream_q():
+            q_peak = q.detach().float().abs().amax()
+            k_peak = (
+                projected.k[:, :, scan_start:scan_end, :]
+                .float()
+                .abs()
+                .amax()
+            )
+            v_peak = (
+                projected.v[:, :, scan_start:scan_end, :]
+                .float()
+                .abs()
+                .amax(dim=(-2, -1))
+            )
+            q_chunk_exponent = torch.frexp(q_peak)[1]
+            q_abs_max = q_peak if q_abs_max is None else torch.maximum(q_abs_max, q_peak)
+            q_exponent = (
+                q_chunk_exponent
+                if q_exponent is None
+                else torch.maximum(q_exponent, q_chunk_exponent)
+            )
+            k_abs_max = k_peak if k_abs_max is None else torch.maximum(k_abs_max, k_peak)
+            v_abs_max = v_peak if v_abs_max is None else torch.maximum(v_abs_max, v_peak)
+            del q, k_peak, v_peak
 
-        # Scale V per head by powers of two before FP16 conversion. This keeps
-        # values in range; multiplying the attention result by the same scale
-        # restores the original BF16 magnitude without changing QK logits.
-        v_source = projected.v
-        v_peak = torch.maximum(
-            v_source.amax(dim=(0, 2, 3), keepdim=True),
-            v_source.amin(dim=(0, 2, 3), keepdim=True).neg(),
-        ).float()
-        v_exponent = torch.ceil(
-            torch.log2(v_peak.clamp_min(1e-30) / 8192.0)
+        if (
+            q_exponent is None
+            or q_abs_max is None
+            or k_abs_max is None
+            or v_abs_max is None
+        ):
+            raise RuntimeError('H3 streamed QKV range scan produced no chunks')
+
+        k_exponent = torch.frexp(k_abs_max)[1]
+        # The published Turing-BF16 attention method requires max(|Q|)*max(|K|) < 2^28.
+        # Fail explicitly rather than silently feeding out-of-range FP16 operands.
+        qk_max_product = q_abs_max * k_abs_max
+        if bool((qk_max_product >= 268435456.0).item()):
+            raise RuntimeError(
+                'H3 Q/K range exceeds the Turing-BF16 attention limit: '
+                'max(Q)*max(K) must be < 2^28'
+            )
+
+        # Reciprocal powers of two preserve Q @ K exactly while bringing both
+        # tensors into the FP16 input range, as in tbf16.prepare_qkv().
+        qk_scale_exponent = torch.div(
+            k_exponent - q_exponent,
+            2,
+            rounding_mode='floor',
         )
-        v_scale = torch.exp2(v_exponent).to(v_source.dtype)
-        v_source = v_source / v_scale
-        v_attention = v_source.to(
-            device=local_device, dtype=attention_dtype
-        ).contiguous()
-        del v_source
+        qk_scale_exponent = torch.maximum(
+            torch.minimum(qk_scale_exponent, 14 - q_exponent),
+            k_exponent - 14,
+        )
+        k_scale_exponent = -qk_scale_exponent
+
+        # Official per-head V scaling: scaled V maxima land in [2^12, 2^13).
+        v_restore_exponent = torch.frexp(v_abs_max)[1] - 13
+        v_input_exponent = -v_restore_exponent
+
+        # Cast K/V in bounded row slabs. torch.ldexp uses exact powers of two;
+        # the FP32 temporary is limited to one QKV chunk rather than full K/V.
+        scale_rows = max(1, int(projected.chunk_rows))
+        k_attention = torch.empty(
+            projected.k.shape, device=local_device, dtype=attention_dtype
+        )
+        v_attention = torch.empty(
+            projected.v.shape, device=local_device, dtype=attention_dtype
+        )
+        for scale_start in range(0, int(projected.sequence), scale_rows):
+            scale_end = min(scale_start + scale_rows, int(projected.sequence))
+            k_part = projected.k[:, :, scale_start:scale_end, :].float()
+            k_scaled = torch.ldexp(k_part, k_scale_exponent)
+            k_attention[:, :, scale_start:scale_end, :].copy_(
+                k_scaled.to(dtype=attention_dtype)
+            )
+            del k_part, k_scaled
+
+            v_part = projected.v[:, :, scale_start:scale_end, :].float()
+            v_scaled = torch.ldexp(
+                v_part,
+                v_input_exponent[:, :, None, None],
+            )
+            v_attention[:, :, scale_start:scale_end, :].copy_(
+                v_scaled.to(dtype=attention_dtype)
+            )
+            del v_part, v_scaled
 
         # MINIMAX_H3_T4_TURING_SDPA
         if not state.get('_h3_turing_logged'):
             print(
-                '[H3 T4 ATTENTION] backend=turing-scaled-fp16-sdpa q_rows=%d'
+                '[H3 T4 ATTENTION] backend=official-turing-bf16-scaled-fp16-sdpa '
+                'q_rows=%d q_projection_passes=2'
                 % int(projected.chunk_rows),
                 flush=True,
             )
@@ -2274,9 +2362,14 @@ def patch_h3_turing_attention(runtime: dict) -> None:
         for start, end, q in projected.stream_q():
             local_rows = int(end - start)
             target_dtype = q.dtype
-            q_attention = q.to(
-                device=local_device, dtype=attention_dtype
-            ).contiguous()
+            if target_dtype != torch.bfloat16:
+                raise RuntimeError(
+                    'Official Turing-BF16 attention requires BF16 Q; got %s'
+                    % target_dtype
+                )
+            q_attention = torch.ldexp(
+                q.float(), qk_scale_exponent
+            ).to(dtype=attention_dtype).contiguous()
             if q_attention.ndim != 4 or (
                 int(q_attention.shape[0]) != 1
                 or int(q_attention.shape[1]) != int(module.heads)
@@ -2288,8 +2381,8 @@ def patch_h3_turing_attention(runtime: dict) -> None:
                     % (tuple(q_attention.shape),)
                 )
 
-            # Force the memory-efficient CUDA kernel; never permit the
-            # quadratic math fallback at H3's 38k-token sequence length.
+            # Force memory-efficient CUDA SDPA; never permit the quadratic math
+            # fallback at H3's 38k-token sequence length.
             with sdpa_kernel(SDPBackend.EFFICIENT_ATTENTION):
                 raw = torch.nn.functional.scaled_dot_product_attention(
                     q_attention, k_attention, v_attention
@@ -2300,11 +2393,15 @@ def patch_h3_turing_attention(runtime: dict) -> None:
                     % (tuple(raw.shape), tuple(q_attention.shape))
                 )
 
-            raw = raw.to(dtype=target_dtype) * v_scale
+            # Undo the per-head V power-of-two scale before H3 output projection.
+            restored = torch.ldexp(
+                raw.float(),
+                v_restore_exponent[:, :, None, None],
+            ).to(dtype=target_dtype)
             out = flatten_attention_output(
-                module, raw, 'h3_turing_scaled_fp16_sdpa'
+                module, restored, 'official_turing_bf16_scaled_fp16_sdpa'
             )
-            del raw, q_attention
+            del raw, restored, q_attention
             with diagnostics.stage('attention_out'):
                 output[start:end].copy_(
                     _project_attention_output(
@@ -2319,7 +2416,8 @@ def patch_h3_turing_attention(runtime: dict) -> None:
         state['_h3_previous_end'] = finished
         if report:
             print(
-                '[H3 PROGRESS] pass=%d block=%d attention done in %.1fs (V scaled for FP16)'
+                '[H3 PROGRESS] pass=%d block=%d attention done in %.1fs '
+                '(official Q/K/V power-of-two scaling; Q projected twice)'
                 % (model_pass, block, finished - started),
                 flush=True,
             )
@@ -2327,7 +2425,6 @@ def patch_h3_turing_attention(runtime: dict) -> None:
     finally:
         del k_attention, v_attention
         projected.release()
-
 """
     patched = source[:start] + new_function + source[end:]
     compile(patched, str(target), "exec")
@@ -2480,6 +2577,8 @@ if provider_id != "convrot_int8_two_slice":
 attention_source = (node_dir / "h3_optimizations" / "attention_forward.py").read_text(encoding="utf-8")
 required_attention_markers = (
     "# MINIMAX_H3_T4_TURING_SDPA",
+    "# MINIMAX_H3_T4_TURING_BF16_QK_SCALING",
+    "torch.ldexp(",
     "torch.nn.functional.scaled_dot_product_attention(",
     "SDPBackend.EFFICIENT_ATTENTION",
     "projected.release()",
