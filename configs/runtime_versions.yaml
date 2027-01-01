@@ -141,13 +141,21 @@ runtime:
   comfyui_request_retries: 3
   comfyui_poll_interval_seconds: 2
   oom_max_retries: 1
-  lowvram: true
+  # --lowvram does nothing while ComfyUI's dynamic VRAM is active.
+  lowvram: false
+  # Copy the render models off the network input mount before ComfyUI starts (once per session).
+  model_stage:
+    enabled: true
+    root: /tmp/h3_staged_models
+    threads: 8
+    keep_free_gib: 6
   cpu_vae: false
   vram:
     profile: auto
     async_offload_streams: 2
     reserve_vram_gib: 0.0
-    disable_pinned_memory: auto
+    # Two workers share 30 GB of RAM; each pinning its own copy of the weights starves the machine.
+    disable_pinned_memory: true
     fast_disk: false
     ram_available_floor: 0.18
 features:
