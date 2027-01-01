@@ -50,10 +50,6 @@ runtime_paths:
   director_vllm_lease_path: "qwen_vllm_owner.json"
   director_vllm_startup_lock_path: "qwen_vllm_startup.lock"
 
-  # Pinned SageAttention source checkout and compiled SM75 extension.
-  # Bootstrap builds it here and reuses it when the build stamp + live GPU probe match.
-  sageattention_install_dir: "ComfyUI/custom_nodes/SageAttention-T4"
-
 director_model:
   # Exact Kaggle mount path. This value is authoritative; consumers must not search or rewrite it.
   path: "/kaggle/input/datasets/shihoos/qwen3-14b-awq"
