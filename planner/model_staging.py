@@ -71,10 +71,13 @@ def resolve_launch_path(source: Path, stage_root: Path | None) -> tuple[Path, st
     return Path(source), "source"
 
 
-def _copy_range(src: Path, dst_fd: int, offset: int, length: int, counter: list[int], lock: threading.Lock) -> None:
+def _copy_range(src: Path, dst_fd: int, offset: int, length: int, counter: list[int], lock: threading.Lock,
+                should_stop=None) -> None:
     with open(src, "rb", buffering=0) as handle:
         done = 0
         while done < length:
+            if should_stop and should_stop():
+                raise RuntimeError("Stopped by you while copying models.")
             chunk = os.pread(handle.fileno(), min(_CHUNK_BYTES, length - done), offset + done)
             if not chunk:
                 raise OSError(f"Short read from {src} at offset {offset + done}")
@@ -214,3 +217,66 @@ def stage_checkpoint_safe(source: Path, stage_root: Path, threads: int = _DEFAUL
     except Exception as exc:
         log(f"[STAGE] staging failed ({type(exc).__name__}: {exc}); Qwen will load from the source checkpoint.")
         return None
+
+
+_MODEL_ORDER = ("text_encoders", "diffusion_models", "vae", "loras", "latent_upscale_models")
+
+
+def stage_model_links(models_dir: Path, stage_root: Path, threads: int, keep_free_gib: float,
+                      log=print, progress=None, should_stop=None) -> list[str]:
+    """Copy ComfyUI's linked models from the slow input mount to local disk and repoint the links.
+
+    ComfyUI reads weights on demand while it runs; from the network mount that is many small random reads
+    and a render can sit for tens of minutes without using the GPU. A file that does not fit stays linked
+    to the input mount. Returns the names left there.
+    """
+    models_dir, stage_root = Path(models_dir), Path(stage_root).expanduser().resolve()
+    if stage_root == _FORBIDDEN_ROOT or _FORBIDDEN_ROOT in stage_root.parents:
+        raise ValueError(f"Refusing to stage under {_FORBIDDEN_ROOT} (limited quota): {stage_root}")
+    target_dir = stage_root / "comfy"
+    target_dir.mkdir(parents=True, exist_ok=True)
+    links = sorted(
+        (path for path in models_dir.glob("*/*") if path.is_symlink()),
+        key=lambda path: (_MODEL_ORDER.index(path.parent.name) if path.parent.name in _MODEL_ORDER else len(_MODEL_ORDER), path.name),
+    )
+    left: list[str] = []
+    for number, link in enumerate(links, 1):
+        source = link.resolve()
+        if stage_root in source.parents or not source.is_file():
+            continue
+        size = source.stat().st_size
+        target = target_dir / link.name
+        if not (target.is_file() and target.stat().st_size == size):
+            free = shutil.disk_usage(target_dir).free
+            if free < size + keep_free_gib * 1024**3:
+                log(f"[STAGE] not enough local disk for {link.name} ({size / 1024**3:.1f} GiB, free {free / 1024**3:.1f} GiB); it is read from the input mount")
+                left.append(link.name)
+                continue
+            part = target.with_name(target.name + ".part")
+            started = time.perf_counter()
+            counter, lock = [0], threading.Lock()
+            span = max(_CHUNK_BYTES * 4, -(-size // max(1, threads)))
+            fd = os.open(part, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o644)
+            try:
+                os.ftruncate(fd, size)
+                with ThreadPoolExecutor(max_workers=threads, thread_name_prefix="h3-stage-model") as pool:
+                    futures = [pool.submit(_copy_range, source, fd, offset, min(span, size - offset), counter, lock, should_stop)
+                               for offset in range(0, size, span)]
+                    while not all(future.done() for future in futures):
+                        time.sleep(1)
+                        if progress:
+                            progress(f"Copying model {number}/{len(links)} to local disk: {counter[0] / 1024**3:.1f} of {size / 1024**3:.1f} GB")
+                    for future in futures:
+                        future.result()
+            except BaseException:
+                part.unlink(missing_ok=True)
+                raise
+            finally:
+                os.close(fd)
+            os.replace(part, target)
+            log(f"[STAGE] {link.name}: {size / 1024**3:.1f} GiB in {time.perf_counter() - started:.0f}s")
+        swap = link.with_name(link.name + ".swap")
+        swap.unlink(missing_ok=True)
+        swap.symlink_to(target)
+        os.replace(swap, link)
+    return left

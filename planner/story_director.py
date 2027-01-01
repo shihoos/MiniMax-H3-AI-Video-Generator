@@ -143,6 +143,136 @@ def split_sentences(text: str) -> list[str]:
 _MAX_SOURCE_PASSAGES = 48
 
 
+_QUOTED = re.compile(r'[“"]([^“”"]{1,320}?)[”"]')
+_FOREIGN_SCRIPT = re.compile(r"[\u3040-\u30ff\u3400-\u9fff\uac00-\ud7af\uff00-\uffef]+")
+_SAID = r"(?:said|says|asked|asks|replied|replies|whispered|whispers|answered|answers|shouted|called|warned|added|continued)"
+
+
+def _spoken_key(text: str) -> str:
+    return " ".join(re.sub(r"[^\w\s]", " ", str(text).casefold()).split())
+
+
+def quoted_lines(paragraphs: list[tuple[str, str]]) -> list[tuple[str, str, str]]:
+    """Every line spoken in double quotes, as (paragraph id, exact words, the narration around it)."""
+    lines: list[tuple[str, str, str]] = []
+    for pid, block in paragraphs:
+        for row in block.split("\n"):
+            spoken = [part.strip() for part in _QUOTED.findall(row)]
+            spoken = [part for part in spoken if len(part) > 1 and part[-1] in ".?!,…—-"]
+            if not spoken:
+                continue
+            spoken = [f"{part[:-1]}." if part.endswith(",") else part for part in spoken]
+            narration = _QUOTED.sub(" ", row)
+            # Quotes sharing one line are one speaker's turn, unless that makes too long a line.
+            joined = " ".join(spoken)
+            for part in [joined] if len(joined) <= 180 else spoken:
+                lines.append((pid, part, narration))
+    return lines
+
+
+def _name_pattern(names: list[str]) -> str:
+    return "|".join(re.escape(name) for name in sorted(names, key=len, reverse=True) if name.strip())
+
+
+def _attributed_speaker(narration: str, names_by_id: dict[str, list[str]]) -> str:
+    """The speaker only when the narration says so outright ("Nila replied", "asked Joseph")."""
+    for character_id, names in names_by_id.items():
+        pattern = _name_pattern(names)
+        if pattern and re.search(rf"\b(?:{pattern})\s+{_SAID}\b|\b{_SAID}\s+(?:{pattern})\b", narration, re.I):
+            return character_id
+    return ""
+
+
+def _named_in(text: str, names_by_id: dict[str, list[str]]) -> list[str]:
+    return [
+        character_id for character_id, names in names_by_id.items()
+        if _name_pattern(names) and re.search(rf"\b(?:{_name_pattern(names)})\b", text, re.I)
+    ]
+
+
+def map_paragraphs(scenes: list, paragraph_ids: list[str]) -> bool:
+    """Give every scene a continuous stretch of the story, so no passage is ever skipped.
+
+    The model says where each scene's stretch lies; Python only fills in between. Returns False when
+    that leaves one scene with most of the story, which is worth asking the model about again.
+    """
+    order = sorted(scenes, key=lambda item: int(item.scene_number))
+    if not order or not paragraph_ids:
+        return True
+    index = {pid: number for number, pid in enumerate(paragraph_ids)}
+    total = len(paragraph_ids)
+    spans: list[list[int]] = []
+    previous = 0
+    for scene in order:
+        listed = [index[pid] for pid in scene.source_paragraphs if pid in index]
+        start = max(min(listed), previous) if listed else previous
+        end = max(max(listed), start) if listed else start
+        spans.append([start, end])
+        previous = end
+    spans[0][0] = 0
+    for position, span in enumerate(spans):
+        following = spans[position + 1][0] if position + 1 < len(spans) else total
+        span[1] = max(span[1], following - 1)
+    for scene, (start, end) in zip(order, spans):
+        scene.source_paragraphs = paragraph_ids[start:end + 1]
+    return len(order) < 3 or max(end - start + 1 for start, end in spans) <= max(3, total // 2)
+
+
+def spread_paragraphs(scenes: list, paragraph_ids: list[str]) -> None:
+    """Last resort for an unusable mapping: equal stretches in story order."""
+    order = sorted(scenes, key=lambda item: int(item.scene_number))
+    total, count = len(paragraph_ids), len(order)
+    for position, scene in enumerate(order):
+        start = position * total // count
+        scene.source_paragraphs = paragraph_ids[start:max(start + 1, (position + 1) * total // count)]
+
+
+def place_dialogue(drafts: list, lines: list[dict]) -> list[str]:
+    """Make a scene's spoken events exactly the story's quoted lines, in story order.
+
+    The model chooses the speaker and the shot; Python restores dropped lines and removes narration
+    that was turned into speech. Returns the lines nobody could be named for.
+    """
+    drafts = sorted(drafts, key=lambda item: item.shot_number)
+    offered = [(number, event) for number, draft in enumerate(drafts) for event in draft.dialogue_events]
+    placed: list[list] = [[] for _ in drafts]
+    unnamed: list[str] = []
+    capacity = max(2, -(-len(lines) // max(1, len(drafts))))
+    cursor = 0
+    for position, line in enumerate(lines):
+        key = _spoken_key(line["text"])
+        match = None
+        for entry in offered:
+            said = _spoken_key(entry[1].text)
+            if said and (key in said or (said in key and len(said) >= min(12, len(key)))):
+                match = entry
+                break
+        if match:
+            offered.remove(match)
+        speaker = match[1].speaker_id if match else line["speaker_id"]
+        if not speaker:
+            unnamed.append(line["text"])
+            continue
+        target = match[0] if match else next(
+            (number for number, draft in enumerate(drafts) if line["pid"] in draft.source_paragraphs), cursor
+        )
+        target = max(target, cursor)
+        while len(placed[target]) >= capacity and target + 1 < len(drafts):
+            target += 1
+        # Leave room for the lines still to come.
+        while target > cursor and (len(drafts) - target) * capacity - len(placed[target]) < len(lines) - position:
+            target -= 1
+        base = match[1] if match else DirectorDialogueDraft(speaker_id=speaker, text=line["text"])
+        placed[target].append(base.model_copy(update={
+            "text": line["text"], "speaker_id": speaker,
+            "continues_from_previous_shot": False, "continues_to_next_shot": False,
+        }))
+        cursor = target
+    for draft, events in zip(drafts, placed):
+        draft.dialogue_events = events
+    return unnamed
+
+
 def split_story_paragraphs(story: str) -> list[tuple[str, str]]:
     """Split the original story into stable, numbered source passages.
 
@@ -316,7 +446,8 @@ class ShotDraft(_DirectorResponseModel):
 
     # The decoder must write these keys; Python still accepts a reply without them.
     model_config = ConfigDict(extra="forbid", str_strip_whitespace=True, json_schema_extra={"required": [
-        "shot_id", "scene_id", "shot_number", "action", "visual_prompt", "camera_shot",
+        "shot_id", "scene_id", "shot_number", "character_ids", "dialogue_events", "action", "visual_prompt",
+        "camera_shot",
         "camera_movement", "lens_and_depth_of_field", "lighting", "mood", "camera_angle",
         "background_description", "overall_soundscape",
         "non_diegetic_music", "start_state", "end_state", "state_changes",
@@ -485,7 +616,9 @@ class StoryDirector:
             "When author_brief is present, obey its facts about who exists, ages, appearance and who is only a voice. "
             "Copy every spoken line, up to 6 per scene, into dialogue_quotes as 'Name: words said' "
             "(maximum 320 characters each), with no quotation marks and no narration such as 'she said'; "
-            "use [] when the scene has no spoken dialogue. Never summarize dialogue or invent quotes. "
+            "use [] when the scene has no spoken dialogue. Never summarize dialogue or invent quotes. A voice heard "
+            "from a radio, speaker or recording is its own voice_only character, never the person listening. "
+            "Write every field in English and give each scene its time_of_day. "
             "Use stable character_id values "
             "throughout. Visual appearance and clothing summaries should be short reusable identity anchors, not prose. "
             "Give the story a short title. For every character who speaks, including a narrator, describe the voice "
@@ -496,10 +629,10 @@ class StoryDirector:
             "In props, register once each physical object the story handles or follows across shots (at most 8): one "
             "name, and in aliases any other wording the story uses for that same object. "
             "Use those names in key_props. "
-            "The story is numbered as paragraphs [P1], [P2], ... For every scene, list the exact paragraph IDs it adapts "
-            "in source_paragraphs. When there are fewer source passages than scenes, the same source passage may be assigned "
-            "to multiple adjacent scenes where necessary. Every scene must have at least one source passage. Assign every "
-            "paragraph to at least one scene, preserve chronological order, and never invent source paragraph IDs. "
+            "The story is numbered as paragraphs [P1], [P2], ... Each scene adapts one continuous stretch of them: in "
+            "source_paragraphs give the first and the last paragraph ID of that stretch. Stretches follow story order, "
+            "each starting where the one before it ended, and together they run from the first paragraph to the last. "
+            "When there are fewer paragraphs than scenes, neighbouring scenes may share one. Never invent paragraph IDs. "
             "distinctive_features must contain only permanent physical traits (scar, tattoo, glasses, etc.); "
             "never put a held or temporary prop such as a mug, journal or tool there. continuity_rules must be stable, "
             "story-wide rules only. "
@@ -518,7 +651,10 @@ class StoryDirector:
             "the actual original story passages for those scenes, and the canonical cast. Return exactly three shots per scene (12 total). "
             "Use only supplied story facts; do not invent plot events, dialogue, props, or characters. Keep dialogue "
             "verbatim from the supplied quotes: text holds only the words said aloud, never quotation marks, the "
-            "speaker's name or 'she said'. Every shot needs both action and visual_prompt, and they must agree with "
+            "speaker's name or 'she said'. Use every line in dialogue_quotes once, in order; where a line has no "
+            "name, take the speaker from source_passages. A voice from a radio, speaker or recording belongs to "
+            "that voice_only character, not to the listener. action and visual_prompt say what is seen now, in "
+            "present tense, never copied narration. Write every field in English. Every shot needs both action and visual_prompt, and they must agree with "
             "character_ids: list everyone visible, and never list a voice_only character as visible. start_state "
             "continues the previous shot's end_state inside a scene. Narration is never dialogue: when a scene has no dialogue_quotes, "
             "every one of its dialogue_events lists must be []. Use stable character_ids. character_ids lists who is on screen "
@@ -527,6 +663,9 @@ class StoryDirector:
             "short events. Set shot_seconds longer only when one continuous action or line truly needs it. If a source "
             "line is longer, divide the exact text across consecutive shots and set the continuation flags. "
             "Fill camera_shot, camera_movement, lens_and_depth_of_field, lighting, and mood. "
+            "camera_angle is eye level unless the moment calls for another. Use static shot only when nothing "
+            "moves: push in on a discovery or reaction, tracking shot when someone walks, pan or tilt to reveal. "
+            "The three shots of a scene differ in framing. "
             "visual_prompt is 40 to 60 words of what is seen: each visible character by name with appearance, "
             "clothing, pose and action, then the place and its light. Keep camera directions out of action and "
             "visual_prompt; the camera fields carry them. Where the scene's wardrobe lists a character, they wear that "
@@ -643,7 +782,7 @@ class StoryDirector:
             raise RuntimeError("Local Qwen story director backend does not expose _chat_json.")
         if getattr(backend, "_vllm_session", None) is None and hasattr(backend, "load"):
             backend.load()
-        return backend._chat_json(
+        ask = lambda: backend._chat_json(
             system,
             user,
             temperature=DIRECTOR_SHOT_TEMPERATURE,
@@ -656,6 +795,13 @@ class StoryDirector:
             creative=True,
             response_schema=schema,
         )
+        raw = ask()
+        # Qwen sometimes slips a few Chinese words into English text, which the video model cannot use.
+        if _FOREIGN_SCRIPT.search(user) or not _FOREIGN_SCRIPT.search(json.dumps(raw, ensure_ascii=False)):
+            return raw
+        print(f"[DIRECTOR] {call_name} mixed in another script; asking again", flush=True)
+        raw = ask()
+        return json.loads(_FOREIGN_SCRIPT.sub("", json.dumps(raw, ensure_ascii=False)))
 
     def _overview(self, backend, story: str, brief: str, progress) -> tuple[dict, "ProductionOverview"]:
         """The outline in one request, or in as many story parts as the provider's limits need."""
@@ -686,6 +832,8 @@ class StoryDirector:
         raise ValueError("The story is empty.")
 
     def _whole_overview(self, backend, story: str, brief: str, paragraphs) -> tuple[dict, "ProductionOverview"]:
+        tries: list[int] = []
+
         def single():
             raw = self._call_json(
                 backend,
@@ -697,7 +845,7 @@ class StoryDirector:
                 minimum_completion=1200,
             )
             overview = ProductionOverview.model_validate(raw)
-            self._check_mapping(backend, overview.scenes, [pid for pid, _text in paragraphs])
+            self._check_mapping(backend, overview.scenes, [pid for pid, _text in paragraphs], tries)
             return raw, overview
 
         return self._ask(backend, single)
@@ -757,7 +905,7 @@ class StoryDirector:
                 "and list in characters and props only those not already known."
             )
 
-            def one(system=system, body=body, part=part, chunk=chunk):
+            def one(system=system, body=body, part=part, chunk=chunk, tries: list[int] = []):  # noqa: B006 - per part
                 raw = self._call_json(
                     backend, system, json.dumps(body, ensure_ascii=False),
                     clean_provider_schema(PartOverview.model_json_schema()),
@@ -766,7 +914,7 @@ class StoryDirector:
                     minimum_completion=1200,
                 )
                 outline = PartOverview.model_validate(raw)
-                self._check_mapping(backend, outline.scenes, [pid for pid, _text in chunk])
+                self._check_mapping(backend, outline.scenes, [pid for pid, _text in chunk], tries)
                 return raw, outline
 
             outline = self._ask(backend, one)[1]
@@ -812,45 +960,46 @@ class StoryDirector:
                 print(f"[DIRECTOR] unusable reply, asking again: {str(exc)[:200]}", flush=True)
         return request()
 
-    @classmethod
-    def _check_mapping(cls, backend, scenes: list, paragraph_ids: list[str]) -> None:
-        """For a provider that can be asked again, reject an unusable paragraph mapping right away."""
-        if int(getattr(backend, "reply_attempts", 1) or 1) < 2:
+    @staticmethod
+    def _check_mapping(backend: Any, scenes: list, paragraph_ids: list[str], tries: list[int]) -> None:
+        """Ask a hosted model once more for a lopsided mapping; never fail the story over it."""
+        tries.append(1)
+        if map_paragraphs(scenes, paragraph_ids):
             return
-        cls._fill_paragraph_gaps(scenes, paragraph_ids)
-        previous, seen = 0, set()
-        for scene in sorted(scenes, key=lambda item: int(item.scene_number)):
-            scene.source_paragraphs = sorted(dict.fromkeys(scene.source_paragraphs), key=lambda pid: int(pid[1:]))
-            numbers = [int(pid[1:]) for pid in scene.source_paragraphs]
-            if not numbers or numbers[0] < previous:
-                raise ValueError(f"Scene {scene.scene_number} paragraph mapping is missing or out of story order.")
-            previous = numbers[-1]
-            seen.update(scene.source_paragraphs)
-        if set(paragraph_ids) - seen:
-            raise ValueError("The outline skipped part of the story's paragraphs.")
+        attempts = int(getattr(backend, "reply_attempts", 1) or 1)
+        if attempts < 2 or len(tries) < attempts:
+            raise ValueError("The outline's paragraph mapping left most of the story to one scene.")
+        print("[DIRECTOR] outline paragraph mapping was unusable; spreading the story evenly", flush=True)
+        spread_paragraphs(scenes, paragraph_ids)
 
     @staticmethod
-    def _fill_paragraph_gaps(scenes: list, paragraph_ids: list[str]) -> None:
-        """Every passage must reach a shot writer: a few unlisted ones join the scene before them.
-
-        An overview that skips much of the story is left as it is, so the coverage check rejects it.
-        """
-        order = sorted(scenes, key=lambda item: int(item.scene_number))
-        known = set(paragraph_ids)
-        for scene in order:
-            scene.source_paragraphs = [pid for pid in scene.source_paragraphs if pid in known]
-        listed = {pid for scene in order for pid in scene.source_paragraphs}
-        if len(known - listed) > len(known) // 4:
-            return
-        owner = order[0] if order else None
-        for pid in paragraph_ids:
-            holders = [scene for scene in order if pid in scene.source_paragraphs]
-            if holders:
-                owner = holders[-1]
-            elif pid not in listed and owner is not None:
-                owner.source_paragraphs = sorted(
-                    [*owner.source_paragraphs, pid], key=lambda value: int(value[1:])
-                )
+    def _scene_lines(scenes, source_by_scene, paragraphs, names_by_id, resolve) -> dict[str, list[dict]] | None:
+        """Each scene's quoted lines with any known speaker; None when the story does not quote its speech."""
+        quoted = quoted_lines(paragraphs)
+        every_name = [name for names in names_by_id.values() for name in names]
+        script_rows = sum(
+            len(re.findall(rf"(?mi)^\s*(?:{_name_pattern(every_name)})\s*:", text)) for _pid, text in paragraphs
+        ) if _name_pattern(every_name) else 0
+        if not quoted or script_rows > len(quoted):
+            return None
+        hints: dict[str, str] = {}
+        for source in source_by_scene.values():
+            for entry in source.dialogue_quotes:
+                name, separator, words = entry.partition(":")
+                speaker = resolve(name)
+                if separator and speaker in names_by_id:
+                    hints[_spoken_key(words)] = speaker
+        lines: dict[str, list[dict]] = {scene.scene_id: [] for scene in scenes}
+        for pid, text, narration in quoted:
+            owner = next((scene for scene in scenes if pid in scene.source_paragraphs), None)
+            if owner is None:
+                continue
+            key = _spoken_key(text)
+            speaker = _attributed_speaker(narration, names_by_id) or next(
+                (who for words, who in hints.items() if words and (words in key or key in words)), ""
+            )
+            lines[owner.scene_id].append({"pid": pid, "text": text, "speaker_id": speaker})
+        return lines
 
     @staticmethod
     def _canonical_characters(items: list[DirectorCharacterOverview]) -> list[ProductionCharacter]:
@@ -981,7 +1130,7 @@ class StoryDirector:
 
         story_paragraphs = split_story_paragraphs(story)
         paragraph_text = {pid: text for pid, text in story_paragraphs}
-        self._fill_paragraph_gaps(overview.scenes, [pid for pid, _text_value in story_paragraphs])
+        map_paragraphs(overview.scenes, [pid for pid, _text_value in story_paragraphs])
         for scene in scenes:
             scene.source_paragraphs = list(source_by_scene[scene.scene_id].source_paragraphs)
         scene_paragraph_map = {
@@ -1031,6 +1180,14 @@ class StoryDirector:
         tracked_entities: dict[str, str] = {}
         previous_handoff: dict[str, Any] | None = None
 
+        names_by_id = {
+            item.character_id: [item.name, item.character_id, *item.aliases] for item in characters
+        }
+        visible_names = {
+            cid: names for cid, names in names_by_id.items() if embodiment_by_id.get(cid) != "voice_only"
+        }
+        scene_lines = self._scene_lines(scenes, source_by_scene, story_paragraphs, names_by_id, resolve)
+
         # The batches cover different scenes and only read the overview, so they can be requested together.
         batch_specs = []
         for batch_index, scene_numbers in enumerate(self._batches(backend), 1):
@@ -1040,7 +1197,10 @@ class StoryDirector:
                 source = source_by_scene[scene.scene_id]
                 scene_payload = scene.model_dump(mode="json")
                 scene_payload["source_beats"] = source.source_beats
-                scene_payload["dialogue_quotes"] = source.dialogue_quotes
+                scene_payload["dialogue_quotes"] = source.dialogue_quotes if scene_lines is None else [
+                    f"{line['speaker_id']}: {line['text']}" if line["speaker_id"] else line["text"]
+                    for line in scene_lines[scene.scene_id]
+                ]
                 scene_payload["source_passages"] = [
                     {"id": pid, "text": paragraph_text.get(pid, "")}
                     for pid in source.source_paragraphs
@@ -1167,6 +1327,17 @@ class StoryDirector:
                         f"Qwen must return shot_number 1,2,3 exactly once for scene {scene_id!r}."
                     )
 
+            if scene_lines is not None:
+                for draft in batch.shots:
+                    for event in draft.dialogue_events:
+                        event.speaker_id = resolve(event.speaker_id)
+                for scene_id in sorted(expected_scene_ids):
+                    unnamed = place_dialogue(
+                        [draft for draft in batch.shots if draft.scene_id == scene_id], scene_lines[scene_id]
+                    )
+                    for text in unnamed:
+                        print(f"[DIRECTOR] {scene_id}: no speaker found for the line: {text[:90]}", flush=True)
+
             batch_shots: list[ProductionShot] = []
             for draft in batch.shots:
                 data = draft.model_dump(mode="python")
@@ -1187,6 +1358,16 @@ class StoryDirector:
                     for cid in dict.fromkeys(resolved_action)
                     if embodiment_by_id.get(cid, "") != "voice_only" and cid in visible
                 ]
+                if not visible:
+                    # An empty cast renders as "no person on screen" with no identity lock.
+                    visible = _named_in(f"{data['action']} {data['visual_prompt']}", visible_names)
+                    visible += [
+                        cid for cid in dict.fromkeys(
+                            resolve(event["speaker_id"]) for event in data["dialogue_events"]
+                            if str(getattr(event["delivery"], "value", event["delivery"])) == "in_person"
+                        )
+                        if cid in visible_names and cid not in visible
+                    ]
                 data["character_ids"] = visible
                 data["action_character_ids"] = action
                 data["continuity_props_start"] = [
