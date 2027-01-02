@@ -5,6 +5,8 @@ T4 precision adaptations, and ComfyUI custom-node registration. The TP2
 algorithm is adapted from MrKK4/ComfyUI-MultiGPU-Kaggle (GPL-3.0):
 https://github.com/MrKK4/ComfyUI-MultiGPU-Kaggle
 
+Modified and adapted for the MiniMax H3 project on 2027-01-02.
+
 QKV/FC1 projections are column-parallel; attention-output/FC2 projections
 are row-parallel. Partial residual updates are exchanged in chunks through
 pinned host memory because the Kaggle dual-T4 topology has no CUDA P2P/NVLink.
