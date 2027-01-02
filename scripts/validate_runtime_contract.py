@@ -712,7 +712,7 @@ def _validate_bootstrap_upgrade_source() -> None:
         "# MINIMAX_H3_T4_TURING_BF16_QK_SCALING",
         "torch.ldexp(",
         "SDPBackend.EFFICIENT_ATTENTION",
-        "q_projection_passes=2",
+        "q_projection_passes=1",
         "pip",
         "vllm=={vllm_version}",
         "from vllm.config.load import LoadConfig",
