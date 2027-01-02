@@ -252,8 +252,8 @@ def verify_tp2_source() -> None:
     if "visible_gpu_ids=normalized_gpu_ids" not in runtime or "world_size" not in runtime:
         fail("H3 runtime does not launch a single TP2 worker with both GPUs visible")
     runner = (ROOT / "execution" / "production_runner.py").read_text(encoding="utf-8")
-    if "exactly one ComfyUI client" not in runner or "run_independent(" in runner:
-        fail("ProductionRunner must serialize scenes through one TP2 worker")
+    if "exactly one ComfyUI client" not in runner or "tensor_parallel_enabled()" not in runner:
+        fail("ProductionRunner must require exactly one worker under TP2")
     print("[PASS] Consolidated Kaggle TP2, T4 precision, dual-GPU VAE and one-worker integration")
 
 

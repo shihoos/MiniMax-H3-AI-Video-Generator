@@ -1,7 +1,6 @@
 from __future__ import annotations
 
 import ast
-import hashlib
 import importlib.metadata as importlib_metadata
 import json
 import os
@@ -338,14 +337,6 @@ def _ensure_git_revision(path: Path, revision: str) -> None:
         raise RuntimeError(
             f"Pinned Git revision is still unavailable after fetch: {revision}. {detail}"
         )
-
-
-def _sha256_file(path: Path) -> str:
-    digest = hashlib.sha256()
-    with Path(path).open("rb") as handle:
-        for chunk in iter(lambda: handle.read(1024 * 1024), b""):
-            digest.update(chunk)
-    return digest.hexdigest()
 
 
 def _remote_tag_revision(repository: str, tag: str) -> str:
@@ -2176,6 +2167,7 @@ def patch_h3_turing_attention(runtime: dict) -> None:
         and "# MINIMAX_H3_T4_STREAMED_CONSUMER" in source
         and "# MINIMAX_H3_T4_SINGLE_Q_PASS" in source
         and "# MINIMAX_H3_T4_FLASH_BACKEND" in source
+        and "# MINIMAX_H3_T4_FLASH_GATE" in source
         and "sageattention" not in source.lower()
     ):
         required = (
@@ -2217,6 +2209,7 @@ def patch_h3_turing_attention(runtime: dict) -> None:
     k_attention = None
     v_attention = None
     try:
+        import os
         import time
         import torch
         from torch.nn.attention import SDPBackend, sdpa_kernel
@@ -2331,7 +2324,12 @@ def patch_h3_turing_attention(runtime: dict) -> None:
             import flash_attn_turing
         except ImportError:
             flash_attn_turing = None
-        use_flash = flash_attn_turing is not None and int(module.head_dim) == 128
+        # MINIMAX_H3_T4_FLASH_GATE
+        use_flash = (
+            flash_attn_turing is not None
+            and int(module.head_dim) == 128
+            and os.environ.get('H3_FLASH_ATTENTION_56') == '1'
+        )
 
         # FlashAttention wants (batch, rows, heads, dim), SDPA (batch, heads, rows, dim).
         k_shape = tuple(projected.k.shape)
@@ -2992,6 +2990,7 @@ def main():
         _timed_call("prepare_h3_optimization_source", prepare_locked_h3_optimization_source)
         _timed_call("patch_h3_bounded_qkv", patch_h3_bounded_qkv)
         _timed_call("patch_h3_qkv_binding_lifetime", patch_h3_qkv_binding_lifetime)
+        # These H3-Optimizations attention patches serve one-worker-per-GPU mode; TP2 has its own block path.
         _timed_call("patch_h3_turing_attention", patch_h3_turing_attention, runtime)
         _timed_call("install_turing_flash", _install_turing_flash, runtime)
         _timed_call("apply_embedded_h3_runtime_overlay", apply_embedded_h3_runtime_overlay)

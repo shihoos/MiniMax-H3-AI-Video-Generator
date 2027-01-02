@@ -25,7 +25,7 @@ PACKAGE = "flash_attn_turing"
 STATUS_RELATIVE_PATH = Path("data") / "workers" / "h3_turing_flash_status.json"
 
 
-def _write_status(enabled: bool, *, reason: str = "") -> None:
+def _write_status(enabled: bool, *, heads: tuple[int, ...] = (), reason: str = "") -> None:
     """Persist the benchmark result for the separate Gradio/ComfyUI processes.
 
     Kaggle bootstrap and the later UI/worker processes are commonly separate
@@ -38,7 +38,7 @@ def _write_status(enabled: bool, *, reason: str = "") -> None:
     target.parent.mkdir(parents=True, exist_ok=True)
     payload = {
         "enabled": bool(enabled),
-        "heads_tested": [56, 28],
+        "heads_tested": list(heads),
         "query_rows": int(os.getenv("H3_TP2_FLASH_Q_ROWS", "5120")),
         "torch_version": str(torch.__version__),
         "cuda_version": str(torch.version.cuda or ""),
@@ -99,10 +99,20 @@ def test_heads(heads):
     torch.cuda.empty_cache()
     return ok
 
-# Full H3 attention has 56 heads. TP2 gives each rank 28 heads, so both
-# shapes must pass before the optional kernel is enabled for either path.
-passed = test_heads(56) and test_heads(28)
-sys.exit(0 if passed else "FlashAttention did not pass speed and accuracy tests for both 56-head and TP2 28-head paths")
+# Full H3 attention has 56 heads (one worker per GPU); TP2 gives each rank 28.
+# Each is judged on its own, so a failure at one does not switch off the other.
+def attempt(run):
+    try:
+        return run()
+    except Exception as exc:
+        print("[H3 T4 FLASH] test failed: %s" % exc, flush=True)
+        torch.cuda.empty_cache()
+        return False
+
+results = ((56, attempt(lambda: test_heads(56))), (28, attempt(lambda: test_heads(28))))
+passed = [str(heads) for heads, ok in results if ok]
+print("PASSED_HEADS=" + ",".join(passed), flush=True)
+sys.exit(0 if passed else "FlashAttention did not pass speed and accuracy tests at 56 or 28 heads")
 '''
 
 
@@ -182,6 +192,7 @@ def _build() -> None:
 
 def install_turing_flash(chunk_rows: int) -> None:
     os.environ["H3_TURING_FLASH_ENABLED"] = "0"
+    os.environ["H3_TURING_FLASH_HEADS"] = ""
     os.environ["H3_TP2_FLASH_Q_ROWS"] = str(int(chunk_rows))
     if str(os.getenv("H3_TURING_FLASH", "1")).strip().lower() in {"0", "false", "no", "off"}:
         _run([sys.executable, "-m", "pip", "uninstall", "-y", "-q", PACKAGE])
@@ -201,9 +212,14 @@ def install_turing_flash(chunk_rows: int) -> None:
         import torch
         if not torch.cuda.is_available() or torch.cuda.get_device_capability(0) != (7, 5):
             raise RuntimeError("FlashAttention self-test passed but bootstrap device is not a Tesla T4 (SM75).")
+        match = re.search(r"^PASSED_HEADS=([0-9,]+)$", test.stdout, re.M)
+        if not match:
+            raise RuntimeError("FlashAttention self-test did not report which head counts passed")
+        heads = tuple(int(value) for value in match.group(1).split(","))
         os.environ["H3_TURING_FLASH_ENABLED"] = "1"
-        _write_status(True, reason="56-head and 28-head speed/accuracy tests passed")
-        print("[H3 T4 FLASH] enabled for full H3 (56 heads) and TP2 (28 heads)", flush=True)
+        os.environ["H3_TURING_FLASH_HEADS"] = match.group(1)
+        _write_status(True, heads=heads, reason="speed/accuracy tests passed")
+        print(f"[H3 T4 FLASH] enabled at heads={match.group(1)} (56 = one worker per GPU, 28 = TP2)", flush=True)
     except Exception as exc:  # optional speed-up only
         os.environ["H3_TURING_FLASH_ENABLED"] = "0"
         _run([sys.executable, "-m", "pip", "uninstall", "-y", "-q", PACKAGE])

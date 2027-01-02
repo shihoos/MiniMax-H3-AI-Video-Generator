@@ -295,7 +295,8 @@ class H3TensorParallel:
         self.qk_norm_eps = block.attn.q_norm.eps
         self.lora = None
         self.lora_signature = None
-        self.prefetch_disabled_for_tokens = None
+        self.prefetch_oom_tokens = float("inf")
+        self.sampling = False
         self.forward_index = 0
         self.progress_bar = None
         self.progress_node_id = None
@@ -466,9 +467,16 @@ class H3TensorParallel:
         options["_h3_tp2_state"] = state
         return state
 
-    def begin_forward(self, args, kwargs):
+    def begin_forward(self, transformer_options):
         self.forward_index += 1
         self.progress_bar = None
+        self.step_index, self.step_count = 0, 1
+        schedule = transformer_options.get("sample_sigmas")
+        current = transformer_options.get("sigmas")
+        if schedule is not None and current is not None and len(schedule) > 1:
+            # Read once per forward: a host read inside the block loop would stall both GPUs.
+            self.step_count = len(schedule) - 1
+            self.step_index = int((schedule[:-1] - current.flatten()[0].to(schedule.device)).abs().argmin())
         try:
             from comfy_execution.utils import get_executing_context
             context = get_executing_context()
@@ -478,18 +486,21 @@ class H3TensorParallel:
         self.checked = os.environ.get("MMH3_TP_CHECK", "0") != "1"
 
     def _update_block_progress(self, index):
+        # The sampler reports step/steps on this node; block progress uses the same scale so the bar never jumps back.
+        block_count = len(self.blocks)
+        total = self.step_count * block_count
         try:
             from comfy.utils import ProgressBar
             if self.progress_bar is None:
-                self.progress_bar = ProgressBar(50, node_id=self.progress_node_id)
-            self.progress_bar.update_absolute(index + 1, total=50)
+                self.progress_bar = ProgressBar(total, node_id=self.progress_node_id)
+            self.progress_bar.update_absolute(self.step_index * block_count + index + 1, total=total)
         except Exception:
             # Progress is advisory; never let UI reporting interrupt inference.
             pass
         if index in (0, 9, 19, 29, 39, 49):
             log.info(
-                "[H3 TP2 PROGRESS] forward=%d block=%d/50",
-                self.forward_index, index + 1,
+                "[H3 TP2 PROGRESS] step=%d/%d block=%d/%d",
+                self.step_index + 1, self.step_count, index + 1, block_count,
             )
 
     def block(self, index, args, original_block):
@@ -522,7 +533,7 @@ class H3TensorParallel:
                 qkv = _per_rank(lambda rank: self._qkv(xs[rank], shards[rank], mods[rank][0], mods[rank][1], segments[rank], lora[rank]))
         with torch.profiler.record_function("H3TP2/dense_attention"):
             attn = _per_rank(lambda rank: self._attention(qkv[rank], block, shards[rank], rope[rank], args["transformer_options"]))
-        del qkv
+        qkv = None  # free the projection buffer before the next allocation
 
         token_count = x0.shape[0]
         shape = (token_count, x0.shape[1])
@@ -540,7 +551,7 @@ class H3TensorParallel:
                     return output
                 partial_attn.append(_per_rank(project))
                 sent_attn.append(self.exchange.send("attn", shape, (start, end), partial_attn[-1]))
-        del attn
+        attn = None
 
         self.exchange.begin("mlp", shape)
         partial_mlp, sent_mlp = [], []
@@ -558,7 +569,9 @@ class H3TensorParallel:
 
         next_index = index + 1 if QKV_PREFETCH and index + 1 < len(self.blocks) else None
         next_mods = next_shards = next_lora = next_qkv = None
-        if next_index is not None and token_count < int(os.environ.get("MMH3_TP_PREFETCH_MAX_TOKENS", "100000")):
+        if next_index is not None and token_count < min(
+            self.prefetch_oom_tokens, int(os.environ.get("MMH3_TP_PREFETCH_MAX_TOKENS", "100000"))
+        ):
             next_mods = self._mods(next_index, args["t_emb"])
             next_shards = (self.shards[0][next_index], self.shards[1][next_index])
             next_lora = self._block_lora(next_index)
@@ -568,6 +581,7 @@ class H3TensorParallel:
                     dtype=torch.float16, device=DEVICES[rank],
                 ))
             except torch.OutOfMemoryError:
+                self.prefetch_oom_tokens = token_count
                 log.warning("[H3 TP2] QKV prefetch disabled after OOM at %d tokens", token_count)
                 next_index = None
                 next_qkv = None
@@ -646,28 +660,63 @@ def _diffusion_wrapper(tp, executor, *args, **kwargs):
         options = args[3]
     if isinstance(options, dict):
         options["prefetch_dynamic_vbars"] = False
-    tp.begin_forward(args, kwargs)
+    tp.begin_forward(options if isinstance(options, dict) else {})
     if PROFILE_FLAG.exists():
         return _profiled(executor, *args, **kwargs)
     return executor(*args, **kwargs)
 
 
+def _evict_shards_for(memory_required, device):
+    """Drop resident shards only when ComfyUI cannot otherwise free what it was asked for."""
+    if os.environ.get("MMH3_TP_KEEP_SHARDS", "0") == "1":
+        return
+    if device is None or torch.device(device).type != "cuda":
+        return
+    resident = [tp for tp in _INSTANCES.values() if tp.shards is not None]
+    if not resident or any(tp.sampling for tp in _INSTANCES.values()):
+        return
+    if comfy.model_management.get_free_memory(device) >= memory_required:
+        return
+    for tp in resident:
+        log.info("[H3 TP2] releasing DiT shards to free %s; the next shot reloads them", device)
+        tp.release(drop_shards=True)
+
+
+def _install_shard_eviction():
+    """ComfyUI cannot see the shards, so hook its free request (also used by /free and unload_all_models)."""
+    original = comfy.model_management.free_memory
+    if getattr(original, "_h3_tp2_eviction", False):
+        return
+
+    def free_memory(memory_required, device, *args, **kwargs):
+        result = original(memory_required, device, *args, **kwargs)
+        for_dynamic = kwargs.get("for_dynamic", args[1] if len(args) > 1 else False)
+        if not for_dynamic:
+            _evict_shards_for(memory_required, device)
+        return result
+
+    free_memory._h3_tp2_eviction = True
+    comfy.model_management.free_memory = free_memory
+
+
 def _outer_sample_wrapper(tp, executor, *args, **kwargs):
     # TP shards are intentionally outside ComfyUI's block-prefetch manager.
     # Free other model allocations on both cards before allocating the shards.
+    tp.sampling = True
     try:
         release_vae_helpers(part="encoder")
     except Exception as exc:
         log.warning("[H3 TP2] could not release temporary VAE encoder helper: %s", exc)
-    for dev in DEVICES:
-        comfy.model_management.free_memory(1e30, dev)
-    model = getattr(executor, "class_obj", None)
-    patcher = getattr(model, "model_patcher", None)
-    tp.set_lora(getattr(patcher, "patches", {}) or {})
-    tp.forward_index = 0
     try:
+        for dev in DEVICES:
+            comfy.model_management.free_memory(1e30, dev)
+        model = getattr(executor, "class_obj", None)
+        patcher = getattr(model, "model_patcher", None)
+        tp.set_lora(getattr(patcher, "patches", {}) or {})
+        tp.forward_index = 0
         return executor(*args, **kwargs)
     finally:
+        tp.sampling = False
         tp.release(drop_shards=False)
 
 
@@ -694,6 +743,7 @@ class UNETLoaderH3TensorParallel:
         if len(diffusion_model.blocks) != 50:
             raise RuntimeError(f"TP2 expects 50 H3 DiT blocks; found {len(diffusion_model.blocks)}.")
         comfy.cli_args.args.disable_comfy_compiler = True
+        _install_shard_eviction()
         instance = _INSTANCES.get(str(Path(checkpoint_path).resolve()))
         if instance is None:
             instance = _INSTANCES[str(Path(checkpoint_path).resolve())] = H3TensorParallel(checkpoint_path, diffusion_model)
@@ -1088,10 +1138,6 @@ def install_t4_mixed_precision() -> bool:
 # Register the loader and runtime patches directly from this consolidated module.
 install_t4_mixed_precision()
 install_dual_vae()
-
-NODE_DISPLAY_NAME_MAPPINGS = {
-    "UNETLoaderH3TensorParallel": "UNET Loader H3 Tensor Parallel (2×T4)"
-}
 
 __all__ = [
     "NODE_CLASS_MAPPINGS",

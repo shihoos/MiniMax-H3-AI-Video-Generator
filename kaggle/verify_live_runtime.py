@@ -483,10 +483,11 @@ def main() -> None:
         (ROOT / "configs" / "runtime_versions.yaml").read_text(encoding="utf-8")
     ) or {}
     tp2 = dict((runtime.get("runtime", {}) or {}).get("tensor_parallel", {}) or {})
-    tp2_enabled = tp2.get("enabled") is True
+    from execution.h3_runtime import H3Runtime
+    tp2_enabled = H3Runtime.tensor_parallel_enabled()
     configured = os.getenv(
         "H3_GPU_IDS",
-        "0,1" if tp2_enabled else "0",
+        "0,1",
     )
 
     ids = []
@@ -514,7 +515,7 @@ def main() -> None:
             ) from exc
 
     if not ids:
-        ids = [0, 1] if tp2_enabled else [0]
+        ids = [0, 1]
 
     if tp2_enabled:
         if int(tp2.get("world_size", 0)) != 2 or len(ids) != 2:
@@ -526,7 +527,7 @@ def main() -> None:
         check_worker(8188, expected_cuda_devices=2)
     else:
         for index, _gpu_id in enumerate(ids):
-            check_worker(8188 + index)
+            check_worker(8188 + index, expected_cuda_devices=1)
 
     print("\nAll configured H3 worker(s) are ready.")
     check_director_vllm()
