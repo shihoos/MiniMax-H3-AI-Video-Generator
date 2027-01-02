@@ -1837,7 +1837,6 @@ class QwenDirectorRuntimeMixin:
                 command.extend(["--kernel-config", json.dumps({"enable_jit_warmup": False}, separators=(",", ":"))])
 
             safetensors_strategy = self._resolve_safetensors_strategy(self._model_path)
-            self._effective_safetensors_strategy = safetensors_strategy
             command.extend([
                 "--safetensors-load-strategy",
                 safetensors_strategy,
