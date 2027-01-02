@@ -152,12 +152,21 @@ runtime:
   cpu_vae: false
   # false = start ComfyUI with --disable-comfy-compiler. Env override: H3_COMFY_COMPILER=0|1.
   comfy_compiler: false
+  tensor_parallel:
+    # One ComfyUI worker sees both Kaggle T4s; the H3 DiT runs Megatron-style TP2.
+    enabled: true
+    world_size: 2
+    implementation: megatron_h3_t4
+    exchange_chunks: 4
+    qkv_prefetch: true
+    side_streams: true
+    vram_headroom_gib: 2.0
   vram:
     profile: auto
     async_offload_streams: 2
     reserve_vram_gib: 0.0
-    # Two workers share 30 GB of RAM; each pinning its own copy of the weights starves the machine.
-    disable_pinned_memory: true
+    # TP2 exchanges partial sums through pinned host memory; do not disable pinned memory.
+    disable_pinned_memory: false
     fast_disk: false
     ram_available_floor: 0.18
 features:
