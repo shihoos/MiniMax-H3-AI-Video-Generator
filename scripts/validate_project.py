@@ -97,6 +97,8 @@ REQUIRED_FILES = [
     "kaggle/preflight_h3.py",
     "kaggle/verify_live_runtime.py",
     "kaggle/verify_kaggle_layout.py",
+    "kaggle/h3_tp2.py",
+    "LICENSES/THIRD_PARTY_LICENSES.md",
 
     # --------------------------------------------------------
     # UI / SCRIPTS
@@ -303,6 +305,7 @@ def node_types(
 
 MODEL_WIDGET_INDEX = {
     "UNETLoader": 0,
+    "UNETLoaderH3TensorParallel": 0,
     "CLIPLoader": 0,
     "CLIPLoaderGGUF": 0,
     "VAELoader": 0,
@@ -974,10 +977,10 @@ def validate_workflows() -> None:
     )
 
     ref2va_required = {
-        "UNETLoader",
+        "UNETLoaderH3TensorParallel",
+        "H3MemoryOptimization",
         "CLIPLoader",
         "MiniMaxH3ReferenceToVideo",
-        "H3MemoryOptimization",
         "BasicGuider",
         "BasicScheduler",
         "SamplerCustomAdvanced",
@@ -1015,10 +1018,10 @@ def validate_workflows() -> None:
     )
 
     turbo_required = {
-        "UNETLoader",
+        "UNETLoaderH3TensorParallel",
+        "H3MemoryOptimization",
         "CLIPLoader",
         "MiniMaxH3ReferenceToVideo",
-        "H3MemoryOptimization",
         "BasicGuider",
         "BasicScheduler",
         "SamplerCustomAdvanced",
@@ -1072,6 +1075,7 @@ def validate_workflows() -> None:
     )
 
     upscale_required = {
+        "UNETLoaderH3TensorParallel",
         "H3MemoryOptimization",
         "MMH3LatentUpscaleWithModelParams",
         "MMH3TemporalSplitParams",
@@ -1095,6 +1099,23 @@ def validate_workflows() -> None:
             )
         ),
     )
+
+    for workflow_name, workflow_graph in (("Ref2VA", ref2va), ("Turbo Ref2VA", turbo), ("Upscale", upscale)):
+        memory_nodes = [node for node in workflow_graph.get("nodes", []) if node.get("type") == "H3MemoryOptimization"]
+        require(
+            len(memory_nodes) == 1,
+            f"{workflow_name} production workflow must contain exactly one H3MemoryOptimization node after TP2/LoRA.",
+        )
+        if memory_nodes:
+            widgets = memory_nodes[0].get("widgets_values_named", {}) or {}
+            require(widgets.get("precision_mode") == "Preserve native",
+                    f"{workflow_name} must preserve the checkpoint's native precision.")
+            require(widgets.get("qkv_streaming_mode") == "Auto",
+                    f"{workflow_name} must preserve streamed-Q consumer negotiation.")
+            require(widgets.get("kitchen_v_memory_mode") == "Standard",
+                    f"{workflow_name} must keep Standard attention V-memory mode.")
+            require(int(widgets.get("chunk_rows", 0) or 0) == 5120,
+                    f"{workflow_name} must preserve the configured 5120-row activation bound.")
 
     require(
         (

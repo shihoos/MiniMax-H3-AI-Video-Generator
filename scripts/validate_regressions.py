@@ -82,8 +82,34 @@ def test_bootstrap_turing_path() -> None:
     check("def patch_h3_turing_attention(" in bootstrap_source, "bootstrap must install the Turing SDPA attention patch")
     check("SDPBackend.EFFICIENT_ATTENTION" in bootstrap_source, "Turing attention must force memory-efficient SDPA")
     check("torch.nn.functional.scaled_dot_product_attention(" in bootstrap_source, "Turing attention must call PyTorch SDPA")
+    check("flash_attn_turing.fwd(" in bootstrap_source, "T4 FlashAttention backend must remain available as the selected fallback")
+    check("get_streamed_h3_qkv_consumer(transformer_options)" in bootstrap_source,
+          "T4 attention patch must preserve H3-Optimizations streamed-Q consumer negotiation")
+    flash_source = (ROOT / "kaggle" / "turing_flash.py").read_text(encoding="utf-8")
+    check("test_heads(28)" in flash_source and "H3_TURING_FLASH_ENABLED" in flash_source,
+          "T4 FlashAttention must self-test the TP2 per-rank head count and publish its result")
+    check("consume_streamed_h3_qkv(" in bootstrap_source,
+          "T4 attention patch must hand original BF16 K/V to a registered streamed-Q consumer")
+    check("del transformer_options" not in bootstrap_source,
+          "T4 attention patch must not discard transformer_options")
     check("projected.release()" in bootstrap_source, "streamed QKV bindings must be released")
     check("sage_attention:" not in runtime_source, "runtime manifest must not retain SageAttention configuration")
+    check("enabled: true" in runtime_source and "world_size: 2" in runtime_source,
+          "production runtime must require two-GPU TP2")
+    tp_source = (ROOT / "kaggle" / "h3_tp2.py").read_text(encoding="utf-8")
+    check("ck_cuda.int8_linear(" in tp_source and "convrot=True" in tp_source,
+          "TP2 must use Comfy Kitchen INT8 ConvRot projections")
+    check("pin_memory=True" in tp_source and "torch.cuda.Stream(" in tp_source,
+          "TP2 must exchange row-parallel partials through pinned host buffers and side streams")
+    vae_source = (ROOT / "kaggle" / "h3_tp2.py").read_text(encoding="utf-8")
+    check("_dual_encode_temporal" in vae_source and "_dual_decode_temporal" in vae_source,
+          "TP2 runtime must provide dual-GPU H3 temporal VAE encode/decode")
+    check("test_heads(28)" in (ROOT / "kaggle" / "turing_flash.py").read_text(encoding="utf-8"),
+          "T4 FlashAttention must be benchmarked at the 28-head per-rank TP2 shape")
+    check("flash_module.fwd(" in tp_source and "H3_TP2_FLASH_ATTENTION" in tp_source,
+          "TP2 must use the T4 Flash kernel only when its 28-head self-test passes")
+    check("H3_TP2_FLASH_Q_ROWS" in tp_source and "attended[:, q_start:q_end].copy_(attended_chunk)" in tp_source,
+          "TP2 FlashAttention must execute bounded Q chunks matching the benchmarked kernel shape")
     check("def install_sageattention_sm75(" not in bootstrap_source, "bootstrap must not build or install SageAttention")
     check("from sageattention" not in bootstrap_source, "bootstrap must not import SageAttention")
     check("from pip._vendor" not in bootstrap_source, "bootstrap must not depend on private pip packaging API")
@@ -99,6 +125,13 @@ def test_bootstrap_turing_path() -> None:
 
 def test_single_worker_executes_all_batched_scenes() -> None:
     from execution.production_runner import ProductionRunner
+
+    try:
+        ProductionRunner(ROOT, {0: object(), 1: object()})
+    except ValueError as exc:
+        check("exactly one ComfyUI client" in str(exc), f"unexpected multi-worker rejection: {exc}")
+    else:
+        raise AssertionError("TP2 ProductionRunner must reject two independent ComfyUI workers")
 
     runner = ProductionRunner(ROOT, {0: object()})
     executed: list[tuple[int, str]] = []
@@ -401,7 +434,6 @@ def test_workflow_builder_applies_runtime_config() -> None:
         H3_STEPS,
         H3_TURBO_SCHEDULER,
         TURBO_STEPS,
-        setting,
     )
 
     class FakeClient:
@@ -409,68 +441,77 @@ def test_workflow_builder_applies_runtime_config() -> None:
         def convert_workflow(workflow):
             return workflow
 
+    def assert_tp2_graph(workflow, turbo=False, upscale=False):
+        nodes = {node.get("type"): node for node in workflow["nodes"]}
+        check("UNETLoaderH3TensorParallel" in nodes, "production graph must use the TP2 loader")
+        check("H3MemoryOptimization" in nodes, "TP2 graph must retain H3 dense-attention fallback/FinalLayer optimizer")
+        check("UNETLoader" not in nodes, "production graph must not fall back to the single-GPU H3 loader")
+        scheduler = nodes["BasicScheduler"]
+        guider = nodes["BasicGuider"]
+        loader = nodes["UNETLoaderH3TensorParallel"]
+        memory = nodes["H3MemoryOptimization"]
+        mem_widgets = memory.get("widgets_values_named", {}) or {}
+        check(mem_widgets.get("precision_mode") == "Preserve native", "H3 optimizer must preserve checkpoint-native precision")
+        check(mem_widgets.get("kitchen_v_memory_mode") == "Standard", "H3 optimizer V-memory must be Standard")
+        check(int(mem_widgets.get("chunk_rows", 0)) == 5120, "H3 optimizer must preserve 5120 chunk rows")
+        model_edges = {
+            (int(row[1]), int(row[3])) for row in workflow.get("links", [])
+            if isinstance(row, list) and len(row) >= 6 and str(row[5]).upper() == "MODEL"
+        }
+        if turbo:
+            lora = nodes["LoraLoaderModelOnly"]
+            expected = {
+                (int(loader["id"]), int(lora["id"])),
+                (int(lora["id"]), int(memory["id"])),
+                (int(memory["id"]), int(scheduler["id"])),
+                (int(memory["id"]), int(guider["id"])),
+            }
+            check(model_edges == expected, f"Turbo TP2 MODEL topology is incorrect: {model_edges}")
+            check(lora.get("widgets_values", [None, None])[1] == 1.0, "Turbo LoRA strength must remain 1.0")
+        else:
+            expected = {
+                (int(loader["id"]), int(memory["id"])),
+                (int(memory["id"]), int(scheduler["id"])),
+                (int(memory["id"]), int(guider["id"])),
+            }
+            if upscale:
+                ultimate = nodes["MMH3UltimateUpscale"]
+                expected.add((int(memory["id"]), int(ultimate["id"])))
+            check(model_edges == expected, f"Ref2VA TP2 MODEL topology is incorrect: {model_edges}")
+
     builder = H3WorkflowBuilder(ROOT, FakeClient())
-    configured_chunk_rows = int(setting("h3_optimization.chunk_rows"))
-    check(configured_chunk_rows > 0, "runtime_versions.yaml h3_optimization.chunk_rows must be positive")
     standard = builder.build(mode="ref2va", prompt="test prompt", seed=1)
-    standard_optimizer = next(
-        node for node in standard["nodes"] if node.get("type") == "H3MemoryOptimization"
-    )
-    check(
-        int(standard_optimizer["widgets_values"][2]) == configured_chunk_rows
-        and standard_optimizer.get("widgets_values_named", {}).get("chunk_rows") == configured_chunk_rows,
-        "Ref2VA workflow must receive chunk_rows from runtime_versions.yaml, not its JSON template default",
-    )
+    assert_tp2_graph(standard, turbo=False)
     scheduler = next(node for node in standard["nodes"] if node.get("type") == "BasicScheduler")
-    check(
-        scheduler["widgets_values"][:2] == [H3_REF2VA_SCHEDULER, H3_STEPS],
-        f"Ref2VA scheduler/steps not applied from config: {scheduler['widgets_values'][:2]}",
-    )
-    ref_node = next(n for n in standard["nodes"] if n.get("type") == "MiniMaxH3ReferenceToVideo")
+    check(scheduler["widgets_values"][:2] == [H3_REF2VA_SCHEDULER, H3_STEPS],
+          f"Ref2VA scheduler/steps not applied from config: {scheduler['widgets_values'][:2]}")
+    ref_node = next(node for node in standard["nodes"] if node.get("type") == "MiniMaxH3ReferenceToVideo")
     check(ref_node["widgets_values"][4] == "match", "ref_image_size policy not applied from config")
+
     turbo = builder.build(mode="turbo_ref2va", prompt="test prompt", seed=1)
-    turbo_optimizer = next(
-        node for node in turbo["nodes"] if node.get("type") == "H3MemoryOptimization"
-    )
-    check(
-        int(turbo_optimizer["widgets_values"][2]) == configured_chunk_rows
-        and turbo_optimizer.get("widgets_values_named", {}).get("chunk_rows") == configured_chunk_rows,
-        "Turbo workflow must receive chunk_rows from runtime_versions.yaml, not its JSON template default",
-    )
+    assert_tp2_graph(turbo, turbo=True)
     turbo_scheduler = next(node for node in turbo["nodes"] if node.get("type") == "BasicScheduler")
-    check(
-        turbo_scheduler["widgets_values"][:2] == [H3_TURBO_SCHEDULER, TURBO_STEPS],
-        f"Turbo scheduler/steps not applied from config: {turbo_scheduler['widgets_values'][:2]}",
-    )
+    check(turbo_scheduler["widgets_values"][:2] == [H3_TURBO_SCHEDULER, TURBO_STEPS],
+          f"Turbo scheduler/steps not applied from config: {turbo_scheduler['widgets_values'][:2]}")
+
+    # Standalone production upscale also refines with the same dual-GPU H3 DiT.
     upscale = builder.build(mode="upscale", prompt="test prompt", seed=1)
-    upscale_optimizer = next(
-        node for node in upscale["nodes"] if node.get("type") == "H3MemoryOptimization"
-    )
-    check(
-        int(upscale_optimizer["widgets_values"][2]) == configured_chunk_rows
-        and upscale_optimizer.get("widgets_values_named", {}).get("chunk_rows") == configured_chunk_rows,
-        "Upscale workflow must receive chunk_rows from runtime_versions.yaml, not its JSON template default",
-    )
+    assert_tp2_graph(upscale, turbo=False, upscale=True)
 
-    # Production's combined generation+upscale route uses this separate builder.
     from execution.h3_upscaled_workflow_builder import H3UpscaledWorkflowBuilder
-
     upscaled_builder = H3UpscaledWorkflowBuilder(ROOT, FakeClient())
     for mode in ("ref2va", "turbo_ref2va"):
-        combined = upscaled_builder.build_upscaled(
-            generation_mode=mode,
-            prompt="test prompt",
-            seed=1,
-        )
-        combined_optimizer = next(
-            node for node in combined["nodes"] if node.get("type") == "H3MemoryOptimization"
-        )
-        check(
-            int(combined_optimizer["widgets_values"][2]) == configured_chunk_rows
-            and combined_optimizer.get("widgets_values_named", {}).get("chunk_rows") == configured_chunk_rows,
-            f"Combined {mode} upscale workflow must receive chunk_rows from runtime_versions.yaml",
-        )
-    print("PASS: all production workflow builders apply runtime generation and H3 optimization configuration")
+        combined = upscaled_builder.build_upscaled(generation_mode=mode, prompt="test prompt", seed=1)
+        combined_nodes = {node.get("type"): node for node in combined["nodes"]}
+        check("UNETLoaderH3TensorParallel" in combined_nodes, f"Combined {mode} must retain TP2 loader")
+        check("H3MemoryOptimization" in combined_nodes, f"Combined {mode} must retain H3 dense fallback/FinalLayer optimization")
+        check("UNETLoader" not in combined_nodes, f"Combined {mode} must not reintroduce single-GPU H3 loader")
+        ultimate = combined_nodes["MMH3UltimateUpscale"]
+        model_links = [row for row in combined.get("links", []) if len(row) >= 6 and row[3] == ultimate["id"] and row[5] == "MODEL"]
+        expected_source = combined_nodes["H3MemoryOptimization"]
+        check(len(model_links) == 1 and model_links[0][1] == expected_source["id"],
+              f"Combined {mode} upscale MODEL must reuse the TP2/LoRA model")
+    print("PASS: production workflow builders use TP2 and sequential-compatible model lineage")
 
 
 def test_context_ir_version_single_source() -> None:
@@ -775,25 +816,138 @@ def test_hardware_lock_sha_single_source() -> None:
 
 
 
+def test_h3_tp2_sharding_contract() -> None:
+    import ast
+    import torch
+
+    # Load the exact pure sharding helper from the TP2 source without importing
+    # ComfyUI (the repository validator intentionally runs without a GPU checkout).
+    tp_source = (ROOT / "kaggle" / "h3_tp2.py").read_text(encoding="utf-8")
+    tree = ast.parse(tp_source)
+    function = next(
+        node for node in tree.body
+        if isinstance(node, ast.FunctionDef) and node.name == "_rows"
+    )
+    namespace = {"torch": torch}
+    exec(compile(ast.Module(body=[function], type_ignores=[]), "h3_tp2.py::_rows", "exec"), namespace)
+    _rows = namespace["_rows"]
+
+    # Megatron column-parallel layout: split each Q, K, V (or gate/up) row
+    # group independently, rather than slicing one contiguous first half.
+    source = torch.arange(24, dtype=torch.float32).reshape(12, 2)
+    rank0 = _rows(source, chunk_rows=4, rows_per_rank=2, rank=0)
+    rank1 = _rows(source, chunk_rows=4, rows_per_rank=2, rank=1)
+    check(rank0.tolist() == source[[0, 1, 4, 5, 8, 9]].tolist(),
+          "TP2 rank 0 must receive the first half of each Q/K/V or gate/up group")
+    check(rank1.tolist() == source[[2, 3, 6, 7, 10, 11]].tolist(),
+          "TP2 rank 1 must receive the second half of each Q/K/V or gate/up group")
+    check("parameter_count * block_count / 2 * 1.08" in tp_source,
+          "TP2 per-device resident shard budget must account for one half of each projection")
+    check("tensor_parallel needs" not in tp_source,
+          "TP2 implementation must fail with its project-owned compatibility diagnostics")
+    print("PASS: Megatron TP2 projection row sharding contract")
+
+
 def test_h3_gpu_ids_positional_worker_ports() -> None:
     import kaggle.verify_live_runtime as live
 
-    probed: list[int] = []
+    probed: list[tuple[int, int | None]] = []
     with mock.patch.dict(os.environ, {"H3_GPU_IDS": "2,3"}, clear=False), \
-            mock.patch.object(live, "check_worker", side_effect=lambda port: probed.append(int(port))), \
+            mock.patch.object(live, "check_worker", side_effect=lambda port, **kwargs: probed.append((int(port), kwargs.get("expected_cuda_devices")))), \
             mock.patch.object(live, "check_director_vllm", lambda: None):
         live.main()
     check(
-        probed == [8188, 8189],
-        f"workers must be verified by positional port mapping, got {probed}",
+        probed == [(8188, 2)],
+        f"TP2 must be verified as one worker exposing both GPUs, got {probed}",
     )
     probed.clear()
     with mock.patch.dict(os.environ, {"H3_GPU_IDS": "2"}, clear=False), \
-            mock.patch.object(live, "check_worker", side_effect=lambda port: probed.append(int(port))), \
+            mock.patch.object(live, "check_worker", side_effect=lambda port, **kwargs: probed.append((int(port), kwargs.get("expected_cuda_devices")))), \
             mock.patch.object(live, "check_director_vllm", lambda: None):
-        live.main()
-    check(probed == [8188], f"non-contiguous GPU id must still map to first worker port: {probed}")
-    print("PASS: H3_GPU_IDS positional worker-port mapping")
+        try:
+            live.main()
+        except RuntimeError as exc:
+            check("exactly two H3_GPU_IDS" in str(exc), f"unexpected TP2 verifier error: {exc}")
+        else:
+            raise AssertionError("TP2 live verifier must reject a one-GPU configuration")
+    check(not probed, f"TP2 verifier must not contact a worker with invalid GPU topology: {probed}")
+    print("PASS: TP2 live verifier checks one dual-GPU worker and rejects single-GPU topology")
+
+
+def test_h3_runtime_launches_one_dual_gpu_worker() -> None:
+    import torch
+    from execution.h3_runtime import H3Runtime
+    from pipeline.vram_profile import VRAMProfile
+
+    with tempfile.TemporaryDirectory(prefix="h3-tp2-runtime-") as td:
+        root = Path(td)
+        comfy_root = root / "ComfyUI"
+        comfy_root.mkdir()
+        (comfy_root / "main.py").write_text("# test ComfyUI entrypoint\n", encoding="utf-8")
+        launches = []
+        process = SimpleNamespace(poll=lambda: None, returncode=None)
+        profile = VRAMProfile(
+            name="balanced", async_offload_streams=2, cpu_vae=False,
+            disable_pinned_memory=True, fast_disk=False, reserve_vram_gb=0.0,
+            reason="test profile",
+        )
+
+        def fake_launch_worker(*args, **kwargs):
+            launches.append((args, kwargs))
+            return process, object()
+
+        with mock.patch.object(torch.cuda, "is_available", return_value=True), \
+                mock.patch.object(torch.cuda, "device_count", return_value=2), \
+                mock.patch.object(torch.cuda, "get_device_capability", return_value=(7, 5)), \
+                mock.patch.object(H3Runtime, "_locked_torch_runtime", return_value=(torch.__version__, torch.version.cuda)), \
+                mock.patch("execution.h3_runtime.resolve_vram_profile", return_value=profile), \
+                mock.patch.object(H3Runtime, "port_is_free", return_value=True), \
+                mock.patch.object(H3Runtime, "launch_worker", side_effect=fake_launch_worker), \
+                mock.patch.object(H3Runtime, "wait_http", return_value=None):
+            workers = H3Runtime.launch_workers(root, [0, 1], base_port=18188)
+            check(len(launches) == 1, f"TP2 must launch exactly one ComfyUI process, got {len(launches)}")
+            check(list(workers) == [0], f"TP2 must register one worker under the primary GPU key: {list(workers)}")
+            launch_args, launch_kwargs = launches[0]
+            check(launch_args[1:3] == (0, 18188), f"TP2 worker must use GPU 0 identity and base port: {launch_args[1:3]}")
+            check(launch_kwargs.get("visible_gpu_ids") == [0, 1], "TP2 ComfyUI worker must see both GPUs")
+            check(launch_kwargs.get("vram_profile").disable_pinned_memory is False,
+                  "TP2 must override a profile that disables pinned host memory")
+            check(launch_kwargs.get("extra_args") == ["--vram-headroom", "2.0"],
+                  f"TP2 must reserve the reference 2 GiB DynamicVRAM headroom: {launch_kwargs.get('extra_args')}")
+
+        with mock.patch.object(H3Runtime, "_locked_torch_runtime", return_value=(torch.__version__, torch.version.cuda)), \
+                mock.patch.dict(os.environ, {"H3_TURING_FLASH_ENABLED": "1"}, clear=False):
+            env = H3Runtime.worker_environment(0, visible_gpu_ids=[0, 1], project_root=root)
+        check(env.get("CUDA_VISIBLE_DEVICES") == "0,1", f"TP2 worker visibility is wrong: {env.get('CUDA_VISIBLE_DEVICES')}")
+        check(env.get("H3_TP2_ENABLED") == "1", "TP2 worker environment must enable the TP2 loader")
+        check(env.get("H3_TP2_FLASH_ATTENTION") == "1", "benchmarked T4 FlashAttention enablement must reach the TP2 worker")
+
+        # Bootstrap and the Gradio app execute in separate Python processes.
+        # Verify that the tested 56/28-head result survives that boundary.
+        status_path = root / "data" / "workers" / "h3_turing_flash_status.json"
+        status_path.parent.mkdir(parents=True, exist_ok=True)
+        status_path.write_text(json.dumps({
+            "enabled": True,
+            "heads_tested": [56, 28],
+            "torch_version": torch.__version__,
+            "cuda_version": torch.version.cuda,
+            "capability": [7, 5],
+            "query_rows": int((__import__("yaml").safe_load((ROOT / "configs" / "runtime_versions.yaml").read_text(encoding="utf-8")).get("h3_optimization", {}) or {}).get("chunk_rows", 5120)),
+        }), encoding="utf-8")
+        with mock.patch.dict(os.environ, {}, clear=True), \
+                mock.patch.object(H3Runtime, "_locked_torch_runtime", return_value=(torch.__version__, torch.version.cuda)):
+            env = H3Runtime.worker_environment(0, visible_gpu_ids=[0, 1], project_root=root)
+        check(env.get("H3_TP2_FLASH_ATTENTION") == "1",
+              "TP2 worker must read the persisted benchmark result when bootstrap and UI are separate processes")
+        status = json.loads(status_path.read_text(encoding="utf-8"))
+        status["heads_tested"] = [56]
+        status_path.write_text(json.dumps(status), encoding="utf-8")
+        with mock.patch.dict(os.environ, {}, clear=True), \
+                mock.patch.object(H3Runtime, "_locked_torch_runtime", return_value=(torch.__version__, torch.version.cuda)):
+            env = H3Runtime.worker_environment(0, visible_gpu_ids=[0, 1], project_root=root)
+        check(env.get("H3_TP2_FLASH_ATTENTION") == "0",
+              "TP2 FlashAttention must stay disabled unless both 56- and 28-head tests passed")
+    print("PASS: production runtime launches one pinned-memory dual-GPU TP2 ComfyUI worker")
 
 
 def test_assembly_mode_selection_and_logging() -> None:
@@ -1325,7 +1479,9 @@ def main() -> None:
     test_comfy_client_response_and_download_handling()
     test_ui_groq_visibility_wiring()
     test_hardware_lock_sha_single_source()
+    test_h3_tp2_sharding_contract()
     test_h3_gpu_ids_positional_worker_ports()
+    test_h3_runtime_launches_one_dual_gpu_worker()
     test_assembly_mode_selection_and_logging()
     test_qwen_session_wide_lease_migration_and_handoff()
     print("PASS: session-wide Qwen lease migration and cross-checkout GPU handoff")

@@ -584,9 +584,9 @@ def main():
     runtime_workers = None
 
     if args.workers:
-
-        workers = list(
-            args.workers
+        raise RuntimeError(
+            "Manual --workers is disabled for these TP2-only production workflows. "
+            "The H3 runtime must launch one ComfyUI process that sees both T4 GPUs."
         )
 
     else:
@@ -644,9 +644,8 @@ def main():
             ):
 
                 check_worker(
-                    worker[
-                        "port"
-                    ]
+                    worker["port"],
+                    expected_cuda_devices=2,
                 )
 
         from execution.production_runner import (
