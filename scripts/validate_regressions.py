@@ -13,6 +13,7 @@ import subprocess
 import sys
 import tempfile
 import time
+import types
 from pathlib import Path
 from types import SimpleNamespace
 from unittest import mock
@@ -108,6 +109,30 @@ def test_bootstrap_turing_path() -> None:
           "T4 FlashAttention must be benchmarked at the 28-head per-rank TP2 shape")
     check("flash_module.fwd(" in tp_source and "H3_TP2_FLASH_ATTENTION" in tp_source,
           "TP2 must use the T4 Flash kernel only when its 28-head self-test passes")
+    check("_streamed_h3_consumer_api(transformer_options)" in tp_source
+          and "consume_streamed_h3_qkv" in tp_source
+          and "_run_streamed_tp2_consumer(" in tp_source,
+          "TP2 must route a registered external streamed-Q consumer before choosing Flash/SDPA")
+    check('attention_override = (transformer_options or {}).get("optimized_attention_override")' in tp_source
+          and 'flash_module = None if attention_override is not None else _turing_flash_module()' in tp_source,
+          "TP2 must not bypass an unmarked ComfyUI attention override with the direct Turing Flash kernel")
+    check("_validate_tp2_quant_layers(quant, block_count)" in tp_source
+          and "for block_index in range(block_count)" in tp_source,
+          "TP2 must validate INT8 ConvRot metadata for every DiT block")
+    check('handle.get_slice(weight_key).get_shape()' in tp_source
+          and 'handle.get_slice(scale_key).get_shape()' in tp_source
+          and 'reference_scale_shapes[name]' in tp_source,
+          "TP2 must verify actual weight and scale tensor shapes for all blocks before GPU allocation")
+    check("qkv_output_dtype = torch.bfloat16 if consumer_api is not None else torch.float16" in tp_source
+          and "out_dtype=qkv_output_dtype" in tp_source
+          and "rope_dtype=qkv_output_dtype" in tp_source,
+          "TP2 streamed-consumer mode must produce BF16 Q/K/V and matching RoPE from the same single INT8 QKV projection")
+    check('self.exchange.begin("attn", shape, dtype=qkv_output_dtype)' in tp_source
+          and 'dtype=qkv_output_dtype' in tp_source,
+          "TP2 attention exchange must retain the selected FP16/BF16 dtype across both ranks")
+    check("""lora_input = value.to(lora_pair[0].dtype)
+                        output = output + _lora_linear(lora_input, lora_pair).to(output.dtype)""" in tp_source,
+          "TP2 attention-output LoRA must cast its input and output around FP16 adapter weights")
     check("H3_TP2_FLASH_Q_ROWS" in tp_source and "attended[:, q_start:q_end].copy_(attended_chunk)" in tp_source,
           "TP2 FlashAttention must execute bounded Q chunks matching the benchmarked kernel shape")
     check("def install_sageattention_sm75(" not in bootstrap_source, "bootstrap must not build or install SageAttention")
@@ -845,6 +870,120 @@ def test_h3_tp2_sharding_contract() -> None:
           "TP2 per-device resident shard budget must account for one half of each projection")
     check("tensor_parallel needs" not in tp_source,
           "TP2 implementation must fail with its project-owned compatibility diagnostics")
+    # Load the pure metadata validator and streamed-consumer runner without
+    # importing ComfyUI or requiring a CUDA device.
+    pure_names = {"_validate_tp2_quant_layers", "_streamed_h3_consumer_api", "_run_streamed_tp2_consumer"}
+    pure_functions = [
+        node for node in tree.body
+        if isinstance(node, ast.FunctionDef) and node.name in pure_names
+    ]
+    check({node.name for node in pure_functions} == pure_names,
+          "TP2 source must expose pure validators for quantization and streamed attention")
+    pure_namespace = {"torch": torch, "TP2_PROJECTION_NAMES": ("attn.qkv_proj", "attn.out_proj", "mlp.fc1", "mlp.fc2")}
+    exec(compile(ast.Module(body=pure_functions, type_ignores=[]), "h3_tp2.py::pure_contracts", "exec"), pure_namespace)
+
+    projection_names = ("attn.qkv_proj", "attn.out_proj", "mlp.fc1", "mlp.fc2")
+    # Verify consumer discovery is strictly opt-in and that a declared but
+    # missing consumer is an error rather than permission to bypass it.
+    fake_external = types.ModuleType("h3_optimizations.external_consumer")
+    fake_parent = types.ModuleType("h3_optimizations")
+    fake_parent.__path__ = []
+    fake_consumer = object()
+    discovery_calls = []
+
+    def fake_get_consumer(options):
+        discovery_calls.append(options)
+        return fake_consumer
+
+    def fake_consume(*_args, **_kwargs):
+        raise AssertionError("consumer discovery test must not execute attention")
+
+    fake_external.get_streamed_h3_qkv_consumer = fake_get_consumer
+    fake_external.consume_streamed_h3_qkv = fake_consume
+    with mock.patch.dict(sys.modules, {
+        "h3_optimizations": fake_parent,
+        "h3_optimizations.external_consumer": fake_external,
+    }):
+        check(pure_namespace["_streamed_h3_consumer_api"]({}) is None,
+              "TP2 must not request a streamed consumer when no override advertises it")
+        options_with_consumer = {"optimized_attention_override": SimpleNamespace(supports_streamed_h3_qkv=True)}
+        discovered = pure_namespace["_streamed_h3_consumer_api"](options_with_consumer)
+        check(discovered == (fake_consumer, fake_consume),
+              "TP2 must retrieve the registered consumer using the exact transformer options")
+        check(discovery_calls == [options_with_consumer],
+              "TP2 consumer lookup must preserve and pass the active transformer options")
+        fake_external.get_streamed_h3_qkv_consumer = lambda _options: None
+        try:
+            pure_namespace["_streamed_h3_consumer_api"](options_with_consumer)
+        except RuntimeError as exc:
+            check("Refusing to bypass" in str(exc),
+                  "TP2 must fail rather than bypass a consumer that advertised support")
+        else:
+            raise AssertionError("TP2 silently bypassed an advertised but missing streamed-Q consumer")
+
+    complete_layers = {
+        f"blocks.{block}.{name}": {"format": "int8_tensorwise", "convrot": True}
+        for block in range(50) for name in projection_names
+    }
+    pure_namespace["_validate_tp2_quant_layers"](complete_layers, 50)
+    missing_block = dict(complete_layers)
+    missing_block.pop("blocks.37.mlp.fc2")
+    try:
+        pure_namespace["_validate_tp2_quant_layers"](missing_block, 50)
+    except RuntimeError as exc:
+        check("blocks.37.mlp.fc2" in str(exc),
+              "TP2 metadata validation must identify a missing projection in any of the 50 blocks")
+    else:
+        raise AssertionError("TP2 metadata validation accepted a missing block-37 projection")
+    wrong_format = dict(complete_layers)
+    wrong_format["blocks.49.attn.out_proj"] = {"format": "fp8", "convrot": False}
+    try:
+        pure_namespace["_validate_tp2_quant_layers"](wrong_format, 50)
+    except RuntimeError as exc:
+        check("blocks.49.attn.out_proj" in str(exc),
+              "TP2 metadata validation must identify an invalid final-block projection")
+    else:
+        raise AssertionError("TP2 metadata validation accepted an invalid block-49 projection")
+
+    q = torch.arange(1 * 7 * 2 * 4, dtype=torch.bfloat16).reshape(1, 7, 2, 4)
+    k = torch.ones_like(q)
+    v = torch.full_like(q, 2)
+    observed = []
+    transformer_options = {"sample_sigmas": torch.tensor([1.0, 0.0]), "custom_flag": "preserved"}
+
+    def fake_consumer(_consumer, q_chunk, global_k, global_v, **kwargs):
+        observed.append((q_chunk.shape[1], global_k is k, global_v is v, kwargs))
+        return q_chunk.clone()
+
+    streamed = pure_namespace["_run_streamed_tp2_consumer"](
+        object(), fake_consumer, q, k, v,
+        chunk_rows=3, layer_index=49, rank=1,
+        transformer_options=transformer_options,
+    )
+    check(tuple(streamed.shape) == (7, 8), "TP2 streamed consumer must return flattened sequence-major attention rows")
+    check(torch.equal(streamed, q.squeeze(0).reshape(7, 8)), "TP2 streamed consumer must preserve the consumer's attended chunks")
+    check([item[0] for item in observed] == [3, 3, 1], "TP2 streamed consumer must issue bounded Q chunks")
+    check(all(item[1] and item[2] for item in observed), "TP2 streamed consumer must pass the original rank-local K/V without copies")
+    check(all(item[3]["transformer_options"]["h3_tp2_world_size"] == 2 for item in observed),
+          "TP2 streamed consumer must identify the two-rank execution group")
+    check(all(item[3]["q_total"] == 7 and item[3]["layer_index"] == 49 for item in observed),
+          "TP2 streamed consumer must receive global sequence length and original H3 block index")
+    check(all(item[3]["transformer_options"]["custom_flag"] == "preserved" for item in observed),
+          "TP2 streamed consumer must preserve upstream transformer_options")
+    check(all(item[3]["transformer_options"]["h3_tp2_rank"] == 1 for item in observed),
+          "TP2 streamed consumer must receive the rank identity to isolate per-rank state")
+    try:
+        pure_namespace["_run_streamed_tp2_consumer"](
+            object(), fake_consumer, q.float(), k.float(), v.float(),
+            chunk_rows=3, layer_index=49, rank=1,
+            transformer_options=transformer_options,
+        )
+    except RuntimeError as exc:
+        check("require BF16 Q/K/V" in str(exc),
+              "TP2 must reject consumer inputs that are not original BF16 Q/K/V")
+    else:
+        raise AssertionError("TP2 streamed consumer accepted non-BF16 Q/K/V")
+    print("PASS: TP2 validates all 50 INT8 metadata blocks and negotiates streamed Q consumers")
     print("PASS: Megatron TP2 projection row sharding contract")
 
 
