@@ -1,11 +1,12 @@
 from __future__ import annotations
 
+import queue
 import threading
 import time
 
 
 class GPUScheduler:
-    """Run independent jobs across all available GPUs with deterministic load balancing."""
+    """Run independent jobs across all available GPUs ; each idle GPU takes the next job."""
 
     def __init__(self, gpu_ids=None):
         self.gpu_ids = sorted({int(gpu) for gpu in (gpu_ids if gpu_ids is not None else [0])})
@@ -13,17 +14,20 @@ class GPUScheduler:
             raise ValueError("At least one GPU is required.")
 
     def run_independent(self, jobs, worker_function):
-        indexed_jobs = list(enumerate(jobs))
-        assignments = {gpu_id: [] for gpu_id in self.gpu_ids}
-        for index, job in indexed_jobs:
-            gpu_id = self.gpu_ids[index % len(self.gpu_ids)]
-            assignments[gpu_id].append((index, job))
+        pending: queue.SimpleQueue = queue.SimpleQueue()
+        for item in enumerate(jobs):
+            pending.put(item)
         result_lock = threading.Lock()
         results = []
         failures = []
 
         def worker(gpu_id):
-            for index, job in assignments[gpu_id]:
+            # An idle GPU takes the next waiting job, so one long scene does not leave the other card unused.
+            while True:
+                try:
+                    index, job = pending.get_nowait()
+                except queue.Empty:
+                    return
                 started = time.monotonic()
                 try:
                     result = worker_function(gpu_id, job)
