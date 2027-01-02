@@ -2115,7 +2115,10 @@ class ProductionController:
                     float(stage["keep_free_gib"]), progress=lambda text: setattr(self, "render_activity", text),
                     should_stop=self._stop_requested,
                 )
-            self.render_activity = "Starting one two-GPU TP2 ComfyUI worker"
+            self.render_activity = (
+                "Starting one two-GPU TP2 ComfyUI worker" if H3Runtime.tensor_parallel_enabled()
+                else "Starting one ComfyUI worker per GPU"
+            )
 
             runtime_workers = H3Runtime.launch_workers(ROOT, gpu_ids)
             clients = {}
@@ -2128,7 +2131,7 @@ class ProductionController:
                 if not client.health_check():
                     raise RuntimeError(f"ComfyUI worker unavailable: {worker['url']}")
                 from kaggle.verify_live_runtime import check_worker
-                check_worker(worker["port"], expected_cuda_devices=2)
+                check_worker(worker["port"], expected_cuda_devices=len(worker["visible_gpu_ids"]))
                 client.should_stop = self._stop_requested
                 clients[gpu_id] = client
 
