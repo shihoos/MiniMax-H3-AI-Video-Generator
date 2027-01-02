@@ -623,6 +623,11 @@ class H3TensorParallel:
         if drop_shards:
             self.shards = None
             _SHARD_CACHE.pop(self.path, None)
+            # LoRA tensors are allocated separately from the DiT shards.
+            # Release both the tensors and their identity so the next shot
+            # reloads the adapter after the checkpoint shards are reloaded.
+            self.lora = None
+            self.lora_signature = None
         for dev in DEVICES:
             with torch.cuda.device(dev):
                 torch.cuda.empty_cache()
