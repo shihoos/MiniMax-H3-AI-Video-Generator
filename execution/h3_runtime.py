@@ -15,7 +15,7 @@ from planner.config import COMFYUI_DIRECTORY, RUNTIME, STORAGE_KEEP_WORKER_LOGS,
 
 
 class H3Runtime:
-    """Manage one isolated ComfyUI worker per physical GPU."""
+    """Manage the production ComfyUI worker(s), including one dual-GPU TP2 worker."""
 
     @staticmethod
     def _locked_torch_runtime() -> tuple[str, str]:
@@ -47,9 +47,48 @@ class H3Runtime:
             pass
 
     @staticmethod
-    def worker_environment(gpu_id: int) -> dict[str, str]:
+    def _flash_kernel_was_benchmarked(project_root: Path | None, expected_torch: str) -> bool:
+        """Read the bootstrap's persisted T4 Flash result across process boundaries."""
+        explicit = os.getenv("H3_TURING_FLASH_ENABLED")
+        if explicit is not None:
+            return H3Runtime._resolve_bool(explicit, False)
+        if project_root is None:
+            return False
+        status_path = Path(project_root).resolve() / "data" / "workers" / "h3_turing_flash_status.json"
+        try:
+            import json
+            status = json.loads(status_path.read_text(encoding="utf-8"))
+            expected_cuda = H3Runtime._locked_torch_runtime()[1]
+            return (
+                status.get("enabled") is True
+                and status.get("heads_tested") == [56, 28]
+                and status.get("query_rows") == int((RUNTIME.get("h3_optimization", {}) or {}).get("chunk_rows", 5120))
+                and status.get("torch_version") == expected_torch
+                and status.get("cuda_version") == expected_cuda
+                and status.get("capability") == [7, 5]
+            )
+        except (OSError, ValueError, TypeError):
+            return False
+
+    @staticmethod
+    def worker_environment(gpu_id: int, *, visible_gpu_ids: list[int] | None = None, project_root: Path | None = None) -> dict[str, str]:
         env = os.environ.copy()
-        env["CUDA_VISIBLE_DEVICES"] = str(gpu_id)
+        visible = list(visible_gpu_ids) if visible_gpu_ids is not None else [int(gpu_id)]
+        env["CUDA_VISIBLE_DEVICES"] = ",".join(str(int(value)) for value in visible)
+        if project_root is not None:
+            env["H3_PROJECT_ROOT"] = str(Path(project_root).resolve())
+        tp_cfg = dict(setting("runtime.tensor_parallel") or {})
+        env["MMH3_TP_CHUNKS"] = str(int(tp_cfg.get("exchange_chunks", 4)))
+        env["MMH3_TP_QKV_PREFETCH"] = "1" if tp_cfg.get("qkv_prefetch", True) else "0"
+        env["MMH3_TP_SIDE_STREAMS"] = "1" if tp_cfg.get("side_streams", True) else "0"
+        env["H3_TP2_FLASH_Q_ROWS"] = str(int((RUNTIME.get("h3_optimization", {}) or {}).get("chunk_rows", 5120)))
+        env["H3_TP2_ENABLED"] = "1" if H3Runtime._resolve_bool(os.getenv("H3_TP2_ENABLED"), bool(tp_cfg.get("enabled", True))) else "0"
+        # Only use the T4 Flash kernel inside TP2 when bootstrap benchmarked
+        # both the full 56-head and per-rank 28-head shapes as faster/accurate.
+        expected_torch = H3Runtime._locked_torch_runtime()[0]
+        env["H3_TP2_FLASH_ATTENTION"] = (
+            "1" if H3Runtime._flash_kernel_was_benchmarked(project_root, expected_torch) else "0"
+        )
         env["PYTORCH_CUDA_ALLOC_CONF"] = env.get(
             "PYTORCH_CUDA_ALLOC_CONF",
             "expandable_segments:True",
@@ -121,6 +160,7 @@ class H3Runtime:
         cpu_vae: bool | None = None,
         extra_args: list[str] | None = None,
         vram_profile: VRAMProfile | None = None,
+        visible_gpu_ids: list[int] | None = None,
     ):
         comfy_root = Path(comfy_root).resolve()
         main_py = comfy_root / "main.py"
@@ -188,7 +228,7 @@ class H3Runtime:
             process = subprocess.Popen(
                 command,
                 cwd=str(comfy_root),
-                env=cls.worker_environment(gpu_id),
+                env=cls.worker_environment(gpu_id, visible_gpu_ids=visible_gpu_ids, project_root=comfy_root.parent),
                 stdout=handle,
                 stderr=subprocess.STDOUT,
                 text=True,
@@ -282,6 +322,29 @@ class H3Runtime:
                     f"GPU {gpu_id} is unavailable. Detected {available} GPUs."
                 )
 
+        tensor_parallel = cls._resolve_bool(
+            os.getenv("H3_TP2_ENABLED"),
+            bool(setting("runtime.tensor_parallel.enabled")),
+        )
+        if not tensor_parallel:
+            raise RuntimeError(
+                "This production checkout uses TP2-only H3 workflows. Refusing to start "
+                "independent single-GPU ComfyUI workers; enable runtime.tensor_parallel.enabled."
+            )
+        tp_cfg = dict(setting("runtime.tensor_parallel") or {})
+        world_size = int(tp_cfg.get("world_size", 2))
+        if world_size != 2 or len(normalized_gpu_ids) != 2:
+            raise RuntimeError(
+                "H3 TP2 requires exactly two selected CUDA GPUs; "
+                f"world_size={world_size}, selected={normalized_gpu_ids}."
+            )
+        capabilities = [torch.cuda.get_device_capability(gpu_id) for gpu_id in normalized_gpu_ids]
+        if any(tuple(capability) != (7, 5) for capability in capabilities):
+            raise RuntimeError(
+                "The configured H3 TP2 implementation is for two Tesla T4 (SM75) GPUs; "
+                f"detected capabilities={capabilities}."
+            )
+
         project_root = Path(project_root).resolve()
         comfy_root = project_root / COMFYUI_DIRECTORY
         if not (comfy_root / "main.py").is_file():
@@ -291,46 +354,45 @@ class H3Runtime:
 
         log_root = project_root / "data" / "workers"
         processes: dict[int, dict[str, Any]] = {}
-        used_ports: set[int] = set()
+        gpu_id = normalized_gpu_ids[0]
+        port = int(base_port)
+        if not cls.port_is_free(port):
+            raise RuntimeError(f"Cannot allocate free ComfyUI TP2 port {port}.")
+        profile = resolve_vram_profile(vram_cfg, gpu_id=gpu_id)
+        # TP2's row-parallel exchange requires pinned host buffers. A user
+        # memory profile may not silently disable them in this mode.
+        profile = replace(profile, disable_pinned_memory=False)
+        headroom = float(tp_cfg.get("vram_headroom_gib", 2.0))
+        process, handle = cls.launch_worker(
+            comfy_root,
+            gpu_id,
+            port,
+            log_root / "tp2_gpu_0_1.log",
+            lowvram=lowvram,
+            cpu_vae=profile.cpu_vae,
+            vram_profile=profile,
+            visible_gpu_ids=normalized_gpu_ids,
+            extra_args=["--vram-headroom", str(headroom)],
+        )
+        processes[gpu_id] = {
+            "process": process,
+            "handle": handle,
+            "url": f"http://127.0.0.1:{port}",
+            "port": port,
+            "visible_gpu_ids": list(normalized_gpu_ids),
+            "tensor_parallel": True,
+        }
         try:
-            for offset, gpu_id in enumerate(normalized_gpu_ids):
-                port = int(base_port) + offset
-                # Resolve VRAM policy against the actual worker GPU. This avoids
-                # accidentally using the largest GPU's profile on a smaller GPU
-                # in heterogeneous multi-GPU hosts.
-                profile = resolve_vram_profile(vram_cfg, gpu_id=gpu_id)
-                if port in used_ports or not cls.port_is_free(port):
-                    raise RuntimeError(f"Cannot allocate free ComfyUI port {port} for GPU {gpu_id}.")
-                used_ports.add(port)
-                process, handle = cls.launch_worker(
-                    comfy_root,
-                    gpu_id,
-                    port,
-                    log_root / f"gpu_{gpu_id}.log",
-                    lowvram=lowvram,
-                    cpu_vae=profile.cpu_vae,
-                    vram_profile=profile,
-                )
-                try:
-                    cls.wait_http(
-                        f"http://127.0.0.1:{port}/system_stats",
-                        timeout=startup_timeout,
-                        process=process,
-                    )
-                    cls.wait_http(
-                        f"http://127.0.0.1:{port}/object_info",
-                        timeout=startup_timeout,
-                        process=process,
-                    )
-                except Exception:
-                    cls._terminate_one(process, handle)
-                    raise
-                processes[gpu_id] = {
-                    "process": process,
-                    "handle": handle,
-                    "url": f"http://127.0.0.1:{port}",
-                    "port": port,
-                }
+            cls.wait_http(
+                f"http://127.0.0.1:{port}/system_stats",
+                timeout=startup_timeout,
+                process=process,
+            )
+            cls.wait_http(
+                f"http://127.0.0.1:{port}/object_info",
+                timeout=startup_timeout,
+                process=process,
+            )
         except Exception:
             cls.stop_workers(processes)
             raise

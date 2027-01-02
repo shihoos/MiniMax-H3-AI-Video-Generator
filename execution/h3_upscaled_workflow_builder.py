@@ -344,7 +344,8 @@ class H3UpscaledWorkflowBuilder(
     ) -> dict[str, dict]:
 
         required = {
-            "UNETLoader",
+            "UNETLoaderH3TensorParallel",
+            "H3MemoryOptimization",
             "MiniMaxH3ReferenceToVideo",
             "RandomNoise",
             "KSamplerSelect",
@@ -395,9 +396,15 @@ class H3UpscaledWorkflowBuilder(
                 "generation latent source."
             )
 
-        found[
-            "SAMPLER_SOURCE"
-        ] = found["KSamplerSelect"]
+        found["SAMPLER_SOURCE"] = found["KSamplerSelect"]
+        turbo_lora = next(
+            (node for node in self._nodes(workflow) if node.get("type") == "LoraLoaderModelOnly"),
+            None,
+        )
+        # H3MemoryOptimization is intentionally the terminal model adapter:
+        # it preserves native dense-attention selection and chunked FinalLayer
+        # while the upstream TP2 custom block callback remains authoritative.
+        found["MODEL_SOURCE"] = found["H3MemoryOptimization"]
 
         return found
 
@@ -560,20 +567,6 @@ class H3UpscaledWorkflowBuilder(
 
         self._remove_legacy_context_ir_bridge(workflow)
 
-        if bool(
-            __import__("planner.config", fromlist=["setting"])
-            .setting("h3_optimization.memory_optimization")
-        ):
-            source_type = (
-                "LoraLoaderModelOnly"
-                if generation_mode == "turbo_ref2va"
-                else "UNETLoader"
-            )
-            self._inject_memory_optimization(
-                workflow,
-                source_node_type=source_type,
-            )
-
         generation_nodes = (
             self._find_generation_nodes(
                 workflow
@@ -602,18 +595,9 @@ class H3UpscaledWorkflowBuilder(
             "MMH3SpatialSplitParams"
         ]
 
-        # Existing generation model. Use the shared H3 memory optimizer output
-        # when enabled so generation and upscale refinement consume the same
-        # optimized MODEL lineage.
-        model_source = generation_nodes["UNETLoader"]
-        optimizer_nodes = self._find(workflow, "H3MemoryOptimization")
-        if optimizer_nodes:
-            if len(optimizer_nodes) != 1:
-                raise RuntimeError(
-                    "Combined H3 upscale graph must contain exactly one "
-                    "H3MemoryOptimization node."
-                )
-            model_source = optimizer_nodes[0]
+        # Reuse the same TP2-owned MODEL lineage for refinement. The model
+        # source is the Turbo-LoRA output when present, otherwise the TP2 loader.
+        model_source = generation_nodes["MODEL_SOURCE"]
 
         self._connect_graph(
             workflow,

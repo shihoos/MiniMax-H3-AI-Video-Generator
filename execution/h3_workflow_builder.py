@@ -59,209 +59,6 @@ class H3WorkflowBuilder:
             self.project_root / "workflows"
         )
 
-    @classmethod
-    def _repair_turbo_model_chain(cls, workflow: dict) -> None:
-        """Enforce the canonical T4 Turbo MODEL topology.
-
-        Production topology is deliberately explicit and does not infer
-        downstream consumers from a damaged graph:
-
-            UNETLoader
-                -> LoraLoaderModelOnly
-                -> H3MemoryOptimization
-                -> BasicScheduler
-                -> BasicGuider
-
-        The FP16Safe experiment is intentionally not part of the production
-        workflow. Its instance-level DiT/MLP patches conflict with the public
-        H3MemoryOptimization block patch: the H3 optimizer preserves foreign
-        block-forward patches by disabling its bounded block path. The final
-        production path therefore uses the H3 optimizer as the sole block/MLP
-        execution owner after the Turbo LoRA merge.
-        """
-        unet = cls._one(workflow, "UNETLoader")
-        turbo = cls._one(workflow, "LoraLoaderModelOnly")
-        optimizer = cls._one(workflow, "H3MemoryOptimization")
-        scheduler = cls._one(workflow, "BasicScheduler")
-        guider = cls._one(workflow, "BasicGuider")
-
-        nodes = cls._nodes(workflow)
-        links = workflow.setdefault("links", [])
-
-        def model_input_slot(node):
-            slots = [
-                i for i, item in enumerate(node.get("inputs", []))
-                if (
-                    isinstance(item, dict)
-                    and str(item.get("name", "")).lower() == "model"
-                )
-            ]
-            if len(slots) != 1:
-                raise RuntimeError(
-                    f"Expected exactly one MODEL input on {node.get('type')}; found {slots}"
-                )
-            return slots[0]
-
-        def is_model_link(row):
-            return (
-                isinstance(row, list)
-                and len(row) >= 6
-                and str(row[5]).upper() == "MODEL"
-            )
-
-        ids = {
-            "unet": cls._node_id(unet),
-            "turbo": cls._node_id(turbo),
-            "optimizer": cls._node_id(optimizer),
-            "scheduler": cls._node_id(scheduler),
-            "guider": cls._node_id(guider),
-        }
-        chain_ids = set(ids.values())
-
-        # A stale FP16Safe node is not a production dependency. Remove it from
-        # the graph entirely so bootstrap can reproduce the runtime without
-        # an extra unpinned/unused custom node.
-        stale_safe = [
-            node for node in nodes
-            if node.get("type") == "MiniMaxH3FP16Safe"
-        ]
-        stale_safe_ids = {cls._node_id(node) for node in stale_safe}
-        if stale_safe_ids:
-            links[:] = [
-                row for row in links
-                if not (
-                    is_model_link(row)
-                    and (
-                        int(row[1]) in stale_safe_ids
-                        or int(row[3]) in stale_safe_ids
-                    )
-                )
-            ]
-            workflow["nodes"] = [
-                node for node in nodes
-                if cls._node_id(node) not in stale_safe_ids
-            ]
-            nodes = cls._nodes(workflow)
-
-        model_targets = {
-            ids["scheduler"],
-            ids["guider"],
-        }
-
-        # Remove every MODEL edge touching any canonical chain node, and every
-        # MODEL edge into the two terminal consumers. Non-MODEL graph links are
-        # preserved byte-for-byte.
-        links[:] = [
-            row for row in links
-            if not (
-                is_model_link(row)
-                and (
-                    int(row[1]) in chain_ids
-                    or int(row[3]) in chain_ids
-                    or int(row[3]) in model_targets
-                )
-            )
-        ]
-
-        model_nodes = (unet, turbo, optimizer, scheduler, guider)
-        for node in model_nodes:
-            for inp in node.get("inputs", []):
-                if (
-                    isinstance(inp, dict)
-                    and str(inp.get("name", "")).lower() == "model"
-                ):
-                    inp["link"] = None
-            for output in node.get("outputs", []):
-                if (
-                    isinstance(output, dict)
-                    and str(output.get("name", "")).upper() == "MODEL"
-                ):
-                    output["links"] = []
-
-        turbo_slot = model_input_slot(turbo)
-        optimizer_slot = model_input_slot(optimizer)
-        scheduler_slot = model_input_slot(scheduler)
-        guider_slot = model_input_slot(guider)
-
-        existing_ids = [
-            int(row[0])
-            for row in links
-            if isinstance(row, list) and row
-        ]
-        next_link = max(existing_ids, default=0) + 1
-
-        def add_link(src_id, dst_id, dst_slot):
-            nonlocal next_link
-            lid = next_link
-            next_link += 1
-            links.append([
-                lid,
-                src_id,
-                0,
-                dst_id,
-                dst_slot,
-                "MODEL",
-            ])
-            return lid
-
-        l1 = add_link(ids["unet"], ids["turbo"], turbo_slot)
-        l2 = add_link(ids["turbo"], ids["optimizer"], optimizer_slot)
-        l3 = add_link(ids["optimizer"], ids["scheduler"], scheduler_slot)
-        l4 = add_link(ids["optimizer"], ids["guider"], guider_slot)
-
-        workflow["last_link_id"] = next_link - 1
-
-        turbo["inputs"][turbo_slot]["link"] = l1
-        optimizer["inputs"][optimizer_slot]["link"] = l2
-        scheduler["inputs"][scheduler_slot]["link"] = l3
-        guider["inputs"][guider_slot]["link"] = l4
-
-        def add_output_link(node, link_id):
-            for output in node.get("outputs", []):
-                if (
-                    isinstance(output, dict)
-                    and str(output.get("name", "")).upper() == "MODEL"
-                ):
-                    output.setdefault("links", []).append(link_id)
-
-        add_output_link(unet, l1)
-        add_output_link(turbo, l2)
-        add_output_link(optimizer, l3)
-        add_output_link(optimizer, l4)
-
-        widgets = cls._widgets(turbo)
-        if len(widgets) < 2:
-            raise RuntimeError(
-                "The Turbo LoRA loader requires a name and a strength widget."
-            )
-        widgets[0] = H3_TURBO_LORA
-        widgets[1] = 1.0
-
-        cls._apply_memory_optimization_config(optimizer)
-
-        # Final structural assertion: exactly the four canonical MODEL edges.
-        expected = {
-            (ids["unet"], ids["turbo"]),
-            (ids["turbo"], ids["optimizer"]),
-            (ids["optimizer"], ids["scheduler"]),
-            (ids["optimizer"], ids["guider"]),
-        }
-        actual = {
-            (int(row[1]), int(row[3]))
-            for row in links
-            if is_model_link(row)
-            and int(row[1]) in chain_ids
-            and int(row[3]) in chain_ids
-        }
-        if actual != expected:
-            raise RuntimeError(
-                f"Turbo MODEL topology mismatch. expected={sorted(expected)} actual={sorted(actual)}"
-            )
-
-    # ============================================================
-    # BASIC GRAPH HELPERS
-    # ============================================================
-
     @staticmethod
     def _nodes(
         workflow: dict,
@@ -346,6 +143,187 @@ class H3WorkflowBuilder:
     # ============================================================
     # LOCAL H3 CONTEXT-IR
     # ============================================================
+
+
+    @classmethod
+    def _repair_h3_model_chain(cls, workflow: dict, mode: str) -> None:
+        """Enforce TP2 -> optional Turbo LoRA -> H3 memory/fallback -> consumers.
+
+        TP2 owns the main DiT block replacements. H3MemoryOptimization is retained
+        downstream for its dense-attention override and FinalLayer memory handling;
+        its block/attention object patches do not replace the TP2 model-patcher
+        ``dit/double_block`` callbacks. In TP2's non-Flash path, its selected dense
+        attention override is passed through ``transformer_options``.
+        """
+        tp_loader = cls._one(workflow, "UNETLoaderH3TensorParallel")
+        memory = cls._one(workflow, "H3MemoryOptimization")
+        scheduler = cls._one(workflow, "BasicScheduler")
+        guider = cls._one(workflow, "BasicGuider")
+        turbo_nodes = cls._find(workflow, "LoraLoaderModelOnly")
+        if mode == "turbo_ref2va":
+            if len(turbo_nodes) != 1:
+                raise RuntimeError(
+                    f"Turbo workflow requires exactly one LoraLoaderModelOnly; found {len(turbo_nodes)}."
+                )
+            turbo = turbo_nodes[0]
+        else:
+            if turbo_nodes:
+                raise RuntimeError(f"{mode} workflow must not contain a Turbo LoRA node.")
+            turbo = None
+
+        ultimate_nodes = cls._find(workflow, "MMH3UltimateUpscale")
+        if mode == "upscale":
+            if len(ultimate_nodes) != 1:
+                raise RuntimeError(
+                    f"Standalone upscale requires exactly one MMH3UltimateUpscale; found {len(ultimate_nodes)}."
+                )
+            ultimate = ultimate_nodes[0]
+        else:
+            if ultimate_nodes:
+                raise RuntimeError(f"{mode} generation workflow must not contain an upscale consumer.")
+            ultimate = None
+
+        nodes = cls._nodes(workflow)
+        links = workflow.setdefault("links", [])
+        chain_nodes = [tp_loader, memory, scheduler, guider]
+        if turbo is not None:
+            chain_nodes.append(turbo)
+        if ultimate is not None:
+            chain_nodes.append(ultimate)
+        chain_ids = {cls._node_id(node) for node in chain_nodes}
+
+        def model_input_slot(node):
+            slots = [
+                i for i, item in enumerate(node.get("inputs", []))
+                if isinstance(item, dict) and str(item.get("name", "")).lower() == "model"
+            ]
+            if len(slots) != 1:
+                raise RuntimeError(
+                    f"Expected exactly one MODEL input on {node.get('type')}; found {slots}"
+                )
+            return slots[0]
+
+        def model_output(node):
+            outputs = [
+                item for item in node.get("outputs", [])
+                if isinstance(item, dict) and str(item.get("name", "")).upper() == "MODEL"
+            ]
+            if len(outputs) != 1:
+                raise RuntimeError(f"Expected exactly one MODEL output on {node.get('type')}.")
+            return outputs[0]
+
+        def is_model_link(row):
+            return isinstance(row, list) and len(row) >= 6 and str(row[5]).upper() == "MODEL"
+
+        # Remove every stale MODEL edge touching this lineage, preserving all
+        # conditioning, latent, reference, sampler and non-MODEL connections.
+        links[:] = [
+            row for row in links
+            if not (is_model_link(row) and (int(row[1]) in chain_ids or int(row[3]) in chain_ids))
+        ]
+        for node in chain_nodes:
+            for item in node.get("inputs", []):
+                if isinstance(item, dict) and str(item.get("name", "")).lower() == "model":
+                    item["link"] = None
+            for output in node.get("outputs", []):
+                if isinstance(output, dict) and str(output.get("name", "")).upper() == "MODEL":
+                    output["links"] = []
+
+        next_id = max(
+            [int(row[0]) for row in links if isinstance(row, list) and row]
+            + [int(workflow.get("last_link_id", 0) or 0)]
+        ) + 1
+
+        def connect(source, target):
+            nonlocal next_id
+            link_id = next_id
+            next_id += 1
+            target_slot = model_input_slot(target)
+            links.append([link_id, cls._node_id(source), 0, cls._node_id(target), target_slot, "MODEL"])
+            target["inputs"][target_slot]["link"] = link_id
+            model_output(source).setdefault("links", []).append(link_id)
+
+        source = tp_loader
+        if turbo is not None:
+            connect(source, turbo)
+            source = turbo
+            widgets = cls._widgets(turbo)
+            if len(widgets) < 2:
+                raise RuntimeError("The Turbo LoRA loader requires a name and a strength widget.")
+            widgets[0] = H3_TURBO_LORA
+            widgets[1] = 1.0
+
+        connect(source, memory)
+        for target in [scheduler, guider] + ([ultimate] if ultimate is not None else []):
+            connect(memory, target)
+
+        workflow["last_link_id"] = next_id - 1
+
+        # This optimizer belongs after the TP/LoRA chain. Keep native precision,
+        # the existing 5120-row memory bound, Auto consumer negotiation and the
+        # user's Standard V-memory setting.
+        memory_widgets = cls._widgets(memory)
+        defaults = ["auto", "auto", 5120, True, "Preserve native", "Auto", "Auto", "Standard"]
+        if len(memory_widgets) < len(defaults):
+            raise RuntimeError("H3MemoryOptimization workflow schema is incomplete.")
+        memory_widgets[:len(defaults)] = defaults
+        memory.setdefault("widgets_values_named", {}).update({
+            "fused_qkv": "auto",
+            "mlp_memory": "auto",
+            "chunk_rows": 5120,
+            "preserve_precision": True,
+            "precision_mode": "Preserve native",
+            "qkv_streaming_mode": "Auto",
+            "embedding_memory_mode": "Auto",
+            "kitchen_v_memory_mode": "Standard",
+        })
+
+        expected = set()
+        if turbo is not None:
+            expected.add((cls._node_id(tp_loader), cls._node_id(turbo)))
+            expected.add((cls._node_id(turbo), cls._node_id(memory)))
+        else:
+            expected.add((cls._node_id(tp_loader), cls._node_id(memory)))
+        expected.update((cls._node_id(memory), cls._node_id(node)) for node in [scheduler, guider] + ([ultimate] if ultimate else []))
+        actual = {
+            (int(row[1]), int(row[3])) for row in links
+            if is_model_link(row) and (int(row[1]) in chain_ids or int(row[3]) in chain_ids)
+        }
+        if actual != expected:
+            raise RuntimeError(
+                f"TP2 H3 MODEL topology mismatch for {mode}. expected={sorted(expected)} actual={sorted(actual)}"
+            )
+
+    @classmethod
+    def _repair_turbo_model_chain(cls, workflow: dict) -> None:
+        """Backward-compatible entry point for Turbo TP2 graph repair."""
+        cls._repair_h3_model_chain(workflow, "turbo_ref2va")
+
+    @classmethod
+    def _assert_no_foreign_h3_block_nodes(cls, workflow: dict) -> None:
+        """Reject any second owner of H3 DiT block execution in TP2 workflows."""
+        forbidden = {
+            "MiniMaxH3FP16Safe",
+            "MiniMaxH3FP16T4",
+            "MiniMaxH3_FP16_T4",
+            "MiniMaxH3MLPChunk",
+            "MiniMaxH3ActivationChunk",
+        }
+        present = sorted({
+            str(node.get("type")) for node in cls._nodes(workflow)
+            if str(node.get("type")) in forbidden
+        })
+        if present:
+            raise RuntimeError(
+                "Production TP2 forbids alternate H3 block/MLP execution nodes; "
+                f"the TP2 loader must own the main DiT block path: {present}"
+            )
+        memory_nodes = cls._find(workflow, "H3MemoryOptimization")
+        if len(memory_nodes) != 1:
+            raise RuntimeError(
+                "Production TP2 requires exactly one H3MemoryOptimization node "
+                "for dense-attention fallback and FinalLayer memory handling."
+            )
 
     @classmethod
     def _remove_legacy_context_ir_bridge(cls, workflow: dict) -> None:
@@ -503,289 +481,6 @@ class H3WorkflowBuilder:
             if int(existing[0]) not in prompt_node["outputs"][prompt_output]["links"]:
                 prompt_node["outputs"][prompt_output]["links"].append(int(existing[0]))
 
-    @staticmethod
-    def _apply_memory_optimization_config(
-        node: dict,
-    ) -> None:
-        """Synchronize an existing H3MemoryOptimization node with runtime config."""
-        chunk_rows = int(setting("h3_optimization.chunk_rows"))
-        precision_mode = str(setting("h3_optimization.precision_mode"))
-        qkv_streaming_mode = str(setting("h3_optimization.qkv_streaming_mode"))
-        attention_memory_mode = str(setting("h3_optimization.attention_memory_mode"))
-        if chunk_rows <= 0:
-            raise RuntimeError("h3_optimization.chunk_rows must be positive.")
-        version = str(setting("h3_optimization.version"))
-
-        node["properties"] = dict(node.get("properties") or {})
-        node["properties"]["cnr_id"] = "h3-optimizations"
-        node["properties"]["ver"] = version
-        node["properties"]["Node name for S&R"] = "H3MemoryOptimization"
-
-        values = [
-            "auto",
-            "auto",
-            chunk_rows,
-            True,
-            precision_mode,
-            qkv_streaming_mode,
-            "Auto",
-            attention_memory_mode,
-        ]
-        node["widgets_values"] = values
-        node["widgets_values_named"] = {
-            "fused_qkv": "auto",
-            "mlp_memory": "auto",
-            "chunk_rows": chunk_rows,
-            "preserve_precision": True,
-            "precision_mode": precision_mode,
-            "qkv_streaming_mode": qkv_streaming_mode,
-            "embedding_memory_mode": "Auto",
-            "kitchen_v_memory_mode": attention_memory_mode,
-        }
-
-    @classmethod
-    def _assert_no_foreign_h3_block_nodes(cls, workflow: dict) -> None:
-        """Reject nodes that can take ownership of H3 block/MLP forward execution."""
-        forbidden = {
-            "MiniMaxH3FP16Safe",
-            "MiniMaxH3FP16T4",
-            "MiniMaxH3_FP16_T4",
-            "MiniMaxH3MLPChunk",
-            "MiniMaxH3ActivationChunk",
-        }
-        present = sorted(
-            {
-                str(node.get("type"))
-                for node in cls._nodes(workflow)
-                if str(node.get("type")) in forbidden
-            }
-        )
-        if present:
-            raise RuntimeError(
-                "Production H3 forbids foreign block/MLP patch nodes because "
-                "H3MemoryOptimization must be the sole bounded block/MLP owner: "
-                f"{present}"
-            )
-
-    def _inject_memory_optimization(
-        self,
-        workflow: dict,
-        *,
-        source_node_type: str = "UNETLoader",
-    ) -> None:
-        """Ensure one H3MemoryOptimization node owns the H3 MODEL fan-out."""
-        self._assert_no_foreign_h3_block_nodes(workflow)
-        existing = self._find(workflow, "H3MemoryOptimization")
-        if existing:
-            if len(existing) != 1:
-                raise RuntimeError(
-                    "Workflow contains multiple H3MemoryOptimization nodes."
-                )
-            self._assert_optimizer_ownership(
-                workflow,
-                source_node_type,
-            )
-            self._apply_memory_optimization_config(existing[0])
-            return
-
-        source = self._one(workflow, source_node_type)
-        source_id = self._node_id(source)
-        model_edges = [
-            list(row)
-            for row in workflow.get("links", [])
-            if (
-                isinstance(row, list)
-                and len(row) >= 6
-                and int(row[1]) == source_id
-                and str(row[5]).upper() == "MODEL"
-            )
-        ]
-        if not model_edges:
-            raise RuntimeError(
-                f"{source_node_type} has no MODEL consumers to optimize."
-            )
-
-        node_id = self._next_id(workflow)
-        pos = source.get("pos", [0, 0])
-        node = {
-            "id": node_id,
-            "type": "H3MemoryOptimization",
-            "pos": [float(pos[0]) + 720.0, float(pos[1])],
-            "size": [390, 270],
-            "flags": {},
-            "order": int(source.get("order", 0)) + 1,
-            "mode": 0,
-            "inputs": [
-                {"name": "model", "type": "MODEL", "link": None},
-            ],
-            "outputs": [
-                {"name": "MODEL", "type": "MODEL", "links": []},
-            ],
-            "properties": {},
-            "widgets_values": [],
-            "widgets_values_named": {},
-        }
-        self._apply_memory_optimization_config(node)
-
-        # Connect producer -> optimizer.
-        input_link = self._next_link_id(workflow)
-        node["inputs"][0]["link"] = input_link
-        workflow.setdefault("links", []).append(
-            [input_link, source_id, 0, node_id, 0, "MODEL"]
-        )
-
-        old_ids = {int(row[0]) for row in model_edges}
-        workflow["links"] = [
-            row
-            for row in workflow.get("links", [])
-            if not (
-                isinstance(row, list)
-                and len(row) >= 1
-                and int(row[0]) in old_ids
-            )
-        ]
-        for output in source.get("outputs", []):
-            if isinstance(output.get("links"), list):
-                output["links"] = [
-                    x for x in output["links"] if int(x) not in old_ids
-                ]
-
-        for row in model_edges:
-            new_link = self._next_link_id(workflow)
-            target_id = int(row[3])
-            target_slot = int(row[4])
-            workflow["links"].append(
-                [new_link, node_id, 0, target_id, target_slot, "MODEL"]
-            )
-            target = next(
-                (
-                    n
-                    for n in self._nodes(workflow)
-                    if self._node_id(n) == target_id
-                ),
-                None,
-            )
-            if target is None:
-                raise RuntimeError(
-                    f"Missing MODEL consumer node {target_id} after optimizer insertion."
-                )
-            replaced = False
-            for inp in target.get("inputs", []):
-                if isinstance(inp, dict) and inp.get("link") == int(row[0]):
-                    inp["link"] = new_link
-                    replaced = True
-                    break
-            if not replaced:
-                raise RuntimeError(
-                    f"Could not replace MODEL link {row[0]} on node {target_id}."
-                )
-            node["outputs"][0]["links"].append(new_link)
-
-        workflow.setdefault("nodes", []).append(node)
-        if not node["outputs"][0]["links"]:
-            raise RuntimeError(
-                "H3MemoryOptimization produced no downstream MODEL links."
-            )
-
-        self._assert_optimizer_ownership(
-            workflow,
-            source_node_type,
-        )
-
-    @classmethod
-    def _assert_optimizer_ownership(
-        cls,
-        workflow: dict,
-        source_node_type: str,
-    ) -> None:
-        """Verify that H3MemoryOptimization is the sole MODEL consumer of the H3 source."""
-        source = cls._one(workflow, source_node_type)
-        optimizer = cls._one(workflow, "H3MemoryOptimization")
-        source_id = cls._node_id(source)
-        optimizer_id = cls._node_id(optimizer)
-
-        def is_model_link(row) -> bool:
-            return (
-                isinstance(row, list)
-                and len(row) >= 6
-                and str(row[5]).upper() == "MODEL"
-            )
-
-        model_links = [
-            row for row in workflow.get("links", [])
-            if is_model_link(row)
-        ]
-
-        source_outgoing = [
-            row for row in model_links
-            if int(row[1]) == source_id
-        ]
-        if len(source_outgoing) != 1 or int(source_outgoing[0][3]) != optimizer_id:
-            raise RuntimeError(
-                f"{source_node_type} must have exactly one MODEL consumer "
-                "and it must be H3MemoryOptimization."
-            )
-
-        optimizer_incoming = [
-            row for row in model_links
-            if int(row[3]) == optimizer_id
-        ]
-        if len(optimizer_incoming) != 1 or int(optimizer_incoming[0][1]) != source_id:
-            raise RuntimeError(
-                "H3MemoryOptimization must have exactly one MODEL input "
-                f"owned by {source_node_type}."
-            )
-
-        optimizer_outgoing = [
-            row for row in model_links
-            if int(row[1]) == optimizer_id
-        ]
-        if not optimizer_outgoing:
-            raise RuntimeError(
-                "H3MemoryOptimization has no downstream MODEL consumers."
-            )
-
-        source_model_outputs = [
-            output for output in source.get("outputs", [])
-            if (
-                isinstance(output, dict)
-                and str(output.get("name", "")).upper() == "MODEL"
-            )
-        ]
-        if len(source_model_outputs) != 1:
-            raise RuntimeError(
-                f"{source_node_type} must expose exactly one MODEL output."
-            )
-
-        source_output_links = {
-            int(link_id)
-            for link_id in source_model_outputs[0].get("links", []) or []
-        }
-        if source_output_links != {int(source_outgoing[0][0])}:
-            raise RuntimeError(
-                f"{source_node_type} MODEL output metadata disagrees with the graph link."
-            )
-
-        optimizer_model_inputs = [
-            item for item in optimizer.get("inputs", [])
-            if (
-                isinstance(item, dict)
-                and str(item.get("name", "")).lower() == "model"
-            )
-        ]
-        optimizer_link = (
-            optimizer_model_inputs[0].get("link")
-            if len(optimizer_model_inputs) == 1
-            else None
-        )
-        if len(optimizer_model_inputs) != 1 or optimizer_link is None:
-            raise RuntimeError(
-                "H3MemoryOptimization must expose exactly one linked MODEL input."
-            )
-        if int(optimizer_link) != int(optimizer_incoming[0][0]):
-            raise RuntimeError(
-                "H3MemoryOptimization MODEL input metadata disagrees with the graph link."
-            )
 
     # ============================================================
     # LOAD
@@ -824,9 +519,9 @@ class H3WorkflowBuilder:
             )
         )
         self._remove_legacy_context_ir_bridge(data)
+        self._assert_no_foreign_h3_block_nodes(data)
 
-        if mode == "turbo_ref2va":
-            self._repair_turbo_model_chain(data)
+        self._repair_h3_model_chain(data, mode)
 
         return data
 
@@ -1991,12 +1686,12 @@ class H3WorkflowBuilder:
     ):
         unets = self._find(
             workflow,
-            "UNETLoader",
+            "UNETLoaderH3TensorParallel",
         )
 
         if len(unets) != 1:
             raise RuntimeError(
-                f"{mode}: invalid UNETLoader count."
+                f"{mode}: invalid UNETLoaderH3TensorParallel count."
             )
 
         unet_widgets = self._widgets(
@@ -2269,17 +1964,6 @@ class H3WorkflowBuilder:
             )
 
         self._remove_legacy_context_ir_bridge(workflow)
-
-        if bool(setting("h3_optimization.memory_optimization")):
-            source_type = (
-                "LoraLoaderModelOnly"
-                if mode == "turbo_ref2va"
-                else "UNETLoader"
-            )
-            self._inject_memory_optimization(
-                workflow,
-                source_node_type=source_type,
-            )
 
         return self.client.convert_workflow(
             workflow
