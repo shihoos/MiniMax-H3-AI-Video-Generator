@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import os
 import re
+import json
 import shutil
 import subprocess
 import sys
@@ -21,6 +22,32 @@ REPOSITORY = "https://github.com/ssiu/flash-attention-turing"
 REVISION = "9ef98fcb506bb1e2fe3cece50935e2935bf6b124"
 MODULE = "flash_attn_turing"
 PACKAGE = "flash_attn_turing"
+STATUS_RELATIVE_PATH = Path("data") / "workers" / "h3_turing_flash_status.json"
+
+
+def _write_status(enabled: bool, *, reason: str = "") -> None:
+    """Persist the benchmark result for the separate Gradio/ComfyUI processes.
+
+    Kaggle bootstrap and the later UI/worker processes are commonly separate
+    Python processes, so os.environ alone cannot carry this decision forward.
+    """
+    import torch
+
+    root = Path(__file__).resolve().parents[1]
+    target = root / STATUS_RELATIVE_PATH
+    target.parent.mkdir(parents=True, exist_ok=True)
+    payload = {
+        "enabled": bool(enabled),
+        "heads_tested": [56, 28],
+        "query_rows": int(os.getenv("H3_TP2_FLASH_Q_ROWS", "5120")),
+        "torch_version": str(torch.__version__),
+        "cuda_version": str(torch.version.cuda or ""),
+        "capability": list(torch.cuda.get_device_capability(0)) if torch.cuda.is_available() else None,
+        "reason": str(reason),
+    }
+    temporary = target.with_suffix(target.suffix + ".tmp")
+    temporary.write_text(json.dumps(payload, indent=2) + "\n", encoding="utf-8")
+    temporary.replace(target)
 
 SELF_TEST = r'''
 import math, sys, time
@@ -30,42 +57,52 @@ from torch.nn.attention import SDPBackend, sdpa_kernel
 if not torch.cuda.is_available() or torch.cuda.get_device_capability(0) != (7, 5):
     sys.exit("not a Turing (sm_75) GPU")
 torch.manual_seed(0)
-rows, total, heads, dim = int(sys.argv[1]), 45546, 56, 128
-g = lambda n: torch.randn((1, n, heads, dim), device="cuda", dtype=torch.float16)
-k = g(total)
-q = k[:, :rows].clone() * 1.0
-v = g(total) * 1500.0            # the range the per-head V scaling produces
-scale = 1.0 / math.sqrt(dim)
-qt, kt, vt = (x.transpose(1, 2).contiguous() for x in (q, k, v))
+rows, total, dim = int(sys.argv[1]), 45546, 128
 
-def sdpa():
-    with sdpa_kernel(SDPBackend.EFFICIENT_ATTENTION):
-        return torch.nn.functional.scaled_dot_product_attention(qt, kt, vt).transpose(1, 2)
+def test_heads(heads):
+    g = lambda n: torch.randn((1, n, heads, dim), device="cuda", dtype=torch.float16)
+    k = g(total)
+    q = k[:, :rows].clone()
+    v = g(total) * 1500.0  # the range the per-head V scaling produces
+    scale = 1.0 / math.sqrt(dim)
+    qt, kt, vt = (x.transpose(1, 2).contiguous() for x in (q, k, v))
 
-def fa():
-    return flash.fwd(q, k, v, scale, False)[0]
+    def sdpa():
+        with sdpa_kernel(SDPBackend.EFFICIENT_ATTENTION):
+            return torch.nn.functional.scaled_dot_product_attention(qt, kt, vt).transpose(1, 2)
 
-def timed(fn):
-    fn(); torch.cuda.synchronize()
-    start = time.perf_counter()
-    out = fn(); torch.cuda.synchronize()
-    return out, time.perf_counter() - start
+    def fa():
+        return flash.fwd(q, k, v, scale, False)[0]
 
-a, ta = timed(sdpa)
-b, tb = timed(fa)
-# FP32 reference for a few heads and rows.
-err_a = err_b = 0.0
-for h in (0, 27, 55):
-    s = torch.softmax(q[0, :128, h].float() @ k[0, :, h].float().T * scale, dim=-1)
-    ref = s @ v[0, :, h].float()
-    norm = ref.abs().amax()
-    err_a = max(err_a, float((a[0, :128, h].float() - ref).abs().amax() / norm))
-    err_b = max(err_b, float((b[0, :128, h].float() - ref).abs().amax() / norm))
-blocks = math.ceil(total / rows)
-print("[H3 T4 FLASH] one block of attention math: sdpa=%.2fs flash=%.2fs (%.2fx); "
-      "max error vs fp32: sdpa=%.4f flash=%.4f" % (ta * blocks, tb * blocks, ta / tb, err_a, err_b), flush=True)
-ok = math.isfinite(err_b) and err_b <= max(2.0 * err_a, 0.01) and tb < 0.9 * ta
-sys.exit(0 if ok else "not faster and accurate on this GPU")
+    def timed(fn):
+        fn(); torch.cuda.synchronize()
+        start = time.perf_counter()
+        out = fn(); torch.cuda.synchronize()
+        return out, time.perf_counter() - start
+
+    a, ta = timed(sdpa)
+    b, tb = timed(fa)
+    err_a = err_b = 0.0
+    for h in (0, heads // 2, heads - 1):
+        score = q[0, :128, h].float() @ k[0, :, h].float().T * scale
+        weights = torch.softmax(score, dim=-1)
+        ref = weights @ v[0, :, h].float()
+        norm = ref.abs().amax().clamp_min(1e-6)
+        err_a = max(err_a, float((a[0, :128, h].float() - ref).abs().amax() / norm))
+        err_b = max(err_b, float((b[0, :128, h].float() - ref).abs().amax() / norm))
+    blocks = math.ceil(total / rows)
+    print("[H3 T4 FLASH] heads=%d one block equivalent: sdpa=%.2fs flash=%.2fs (%.2fx); "
+          "max error vs fp32: sdpa=%.4f flash=%.4f" %
+          (heads, ta * blocks, tb * blocks, ta / tb, err_a, err_b), flush=True)
+    ok = math.isfinite(err_b) and err_b <= max(2.0 * err_a, 0.01) and tb < 0.9 * ta
+    del a, b, q, k, v, qt, kt, vt
+    torch.cuda.empty_cache()
+    return ok
+
+# Full H3 attention has 56 heads. TP2 gives each rank 28 heads, so both
+# shapes must pass before the optional kernel is enabled for either path.
+passed = test_heads(56) and test_heads(28)
+sys.exit(0 if passed else "FlashAttention did not pass speed and accuracy tests for both 56-head and TP2 28-head paths")
 '''
 
 
@@ -144,8 +181,14 @@ def _build() -> None:
 
 
 def install_turing_flash(chunk_rows: int) -> None:
+    os.environ["H3_TURING_FLASH_ENABLED"] = "0"
+    os.environ["H3_TP2_FLASH_Q_ROWS"] = str(int(chunk_rows))
     if str(os.getenv("H3_TURING_FLASH", "1")).strip().lower() in {"0", "false", "no", "off"}:
         _run([sys.executable, "-m", "pip", "uninstall", "-y", "-q", PACKAGE])
+        try:
+            _write_status(False, reason="disabled by H3_TURING_FLASH")
+        except Exception:
+            pass
         print("[H3 T4 FLASH] disabled by H3_TURING_FLASH; using SDPA", flush=True)
         return
     try:
@@ -154,8 +197,18 @@ def install_turing_flash(chunk_rows: int) -> None:
         test = _run([sys.executable, "-c", SELF_TEST, str(int(chunk_rows))], timeout=600)
         print(test.stdout, end="", flush=True)
         if test.returncode != 0:
-            raise RuntimeError("\n".join(test.stderr.splitlines()[-8:]))
-        print("[H3 T4 FLASH] enabled", flush=True)
+            raise RuntimeError("\n".join((test.stderr or test.stdout).splitlines()[-12:]))
+        import torch
+        if not torch.cuda.is_available() or torch.cuda.get_device_capability(0) != (7, 5):
+            raise RuntimeError("FlashAttention self-test passed but bootstrap device is not a Tesla T4 (SM75).")
+        os.environ["H3_TURING_FLASH_ENABLED"] = "1"
+        _write_status(True, reason="56-head and 28-head speed/accuracy tests passed")
+        print("[H3 T4 FLASH] enabled for full H3 (56 heads) and TP2 (28 heads)", flush=True)
     except Exception as exc:  # optional speed-up only
+        os.environ["H3_TURING_FLASH_ENABLED"] = "0"
         _run([sys.executable, "-m", "pip", "uninstall", "-y", "-q", PACKAGE])
+        try:
+            _write_status(False, reason=f"self-test failed: {type(exc).__name__}: {exc}")
+        except Exception:
+            pass
         print(f"[H3 T4 FLASH] not used; keeping SDPA. Reason: {exc}", flush=True)

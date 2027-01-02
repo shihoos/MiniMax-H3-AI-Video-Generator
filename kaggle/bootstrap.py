@@ -2173,6 +2173,7 @@ def patch_h3_turing_attention(runtime: dict) -> None:
         marker in source
         and progress_marker in source
         and qk_scaling_marker in source
+        and "# MINIMAX_H3_T4_STREAMED_CONSUMER" in source
         and "# MINIMAX_H3_T4_SINGLE_Q_PASS" in source
         and "# MINIMAX_H3_T4_FLASH_BACKEND" in source
         and "sageattention" not in source.lower()
@@ -2184,6 +2185,8 @@ def patch_h3_turing_attention(runtime: dict) -> None:
             "torch.ldexp(",
             "torch.nn.functional.scaled_dot_product_attention(",
             "SDPBackend.EFFICIENT_ATTENTION",
+            "get_streamed_h3_qkv_consumer(transformer_options)",
+            "consume_streamed_h3_qkv(",
             "projected.release()",
         )
         missing = [needle for needle in required if needle not in source]
@@ -2208,7 +2211,8 @@ def patch_h3_turing_attention(runtime: dict) -> None:
     # MINIMAX_H3_T4_SINGLE_Q_PASS
     # Q and K leave H3's RMS norm, so they are already inside FP16 range and
     # need no scale. Q is projected once; its range is still checked below.
-    del transformer_options
+    # Preserve transformer_options: H3-Optimizations negotiates an optional
+    # streamed-Q consumer through this exact argument.
 
     k_attention = None
     v_attention = None
@@ -2256,6 +2260,54 @@ def patch_h3_turing_attention(runtime: dict) -> None:
                 % (model_pass, block, int(projected.sequence), between),
                 flush=True,
             )
+
+        # MINIMAX_H3_T4_STREAMED_CONSUMER
+        # A registered consumer owns the attention math and must receive the
+        # original BF16 K/V tensors. Do not cast, scale, or materialize them in
+        # the FlashAttention/SDPA staging buffers on this path.
+        external_consumer = get_streamed_h3_qkv_consumer(transformer_options)
+        if external_consumer is not None:
+            if not state.get('_h3_turing_logged'):
+                print(
+                    '[H3 T4 ATTENTION] backend=external-streamed-qkv-consumer '
+                    'q_rows=%d q_projection_passes=1' % int(projected.chunk_rows),
+                    flush=True,
+                )
+                state['_h3_turing_logged'] = True
+            for start, end, q in projected.stream_q():
+                raw = consume_streamed_h3_qkv(
+                    external_consumer,
+                    q,
+                    projected.k,
+                    projected.v,
+                    q_start=start,
+                    q_total=projected.sequence,
+                    layer_index=layer_index,
+                    transformer_options=transformer_options,
+                )
+                out = flatten_attention_output(
+                    module, raw, 'streamed_dense_bf16_external_consumer'
+                )
+                del raw
+                with diagnostics.stage('attention_out'):
+                    output[start:end].copy_(
+                        _project_attention_output(
+                            module, out.squeeze(0), out_projection
+                        )
+                    )
+                del q, out
+            if report:
+                torch.cuda.synchronize(local_device)
+            finished = time.perf_counter()
+            state['_h3_previous_end'] = finished
+            if report:
+                print(
+                    '[H3 PROGRESS] pass=%d block=%d attention done in %.1fs '
+                    '(external streamed-Q consumer; Q projected once)'
+                    % (model_pass, block, finished - started),
+                    flush=True,
+                )
+            return output
 
         # MINIMAX_H3_T4_TURING_BF16_QK_SCALING
         # Only V needs a scale (per head). Read the peaks straight from K/V
@@ -2516,6 +2568,7 @@ if (major, minor) != (7, 5):
 sys.path.insert(0, str(node_dir))
 sys.path.insert(0, str(comfy))
 import h3_optimizations
+import comfy_kitchen.backends.cuda as h3_kitchen_cuda
 from comfy.ldm.minimax.model import MiniMaxH3Model
 from h3_optimizations.memory import forward as h3_forward
 from h3_optimizations.memory import linear as h3_linear
@@ -2528,6 +2581,8 @@ if not package_file.is_relative_to(expected_package_root):
         "H3-Optimizations import resolved outside the pinned custom-node directory: "
         f"{package_file}"
     )
+if not callable(getattr(h3_kitchen_cuda, "int8_linear", None)):
+    raise RuntimeError("TP2 requires comfy_kitchen.backends.cuda.int8_linear")
 if not hasattr(MiniMaxH3Model, "_forward"):
     raise RuntimeError("ComfyUI MiniMaxH3Model._forward is unavailable for the plugin fallback test")
 import inspect
@@ -2568,6 +2623,8 @@ required_attention_markers = (
     "torch.ldexp(",
     "torch.nn.functional.scaled_dot_product_attention(",
     "SDPBackend.EFFICIENT_ATTENTION",
+    "get_streamed_h3_qkv_consumer(transformer_options)",
+    "consume_streamed_h3_qkv(",
     "projected.release()",
 )
 missing_attention_markers = [m for m in required_attention_markers if m not in attention_source]
@@ -2679,6 +2736,33 @@ def _ordered_custom_nodes(manifest: dict) -> list[dict]:
     return ordered
 
 
+def install_local_h3_tp2_node() -> None:
+    """Expose project-owned TP2 source through ComfyUI's custom-node loader."""
+    node_dir = CUSTOM / "MiniMaxH3TP2"
+    node_dir.mkdir(parents=True, exist_ok=True)
+    wrapper = '''from pathlib import Path
+import os
+import sys
+
+_project_root = Path(os.environ.get("H3_PROJECT_ROOT", "")).expanduser()
+if not _project_root.is_dir():
+    _project_root = Path(__file__).resolve().parents[3]
+_project_root = _project_root.resolve()
+if not (_project_root / "kaggle" / "h3_tp2.py").is_file():
+    raise RuntimeError("MiniMaxH3TP2 cannot locate the project's kaggle/h3_tp2.py")
+if str(_project_root) not in sys.path:
+    sys.path.insert(0, str(_project_root))
+
+from kaggle.h3_tp2 import NODE_CLASS_MAPPINGS, NODE_DISPLAY_NAME_MAPPINGS
+
+WEB_DIRECTORY = None
+'''
+    init_file = node_dir / "__init__.py"
+    if not init_file.is_file() or init_file.read_text(encoding="utf-8") != wrapper:
+        init_file.write_text(wrapper, encoding="utf-8")
+    print("[NODE] MiniMaxH3TP2 (project-owned)")
+
+
 def install_nodes() -> None:
     manifest = load_yaml(
         NODE_MANIFEST
@@ -2784,6 +2868,7 @@ def install_nodes() -> None:
                 "name"
             ],
         )
+    install_local_h3_tp2_node()
 
 def install_models() -> None:
     manifest = load_yaml(MODEL_MANIFEST)

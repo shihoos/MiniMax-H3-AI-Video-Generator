@@ -53,6 +53,7 @@ REQUIRED_LIVE_NODES = {
     "SamplerCustomAdvanced",
     "SaveVideo",
     "UNETLoader",
+    "UNETLoaderH3TensorParallel",
     "VAEDecode",
     "VAEDecodeAudio",
 }
@@ -232,6 +233,8 @@ def check_director_vllm() -> None:
 
 def check_basic_endpoints(
     base: str,
+    *,
+    expected_cuda_devices: int | None = None,
 ) -> dict:
 
     # --------------------------------------------------------
@@ -253,8 +256,24 @@ def check_basic_endpoints(
             "an invalid response."
         )
 
+    devices = system_stats.get("devices", [])
+    if not isinstance(devices, list):
+        raise RuntimeError("ComfyUI /system_stats devices must be a list.")
+    cuda_devices = [
+        device for device in devices
+        if isinstance(device, dict)
+        and str(device.get("type", "")).lower() == "cuda"
+    ]
+    if expected_cuda_devices is not None and len(cuda_devices) != expected_cuda_devices:
+        raise RuntimeError(
+            "TP2 ComfyUI worker must expose exactly "
+            f"{expected_cuda_devices} CUDA devices; /system_stats reports "
+            f"{len(cuda_devices)} CUDA devices from {len(devices)} total entries."
+        )
+
     print(
         "PASS /system_stats"
+        + (f" ({len(cuda_devices)} CUDA devices)" if expected_cuda_devices is not None else "")
     )
 
     # --------------------------------------------------------
@@ -339,6 +358,8 @@ def workflow_types(
 
 def check_worker(
     port: int,
+    *,
+    expected_cuda_devices: int | None = None,
 ) -> None:
 
     base = (
@@ -358,7 +379,8 @@ def check_worker(
     # --------------------------------------------------------
 
     objects = check_basic_endpoints(
-        base
+        base,
+        expected_cuda_devices=expected_cuda_devices,
     )
 
     available = set(
@@ -457,9 +479,14 @@ def check_worker(
 
 def main() -> None:
 
+    runtime = yaml.safe_load(
+        (ROOT / "configs" / "runtime_versions.yaml").read_text(encoding="utf-8")
+    ) or {}
+    tp2 = dict((runtime.get("runtime", {}) or {}).get("tensor_parallel", {}) or {})
+    tp2_enabled = tp2.get("enabled") is True
     configured = os.getenv(
         "H3_GPU_IDS",
-        "0",
+        "0,1" if tp2_enabled else "0",
     )
 
     ids = []
@@ -487,20 +514,21 @@ def main() -> None:
             ) from exc
 
     if not ids:
+        ids = [0, 1] if tp2_enabled else [0]
 
-        ids = [0]
+    if tp2_enabled:
+        if int(tp2.get("world_size", 0)) != 2 or len(ids) != 2:
+            raise RuntimeError(
+                "TP2 live verification requires exactly two H3_GPU_IDS and world_size=2; "
+                f"got ids={ids!r}, world_size={tp2.get('world_size')!r}."
+            )
+        # One ComfyUI process sees both physical GPUs as local cuda:0 and cuda:1.
+        check_worker(8188, expected_cuda_devices=2)
+    else:
+        for index, _gpu_id in enumerate(ids):
+            check_worker(8188 + index)
 
-    for index, _gpu_id in enumerate(
-        ids
-    ):
-
-        check_worker(
-            8188 + index
-        )
-
-    print(
-        "\nAll configured H3 workers are ready."
-    )
+    print("\nAll configured H3 worker(s) are ready.")
     check_director_vllm()
 
 

@@ -102,120 +102,66 @@ def model_edges(workflow: dict) -> set[tuple[int, int, int]]:
     return edges
 
 
-def verify_workflow(path: Path, turbo: bool) -> None:
+def verify_workflow(path: Path, turbo: bool, upscale: bool = False) -> None:
     workflow = load_json(path)
-
-    unet = get_node(workflow, "UNETLoader")
-    optimizer = get_node(workflow, "H3MemoryOptimization")
+    tp_loader = get_node(workflow, "UNETLoaderH3TensorParallel")
+    memory = get_node(workflow, "H3MemoryOptimization")
     scheduler = get_node(workflow, "BasicScheduler")
     guider = get_node(workflow, "BasicGuider")
+    ultimate = get_node(workflow, "MMH3UltimateUpscale") if upscale else None
 
-    forbidden = {"MiniMaxH3FP16Safe", "MiniMaxH3_FP16_T4"}
+    tp_widgets = tp_loader.get("widgets_values", [])
+    if len(tp_widgets) != 1:
+        fail(
+            f"TP2 loader must expose exactly one checkpoint widget in {path}; "
+            f"got {tp_widgets!r}"
+        )
+    if "weight_dtype" in (tp_loader.get("widgets_values_named", {}) or {}):
+        fail(f"TP2 loader must not retain the legacy UNET weight_dtype widget in {path}")
+    optimizer_widgets = memory.get("widgets_values_named", {}) or {}
+    if optimizer_widgets.get("precision_mode") != "Preserve native":
+        fail(f"H3 optimizer must preserve native checkpoint precision in {path}")
+    if optimizer_widgets.get("qkv_streaming_mode") != "Auto":
+        fail(f"H3 optimizer must preserve the streamed-Q consumer contract in {path}")
+    if optimizer_widgets.get("kitchen_v_memory_mode") != "Standard":
+        fail(f"H3 optimizer V-memory mode must be Standard in {path}")
+    if int(optimizer_widgets.get("chunk_rows", 0) or 0) != 5120:
+        fail(f"H3 optimizer chunk_rows must remain 5120 in {path}")
+    forbidden = {"MiniMaxH3FP16Safe", "MiniMaxH3_FP16_T4", "MiniMaxH3MLPChunk"}
     present_forbidden = {
-        node.get("type")
-        for node in workflow.get("nodes", [])
+        node.get("type") for node in workflow.get("nodes", [])
         if node.get("type") in forbidden
     }
     if present_forbidden:
-        fail(
-            f"Forbidden production nodes present in {path}: "
-            f"{sorted(present_forbidden)}"
-        )
+        fail(f"Forbidden competing H3 block nodes present in {path}: {sorted(present_forbidden)}")
 
     if turbo:
-        turbo_lora = get_node(
-            workflow,
-            "LoraLoaderModelOnly",
-        )
-
+        turbo_lora = get_node(workflow, "LoraLoaderModelOnly")
         expected = {
-            (
-                int(unet["id"]),
-                int(turbo_lora["id"]),
-                0,
-            ),
-            (
-                int(turbo_lora["id"]),
-                int(optimizer["id"]),
-                0,
-            ),
-            (
-                int(optimizer["id"]),
-                int(scheduler["id"]),
-                0,
-            ),
-            (
-                int(optimizer["id"]),
-                int(guider["id"]),
-                0,
-            ),
+            (int(tp_loader["id"]), int(turbo_lora["id"]), 0),
+            (int(turbo_lora["id"]), int(memory["id"]), 0),
         }
-
-        actual = model_edges(workflow)
-
-        if actual != expected:
-            fail(
-                f"Turbo MODEL topology mismatch in {path}\n"
-                f"Expected: {sorted(expected)}\n"
-                f"Actual:   {sorted(actual)}"
-            )
-
         widgets = turbo_lora.get("widgets_values", [])
-
         if len(widgets) < 2 or widgets[1] != 1.0:
-            fail(
-                "Turbo LoRA strength must be 1.0"
-            )
-
+            fail("Turbo LoRA strength must be 1.0")
+        if not widgets or "turbo_fusion_8step" not in str(widgets[0]):
+            fail("Turbo workflow is not using the locked Turbo Fusion LoRA")
     else:
-        expected = {
-            (
-                int(unet["id"]),
-                int(optimizer["id"]),
-                0,
-            ),
-            (
-                int(optimizer["id"]),
-                int(scheduler["id"]),
-                0,
-            ),
-            (
-                int(optimizer["id"]),
-                int(guider["id"]),
-                0,
-            ),
-        }
+        expected = {(int(tp_loader["id"]), int(memory["id"]), 0)}
+    expected.update({
+        (int(memory["id"]), int(scheduler["id"]), 0),
+        (int(memory["id"]), int(guider["id"]), 0),
+    })
+    if ultimate is not None:
+        expected.add((int(memory["id"]), int(ultimate["id"]), 0))
 
-        actual = model_edges(workflow)
-
-        if actual != expected:
-            fail(
-                f"Base MODEL topology mismatch in {path}\n"
-                f"Expected: {sorted(expected)}\n"
-                f"Actual:   {sorted(actual)}"
-            )
-
-    widgets = optimizer.get("widgets_values", [])
-
-    if len(widgets) < 8:
-        fail(f"Incomplete H3MemoryOptimization widgets: {path}")
-
-    # These JSON files are source templates. H3WorkflowBuilder replaces this
-    # serialized default from runtime_versions.yaml before a workflow is queued.
-    # Validate only that the template has a usable positive widget value here;
-    # the dynamic builder contract is checked separately by validate_regressions.
-    try:
-        template_chunk_rows = int(widgets[2])
-    except (TypeError, ValueError):
-        template_chunk_rows = 0
-    if template_chunk_rows <= 0:
-        fail(f"{path}: template chunk_rows must be positive, got {widgets[2]!r}")
-
-    if str(widgets[7]) != "Lower VRAM (slower)":
+    actual = model_edges(workflow)
+    if actual != expected:
         fail(
-            f"{path}: expected Lower VRAM (slower), "
-            f"got {widgets[7]!r}"
+            f"TP2/H3 memory MODEL topology mismatch in {path}\n"
+            f"Expected: {sorted(expected)}\nActual:   {sorted(actual)}"
         )
+    print(f"[PASS] TP2 + H3 dense fallback/FinalLayer MODEL topology: {path.name}")
 
 
 def verify_runtime_config() -> None:
@@ -229,6 +175,13 @@ def verify_runtime_config() -> None:
     _vrc._lock_require_consistent(ROOT, config)
     if comfy.get("h3_vae_decoder_dtype_patch") is not True:
         fail("The H3 VAE decoder dtype guard must be enabled")
+    tp2 = config.get("runtime", {}).get("tensor_parallel", {}) or {}
+    if tp2.get("enabled") is not True or int(tp2.get("world_size", 0)) != 2:
+        fail("Production TP2 must be enabled with world_size=2")
+    if float(tp2.get("vram_headroom_gib", 0)) < 2.0:
+        fail("TP2 requires at least 2 GiB DynamicVRAM headroom")
+    if config.get("runtime", {}).get("vram", {}).get("disable_pinned_memory") is not False:
+        fail("TP2 requires pinned host memory for partial-result exchange")
     if str(config.get("python", {}).get("kaggle", "")) != "3.12":
         fail("Kaggle runtime Python must be 3.12")
     if "sage_attention" in config:
@@ -260,6 +213,49 @@ def verify_runtime_config() -> None:
     if "story_contract" in director or "story_architecture" in director or "story_sampling" in director:
         fail("Legacy Architect/Author story-writing configuration must not remain under director")
     print("[PASS] Runtime configuration")
+
+def verify_tp2_source() -> None:
+    """Verify the consolidated TP2 runtime retains all implementation contracts."""
+    tp_path = ROOT / "kaggle" / "h3_tp2.py"
+    require_file(tp_path)
+    try:
+        ast.parse(tp_path.read_text(encoding="utf-8"), filename=str(tp_path))
+    except SyntaxError as exc:
+        fail(f"TP2 source has invalid Python syntax: {tp_path}: {exc}")
+    tp = tp_path.read_text(encoding="utf-8")
+    required = (
+        "class H3TensorParallel",
+        "UNETLoaderH3TensorParallel",
+        "int8_tensorwise",
+        "convrot",
+        "ck_cuda.int8_linear(",
+        "_ChunkedExchange",
+        "pin_memory=True",
+        "torch.cuda.Stream(",
+        "set_model_patch_replace(",
+        "_outer_sample_wrapper",
+        "H3_TP2_FLASH_Q_ROWS",
+        "attended[:, q_start:q_end].copy_(attended_chunk)",
+        "_dual_encode_temporal",
+        "_dual_decode_temporal",
+        "release_vae_helpers",
+        "install_t4_mixed_precision",
+        "context.float()",
+        "SCALE = 64.0",
+        "install_dual_vae()",
+        "NODE_CLASS_MAPPINGS",
+    )
+    missing = [item for item in required if item not in tp]
+    if missing:
+        fail("Consolidated TP2 implementation is incomplete: " + ", ".join(missing))
+    runtime = (ROOT / "execution" / "h3_runtime.py").read_text(encoding="utf-8")
+    if "visible_gpu_ids=normalized_gpu_ids" not in runtime or "world_size" not in runtime:
+        fail("H3 runtime does not launch a single TP2 worker with both GPUs visible")
+    runner = (ROOT / "execution" / "production_runner.py").read_text(encoding="utf-8")
+    if "exactly one ComfyUI client" not in runner or "run_independent(" in runner:
+        fail("ProductionRunner must serialize scenes through one TP2 worker")
+    print("[PASS] Consolidated Kaggle TP2, T4 precision, dual-GPU VAE and one-worker integration")
+
 
 def verify_director_runtime_source() -> None:
     """Validate Director launch contracts in the Director runtime, not bootstrap."""
@@ -302,6 +298,9 @@ def verify_turing_attention_patch_recipe() -> None:
         "torch.ldexp(",
         "SDPBackend.EFFICIENT_ATTENTION",
         "q_projection_passes=1",
+        "get_streamed_h3_qkv_consumer(transformer_options)",
+        "consume_streamed_h3_qkv(",
+        "# MINIMAX_H3_T4_STREAMED_CONSUMER",
         "projected.release()",
     )
     missing = [marker for marker in required if marker not in bootstrap_source]
@@ -343,6 +342,9 @@ def verify_h3_optimization_source() -> None:
         "torch.nn.functional.scaled_dot_product_attention(",
         "SDPBackend.EFFICIENT_ATTENTION",
         "q_projection_passes=1",
+        "get_streamed_h3_qkv_consumer(transformer_options)",
+        "consume_streamed_h3_qkv(",
+        "# MINIMAX_H3_T4_STREAMED_CONSUMER",
         "projected.release()",
     )
     for required in required_attention:
@@ -667,6 +669,7 @@ def verify_bootstrap() -> None:
 def main() -> None:
     verify_bootstrap()
     verify_runtime_config()
+    verify_tp2_source()
     verify_director_runtime_source()
     verify_turing_attention_patch_recipe()
     verify_custom_nodes()
@@ -680,6 +683,11 @@ def main() -> None:
     verify_workflow(
         ROOT / "workflows/generation/H3_Turbo_Ref2VA_Production.json",
         turbo=True,
+    )
+    verify_workflow(
+        ROOT / "workflows/postprocess/H3_Ref2VA_UltimateUpscale_Production.json",
+        turbo=False,
+        upscale=True,
     )
 
     print("[PASS] Production workflow topology")
