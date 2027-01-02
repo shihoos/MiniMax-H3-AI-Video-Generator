@@ -153,7 +153,8 @@ runtime:
   # false = start ComfyUI with --disable-comfy-compiler. Env override: H3_COMFY_COMPILER=0|1.
   comfy_compiler: false
   tensor_parallel:
-    # One ComfyUI worker sees both Kaggle T4s; the H3 DiT runs Megatron-style TP2.
+    # true: one ComfyUI worker sees both Kaggle T4s and the H3 DiT runs Megatron-style TP2 (one shot at a time).
+    # false (or env H3_TP2_ENABLED=0): one worker per T4, different scenes render at the same time.
     enabled: true
     world_size: 2
     implementation: megatron_h3_t4
