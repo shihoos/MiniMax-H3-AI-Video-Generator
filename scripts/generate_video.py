@@ -585,8 +585,9 @@ def main():
 
     if args.workers:
         raise RuntimeError(
-            "Manual --workers is disabled for these TP2-only production workflows. "
-            "The H3 runtime must launch one ComfyUI process that sees both T4 GPUs."
+            "Manual --workers is unsupported. Worker topology is selected "
+            "automatically: H3_TP2_ENABLED=1 uses one dual-GPU TP2 worker; "
+            "H3_TP2_ENABLED=0 uses one single-GPU worker per detected T4."
         )
 
     else:
