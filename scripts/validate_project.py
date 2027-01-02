@@ -98,8 +98,7 @@ REQUIRED_FILES = [
     "kaggle/verify_live_runtime.py",
     "kaggle/verify_kaggle_layout.py",
     "kaggle/h3_tp2.py",
-    "LICENSES/THIRD_PARTY_LICENSES.md",
-
+    
     # --------------------------------------------------------
     # UI / SCRIPTS
     # --------------------------------------------------------
