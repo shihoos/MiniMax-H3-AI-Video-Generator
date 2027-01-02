@@ -215,5 +215,5 @@ h3_optimization:
   memory_optimization: true
   precision_mode: Preserve native
   qkv_streaming_mode: Auto
-  attention_memory_mode: Lower VRAM (slower)
+  attention_memory_mode: Standard
   chunk_rows: 5120
