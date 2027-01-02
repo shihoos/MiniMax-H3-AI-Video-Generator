@@ -59,6 +59,7 @@ PROFILE_FLAG = Path(os.environ.get("H3_TP_PROFILE_FLAG", "tp_profile.request"))
 _TURING_FLASH_MODULE = None
 _TURING_FLASH_IMPORT_ATTEMPTED = False
 _TURING_FLASH_LOGGED = False
+_STREAMED_CONSUMER_LOGGED = False
 
 
 def _turing_flash_module():
@@ -122,9 +123,9 @@ class _ChunkedExchange:
             events.append(_record(dev, stream))
         return events
 
-    def recv(self, phase, shape, bounds, sent):
+    def recv(self, phase, shape, bounds, sent, dtype=torch.float16):
         a, b = bounds
-        buf = self._buffer(phase, shape)
+        buf = self._buffer(phase, shape, dtype)
         outputs = []
         for rank, dev in enumerate(DEVICES):
             stream = self.copy_streams[rank]
@@ -165,6 +166,114 @@ def _rows(tensor, chunk_rows, rows_per_rank, rank):
     ], dim=0)
 
 
+TP2_PROJECTION_NAMES = ("attn.qkv_proj", "attn.out_proj", "mlp.fc1", "mlp.fc2")
+
+
+def _validate_tp2_quant_layers(quant_layers, block_count: int) -> None:
+    """Fail closed unless every H3 block has all four required INT8 ConvRot projections."""
+    if not isinstance(quant_layers, dict):
+        raise RuntimeError("TP2 checkpoint quantization metadata 'layers' must be an object.")
+    if block_count <= 0:
+        raise RuntimeError(f"TP2 requires a positive DiT block count; got {block_count}.")
+    for block_index in range(block_count):
+        for projection_name in TP2_PROJECTION_NAMES:
+            layer_name = f"blocks.{block_index}.{projection_name}"
+            config = quant_layers.get(layer_name)
+            if not isinstance(config, dict):
+                raise RuntimeError(
+                    "TP2 checkpoint is missing per-block quantization metadata for "
+                    f"{layer_name}."
+                )
+            if config.get("format") != "int8_tensorwise" or config.get("convrot") is not True:
+                raise RuntimeError(
+                    "TP2 requires int8_tensorwise ConvRot on every DiT projection; "
+                    f"{layer_name} metadata is {config!r}."
+                )
+
+
+def _streamed_h3_consumer_api(transformer_options):
+    """Return the registered H3 streamed-Q consumer API, or None when unregistered."""
+    override = (transformer_options or {}).get("optimized_attention_override")
+    if getattr(override, "supports_streamed_h3_qkv", False) is not True:
+        return None
+    try:
+        from h3_optimizations.external_consumer import (
+            consume_streamed_h3_qkv,
+            get_streamed_h3_qkv_consumer,
+        )
+    except ModuleNotFoundError as exc:
+        raise RuntimeError(
+            "An attention override registered the streamed-H3 consumer contract, "
+            "but the pinned H3-Optimizations consumer API is unavailable. "
+            "Refusing to bypass the registered consumer."
+        ) from exc
+    consumer = get_streamed_h3_qkv_consumer(transformer_options)
+    if consumer is None:
+        raise RuntimeError(
+            "An attention override advertises streamed-H3 QKV support, but no "
+            "consumer was returned. Refusing to bypass the registered consumer."
+        )
+    return consumer, consume_streamed_h3_qkv
+
+
+def _run_streamed_tp2_consumer(
+    consumer,
+    consume,
+    q,
+    k,
+    v,
+    *,
+    chunk_rows: int,
+    layer_index: int,
+    rank: int,
+    transformer_options,
+):
+    """Run a registered consumer over bounded Q slabs and rank-local BF16 K/V.
+
+    In consumer mode, the same single INT8 ConvRot QKV projection is asked to
+    emit BF16 directly. K and V are passed to the consumer without casting,
+    scaling, re-projecting, or materializing a second full-size copy. The public
+    H3-Optimizations contract specifies HND layout and matching output shape.
+    """
+    if any(tensor.dtype != torch.bfloat16 for tensor in (q, k, v)):
+        raise RuntimeError(
+            "TP2 streamed H3 consumers require BF16 Q/K/V; refusing to cast or "
+            "re-project the original K/V tensors."
+        )
+    if q.device != k.device or q.device != v.device:
+        raise RuntimeError("TP2 streamed H3 Q/K/V must reside on the same rank-local device.")
+    if q.shape != k.shape or q.shape != v.shape or q.ndim != 4:
+        raise RuntimeError("TP2 streamed H3 Q/K/V must share the same HND shape.")
+    sequence = int(q.shape[1])
+    chunk_rows = max(1, int(chunk_rows))
+    output = torch.empty_like(q)
+    consumer_options = dict(transformer_options or {})
+    consumer_options["h3_tp2_rank"] = int(rank)
+    consumer_options["h3_tp2_world_size"] = 2
+    for q_start in range(0, sequence, chunk_rows):
+        q_end = min(q_start + chunk_rows, sequence)
+        q_chunk = q[:, q_start:q_end].contiguous()
+        attended = consume(
+            consumer,
+            q_chunk,
+            k,
+            v,
+            q_start=q_start,
+            q_total=sequence,
+            layer_index=int(layer_index),
+            transformer_options=consumer_options,
+        )
+        if attended.dtype != q.dtype:
+            raise RuntimeError(
+                "Streamed H3 consumer returned %s for TP2 %s Q; "
+                "the consumer must preserve the attention dtype."
+                % (attended.dtype, q.dtype)
+            )
+        output[:, q_start:q_end].copy_(attended)
+        del q_chunk, attended
+    return output.squeeze(0).reshape(sequence, -1)
+
+
 def _load_shards(checkpoint_path: str, block_count: int):
     checkpoint_path = str(Path(checkpoint_path).resolve())
     if checkpoint_path in _SHARD_CACHE:
@@ -175,19 +284,44 @@ def _load_shards(checkpoint_path: str, block_count: int):
             quant = json.loads(metadata["_quantization_metadata"])["layers"]
         except Exception as exc:
             raise RuntimeError("TP2 requires checkpoint _quantization_metadata.layers.") from exc
-        projection_names = ("attn.qkv_proj", "attn.out_proj", "mlp.fc1", "mlp.fc2")
-        for name in projection_names:
-            conf = quant.get(f"blocks.0.{name}", {})
-            if conf.get("format") != "int8_tensorwise" or conf.get("convrot") is not True:
-                raise RuntimeError(
-                    "TP2 requires int8_tensorwise ConvRot on every DiT projection; "
-                    f"blocks.0.{name} metadata is {conf!r}."
-                )
+        projection_names = TP2_PROJECTION_NAMES
+        _validate_tp2_quant_layers(quant, block_count)
+
+        # Check every block's checkpoint tensors before allocating either GPU.
+        # This prevents a partially quantized checkpoint from passing because
+        # blocks.0 happened to have the expected format.
+        reference_shapes = {}
+        reference_scale_shapes = {}
+        for block_index in range(block_count):
+            for name in projection_names:
+                weight_key = f"blocks.{block_index}.{name}.weight"
+                scale_key = f"blocks.{block_index}.{name}.weight_scale"
+                try:
+                    weight_shape = tuple(handle.get_slice(weight_key).get_shape())
+                    scale_shape = tuple(handle.get_slice(scale_key).get_shape())
+                except Exception as exc:
+                    raise RuntimeError(
+                        f"TP2 checkpoint is missing the required weight/scale tensors "
+                        f"for blocks.{block_index}.{name}."
+                    ) from exc
+                if len(weight_shape) != 2:
+                    raise RuntimeError(
+                        f"TP2 projection {weight_key} has invalid weight/scale shapes: "
+                        f"weight={weight_shape}, scale={scale_shape}."
+                    )
+                if name in reference_shapes:
+                    if weight_shape != reference_shapes[name] or scale_shape != reference_scale_shapes[name]:
+                        raise RuntimeError(
+                            f"TP2 projection tensor shapes differ at blocks.{block_index}.{name}: "
+                            f"weight={weight_shape} (expected {reference_shapes[name]}), "
+                            f"scale={scale_shape} (expected {reference_scale_shapes[name]})."
+                        )
+                else:
+                    reference_shapes[name] = weight_shape
+                    reference_scale_shapes[name] = scale_shape
+
         # Estimate the full resident sharded weight set plus workspace headroom.
-        parameter_count = sum(
-            math.prod(handle.get_slice(f"blocks.0.{name}.weight").get_shape())
-            for name in projection_names
-        )
+        parameter_count = sum(math.prod(reference_shapes[name]) for name in projection_names)
         # Each rank owns one half of the projection axes. Reserve per-GPU
         # shard size, not the two-GPU aggregate (the reference implementation
         # uses the same divide-by-two estimate).
@@ -232,9 +366,15 @@ def _load_shards(checkpoint_path: str, block_count: int):
     return shards
 
 
-def _int8_linear(x, pair, *, activation=None):
+def _int8_linear(x, pair, *, activation=None, out_dtype=None):
     return ck_cuda.int8_linear(
-        x, pair[0], pair[1], convrot=True, convrot_groupsize=256, input_act=activation
+        x,
+        pair[0],
+        pair[1],
+        convrot=True,
+        convrot_groupsize=256,
+        input_act=activation,
+        out_dtype=out_dtype,
     )
 
 
@@ -344,16 +484,30 @@ class H3TensorParallel:
     def _block_lora(self, index):
         return ({}, {}) if self.lora is None else (self.lora[0][index], self.lora[1][index])
 
-    def _qkv(self, x, shard, shift, scale, segments, lora):
+    def _qkv(self, x, shard, shift, scale, segments, lora, *, out_dtype=torch.float16):
         hidden = h3._mod_scale_shift(
             comfy.rmsnorm.rms_norm(x, shard["norm1"], self.norm_eps), shift, scale, segments
         ).to(torch.float16)
-        result = _int8_linear(hidden, shard["qkv"])
+        # Keep the T4 FP16 activation path. When a streamed consumer is
+        # registered, ask the same INT8 projection to emit BF16 directly so
+        # its K/V arrive in the consumer's established BF16 representation.
+        result = _int8_linear(hidden, shard["qkv"], out_dtype=out_dtype)
         if "attn.qkv_proj" in lora:
-            result = result + _lora_linear(hidden, lora["attn.qkv_proj"])
+            result = result + _lora_linear(hidden, lora["attn.qkv_proj"]).to(result.dtype)
         return result
 
-    def _attention(self, qkv, block, shard, rope, transformer_options):
+    def _attention(
+        self,
+        qkv,
+        block,
+        shard,
+        rope,
+        transformer_options,
+        *,
+        layer_index: int,
+        rank: int,
+        consumer_api=None,
+    ):
         global _TURING_FLASH_MODULE, _TURING_FLASH_LOGGED
         seq, heads = qkv.shape[0], shard["heads"]
         q, k, v = qkv.split(shard["inner"], dim=-1)
@@ -369,7 +523,37 @@ class H3TensorParallel:
             q = block.attn.q_norm(q[0]).unsqueeze(0)
             k = block.attn.k_norm(k[0]).unsqueeze(0)
 
-        flash_module = _turing_flash_module()
+        # A registered external streamed-Q consumer takes precedence over the
+        # local Turing Flash / SDPA paths. Each TP rank owns all sequence rows
+        # for its own head shard, so it sends bounded Q slabs with full local K/V.
+        if consumer_api is not None:
+            global _STREAMED_CONSUMER_LOGGED
+            consumer, consume = consumer_api
+            if not _STREAMED_CONSUMER_LOGGED:
+                log.info(
+                    "[H3 TP2 ATTENTION] backend=external-streamed-qkv-consumer "
+                    "rank_heads=%d q_rows=%d dtype=%s; K/V passed without conversion",
+                    heads,
+                    max(1, int(os.environ.get("H3_TP2_FLASH_Q_ROWS", "5120"))),
+                    q.dtype,
+                )
+                _STREAMED_CONSUMER_LOGGED = True
+            return _run_streamed_tp2_consumer(
+                consumer,
+                consume,
+                q,
+                k,
+                v,
+                chunk_rows=max(1, int(os.environ.get("H3_TP2_FLASH_Q_ROWS", "5120"))),
+                layer_index=layer_index,
+                rank=rank,
+                transformer_options=transformer_options,
+            )
+
+        # Respect an ordinary ComfyUI attention override too. Only use the
+        # direct Turing kernel when no external override/consumer owns attention.
+        attention_override = (transformer_options or {}).get("optimized_attention_override")
+        flash_module = None if attention_override is not None else _turing_flash_module()
         if flash_module is not None:
             # TP2 has 28 heads per rank. The bootstrap benchmarks this exact
             # head count with bounded Q chunks and full K/V. Keep production Q
@@ -446,13 +630,17 @@ class H3TensorParallel:
             mods1 = [item.to(DEVICES[1], non_blocking=True) for item in mods0]
         return mods0, mods1
 
-    def _step_state(self, x0, args):
+    def _step_state(self, x0, args, *, rope_dtype=torch.float16):
         options = args["transformer_options"]
         state = options.get("_h3_tp2_state")
         if state is not None and state.get("x0") is x0:
+            if state["rope0"] is not None and state["rope0"].dtype != rope_dtype:
+                state["rope0"] = state["rope0"].to(rope_dtype)
+                with torch.cuda.device(DEVICES[1]):
+                    state["rope1"] = state["rope0"].to(DEVICES[1])
             return state
         rope = args["rope_freqs"]
-        rope0 = None if rope is None else rope.to(torch.float16)
+        rope0 = None if rope is None else rope.to(rope_dtype)
         with torch.cuda.device(DEVICES[1]):
             state = {
                 "x0": x0,
@@ -509,8 +697,10 @@ class H3TensorParallel:
                 self.shards = _load_shards(self.path, len(self.blocks))
         started = time.perf_counter()
         block = self.blocks[index]
+        consumer_api = _streamed_h3_consumer_api(args["transformer_options"])
+        qkv_output_dtype = torch.bfloat16 if consumer_api is not None else torch.float16
         x0 = args["img"].float()
-        state = self._step_state(args["img"], args)
+        state = self._step_state(args["img"], args, rope_dtype=qkv_output_dtype)
         xs = (x0, state["x1"])
         shards = (self.shards[0][index], self.shards[1][index])
         segments = (args["mod_segments"], state["segments1"])
@@ -530,16 +720,28 @@ class H3TensorParallel:
             reference_output = original_block({**args, "img": args["img"].clone()})["img"].float()
         with torch.profiler.record_function("H3TP2/QKV_projection"):
             if qkv is None:
-                qkv = _per_rank(lambda rank: self._qkv(xs[rank], shards[rank], mods[rank][0], mods[rank][1], segments[rank], lora[rank]))
+                qkv = _per_rank(lambda rank: self._qkv(
+                    xs[rank], shards[rank], mods[rank][0], mods[rank][1],
+                    segments[rank], lora[rank], out_dtype=qkv_output_dtype,
+                ))
         with torch.profiler.record_function("H3TP2/dense_attention"):
-            attn = _per_rank(lambda rank: self._attention(qkv[rank], block, shards[rank], rope[rank], args["transformer_options"]))
+            attn = _per_rank(lambda rank: self._attention(
+                qkv[rank],
+                block,
+                shards[rank],
+                rope[rank],
+                args["transformer_options"],
+                layer_index=index,
+                rank=rank,
+                consumer_api=consumer_api,
+            ))
         qkv = None  # free the projection buffer before the next allocation
 
         token_count = x0.shape[0]
         shape = (token_count, x0.shape[1])
         rows_per_chunk = -(-token_count // CHUNKS)
         chunks = [(start, min(start + rows_per_chunk, token_count)) for start in range(0, token_count, rows_per_chunk)]
-        self.exchange.begin("attn", shape)
+        self.exchange.begin("attn", shape, dtype=qkv_output_dtype)
         partial_attn, sent_attn = [], []
         with torch.profiler.record_function("H3TP2/attention_output_partial_sums"):
             for start, end in chunks:
@@ -547,7 +749,9 @@ class H3TensorParallel:
                     value = attn[rank][start:end] * (1.0 / SCALE)
                     output = _int8_linear(value, shards[rank]["out"])
                     if "attn.out_proj" in lora[rank]:
-                        output = output + _lora_linear(value, lora[rank]["attn.out_proj"])
+                        lora_pair = lora[rank]["attn.out_proj"]
+                        lora_input = value.to(lora_pair[0].dtype)
+                        output = output + _lora_linear(lora_input, lora_pair).to(output.dtype)
                     return output
                 partial_attn.append(_per_rank(project))
                 sent_attn.append(self.exchange.send("attn", shape, (start, end), partial_attn[-1]))
@@ -558,7 +762,9 @@ class H3TensorParallel:
         chunk_segments = [[_chunk_segments(segments[rank], start, end) for rank in range(2)] for start, end in chunks]
         with torch.profiler.record_function("H3TP2/attention_output_projection_and_exchange"):
             for chunk_index, (start, end) in enumerate(chunks):
-                received = self.exchange.recv("attn", shape, (start, end), sent_attn[chunk_index])
+                received = self.exchange.recv(
+                    "attn", shape, (start, end), sent_attn[chunk_index], dtype=qkv_output_dtype
+                )
                 def attn_then_mlp(rank):
                     x = xs[rank][start:end]
                     h3._mod_gate(x, mods[rank][2], (partial_attn[chunk_index][rank] + received[rank]).float() * SCALE, chunk_segments[chunk_index][rank])
@@ -578,7 +784,7 @@ class H3TensorParallel:
             try:
                 next_qkv = _per_rank(lambda rank: torch.empty(
                     (token_count, 3 * next_shards[rank]["inner"]),
-                    dtype=torch.float16, device=DEVICES[rank],
+                    dtype=qkv_output_dtype, device=DEVICES[rank],
                 ))
             except torch.OutOfMemoryError:
                 self.prefetch_oom_tokens = token_count
@@ -597,6 +803,7 @@ class H3TensorParallel:
                         next_qkv[rank][start:end] = self._qkv(
                             x, next_shards[rank], next_mods[rank][0], next_mods[rank][1],
                             _chunk_segments(segments[rank], start, end), next_lora[rank],
+                            out_dtype=qkv_output_dtype,
                         )
                 _per_rank(merge_mlp)
         if next_index is not None:
