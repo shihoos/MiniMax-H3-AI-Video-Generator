@@ -242,8 +242,8 @@ def verify_runtime_config() -> None:
     runtime_paths = dict(_MODEL_PATHS_DATA.get("runtime_paths", {}) or {})
     if "sageattention_install_dir" in runtime_paths:
         fail("model_paths.yaml must not retain the retired SageAttention installation path")
-    if config["h3_optimization"]["attention_memory_mode"] != "Lower VRAM (slower)":
-        fail("H3 attention_memory_mode must be 'Lower VRAM (slower)'")
+    if config["h3_optimization"]["attention_memory_mode"] != "Standard":
+        fail("H3 attention_memory_mode must be 'Standard'")
     h3_opt = config.get("h3_optimization", {})
     if h3_opt.get("memory_optimization") is not True:
         fail("H3 memory optimization must be enabled")
@@ -301,7 +301,7 @@ def verify_turing_attention_patch_recipe() -> None:
         "torch.frexp(",
         "torch.ldexp(",
         "SDPBackend.EFFICIENT_ATTENTION",
-        "q_projection_passes=2",
+        "q_projection_passes=1",
         "projected.release()",
     )
     missing = [marker for marker in required if marker not in bootstrap_source]
@@ -342,7 +342,7 @@ def verify_h3_optimization_source() -> None:
         "torch.ldexp(",
         "torch.nn.functional.scaled_dot_product_attention(",
         "SDPBackend.EFFICIENT_ATTENTION",
-        "q_projection_passes=2",
+        "q_projection_passes=1",
         "projected.release()",
     )
     for required in required_attention:
