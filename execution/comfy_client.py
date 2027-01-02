@@ -380,12 +380,30 @@ class ComfyClient:
             "workflow in converter response."
         )
 
+    @staticmethod
+    def _single_gpu_prompt(prompt: dict) -> dict:
+        """Split mode: the shipped graphs name the TP2 loader; a one-GPU worker needs the stock loader."""
+        from execution.h3_runtime import H3Runtime
+
+        if H3Runtime.tensor_parallel_enabled():
+            return prompt
+        adapted = {}
+        for node_id, node in prompt.items():
+            if isinstance(node, dict) and node.get("class_type") == "UNETLoaderH3TensorParallel":
+                node = {
+                    **node, "class_type": "UNETLoader",
+                    "inputs": {"unet_name": node["inputs"]["unet_name"], "weight_dtype": "default"},
+                }
+            adapted[node_id] = node
+        return adapted
+
     def queue_prompt(
         self,
         workflow,
     ) -> str:
 
         self._raise_if_stopped()
+        workflow = self._single_gpu_prompt(workflow)
         result = self._request(
             "POST",
             "/prompt",

@@ -183,7 +183,6 @@ class H3WorkflowBuilder:
                 raise RuntimeError(f"{mode} generation workflow must not contain an upscale consumer.")
             ultimate = None
 
-        nodes = cls._nodes(workflow)
         links = workflow.setdefault("links", [])
         chain_nodes = [tp_loader, memory, scheduler, guider]
         if turbo is not None:
@@ -293,11 +292,6 @@ class H3WorkflowBuilder:
             raise RuntimeError(
                 f"TP2 H3 MODEL topology mismatch for {mode}. expected={sorted(expected)} actual={sorted(actual)}"
             )
-
-    @classmethod
-    def _repair_turbo_model_chain(cls, workflow: dict) -> None:
-        """Backward-compatible entry point for Turbo TP2 graph repair."""
-        cls._repair_h3_model_chain(workflow, "turbo_ref2va")
 
     @classmethod
     def _assert_no_foreign_h3_block_nodes(cls, workflow: dict) -> None:

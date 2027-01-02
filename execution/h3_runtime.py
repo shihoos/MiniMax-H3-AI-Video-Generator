@@ -47,28 +47,38 @@ class H3Runtime:
             pass
 
     @staticmethod
-    def _flash_kernel_was_benchmarked(project_root: Path | None, expected_torch: str) -> bool:
-        """Read the bootstrap's persisted T4 Flash result across process boundaries."""
+    def tensor_parallel_enabled() -> bool:
+        """True: one worker, both T4s per shot (TP2). False (H3_TP2_ENABLED=0): one worker per T4, one shot each."""
+        return H3Runtime._resolve_bool(
+            os.getenv("H3_TP2_ENABLED"), bool(setting("runtime.tensor_parallel.enabled"))
+        )
+
+    @staticmethod
+    def _flash_heads_benchmarked(project_root: Path | None, expected_torch: str) -> set[int]:
+        """Head counts (56 full model, 28 per TP2 rank) for which bootstrap kept the T4 Flash kernel."""
+        heads = os.getenv("H3_TURING_FLASH_HEADS")
+        if heads is not None:
+            return {int(value) for value in heads.split(",") if value.strip().isdigit()}
         explicit = os.getenv("H3_TURING_FLASH_ENABLED")
         if explicit is not None:
-            return H3Runtime._resolve_bool(explicit, False)
+            return {56, 28} if H3Runtime._resolve_bool(explicit, False) else set()
         if project_root is None:
-            return False
+            return set()
         status_path = Path(project_root).resolve() / "data" / "workers" / "h3_turing_flash_status.json"
         try:
             import json
             status = json.loads(status_path.read_text(encoding="utf-8"))
             expected_cuda = H3Runtime._locked_torch_runtime()[1]
-            return (
+            current = (
                 status.get("enabled") is True
-                and status.get("heads_tested") == [56, 28]
                 and status.get("query_rows") == int((RUNTIME.get("h3_optimization", {}) or {}).get("chunk_rows", 5120))
                 and status.get("torch_version") == expected_torch
                 and status.get("cuda_version") == expected_cuda
                 and status.get("capability") == [7, 5]
             )
+            return {int(value) for value in status.get("heads_tested", [])} if current else set()
         except (OSError, ValueError, TypeError):
-            return False
+            return set()
 
     @staticmethod
     def worker_environment(gpu_id: int, *, visible_gpu_ids: list[int] | None = None, project_root: Path | None = None) -> dict[str, str]:
@@ -82,13 +92,12 @@ class H3Runtime:
         env["MMH3_TP_QKV_PREFETCH"] = "1" if tp_cfg.get("qkv_prefetch", True) else "0"
         env["MMH3_TP_SIDE_STREAMS"] = "1" if tp_cfg.get("side_streams", True) else "0"
         env["H3_TP2_FLASH_Q_ROWS"] = str(int((RUNTIME.get("h3_optimization", {}) or {}).get("chunk_rows", 5120)))
-        env["H3_TP2_ENABLED"] = "1" if H3Runtime._resolve_bool(os.getenv("H3_TP2_ENABLED"), bool(tp_cfg.get("enabled", True))) else "0"
-        # Only use the T4 Flash kernel inside TP2 when bootstrap benchmarked
-        # both the full 56-head and per-rank 28-head shapes as faster/accurate.
+        env["H3_TP2_ENABLED"] = "1" if H3Runtime.tensor_parallel_enabled() else "0"
+        # The T4 Flash kernel is used only at a head count it was benchmarked faster and accurate at.
         expected_torch = H3Runtime._locked_torch_runtime()[0]
-        env["H3_TP2_FLASH_ATTENTION"] = (
-            "1" if H3Runtime._flash_kernel_was_benchmarked(project_root, expected_torch) else "0"
-        )
+        flash_heads = H3Runtime._flash_heads_benchmarked(project_root, expected_torch)
+        env["H3_TP2_FLASH_ATTENTION"] = "1" if 28 in flash_heads else "0"
+        env["H3_FLASH_ATTENTION_56"] = "1" if 56 in flash_heads else "0"
         env["PYTORCH_CUDA_ALLOC_CONF"] = env.get(
             "PYTORCH_CUDA_ALLOC_CONF",
             "expandable_segments:True",
@@ -322,14 +331,17 @@ class H3Runtime:
                     f"GPU {gpu_id} is unavailable. Detected {available} GPUs."
                 )
 
-        tensor_parallel = cls._resolve_bool(
-            os.getenv("H3_TP2_ENABLED"),
-            bool(setting("runtime.tensor_parallel.enabled")),
-        )
-        if not tensor_parallel:
+        tensor_parallel = cls.tensor_parallel_enabled()
+        capabilities = [torch.cuda.get_device_capability(gpu_id) for gpu_id in normalized_gpu_ids]
+        if any(tuple(capability) != (7, 5) for capability in capabilities):
             raise RuntimeError(
-                "This production checkout uses TP2-only H3 workflows. Refusing to start "
-                "independent single-GPU ComfyUI workers; enable runtime.tensor_parallel.enabled."
+                "The H3 runtime is built for Tesla T4 (SM75) GPUs; "
+                f"detected capabilities={capabilities}."
+            )
+        if not tensor_parallel:
+            return cls._launch_split_workers(
+                Path(project_root).resolve(), normalized_gpu_ids, int(base_port),
+                lowvram=lowvram, vram_cfg=vram_cfg, startup_timeout=startup_timeout,
             )
         tp_cfg = dict(setting("runtime.tensor_parallel") or {})
         world_size = int(tp_cfg.get("world_size", 2))
@@ -338,13 +350,6 @@ class H3Runtime:
                 "H3 TP2 requires exactly two selected CUDA GPUs; "
                 f"world_size={world_size}, selected={normalized_gpu_ids}."
             )
-        capabilities = [torch.cuda.get_device_capability(gpu_id) for gpu_id in normalized_gpu_ids]
-        if any(tuple(capability) != (7, 5) for capability in capabilities):
-            raise RuntimeError(
-                "The configured H3 TP2 implementation is for two Tesla T4 (SM75) GPUs; "
-                f"detected capabilities={capabilities}."
-            )
-
         project_root = Path(project_root).resolve()
         comfy_root = project_root / COMFYUI_DIRECTORY
         if not (comfy_root / "main.py").is_file():
@@ -394,6 +399,36 @@ class H3Runtime:
                 process=process,
             )
         except Exception:
+            cls.stop_workers(processes)
+            raise
+        return processes
+
+    @classmethod
+    def _launch_split_workers(
+        cls, project_root: Path, gpu_ids: list[int], base_port: int, *,
+        lowvram: bool, vram_cfg, startup_timeout: float,
+    ) -> dict[int, dict[str, Any]]:
+        """One single-GPU ComfyUI worker per T4, so different scenes render at the same time."""
+        comfy_root = project_root / COMFYUI_DIRECTORY
+        if not (comfy_root / "main.py").is_file():
+            raise RuntimeError(f"ComfyUI is not installed at {comfy_root}. Run kaggle/bootstrap.py first.")
+        processes: dict[int, dict[str, Any]] = {}
+        try:
+            for index, gpu_id in enumerate(gpu_ids):
+                port = base_port + index
+                profile = resolve_vram_profile(vram_cfg, gpu_id=gpu_id)
+                process, handle = cls.launch_worker(
+                    comfy_root, gpu_id, port, project_root / "data" / "workers" / f"gpu_{gpu_id}.log",
+                    lowvram=lowvram, cpu_vae=profile.cpu_vae, vram_profile=profile,
+                )
+                processes[gpu_id] = {
+                    "process": process, "handle": handle, "url": f"http://127.0.0.1:{port}", "port": port,
+                    "visible_gpu_ids": [gpu_id], "tensor_parallel": False,
+                }
+            for worker in processes.values():
+                for endpoint in ("/system_stats", "/object_info"):
+                    cls.wait_http(worker["url"] + endpoint, timeout=startup_timeout, process=worker["process"])
+        except BaseException:
             cls.stop_workers(processes)
             raise
         return processes

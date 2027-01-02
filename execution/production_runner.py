@@ -18,6 +18,7 @@ from execution.shot_executor import (
 )
 from execution.execution_policy import ExecutionPolicy
 from execution.retake_executor import RetakeExecutor
+from scheduler.gpu_scheduler import GPUScheduler
 from pipeline.storyboard_reference_builder import StoryboardReferenceBuilder
 from pipeline.dialogue_duration import FFProbeMediaDurationProvider
 from pipeline.reference_manager import music_for_shot
@@ -73,11 +74,12 @@ class ProductionRunner:
             comfy_clients
         )
 
-        if len(self.clients) != 1:
+        if not self.clients:
+            raise ValueError("H3 production requires at least one ComfyUI client.")
+        if H3Runtime.tensor_parallel_enabled() and len(self.clients) != 1:
             raise ValueError(
-                "H3 production requires exactly one ComfyUI client exposing both GPUs "
-                "for Megatron-style TP2. Independent single-GPU workers are not a "
-                "supported production topology."
+                "TP2 needs exactly one ComfyUI client exposing both GPUs. "
+                "Set H3_TP2_ENABLED=0 for one worker per GPU."
             )
 
         self.input_root = (
@@ -1029,29 +1031,24 @@ class ProductionRunner:
         production_id: str,
         completed_shots: dict[str, dict],
     ) -> list[tuple[str, list]]:
-        """Run scenes sequentially through one two-GPU TP2 worker.
+        """Run each batch: one scene at a time under TP2, one scene per GPU in split mode.
 
-        Both physical T4s cooperate inside every H3 DiT forward. They must not
-        be exposed to the production scheduler as two independent scene workers.
-        Batch boundaries still enforce the existing character-anchor dependencies.
+        Batch boundaries enforce the character-anchor dependencies.
         """
+        def run_scene(gpu_id, job):
+            scene_id, scene_shots = job
+            return scene_id, self._run_scene(
+                gpu_id, scene_id, scene_shots, profile, character_map,
+                upscale_enabled, production_id, completed_shots,
+            )
+
         scene_results = []
-        worker_id = next(iter(self.clients))
+        worker_ids = list(self.clients)
         for batch_index, batch in enumerate(batches):
-            for scene_id, scene_shots in batch:
-                scene_results.append((
-                    scene_id,
-                    self._run_scene(
-                        worker_id,
-                        scene_id,
-                        scene_shots,
-                        profile,
-                        character_map,
-                        upscale_enabled,
-                        production_id,
-                        completed_shots,
-                    ),
-                ))
+            if len(worker_ids) == 1:
+                scene_results.extend(run_scene(worker_ids[0], job) for job in batch)
+            else:
+                scene_results.extend(GPUScheduler(worker_ids).run_independent(batch, run_scene))
             self._update_render_checkpoint(
                 production_id,
                 status="rendering",
@@ -1779,7 +1776,6 @@ class ProductionRunner:
 
         self._active_story = str(production_plan.get("story", "") or "")
         self._active_plan = production_plan
-        self._active_profile = str(production_plan.get("profile", PROFILE_BASE) or PROFILE_BASE).strip().lower()
         manifest_path = self.project_root / "data" / "production" / production_id / "production_manifest.json"
         production_plan["production_manifest_path"] = str(manifest_path)
         production_plan["context_ir_capture_root"] = str((self.project_root / "data" / "production" / production_id / "context_ir").resolve())
@@ -2300,7 +2296,7 @@ class ProductionRunner:
                 prompt = str(json.loads(captured.read_text(encoding="utf-8")).get("context_ir_input") or prompt)
             seconds = ffprobe.duration_seconds(source, stream_selector="v:0")
             frames = round(float(seconds) * int(production_plan.get("delivery_fps", DELIVERY_FPS)))
-            print(f"[UPSCALE] {shot_id} on TP2 worker (cuda:0 + cuda:1)", flush=True)
+            print(f"[UPSCALE] {shot_id} on worker {worker_id}", flush=True)
             executor.upscale_video(
                 shot=shot, source=source, destination=target, prompt=prompt,
                 width=self.UPSCALE_WIDTH_1080, height=self.UPSCALE_HEIGHT_1080,

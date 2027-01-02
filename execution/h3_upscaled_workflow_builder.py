@@ -397,10 +397,6 @@ class H3UpscaledWorkflowBuilder(
             )
 
         found["SAMPLER_SOURCE"] = found["KSamplerSelect"]
-        turbo_lora = next(
-            (node for node in self._nodes(workflow) if node.get("type") == "LoraLoaderModelOnly"),
-            None,
-        )
         # H3MemoryOptimization is intentionally the terminal model adapter:
         # it preserves native dense-attention selection and chunked FinalLayer
         # while the upstream TP2 custom block callback remains authoritative.
