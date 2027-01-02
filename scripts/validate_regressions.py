@@ -946,7 +946,7 @@ def test_h3_runtime_launches_one_dual_gpu_worker() -> None:
                 mock.patch.object(H3Runtime, "_locked_torch_runtime", return_value=(torch.__version__, torch.version.cuda)):
             env = H3Runtime.worker_environment(0, visible_gpu_ids=[0, 1], project_root=root)
         check(env.get("H3_TP2_FLASH_ATTENTION") == "0",
-              "TP2 FlashAttention must stay disabled unless both 56- and 28-head tests passed")
+              "TP2 FlashAttention must stay disabled unless the 28-head test passed")
     print("PASS: production runtime launches one pinned-memory dual-GPU TP2 ComfyUI worker")
 
 

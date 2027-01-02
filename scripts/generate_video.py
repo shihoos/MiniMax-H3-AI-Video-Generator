@@ -645,7 +645,7 @@ def main():
 
                 check_worker(
                     worker["port"],
-                    expected_cuda_devices=2,
+                    expected_cuda_devices=len(worker["visible_gpu_ids"]),
                 )
 
         from execution.production_runner import (
