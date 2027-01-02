@@ -15,7 +15,6 @@ class ProductionJobQueue:
 
     def __init__(self, db_path: Path):
         self.db_path = Path(db_path).resolve()
-        self.last_reconciliation_errors: list[str] = []
         self.db_path.parent.mkdir(parents=True, exist_ok=True)
         self._lock = threading.RLock()
         with self._session() as conn:
@@ -212,7 +211,6 @@ class ProductionJobQueue:
                         changed += 1
             except Exception as exc:
                 errors.append(f"{plan_path}: {exc}")
-        self.last_reconciliation_errors = errors
         if errors:
             print("[JOB QUEUE] reconciliation warnings:", *errors, sep="\n", flush=True)
         return changed

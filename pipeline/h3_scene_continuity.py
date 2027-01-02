@@ -3,9 +3,6 @@ from __future__ import annotations
 from execution.media_process import run_media_command
 from pathlib import Path
 
-from pipeline.identity_anchor_store import (
-    IdentityAnchorStore,
-)
 
 
 class H3SceneContinuity:
@@ -42,13 +39,6 @@ class H3SceneContinuity:
         self.root.mkdir(
             parents=True,
             exist_ok=True,
-        )
-
-        self.identity_store = (
-            IdentityAnchorStore(
-                self.project_root,
-                production_id=self.production_id,
-            )
         )
 
     @staticmethod

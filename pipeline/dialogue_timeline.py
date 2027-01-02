@@ -317,8 +317,6 @@ class DialogueTimeline:
     def schedule_shot(
         self,
         shot: dict,
-        *,
-        previous_dialogue: DialogueEvent | None = None,
     ) -> list[dict]:
         self.check_shot_dialogue_feasibility(shot)
         requested_duration = float(shot.get("duration_seconds", 5.2) or 5.2)
@@ -702,10 +700,7 @@ class DialogueTimeline:
                         if previous_events:
                             previous_events[-1]["continues_to_next_shot"] = continuation
 
-            events = self.schedule_shot(
-                shot,
-                previous_dialogue=previous,
-            )
+            events = self.schedule_shot(shot)
             shot["dialogue_events"] = events
             shot["speaking_characters"] = list(
                 dict.fromkeys(
